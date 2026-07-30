@@ -22,55 +22,7 @@ else()
     message(FATAL_ERROR "Monel supports only Linux, Windows, macOS, and Android")
 endif()
 
-include(FetchContent)
-
-FetchContent_Declare(
-    Corrosion
-    GIT_REPOSITORY https://github.com/corrosion-rs/corrosion.git
-    GIT_TAG 1499b14e4906a2890f5cee1547c8848db261753d
-    GIT_SHALLOW FALSE
-)
-FetchContent_MakeAvailable(Corrosion)
-
-corrosion_import_crate(
-    MANIFEST_PATH ${CMAKE_CURRENT_SOURCE_DIR}/Cargo.toml
-    CRATES monel-bridge
-)
-
-if(CMAKE_SYSTEM_NAME STREQUAL "Darwin")
-    get_target_property(
-        MONEL_RUST_NATIVE_LIBRARIES
-        monel_bridge-static
-        INTERFACE_LINK_LIBRARIES
-    )
-    list(REMOVE_ITEM MONEL_RUST_NATIVE_LIBRARIES System c m)
-    set_target_properties(
-        monel_bridge-static
-        PROPERTIES INTERFACE_LINK_LIBRARIES "${MONEL_RUST_NATIVE_LIBRARIES}"
-    )
-endif()
-
-corrosion_add_cxxbridge(
-    MonelCxxBridge
-    CRATE monel_bridge
-    FILES lib.rs
-    REGEN_TARGET regenerate-monel-cxx-bridge
-)
-
-if(CMAKE_SYSTEM_NAME STREQUAL "Darwin")
-    corrosion_set_env_vars(
-        monel_bridge
-        "MACOSX_DEPLOYMENT_TARGET=${CMAKE_OSX_DEPLOYMENT_TARGET}"
-    )
-endif()
-
-add_library(MonelRustBridge INTERFACE)
-target_link_libraries(
-    MonelRustBridge
-    INTERFACE
-        monel_bridge
-        MonelCxxBridge
-)
+include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/MonelRust.cmake")
 
 add_library(MonelPortContract INTERFACE)
 target_compile_definitions(

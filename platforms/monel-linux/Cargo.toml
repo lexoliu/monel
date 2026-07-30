@@ -7,5 +7,11 @@ authors.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[target.'cfg(target_os = "linux")'.dependencies]
+monel-frame.workspace = true
+monel-platform.workspace = true
+rustix.workspace = true
+wayland-client.workspace = true
+
 [lints]
 workspace = true

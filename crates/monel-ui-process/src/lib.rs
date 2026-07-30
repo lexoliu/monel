@@ -1,5 +1,6 @@
 //! `UIProcess`-owned `WaterKit` services.
 
+use monel_platform::PermissionBroker;
 use waterkit_clipboard::{Clipboard, ClipboardError};
 use waterkit_permission::{Permission, PermissionError, PermissionStatus};
 
@@ -27,6 +28,16 @@ impl PermissionService {
         let status = waterkit_permission::request(permission).await?;
         tracing::info!(?permission, ?status, "permission request resolved");
         Ok(status)
+    }
+}
+
+impl PermissionBroker for PermissionService {
+    type Request = Permission;
+    type Response = PermissionStatus;
+    type Error = PermissionError;
+
+    async fn request(&self, request: Self::Request) -> Result<Self::Response, Self::Error> {
+        Self::request(self, request).await
     }
 }
 

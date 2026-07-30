@@ -1,16 +1,156 @@
-//! Hyper and rustls network-session foundation for `WebKit` `NetworkProcess`.
+//! Hyper and rustls production transport for the `WebKit` `NetworkProcess`.
 
+use std::{
+    convert::Infallible,
+    error::Error as StdError,
+    fmt::{self, Debug, Formatter},
+    num::NonZeroU64,
+    path::PathBuf,
+};
+
+use async_stream::stream;
 use bytes::Bytes;
-use http_body_util::Empty;
-use hyper::{Request, Response, Uri, body::Incoming};
+use http_body_util::{BodyExt, Empty, StreamBody, combinators::UnsyncBoxBody};
+use hyper::{
+    HeaderMap, Method, Request, StatusCode, Uri, Version,
+    body::{Body, Frame, Incoming},
+};
 use hyper_rustls::{HttpsConnector, HttpsConnectorBuilder};
 use hyper_util::{
     client::legacy::{Client, connect::HttpConnector},
     rt::TokioExecutor,
 };
 use thiserror::Error;
+use tokio::{
+    fs::File,
+    io::{AsyncReadExt, AsyncSeekExt},
+    sync::mpsc,
+};
+use tokio_util::sync::CancellationToken;
 
-type HttpsClient = Client<HttpsConnector<HttpConnector>, Empty<Bytes>>;
+/// Error type accepted by every streaming upload body.
+pub type RequestBodyError = Box<dyn StdError + Send + Sync>;
+
+/// Upload body accepted by the single Hyper client.
+pub type RequestBody = UnsyncBoxBody<Bytes, RequestBodyError>;
+
+type HttpsClient = Client<HttpsConnector<HttpConnector>, RequestBody>;
+
+/// Boxes a streaming upload body for Hyper without buffering it.
+pub fn request_body<BodyType>(body: BodyType) -> RequestBody
+where
+    BodyType: Body<Data = Bytes> + Send + 'static,
+    BodyType::Error: StdError + Send + Sync + 'static,
+{
+    body.map_err(|error| -> RequestBodyError { Box::new(error) })
+        .boxed_unsync()
+}
+
+fn empty_request_body() -> RequestBody {
+    Empty::<Bytes>::new()
+        .map_err(|never: Infallible| -> RequestBodyError { match never {} })
+        .boxed_unsync()
+}
+
+const UPLOAD_READ_CHUNK_SIZE: usize = 64 * 1024;
+const UPLOAD_READ_CHUNK_SIZE_U64: u64 = 64 * 1024;
+
+/// One ordered segment in a streaming HTTP upload.
+#[derive(Debug)]
+pub enum NetworkUploadElement {
+    /// Bytes already owned by `WebCore`.
+    Data(Bytes),
+    /// A byte range read asynchronously from a file.
+    File(NetworkUploadFile),
+    /// A bounded stream whose producer is `WebCore`.
+    Pending(mpsc::Receiver<Bytes>),
+}
+
+/// Exact asynchronous file range used by an HTTP upload.
+#[derive(Debug)]
+pub struct NetworkUploadFile {
+    path: PathBuf,
+    offset: u64,
+    length: Option<u64>,
+}
+
+impl NetworkUploadFile {
+    /// Creates a file segment. `None` streams from `offset` through EOF.
+    pub fn new(path: PathBuf, offset: u64, length: Option<u64>) -> Self {
+        Self {
+            path,
+            offset,
+            length,
+        }
+    }
+}
+
+/// Creates a request body that preserves form-data element order while
+/// reading file ranges asynchronously with bounded memory.
+///
+/// # Panics
+///
+/// Panics only if the target cannot represent a 64 KiB read size as `usize`
+/// or `u64`, which excludes every supported Monel target.
+pub fn upload_request_body(elements: Vec<NetworkUploadElement>) -> RequestBody {
+    let stream = stream! {
+        for element in elements {
+            match element {
+                NetworkUploadElement::Data(data) => {
+                    if !data.is_empty() {
+                        yield Ok::<Frame<Bytes>, std::io::Error>(Frame::data(data));
+                    }
+                }
+                NetworkUploadElement::File(file) => {
+                    let mut source = match File::open(&file.path).await {
+                        Ok(source) => source,
+                        Err(error) => {
+                            yield Err(error);
+                            return;
+                        }
+                    };
+                    if let Err(error) = source.seek(std::io::SeekFrom::Start(file.offset)).await {
+                        yield Err(error);
+                        return;
+                    }
+                    let mut remaining = file.length.unwrap_or(u64::MAX);
+                    let mut buffer = vec![0; UPLOAD_READ_CHUNK_SIZE];
+                    while remaining > 0 {
+                        let capacity = usize::try_from(remaining.min(UPLOAD_READ_CHUNK_SIZE_U64))
+                            .expect("bounded upload read size fits usize");
+                        let read = match source.read(&mut buffer[..capacity]).await {
+                            Ok(read) => read,
+                            Err(error) => {
+                                yield Err(error);
+                                return;
+                            }
+                        };
+                        if read == 0 {
+                            if file.length.is_some() {
+                                yield Err(std::io::Error::new(
+                                    std::io::ErrorKind::UnexpectedEof,
+                                    "upload file ended before its declared range",
+                                ));
+                                return;
+                            }
+                            break;
+                        }
+                        remaining -= u64::try_from(read).expect("upload read size fits u64");
+                        yield Ok(Frame::data(Bytes::copy_from_slice(&buffer[..read])));
+                    }
+                }
+                NetworkUploadElement::Pending(mut receiver) => {
+                    while let Some(data) = receiver.recv().await {
+                        if !data.is_empty() {
+                            yield Ok(Frame::data(data));
+                        }
+                    }
+                }
+            }
+        }
+    };
+    request_body(StreamBody::new(stream))
+}
 
 /// Errors produced while constructing or executing the production transport.
 #[derive(Debug, Error)]
@@ -21,9 +161,219 @@ pub enum NetworkError {
     /// Hyper rejected or failed the request.
     #[error("Hyper request failed: {0}")]
     Hyper(#[from] hyper_util::client::legacy::Error),
+    /// Hyper failed while streaming a response body.
+    #[error("Hyper response body failed: {0}")]
+    Body(#[from] hyper::Error),
     /// Hyper rejected the HTTP request structure.
     #[error("invalid HTTP request: {0}")]
     Http(#[from] hyper::http::Error),
+}
+
+/// Nonzero task identity supplied by `WebKit`'s `NetworkProcess`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct NetworkTaskIdentifier(NonZeroU64);
+
+impl NetworkTaskIdentifier {
+    /// Creates an identity allocated by the owning `NetworkProcess`.
+    pub const fn new(identifier: NonZeroU64) -> Self {
+        Self(identifier)
+    }
+
+    /// Returns the integer serialized through `WebKit` IPC.
+    pub const fn get(self) -> NonZeroU64 {
+        self.0
+    }
+}
+
+mod task_state {
+    pub trait Sealed {}
+}
+
+/// Legal compile-time state of one Hyper data task.
+pub trait DataTaskState: task_state::Sealed {}
+
+/// Request has been constructed but not sent.
+pub struct Created {
+    session: NetworkSessionHyper,
+    request: Request<RequestBody>,
+}
+
+/// Response headers have arrived and the body is streaming.
+pub struct Receiving {
+    response: Box<ReceivingResponse>,
+}
+
+struct ReceivingResponse {
+    metadata: NetworkResponseMetadata,
+    body: Incoming,
+}
+
+/// Response body and trailers completed normally.
+#[derive(Debug)]
+pub struct Completed;
+
+/// Cancellation won the task's terminal-state race.
+#[derive(Debug)]
+pub struct Cancelled;
+
+/// A transport failure ended the task.
+#[derive(Debug)]
+pub struct Failed;
+
+impl task_state::Sealed for Created {}
+impl task_state::Sealed for Receiving {}
+impl task_state::Sealed for Completed {}
+impl task_state::Sealed for Cancelled {}
+impl task_state::Sealed for Failed {}
+impl DataTaskState for Created {}
+impl DataTaskState for Receiving {}
+impl DataTaskState for Completed {}
+impl DataTaskState for Cancelled {}
+impl DataTaskState for Failed {}
+
+/// A Hyper request whose legal operations are selected by `State`.
+pub struct NetworkDataTaskHyper<State: DataTaskState> {
+    identifier: NetworkTaskIdentifier,
+    cancellation: CancellationToken,
+    state: State,
+}
+
+impl<State: DataTaskState> Debug for NetworkDataTaskHyper<State> {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("NetworkDataTaskHyper")
+            .field("identifier", &self.identifier)
+            .field("state", &std::any::type_name::<State>())
+            .finish_non_exhaustive()
+    }
+}
+
+impl<State: DataTaskState> NetworkDataTaskHyper<State> {
+    /// Returns the stable `WebKit` task identifier.
+    pub const fn identifier(&self) -> NetworkTaskIdentifier {
+        self.identifier
+    }
+}
+
+/// A consuming cancellation decision. It cannot be cloned or resolved twice.
+#[derive(Debug)]
+pub struct NetworkTaskCancellation {
+    identifier: NetworkTaskIdentifier,
+    cancellation: CancellationToken,
+}
+
+/// A connection-pool warmup that sends no HTTP request.
+pub struct NetworkPreconnectTask {
+    identifier: NetworkTaskIdentifier,
+    cancellation: CancellationToken,
+    session: NetworkSessionHyper,
+    uri: Uri,
+}
+
+/// Terminal result of a connection-pool warmup.
+#[derive(Debug)]
+pub enum NetworkPreconnectResult {
+    /// DNS, transport, TLS, and protocol negotiation completed and the
+    /// connection is available in the session pool.
+    Completed,
+    /// Cancellation became terminal before the connection was ready.
+    Cancelled,
+}
+
+impl NetworkTaskCancellation {
+    /// Returns the task that this decision controls.
+    pub const fn identifier(&self) -> NetworkTaskIdentifier {
+        self.identifier
+    }
+
+    /// Consumes the only cancellation decision and wakes any active transport
+    /// operation.
+    pub fn cancel(self) {
+        tracing::debug!(task = %self.identifier.get(), "cancelling request");
+        self.cancellation.cancel();
+    }
+}
+
+/// Immutable response metadata captured at the observed header event.
+#[derive(Debug)]
+pub struct NetworkResponseMetadata {
+    status: StatusCode,
+    version: Version,
+    headers: HeaderMap,
+    expected_content_length: Option<u64>,
+}
+
+impl NetworkResponseMetadata {
+    /// Returns the observed HTTP response status.
+    pub const fn status(&self) -> StatusCode {
+        self.status
+    }
+
+    /// Returns the negotiated HTTP version.
+    pub const fn version(&self) -> Version {
+        self.version
+    }
+
+    /// Returns all response headers without normalization loss.
+    pub const fn headers(&self) -> &HeaderMap {
+        &self.headers
+    }
+
+    /// Returns Hyper's validated exact response-body length when the framing
+    /// makes it known before streaming begins.
+    pub const fn expected_content_length(&self) -> Option<u64> {
+        self.expected_content_length
+    }
+}
+
+/// A streaming Hyper response frame.
+#[derive(Debug)]
+pub enum NetworkResponseFrame {
+    /// Ordered response body bytes.
+    Data(Bytes),
+    /// Final HTTP trailers.
+    Trailers(HeaderMap),
+}
+
+/// Result of starting a created request.
+#[derive(Debug)]
+pub enum NetworkTaskStart {
+    /// Headers arrived and streaming can begin.
+    Receiving(NetworkDataTaskHyper<Receiving>),
+    /// Cancellation became terminal before headers arrived.
+    Cancelled(NetworkDataTaskHyper<Cancelled>),
+}
+
+/// Result of consuming one response-frame transition.
+#[derive(Debug)]
+pub enum NetworkTaskProgress {
+    /// One frame arrived and the returned task remains the sole receiving
+    /// authority.
+    Frame(NetworkResponseFrame, NetworkDataTaskHyper<Receiving>),
+    /// End of stream became terminal.
+    Completed(NetworkDataTaskHyper<Completed>),
+    /// Cancellation became terminal.
+    Cancelled(NetworkDataTaskHyper<Cancelled>),
+}
+
+/// Terminal transport failure paired with the task's failed state.
+#[derive(Debug, Error)]
+#[error("{error}")]
+pub struct NetworkTaskFailure {
+    error: NetworkError,
+    task: NetworkDataTaskHyper<Failed>,
+}
+
+impl NetworkTaskFailure {
+    /// Returns the transport error.
+    pub const fn error(&self) -> &NetworkError {
+        &self.error
+    }
+
+    /// Consumes the failure and returns proof that the task is terminal.
+    pub fn into_failed_task(self) -> NetworkDataTaskHyper<Failed> {
+        self.task
+    }
 }
 
 /// The single production HTTP and TLS session used by `NetworkProcess`.
@@ -52,15 +402,454 @@ impl NetworkSessionHyper {
         Ok(Self { client })
     }
 
-    /// Executes a streaming GET. Dropping the returned future cancels interest
-    /// in the task; explicit `WebKit` cancellation wiring is added in Phase 1.
+    /// Creates one typed request task and its single consuming cancellation
+    /// decision.
+    pub fn data_task(
+        &self,
+        identifier: NetworkTaskIdentifier,
+        request: Request<RequestBody>,
+    ) -> (NetworkDataTaskHyper<Created>, NetworkTaskCancellation) {
+        let cancellation = CancellationToken::new();
+        (
+            NetworkDataTaskHyper {
+                identifier,
+                cancellation: cancellation.clone(),
+                state: Created {
+                    session: self.clone(),
+                    request,
+                },
+            },
+            NetworkTaskCancellation {
+                identifier,
+                cancellation,
+            },
+        )
+    }
+
+    /// Creates a typed preconnect operation and its single consuming
+    /// cancellation decision.
+    pub fn preconnect_task(
+        &self,
+        identifier: NetworkTaskIdentifier,
+        uri: Uri,
+    ) -> (NetworkPreconnectTask, NetworkTaskCancellation) {
+        let cancellation = CancellationToken::new();
+        (
+            NetworkPreconnectTask {
+                identifier,
+                cancellation: cancellation.clone(),
+                session: self.clone(),
+                uri,
+            },
+            NetworkTaskCancellation {
+                identifier,
+                cancellation,
+            },
+        )
+    }
+
+    /// Creates a typed GET task without buffering a request body.
+    ///
+    /// # Errors
+    ///
+    /// Returns a request-construction error for an invalid URI.
+    pub fn get_data_task(
+        &self,
+        identifier: NetworkTaskIdentifier,
+        uri: Uri,
+    ) -> Result<(NetworkDataTaskHyper<Created>, NetworkTaskCancellation), NetworkError> {
+        self.request_data_task(
+            identifier,
+            Method::GET,
+            uri,
+            HeaderMap::new(),
+            empty_request_body(),
+        )
+    }
+
+    /// Creates a typed task for an arbitrary HTTP method and header map
+    /// without buffering a request body.
+    ///
+    /// # Errors
+    ///
+    /// Returns a request-construction error for an invalid request target or
+    /// header combination.
+    pub fn request_data_task(
+        &self,
+        identifier: NetworkTaskIdentifier,
+        method: Method,
+        uri: Uri,
+        headers: HeaderMap,
+        body: RequestBody,
+    ) -> Result<(NetworkDataTaskHyper<Created>, NetworkTaskCancellation), NetworkError> {
+        let mut request = Request::builder().method(method).uri(uri).body(body)?;
+        *request.headers_mut() = headers;
+        Ok(self.data_task(identifier, request))
+    }
+
+    /// Executes a streaming request and returns immediately after response
+    /// headers arrive.
+    ///
+    /// # Errors
+    ///
+    /// Returns a typed Hyper transport failure.
+    pub async fn request(
+        &self,
+        request: Request<RequestBody>,
+    ) -> Result<hyper::Response<Incoming>, NetworkError> {
+        tracing::debug!(
+            method = %request.method(),
+            scheme = ?request.uri().scheme_str(),
+            authority = ?request.uri().authority(),
+            "starting request"
+        );
+        Ok(self.client.request(request).await?)
+    }
+
+    /// Convenience streaming GET used by diagnostics and transport tests.
     ///
     /// # Errors
     ///
     /// Returns a typed request-construction or Hyper transport error.
-    pub async fn get(&self, uri: Uri) -> Result<Response<Incoming>, NetworkError> {
-        tracing::debug!(scheme = ?uri.scheme_str(), authority = ?uri.authority(), "starting request");
-        let request = Request::get(uri).body(Empty::new())?;
-        Ok(self.client.request(request).await?)
+    pub async fn get(&self, uri: Uri) -> Result<hyper::Response<Incoming>, NetworkError> {
+        let request = Request::get(uri).body(empty_request_body())?;
+        self.request(request).await
+    }
+}
+
+impl NetworkPreconnectTask {
+    /// Establishes and returns a connection to the owning Hyper session pool
+    /// without sending an HTTP request.
+    ///
+    /// # Errors
+    ///
+    /// Returns a transport error when DNS, TCP, TLS, or HTTP negotiation
+    /// fails.
+    pub async fn start(self) -> Result<NetworkPreconnectResult, NetworkError> {
+        tracing::debug!(
+            task = %self.identifier.get(),
+            scheme = ?self.uri.scheme_str(),
+            authority = ?self.uri.authority(),
+            "preconnecting"
+        );
+        tokio::select! {
+            biased;
+            () = self.cancellation.cancelled() => Ok(NetworkPreconnectResult::Cancelled),
+            result = self.session.client.preconnect(self.uri) => {
+                result?;
+                Ok(NetworkPreconnectResult::Completed)
+            }
+        }
+    }
+}
+
+impl NetworkDataTaskHyper<Created> {
+    /// Sends the request and makes either receiving, cancellation, or failure
+    /// terminal first.
+    ///
+    /// # Errors
+    ///
+    /// Returns the Hyper failure paired with a failed-state task.
+    pub async fn start(self) -> Result<NetworkTaskStart, NetworkTaskFailure> {
+        let Self {
+            identifier,
+            cancellation,
+            state,
+        } = self;
+        let response = tokio::select! {
+            biased;
+            () = cancellation.cancelled() => {
+                return Ok(NetworkTaskStart::Cancelled(NetworkDataTaskHyper {
+                    identifier,
+                    cancellation,
+                    state: Cancelled,
+                }));
+            }
+            response = state.session.request(state.request) => response,
+        };
+        match response {
+            Ok(response) => {
+                let (parts, body) = response.into_parts();
+                let expected_content_length = body.size_hint().exact();
+                Ok(NetworkTaskStart::Receiving(NetworkDataTaskHyper {
+                    identifier,
+                    cancellation,
+                    state: Receiving {
+                        response: Box::new(ReceivingResponse {
+                            metadata: NetworkResponseMetadata {
+                                status: parts.status,
+                                version: parts.version,
+                                headers: parts.headers,
+                                expected_content_length,
+                            },
+                            body,
+                        }),
+                    },
+                }))
+            }
+            Err(error) => Err(NetworkTaskFailure {
+                error,
+                task: NetworkDataTaskHyper {
+                    identifier,
+                    cancellation,
+                    state: Failed,
+                },
+            }),
+        }
+    }
+}
+
+impl NetworkDataTaskHyper<Receiving> {
+    /// Returns response metadata observed before this receiving state began.
+    pub const fn metadata(&self) -> &NetworkResponseMetadata {
+        &self.state.response.metadata
+    }
+
+    /// Consumes the receiving authority and waits for exactly one next state.
+    ///
+    /// # Errors
+    ///
+    /// Returns a response-body failure paired with a failed-state task.
+    pub async fn next(self) -> Result<NetworkTaskProgress, NetworkTaskFailure> {
+        let Self {
+            identifier,
+            cancellation,
+            state,
+        } = self;
+        let Receiving { response } = state;
+        let ReceivingResponse { metadata, mut body } = *response;
+        let frame = tokio::select! {
+            biased;
+            () = cancellation.cancelled() => {
+                return Ok(NetworkTaskProgress::Cancelled(NetworkDataTaskHyper {
+                    identifier,
+                    cancellation,
+                    state: Cancelled,
+                }));
+            }
+            frame = body.frame() => frame,
+        };
+        match frame {
+            Some(Ok(frame)) => Ok(NetworkTaskProgress::Frame(
+                split_response_frame(frame),
+                NetworkDataTaskHyper {
+                    identifier,
+                    cancellation,
+                    state: Receiving {
+                        response: Box::new(ReceivingResponse { metadata, body }),
+                    },
+                },
+            )),
+            Some(Err(error)) => Err(NetworkTaskFailure {
+                error: NetworkError::Body(error),
+                task: NetworkDataTaskHyper {
+                    identifier,
+                    cancellation,
+                    state: Failed,
+                },
+            }),
+            None => Ok(NetworkTaskProgress::Completed(NetworkDataTaskHyper {
+                identifier,
+                cancellation,
+                state: Completed,
+            })),
+        }
+    }
+}
+
+fn split_response_frame(frame: Frame<Bytes>) -> NetworkResponseFrame {
+    match frame.into_data() {
+        Ok(data) => NetworkResponseFrame::Data(data),
+        Err(frame) => NetworkResponseFrame::Trailers(
+            frame
+                .into_trailers()
+                .expect("Hyper response frame must contain data or trailers"),
+        ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{convert::Infallible, num::NonZeroU64};
+
+    use bytes::Bytes;
+    use futures_util::stream;
+    use http_body_util::{BodyExt, Full, StreamBody};
+    use hyper::{Request, Response, body::Frame, server::conn::http1, service::service_fn};
+    use hyper_util::rt::TokioIo;
+    use tokio::net::TcpListener;
+    use tokio::time::{Duration, timeout};
+
+    use super::{
+        NetworkPreconnectResult, NetworkResponseFrame, NetworkSessionHyper, NetworkTaskIdentifier,
+        NetworkTaskProgress, NetworkTaskStart, NetworkUploadElement, NetworkUploadFile,
+        empty_request_body, upload_request_body,
+    };
+
+    #[tokio::test]
+    async fn cancellation_is_terminal_before_transport_starts() {
+        let session = NetworkSessionHyper::new().expect("native trust roots");
+        let identifier =
+            NetworkTaskIdentifier::new(NonZeroU64::new(41).expect("nonzero task identifier"));
+        let request = Request::get("https://developer.mozilla.org/")
+            .body(empty_request_body())
+            .expect("request");
+        let (task, cancellation) = session.data_task(identifier, request);
+        cancellation.cancel();
+        let result = task.start().await.expect("cancelled task");
+        let NetworkTaskStart::Cancelled(task) = result else {
+            panic!("cancelled task started transport");
+        };
+        assert_eq!(task.identifier(), identifier);
+    }
+
+    #[tokio::test]
+    async fn response_frames_stream_to_a_typed_terminal_state() {
+        let listener = TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .expect("loopback listener");
+        let address = listener.local_addr().expect("loopback address");
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.expect("loopback connection");
+            let service = service_fn(|_| async {
+                let frames = stream::iter([
+                    Ok::<_, Infallible>(Frame::data(Bytes::from_static(b"alpha"))),
+                    Ok(Frame::data(Bytes::from_static(b"beta"))),
+                ]);
+                Ok::<_, Infallible>(Response::new(StreamBody::new(frames)))
+            });
+            http1::Builder::new()
+                .keep_alive(false)
+                .serve_connection(TokioIo::new(stream), service)
+                .await
+                .expect("loopback HTTP connection");
+        });
+
+        let session = NetworkSessionHyper::new().expect("native trust roots");
+        let identifier =
+            NetworkTaskIdentifier::new(NonZeroU64::new(42).expect("nonzero task identifier"));
+        let request = Request::get(format!("http://{address}/stream"))
+            .body(empty_request_body())
+            .expect("request");
+        let (task, _cancellation) = session.data_task(identifier, request);
+        let NetworkTaskStart::Receiving(task) = task.start().await.expect("request start") else {
+            panic!("uncancelled request did not begin receiving");
+        };
+        assert_eq!(task.metadata().status(), 200);
+
+        let NetworkTaskProgress::Frame(NetworkResponseFrame::Data(first), task) =
+            task.next().await.expect("first frame")
+        else {
+            panic!("first body frame was not data");
+        };
+        assert_eq!(first, "alpha");
+        let NetworkTaskProgress::Frame(NetworkResponseFrame::Data(second), task) =
+            task.next().await.expect("second frame")
+        else {
+            panic!("second body frame was not data");
+        };
+        assert_eq!(second, "beta");
+        let NetworkTaskProgress::Completed(task) = task.next().await.expect("terminal state")
+        else {
+            panic!("body did not reach completed state");
+        };
+        assert_eq!(task.identifier(), identifier);
+        server.await.expect("loopback server task");
+    }
+
+    #[tokio::test]
+    async fn preconnect_reuses_the_established_connection_for_get() {
+        let listener = TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .expect("loopback listener");
+        let address = listener.local_addr().expect("loopback address");
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.expect("preconnect connection");
+            let service = service_fn(|_| async {
+                Ok::<_, Infallible>(Response::new(Full::new(Bytes::from_static(b"reused"))))
+            });
+            let connection = tokio::spawn(async move {
+                http1::Builder::new()
+                    .keep_alive(true)
+                    .serve_connection(TokioIo::new(stream), service)
+                    .await
+                    .expect("loopback HTTP connection");
+            });
+
+            assert!(
+                timeout(Duration::from_millis(500), listener.accept())
+                    .await
+                    .is_err(),
+                "GET opened a second connection instead of reusing preconnect"
+            );
+            connection.await.expect("HTTP connection task");
+        });
+
+        let session = NetworkSessionHyper::new().expect("native trust roots");
+        let identifier =
+            NetworkTaskIdentifier::new(NonZeroU64::new(43).expect("nonzero task identifier"));
+        let uri: hyper::Uri = format!("http://{address}/reused")
+            .parse()
+            .expect("loopback URI");
+        let (preconnect, _cancellation) = session.preconnect_task(identifier, uri.clone());
+        assert!(matches!(
+            preconnect.start().await.expect("preconnect"),
+            NetworkPreconnectResult::Completed
+        ));
+
+        let response = session.get(uri).await.expect("GET after preconnect");
+        let body = response
+            .into_body()
+            .collect()
+            .await
+            .expect("response body")
+            .to_bytes();
+        assert_eq!(body, "reused");
+        drop(session);
+        server.await.expect("loopback server task");
+    }
+
+    #[tokio::test]
+    async fn upload_body_preserves_data_and_file_range_order() {
+        let directory = tempfile::tempdir().expect("temporary upload directory");
+        let path = directory.path().join("upload-source.bin");
+        tokio::fs::write(&path, b"0123456789")
+            .await
+            .expect("temporary upload file");
+        let body = upload_request_body(vec![
+            NetworkUploadElement::Data(Bytes::from_static(b"prefix-")),
+            NetworkUploadElement::File(NetworkUploadFile::new(path, 3, Some(4))),
+            NetworkUploadElement::Data(Bytes::from_static(b"-suffix")),
+        ]);
+        let bytes = body
+            .collect()
+            .await
+            .expect("streaming upload body")
+            .to_bytes();
+        assert_eq!(bytes, "prefix-3456-suffix");
+    }
+
+    #[tokio::test]
+    async fn pending_upload_stream_applies_bounded_backpressure() {
+        let (sender, receiver) = tokio::sync::mpsc::channel(1);
+        let consumer = tokio::spawn(async move {
+            upload_request_body(vec![NetworkUploadElement::Pending(receiver)])
+                .collect()
+                .await
+                .expect("pending upload body")
+                .to_bytes()
+        });
+
+        sender
+            .send(Bytes::from_static(b"stream-"))
+            .await
+            .expect("first upload chunk");
+        sender
+            .send(Bytes::from_static(b"body"))
+            .await
+            .expect("second upload chunk");
+        drop(sender);
+
+        assert_eq!(consumer.await.expect("upload consumer"), "stream-body");
     }
 }

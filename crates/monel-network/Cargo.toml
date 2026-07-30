@@ -8,6 +8,7 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+async-stream.workspace = true
 bytes.workspace = true
 http-body-util.workspace = true
 hyper.workspace = true
@@ -15,7 +16,14 @@ hyper-rustls.workspace = true
 hyper-util.workspace = true
 rustls.workspace = true
 thiserror.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
 tracing.workspace = true
+
+[dev-dependencies]
+futures-util = "=0.3.33"
+hyper = { workspace = true, features = ["server"] }
+tempfile.workspace = true
 
 [lints]
 workspace = true

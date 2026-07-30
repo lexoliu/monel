@@ -1,9 +1,95 @@
 //! Compile-time platform service contracts for the Monel `WebKit` port.
 
-use std::{future::Future, marker::PhantomData};
+use std::{
+    future::Future,
+    marker::PhantomData,
+    process::{Child, Command, ExitStatus},
+};
 
 use monel_frame::FrameTransport;
-use monel_process::{ProcessLaunch, ProcessRole};
+use monel_process::{Identifier, ProcessLaunch, ProcessRole};
+use thiserror::Error;
+
+/// A running native child whose process role is known at compile time.
+#[derive(Debug)]
+pub struct NativeChild<R: ProcessRole> {
+    identifier: Identifier<R>,
+    child: Child,
+}
+
+impl<R: ProcessRole> NativeChild<R> {
+    /// Returns the Monel identifier assigned before the native process started.
+    pub const fn identifier(&self) -> Identifier<R> {
+        self.identifier
+    }
+
+    /// Returns the operating-system process identifier.
+    pub fn native_identifier(&self) -> u32 {
+        self.child.id()
+    }
+
+    /// Observes process termination without blocking the owning run loop.
+    ///
+    /// # Errors
+    ///
+    /// Returns the native process observation error.
+    pub fn try_wait(&mut self) -> Result<Option<ExitStatus>, std::io::Error> {
+        self.child.try_wait()
+    }
+
+    /// Requests immediate native process termination.
+    ///
+    /// # Errors
+    ///
+    /// Returns the native termination error.
+    pub fn terminate(&mut self) -> Result<(), std::io::Error> {
+        self.child.kill()
+    }
+}
+
+/// Failure to start the exact requested auxiliary executable.
+#[derive(Debug, Error)]
+#[error("failed to launch {role} from {executable}: {source}")]
+pub struct ProcessLaunchError {
+    role: &'static str,
+    executable: std::path::PathBuf,
+    #[source]
+    source: std::io::Error,
+}
+
+/// Shared native executable launcher used by desktop and packaged Android
+/// auxiliary processes.
+#[derive(Debug, Default)]
+pub struct NativeProcessLauncher;
+
+impl ProcessLauncher for NativeProcessLauncher {
+    type Child<R: ProcessRole> = NativeChild<R>;
+    type Error = ProcessLaunchError;
+
+    fn launch<R: ProcessRole>(
+        &self,
+        request: ProcessLaunch<R>,
+    ) -> Result<Self::Child<R>, Self::Error> {
+        let executable = request.executable;
+        let mut command = Command::new(&executable);
+        command.args(request.arguments);
+        tracing::debug!(
+            role = R::NAME,
+            identifier = %request.identifier,
+            executable = %executable.display(),
+            "launching auxiliary process"
+        );
+        let child = command.spawn().map_err(|source| ProcessLaunchError {
+            role: R::NAME,
+            executable,
+            source,
+        })?;
+        Ok(NativeChild {
+            identifier: request.identifier,
+            child,
+        })
+    }
+}
 
 /// Launches one typed `WebKit` auxiliary process.
 pub trait ProcessLauncher: Send + Sync + 'static {
@@ -27,9 +113,18 @@ pub trait ProcessLauncher: Send + Sync + 'static {
 pub trait RunLoopBridge: Send + Sync + 'static {
     /// Cloneable cross-thread wake handle.
     type WakeHandle: Clone + Send + Sync;
+    /// Native wake failure.
+    type Error: std::error::Error + Send + Sync + 'static;
 
     /// Returns a handle that can wake the owning run loop without blocking.
     fn wake_handle(&self) -> Self::WakeHandle;
+
+    /// Wakes the owning native run loop without blocking the caller.
+    ///
+    /// # Errors
+    ///
+    /// Returns the native event-loop signaling error.
+    fn wake(&self, handle: &Self::WakeHandle) -> Result<(), Self::Error>;
 
     /// Returns whether this call is executing on the owning UI thread.
     fn is_owner_thread(&self) -> bool;
@@ -37,24 +132,47 @@ pub trait RunLoopBridge: Send + Sync + 'static {
 
 /// Owns native GPU, surface, and external-frame interoperability.
 pub trait GraphicsInterop: Send + Sync + 'static {
+    /// Native window whose surface is imported by wgpu.
+    type Window;
     /// Native surface accepted by the selected platform.
-    type SurfaceTarget: Send;
+    type SurfaceTarget;
     /// Native external-frame transport.
     type FrameTransport: FrameTransport;
+    /// Native surface import failure.
+    type Error: std::error::Error + Send + Sync + 'static;
+
+    /// Produces a typed wgpu surface target for a window from the same platform.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the native window has no presentable surface.
+    fn surface_target(&self, window: &Self::Window) -> Result<Self::SurfaceTarget, Self::Error>;
 }
 
 /// Hosts native windows and their lifecycle.
 pub trait WindowHost: Send + Sync + 'static {
     /// Typed native window.
-    type Window: Send;
+    type Window;
+    /// Typed native window creation request.
+    type Configuration;
     /// Window creation failure.
     type Error: std::error::Error + Send + Sync + 'static;
+
+    /// Creates a real native product window.
+    ///
+    /// # Errors
+    ///
+    /// Returns the platform window creation error.
+    fn create_window(
+        &self,
+        configuration: Self::Configuration,
+    ) -> Result<Self::Window, Self::Error>;
 }
 
 /// Converts native input into `WebKit` input records.
 pub trait InputHost: Send + Sync + 'static {
     /// Platform input record consumed by the `UIProcess` adapter.
-    type Event: Send;
+    type Event;
 }
 
 /// Publishes the `WebCore` accessibility tree to the operating system.
@@ -89,13 +207,11 @@ pub trait PermissionBroker: Send + Sync + 'static {
     type Response: Send;
     /// Request failure.
     type Error: std::error::Error + Send + Sync + 'static;
-    /// Sendable permission operation.
-    type RequestFuture<'a>: Future<Output = Result<Self::Response, Self::Error>> + Send + 'a
-    where
-        Self: 'a;
-
     /// Resolves one permission request asynchronously.
-    fn request(&self, request: Self::Request) -> Self::RequestFuture<'_>;
+    fn request(
+        &self,
+        request: Self::Request,
+    ) -> impl Future<Output = Result<Self::Response, Self::Error>> + Send;
 }
 
 /// Owns native media devices and `WaterKit` media services in `GPUProcess`.
@@ -106,13 +222,11 @@ pub trait MediaHost: Send + Sync + 'static {
     type Response: Send;
     /// Media failure.
     type Error: std::error::Error + Send + Sync + 'static;
-    /// Sendable media operation.
-    type ExecuteFuture<'a>: Future<Output = Result<Self::Response, Self::Error>> + Send + 'a
-    where
-        Self: 'a;
-
     /// Executes one media operation asynchronously.
-    fn execute(&self, command: Self::Command) -> Self::ExecuteFuture<'_>;
+    fn execute(
+        &self,
+        command: Self::Command,
+    ) -> impl Future<Output = Result<Self::Response, Self::Error>> + Send;
 }
 
 /// Applies the native sandbox profile for one auxiliary process.
@@ -138,7 +252,7 @@ pub trait Platform: Send + Sync + Sized + 'static {
     /// UI run-loop bridge.
     type RunLoopBridge: RunLoopBridge;
     /// Graphics interoperability.
-    type GraphicsInterop: GraphicsInterop;
+    type GraphicsInterop: GraphicsInterop<Window = <Self::WindowHost as WindowHost>::Window>;
     /// Native window host.
     type WindowHost: WindowHost;
     /// Native input host.

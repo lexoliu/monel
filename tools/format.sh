@@ -6,6 +6,7 @@ cd "$repository_root"
 
 cargo fmt \
     --package monel \
+    --package monel-acceptance \
     --package monel-bridge \
     --package monel-frame \
     --package monel-gpu-process \

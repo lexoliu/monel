@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/monel",
+    "crates/monel-acceptance",
     "crates/monel-bridge",
     "crates/monel-frame",
     "crates/monel-gpu-process",
@@ -25,20 +26,34 @@ repository = "https://github.com/lexoliu/monel"
 
 [workspace.dependencies]
 async-channel = "=2.5.0"
+async-stream = "=0.3.6"
+axum = "=0.8.9"
 bytes = "=1.12.1"
+core-foundation = "=0.10.1"
+clap = { version = "=4.6.4", features = ["derive"] }
 cxx = "=1.0.198"
 http-body-util = "=0.1.3"
 hyper = { version = "=1.11.0", features = ["client", "http1", "http2"] }
 hyper-rustls = { version = "=0.27.9", default-features = false, features = ["aws-lc-rs", "http1", "http2", "logging", "native-tokio", "tls12"] }
 hyper-util = { version = "=0.1.20", features = ["client", "client-legacy", "http1", "http2", "tokio"] }
+ndk = { version = "=0.9.0", features = ["api-level-29", "nativewindow", "sync"] }
 rustls = { version = "=0.23.42", default-features = false, features = ["aws_lc_rs", "logging", "std", "tls12"] }
+rustix = { version = "=1.1.4", features = ["event", "fs"] }
+objc2 = "=0.6.4"
+objc2-app-kit = { version = "=0.3.2", features = ["NSApplication", "NSEvent", "NSGraphics", "NSResponder", "NSView", "NSWindow"] }
+objc2-foundation = { version = "=0.3.2", features = ["NSGeometry", "NSString"] }
 thiserror = "=2.0.18"
-tokio = { version = "=1.53.1", features = ["macros", "net", "rt-multi-thread", "sync", "time"] }
+tempfile = "=3.27.0"
+tokio = { version = "=1.53.1", features = ["fs", "io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
 tokio-rustls = "=0.26.4"
+tokio-util = "=0.7.19"
 tracing = "=0.1.44"
+tracing-subscriber = { version = "=0.3.23", features = ["env-filter", "fmt"] }
 url = "=2.5.8"
 vello = "=0.9.0"
 wgpu = "=29.0.4"
+wayland-client = "=0.31.11"
+windows = { version = "=0.62.2", features = ["Win32_Foundation", "Win32_Graphics_Dxgi_Common", "Win32_System_Threading", "Win32_UI_WindowsAndMessaging"] }
 
 monel-frame = { path = "crates/monel-frame" }
 monel-gpu-process = { path = "crates/monel-gpu-process" }
@@ -82,3 +97,6 @@ debug = 1
 
 [profile.test]
 debug = 1
+
+[patch.crates-io]
+hyper-util = { path = "third_party/hyper-util" }

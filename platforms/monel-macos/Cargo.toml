@@ -7,5 +7,15 @@ authors.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[target.'cfg(target_os = "macos")'.dependencies]
+core-foundation.workspace = true
+monel-frame.workspace = true
+monel-platform.workspace = true
+monel-process.workspace = true
+objc2.workspace = true
+objc2-app-kit.workspace = true
+objc2-foundation.workspace = true
+thiserror.workspace = true
+
 [lints]
 workspace = true

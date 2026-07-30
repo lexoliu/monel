@@ -11,7 +11,13 @@ repository.workspace = true
 crate-type = ["staticlib", "rlib"]
 
 [dependencies]
+async-channel.workspace = true
+bytes.workspace = true
 cxx.workspace = true
+hyper.workspace = true
+monel-network.workspace = true
+tokio.workspace = true
+tracing.workspace = true
 
 [lints]
 workspace = true

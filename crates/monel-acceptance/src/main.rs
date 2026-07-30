@@ -1,0 +1,94 @@
+//! Version-controlled local acceptance application for Monel.
+
+use std::net::SocketAddr;
+
+use axum::{
+    Router,
+    body::Body,
+    http::{StatusCode, header},
+    response::{Html, IntoResponse, Response},
+    routing::{get, post},
+};
+use clap::Parser;
+use tracing::info;
+use tracing_subscriber::EnvFilter;
+
+const INDEX_HTML: &str = include_str!("../../../acceptance/index.html");
+const APP_JS: &str = include_str!("../../../acceptance/app.js");
+const STYLES_CSS: &str = include_str!("../../../acceptance/styles.css");
+
+#[derive(Debug, Parser)]
+#[command(name = "monel-acceptance")]
+struct Arguments {
+    /// Socket address used by the local acceptance application.
+    #[arg(long)]
+    bind: SocketAddr,
+}
+
+#[tokio::main]
+async fn main() {
+    tracing_subscriber::fmt()
+        .with_env_filter(EnvFilter::from_default_env())
+        .init();
+    let arguments = Arguments::parse();
+    let listener = tokio::net::TcpListener::bind(arguments.bind)
+        .await
+        .expect("failed to bind Monel acceptance server");
+    let address = listener
+        .local_addr()
+        .expect("acceptance listener has no local address");
+    info!(%address, "Monel acceptance server listening");
+    axum::serve(listener, application())
+        .await
+        .expect("Monel acceptance server failed");
+}
+
+fn application() -> Router {
+    Router::new()
+        .route("/", get(index))
+        .route("/app.js", get(javascript))
+        .route("/styles.css", get(stylesheet))
+        .route("/echo", post(echo))
+        .route("/redirect-303", post(redirect_303))
+        .route("/redirect-target", get(redirect_target))
+        .fallback(not_found)
+}
+
+async fn index() -> Html<&'static str> {
+    Html(INDEX_HTML)
+}
+
+async fn javascript() -> Response {
+    (
+        [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
+        APP_JS,
+    )
+        .into_response()
+}
+
+async fn stylesheet() -> Response {
+    (
+        [(header::CONTENT_TYPE, "text/css; charset=utf-8")],
+        STYLES_CSS,
+    )
+        .into_response()
+}
+
+async fn echo(body: Body) -> Body {
+    body
+}
+
+async fn redirect_303() -> impl IntoResponse {
+    (
+        StatusCode::SEE_OTHER,
+        [(header::LOCATION, "/redirect-target")],
+    )
+}
+
+async fn redirect_target() -> &'static str {
+    "redirected"
+}
+
+async fn not_found() -> StatusCode {
+    StatusCode::NOT_FOUND
+}

@@ -20,5 +20,7 @@ int main()
     if (waterkit.find("commit=") == std::string::npos)
         return 5;
 
+    auto session = monel::new_network_session_bridge();
+
     return 0;
 }
