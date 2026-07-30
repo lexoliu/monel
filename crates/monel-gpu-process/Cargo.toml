@@ -1,0 +1,21 @@
+[package]
+name = "monel-gpu-process"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+tracing.workspace = true
+vello.workspace = true
+waterkit-audio.workspace = true
+waterkit-camera.workspace = true
+waterkit-codec.workspace = true
+waterkit-screen.workspace = true
+waterkit-video.workspace = true
+wgpu.workspace = true
+
+[lints]
+workspace = true

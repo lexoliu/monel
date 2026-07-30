@@ -1,0 +1,5 @@
+[build]
+rustc-wrapper = "sccache"
+
+[env]
+MONEL_WATERKIT_ROOT = { value = "../waterui/kit", relative = true }

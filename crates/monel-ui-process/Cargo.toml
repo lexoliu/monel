@@ -1,0 +1,24 @@
+[package]
+name = "monel-ui-process"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+tracing.workspace = true
+waterkit-clipboard.workspace = true
+waterkit-dialog.workspace = true
+waterkit-fs.workspace = true
+waterkit-location.workspace = true
+waterkit-notification.workspace = true
+waterkit-passkey.workspace = true
+waterkit-permission.workspace = true
+waterkit-regional.workspace = true
+waterkit-share.workspace = true
+waterkit-system.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,29 @@
+[package]
+name = "monel"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+monel-platform.workspace = true
+monel-process.workspace = true
+thiserror.workspace = true
+url.workspace = true
+
+[target.'cfg(target_os = "android")'.dependencies]
+monel-android.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+monel-linux.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+monel-macos.workspace = true
+
+[target.'cfg(target_os = "windows")'.dependencies]
+monel-windows.workspace = true
+
+[lints]
+workspace = true
