@@ -3258,6 +3258,8 @@ version = "0.1.0"
 name = "monel-gpu-process"
 version = "0.1.0"
 dependencies = [
+ "pollster",
+ "thiserror 2.0.18",
  "tracing",
  "vello",
  "waterkit-audio",

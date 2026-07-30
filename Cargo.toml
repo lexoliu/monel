@@ -42,6 +42,7 @@ rustix = { version = "=1.1.4", features = ["event", "fs"] }
 objc2 = "=0.6.4"
 objc2-app-kit = { version = "=0.3.2", features = ["NSApplication", "NSEvent", "NSGraphics", "NSResponder", "NSView", "NSWindow"] }
 objc2-foundation = { version = "=0.3.2", features = ["NSGeometry", "NSString"] }
+pollster = "=0.4.0"
 thiserror = "=2.0.18"
 tempfile = "=3.27.0"
 tokio = { version = "=1.53.1", features = ["fs", "io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }

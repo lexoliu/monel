@@ -7,15 +7,31 @@ authors.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[features]
+default = ["media", "rendering"]
+media = [
+    "rendering",
+    "dep:waterkit-audio",
+    "dep:waterkit-camera",
+    "dep:waterkit-codec",
+    "dep:waterkit-screen",
+    "dep:waterkit-video",
+]
+rendering = ["dep:thiserror", "dep:vello", "dep:wgpu"]
+
 [dependencies]
+thiserror = { workspace = true, optional = true }
 tracing.workspace = true
-vello.workspace = true
-waterkit-audio.workspace = true
-waterkit-camera.workspace = true
-waterkit-codec.workspace = true
-waterkit-screen.workspace = true
-waterkit-video.workspace = true
-wgpu.workspace = true
+vello = { workspace = true, optional = true }
+waterkit-audio = { workspace = true, optional = true }
+waterkit-camera = { workspace = true, optional = true }
+waterkit-codec = { workspace = true, optional = true }
+waterkit-screen = { workspace = true, optional = true }
+waterkit-video = { workspace = true, optional = true }
+wgpu = { workspace = true, optional = true }
+
+[dev-dependencies]
+pollster.workspace = true
 
 [lints]
 workspace = true
