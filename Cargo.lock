@@ -3245,9 +3245,12 @@ dependencies = [
  "bytes",
  "cxx",
  "hyper",
+ "monel-gpu-process",
  "monel-network",
+ "objc2-io-surface",
  "tokio",
  "tracing",
+ "vello",
 ]
 
 [[package]]
@@ -3258,6 +3261,9 @@ version = "0.1.0"
 name = "monel-gpu-process"
 version = "0.1.0"
 dependencies = [
+ "objc2",
+ "objc2-io-surface",
+ "objc2-metal",
  "pollster",
  "thiserror 2.0.18",
  "tracing",
@@ -3268,6 +3274,7 @@ dependencies = [
  "waterkit-screen",
  "waterkit-video",
  "wgpu",
+ "wgpu-hal",
 ]
 
 [[package]]
@@ -4191,6 +4198,7 @@ dependencies = [
  "objc2",
  "objc2-core-foundation",
  "objc2-foundation",
+ "objc2-io-surface",
 ]
 
 [[package]]

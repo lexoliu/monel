@@ -17,9 +17,10 @@ media = [
     "dep:waterkit-screen",
     "dep:waterkit-video",
 ]
-rendering = ["dep:thiserror", "dep:vello", "dep:wgpu"]
+rendering = ["dep:pollster", "dep:thiserror", "dep:vello", "dep:wgpu"]
 
 [dependencies]
+pollster = { workspace = true, optional = true }
 thiserror = { workspace = true, optional = true }
 tracing.workspace = true
 vello = { workspace = true, optional = true }
@@ -30,8 +31,11 @@ waterkit-screen = { workspace = true, optional = true }
 waterkit-video = { workspace = true, optional = true }
 wgpu = { workspace = true, optional = true }
 
-[dev-dependencies]
-pollster.workspace = true
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2.workspace = true
+objc2-io-surface.workspace = true
+objc2-metal.workspace = true
+wgpu-hal.workspace = true
 
 [lints]
 workspace = true

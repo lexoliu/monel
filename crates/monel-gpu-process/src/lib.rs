@@ -7,4 +7,6 @@ pub use media::*;
 #[cfg(feature = "rendering")]
 pub mod renderer;
 #[cfg(feature = "rendering")]
+pub mod runtime;
+#[cfg(feature = "rendering")]
 pub mod scene;

@@ -42,6 +42,14 @@ rustix = { version = "=1.1.4", features = ["event", "fs"] }
 objc2 = "=0.6.4"
 objc2-app-kit = { version = "=0.3.2", features = ["NSApplication", "NSEvent", "NSGraphics", "NSResponder", "NSView", "NSWindow"] }
 objc2-foundation = { version = "=0.3.2", features = ["NSGeometry", "NSString"] }
+objc2-io-surface = "=0.3.2"
+objc2-metal = { version = "=0.3.2", features = [
+    "MTLDevice",
+    "MTLPixelFormat",
+    "MTLTexture",
+    "MTLTypes",
+    "objc2-io-surface",
+] }
 pollster = "=0.4.0"
 thiserror = "=2.0.18"
 tempfile = "=3.27.0"
@@ -53,11 +61,12 @@ tracing-subscriber = { version = "=0.3.23", features = ["env-filter", "fmt"] }
 url = "=2.5.8"
 vello = "=0.9.0"
 wgpu = "=29.0.4"
+wgpu-hal = "=29.0.4"
 wayland-client = "=0.31.11"
 windows = { version = "=0.62.2", features = ["Win32_Foundation", "Win32_Graphics_Dxgi_Common", "Win32_System_Threading", "Win32_UI_WindowsAndMessaging"] }
 
 monel-frame = { path = "crates/monel-frame" }
-monel-gpu-process = { path = "crates/monel-gpu-process" }
+monel-gpu-process = { path = "crates/monel-gpu-process", default-features = false }
 monel-network = { path = "crates/monel-network" }
 monel-platform = { path = "crates/monel-platform" }
 monel-process = { path = "crates/monel-process" }

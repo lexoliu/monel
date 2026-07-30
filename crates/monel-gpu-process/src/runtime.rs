@@ -1,0 +1,531 @@
+//! GPUProcess-scoped Vello device and native render-target ownership.
+
+use std::num::NonZeroU32;
+
+use thiserror::Error;
+use vello::peniko::Color;
+
+use crate::renderer::{PageRenderer, PageTexture, RenderSize};
+use crate::scene::{ExternalImage, NativeImageFormat, SceneSubmission};
+
+/// Failure to initialize or execute the production GPU renderer.
+#[derive(Debug, Error)]
+pub enum RenderRuntimeError {
+    /// No adapter was available for the selected native graphics API.
+    #[error("no native wgpu adapter is available for Monel")]
+    Adapter(#[from] wgpu::RequestAdapterError),
+    /// wgpu selected a CPU adapter, which Monel never accepts as a page renderer.
+    #[error("Monel rejected CPU graphics adapter '{name}'")]
+    CpuAdapter {
+        /// Adapter name reported by wgpu.
+        name: String,
+    },
+    /// Device creation failed.
+    #[error("failed to create the Monel wgpu device: {0}")]
+    Device(#[from] wgpu::RequestDeviceError),
+    /// The native adapter cannot expose a BGRA storage texture required by
+    /// the platform's native page surface.
+    #[error("native wgpu adapter '{name}' does not support BGRA8 storage textures")]
+    MissingBgraStorage {
+        /// Adapter name reported by wgpu.
+        name: String,
+    },
+    /// Vello pipeline creation or submission failed.
+    #[error("Vello rendering failed: {0}")]
+    Vello(#[from] vello::Error),
+    /// The native device failed while completing an `IOSurface` presentation.
+    #[error("Monel failed to complete IOSurface presentation: {0}")]
+    DevicePoll(#[from] wgpu::PollError),
+}
+
+/// A real native wgpu device and Vello renderer owned by one `GPUProcess`.
+pub struct RenderRuntime {
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+    renderer: PageRenderer,
+    bgra_to_rgba: TextureConverter,
+    opaque_source_to_rgba: TextureConverter,
+    presenters: PresentationPipelines,
+}
+
+struct PresentationPipelines {
+    rgba: TextureConverter,
+    bgra: TextureConverter,
+    bgrx: TextureConverter,
+}
+
+impl RenderRuntime {
+    /// Selects the high-performance native adapter and rejects software devices.
+    ///
+    /// # Errors
+    ///
+    /// Returns the exact adapter, device, or Vello initialization failure.
+    pub fn new() -> Result<Self, RenderRuntimeError> {
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            force_fallback_adapter: false,
+            compatible_surface: None,
+        }))?;
+        let info = adapter.get_info();
+        if info.device_type == wgpu::DeviceType::Cpu {
+            return Err(RenderRuntimeError::CpuAdapter { name: info.name });
+        }
+        let required_features = wgpu::Features::BGRA8UNORM_STORAGE;
+        if !adapter.features().contains(required_features) {
+            return Err(RenderRuntimeError::MissingBgraStorage { name: info.name });
+        }
+        let (device, queue) =
+            pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+                required_features,
+                ..Default::default()
+            }))?;
+        let renderer = PageRenderer::new(&device)?;
+        let bgra_to_rgba = TextureConverter::new(
+            &device,
+            "Monel BGRA to RGBA converter",
+            wgpu::TextureFormat::Rgba8Unorm,
+            include_str!("shaders/preserve_iosurface.wgsl"),
+        );
+        let opaque_source_to_rgba = TextureConverter::new(
+            &device,
+            "Monel BGRX to RGBA converter",
+            wgpu::TextureFormat::Rgba8Unorm,
+            include_str!("shaders/preserve_opaque_iosurface.wgsl"),
+        );
+        let presenters = PresentationPipelines {
+            rgba: TextureConverter::new(
+                &device,
+                "Monel RGBA presenter",
+                wgpu::TextureFormat::Rgba8Unorm,
+                include_str!("shaders/preserve_iosurface.wgsl"),
+            ),
+            bgra: TextureConverter::new(
+                &device,
+                "Monel BGRA presenter",
+                wgpu::TextureFormat::Bgra8Unorm,
+                include_str!("shaders/present_iosurface.wgsl"),
+            ),
+            bgrx: TextureConverter::new(
+                &device,
+                "Monel opaque BGRX presenter",
+                wgpu::TextureFormat::Bgra8Unorm,
+                include_str!("shaders/present_opaque_iosurface.wgsl"),
+            ),
+        };
+        Ok(Self {
+            device,
+            queue,
+            renderer,
+            bgra_to_rgba,
+            opaque_source_to_rgba,
+            presenters,
+        })
+    }
+
+    /// Renders one complete scene into a native external texture.
+    ///
+    /// # Errors
+    ///
+    /// Returns Vello's exact command recording or submission failure.
+    pub fn render(
+        &mut self,
+        submission: &SceneSubmission,
+        target: &PageTexture,
+        target_format: NativeImageFormat,
+        preserve_contents: bool,
+    ) -> Result<(), RenderRuntimeError> {
+        self.bind_external_images(&submission.external_images);
+        let base_color = Color::from_rgba8(0, 0, 0, 0);
+        let render_target = PageTexture::new(
+            &self.device,
+            target.size(),
+            Some("Monel Vello RGBA render target"),
+        );
+        if preserve_contents {
+            let previous =
+                self.create_rgba_texture(target.size(), "Monel preserved IOSurface content");
+            self.bgra_to_rgba.convert(
+                &self.device,
+                &self.queue,
+                target.texture(),
+                &previous,
+                target.size(),
+            );
+            self.renderer.render_over_texture(
+                &self.device,
+                &self.queue,
+                &submission.scene,
+                &render_target,
+                previous,
+                base_color,
+            )?;
+        } else {
+            self.renderer.render(
+                &self.device,
+                &self.queue,
+                &submission.scene,
+                &render_target,
+                base_color,
+            )?;
+        }
+        let presenter = match target_format {
+            NativeImageFormat::Rgba8 => &self.presenters.rgba,
+            NativeImageFormat::Bgrx8 => &self.presenters.bgrx,
+            NativeImageFormat::Bgra8 => &self.presenters.bgra,
+        };
+        presenter.convert(
+            &self.device,
+            &self.queue,
+            render_target.texture(),
+            target.texture(),
+            target.size(),
+        );
+        self.device.poll(wgpu::PollType::wait_indefinitely())?;
+        for image in &submission.external_images {
+            self.renderer.clear_image_override(&image.image);
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    fn bind_external_images(&mut self, images: &[ExternalImage]) {
+        for image in images {
+            let source = unsafe {
+                self.import_iosurface(
+                    image.native_handle as *mut objc2_io_surface::IOSurfaceRef,
+                    image.width,
+                    image.height,
+                    image.format,
+                )
+            };
+            let texture = self.create_rgba_texture(
+                RenderSize {
+                    width: image.width,
+                    height: image.height,
+                },
+                "Monel Vello external image",
+            );
+            let converter = match image.format {
+                NativeImageFormat::Bgrx8 => &self.opaque_source_to_rgba,
+                NativeImageFormat::Rgba8 | NativeImageFormat::Bgra8 => &self.bgra_to_rgba,
+            };
+            converter.convert(
+                &self.device,
+                &self.queue,
+                source.texture(),
+                &texture,
+                source.size(),
+            );
+            self.renderer.override_image(&image.image, texture);
+        }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn bind_external_images(&mut self, images: &[ExternalImage]) {
+        assert!(
+            images.is_empty(),
+            "external image import is not implemented for this Monel platform adapter"
+        );
+    }
+
+    fn create_rgba_texture(&self, size: RenderSize, label: &str) -> wgpu::Texture {
+        self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some(label),
+            size: wgpu::Extent3d {
+                width: size.width.get(),
+                height: size.height.get(),
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::COPY_SRC
+                | wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::STORAGE_BINDING,
+            view_formats: &[],
+        })
+    }
+
+    /// Imports an `IOSurface` as a Metal texture in this runtime's wgpu device.
+    ///
+    /// # Safety
+    ///
+    /// `surface` must remain a valid `IOSurface` for the lifetime of the returned
+    /// texture. The caller owns that lifetime through `WebCore`'s `IOSurface`.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the pointer is null, the device is not Metal, or Metal
+    /// rejects the surface descriptor.
+    #[cfg(target_os = "macos")]
+    pub unsafe fn import_iosurface(
+        &self,
+        surface: *mut objc2_io_surface::IOSurfaceRef,
+        width: NonZeroU32,
+        height: NonZeroU32,
+        format: NativeImageFormat,
+    ) -> PageTexture {
+        use objc2::rc::Retained;
+        use objc2_metal::{
+            MTLDevice, MTLPixelFormat, MTLStorageMode, MTLTextureDescriptor, MTLTextureType,
+            MTLTextureUsage,
+        };
+        use wgpu_hal::api::Metal;
+
+        let surface = std::ptr::NonNull::new(surface)
+            .expect("WebCore supplied a null IOSurface to the Monel renderer");
+        let size = RenderSize { width, height };
+        let (wgpu_format, metal_format) = match format {
+            NativeImageFormat::Rgba8 => {
+                (wgpu::TextureFormat::Rgba8Unorm, MTLPixelFormat::RGBA8Unorm)
+            }
+            NativeImageFormat::Bgrx8 | NativeImageFormat::Bgra8 => {
+                (wgpu::TextureFormat::Bgra8Unorm, MTLPixelFormat::BGRA8Unorm)
+            }
+        };
+        let descriptor = wgpu::TextureDescriptor {
+            label: Some("Monel Vello IOSurface"),
+            size: wgpu::Extent3d {
+                width: width.get(),
+                height: height.get(),
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu_format,
+            usage: wgpu::TextureUsages::STORAGE_BINDING
+                | wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        };
+        let metal_descriptor = MTLTextureDescriptor::new();
+        unsafe {
+            metal_descriptor.setWidth(width.get() as usize);
+            metal_descriptor.setHeight(height.get() as usize);
+            metal_descriptor.setArrayLength(1);
+            metal_descriptor.setMipmapLevelCount(1);
+            metal_descriptor.setSampleCount(1);
+            metal_descriptor.setTextureType(MTLTextureType::Type2D);
+            metal_descriptor.setPixelFormat(metal_format);
+            metal_descriptor.setUsage(
+                MTLTextureUsage::ShaderRead
+                    | MTLTextureUsage::ShaderWrite
+                    | MTLTextureUsage::RenderTarget,
+            );
+            metal_descriptor.setStorageMode(MTLStorageMode::Shared);
+        }
+
+        let texture = {
+            let hal_device = unsafe { self.device.as_hal::<Metal>() }
+                .expect("Monel IOSurface rendering requires the wgpu Metal backend");
+            let raw = hal_device
+                .raw_device()
+                .newTextureWithDescriptor_iosurface_plane(
+                    &metal_descriptor,
+                    unsafe { surface.as_ref() },
+                    0,
+                )
+                .expect("Metal rejected the Monel IOSurface render target");
+            unsafe {
+                <Metal as wgpu_hal::Api>::Device::texture_from_raw(
+                    Retained::cast_unchecked(raw),
+                    descriptor.format,
+                    MTLTextureType::Type2D,
+                    1,
+                    1,
+                    wgpu_hal::CopyExtent {
+                        width: width.get(),
+                        height: height.get(),
+                        depth: 1,
+                    },
+                )
+            }
+        };
+        let texture = unsafe {
+            self.device
+                .create_texture_from_hal::<Metal>(texture, &descriptor)
+        };
+        PageTexture::from_imported(texture, size)
+    }
+}
+
+struct TextureConverter {
+    bind_group_layout: wgpu::BindGroupLayout,
+    pipeline: wgpu::ComputePipeline,
+}
+
+impl TextureConverter {
+    const WORKGROUP_SIZE: u32 = 8;
+
+    fn new(
+        device: &wgpu::Device,
+        label: &str,
+        destination_format: wgpu::TextureFormat,
+        shader_source: &'static str,
+    ) -> Self {
+        let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some(label),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::StorageTexture {
+                        access: wgpu::StorageTextureAccess::WriteOnly,
+                        format: destination_format,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                    },
+                    count: None,
+                },
+            ],
+        });
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some(label),
+            bind_group_layouts: &[Some(&bind_group_layout)],
+            immediate_size: 0,
+        });
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some(label),
+            source: wgpu::ShaderSource::Wgsl(shader_source.into()),
+        });
+        let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some(label),
+            layout: Some(&pipeline_layout),
+            module: &shader,
+            entry_point: Some("convert"),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            cache: None,
+        });
+        Self {
+            bind_group_layout,
+            pipeline,
+        }
+    }
+
+    fn convert(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        source: &wgpu::Texture,
+        destination: &wgpu::Texture,
+        size: RenderSize,
+    ) {
+        let source_view = source.create_view(&wgpu::TextureViewDescriptor::default());
+        let destination_view = destination.create_view(&wgpu::TextureViewDescriptor::default());
+        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("Monel texture conversion bind group"),
+            layout: &self.bind_group_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&source_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&destination_view),
+                },
+            ],
+        });
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("Monel texture conversion encoder"),
+        });
+        {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("Monel texture conversion pass"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&self.pipeline);
+            pass.set_bind_group(0, &bind_group, &[]);
+            pass.dispatch_workgroups(
+                size.width.get().div_ceil(Self::WORKGROUP_SIZE),
+                size.height.get().div_ceil(Self::WORKGROUP_SIZE),
+                1,
+            );
+        }
+        queue.submit([encoder.finish()]);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::num::NonZeroU32;
+
+    use vello::kurbo::Rect;
+
+    use super::RenderRuntime;
+    use crate::{
+        renderer::{PageTexture, RenderSize, readback_rgba8},
+        scene::{NativeImageFormat, PageExtent, Rgba8, VelloScene},
+    };
+
+    #[test]
+    fn preserves_existing_pixels_before_incremental_rendering() {
+        let mut runtime = RenderRuntime::new().expect("real Monel render runtime");
+        let size = RenderSize {
+            width: NonZeroU32::new(32).expect("nonzero width"),
+            height: NonZeroU32::new(32).expect("nonzero height"),
+        };
+        let target = PageTexture::new_bgra(&runtime.device, size, Some("Monel preservation test"));
+        let extent = PageExtent::new(32.0, 32.0).expect("page extent");
+
+        let mut first = VelloScene::new(extent);
+        first.fill_rect_with_color(
+            Rect::new(0.0, 0.0, 32.0, 32.0),
+            Rgba8 {
+                red: 180,
+                green: 20,
+                blue: 30,
+                alpha: 255,
+            },
+        );
+        runtime
+            .render(
+                &first.finish_submission(),
+                &target,
+                NativeImageFormat::Bgra8,
+                false,
+            )
+            .expect("initial Vello render");
+
+        let mut second = VelloScene::new(extent);
+        second.fill_rect_with_color(
+            Rect::new(12.0, 12.0, 20.0, 20.0),
+            Rgba8 {
+                red: 10,
+                green: 80,
+                blue: 210,
+                alpha: 255,
+            },
+        );
+        runtime
+            .render(
+                &second.finish_submission(),
+                &target,
+                NativeImageFormat::Bgra8,
+                true,
+            )
+            .expect("incremental Vello render");
+
+        let pixels = readback_rgba8(&runtime.device, &runtime.queue, &target);
+        assert_eq!(
+            &pixels[(4 * 32 + 4) * 4..(4 * 32 + 4) * 4 + 4],
+            &[30, 20, 180, 255]
+        );
+        assert_eq!(
+            &pixels[(16 * 32 + 16) * 4..(16 * 32 + 16) * 4 + 4],
+            &[210, 80, 10, 255]
+        );
+    }
+}
