@@ -535,7 +535,7 @@ impl Default for GraphicsState {
             transform: Affine::IDENTITY,
             fill: PaintBrush::solid(Color::BLACK),
             stroke: PaintBrush::solid(Color::BLACK),
-            stroke_style: Stroke::new(1.0),
+            stroke_style: Stroke::new(1.0).with_caps(Cap::Butt).with_join(Join::Miter),
             composite: CompositeState::default(),
             alpha: 1.0,
             drop_shadow: None,
@@ -2367,7 +2367,16 @@ fn webcore_blend_mode(composite_operator: u8, blend_mode: u8) -> BlendMode {
 #[cfg(test)]
 mod tests {
     use super::{PageExtent, PatternCell, Rgba8, Transform2d, VelloScene, pattern_domain};
-    use vello::kurbo::{Point, Rect};
+    use vello::kurbo::{Cap, Join, Point, Rect};
+
+    #[test]
+    fn defaults_match_webcore_stroke_geometry() {
+        let extent = PageExtent::new(640.0, 480.0).expect("page extent");
+        let scene = VelloScene::new(extent);
+        assert_eq!(scene.state.stroke_style.start_cap, Cap::Butt);
+        assert_eq!(scene.state.stroke_style.end_cap, Cap::Butt);
+        assert_eq!(scene.state.stroke_style.join, Join::Miter);
+    }
 
     #[test]
     fn records_balanced_transforms_clips_and_geometry() {

@@ -1,0 +1,107 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Monel stroke acceptance</title>
+  <style>
+    :root {
+      color: #f5f2ff;
+      background: #120d22;
+      font: 18px system-ui, sans-serif;
+    }
+
+    body {
+      margin: 0;
+      min-height: 100vh;
+      display: grid;
+      place-items: center;
+    }
+
+    main {
+      width: min(900px, calc(100vw - 48px));
+    }
+
+    h1 {
+      margin: 0 0 32px;
+      font-size: 32px;
+    }
+
+    .grid {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 28px;
+    }
+
+    .sample {
+      box-sizing: border-box;
+      height: 132px;
+      border-width: 9px;
+      border-color: #41e7c4 #ffb840 #ff4d95 #8067ff;
+      border-radius: 28px;
+      background: #20183a;
+      display: grid;
+      place-items: center;
+      font-weight: 700;
+    }
+
+    .solid {
+      border-style: solid;
+    }
+
+    .dotted {
+      border-style: dotted;
+    }
+
+    .dashed {
+      border-style: dashed;
+    }
+
+    .double {
+      border-style: double;
+    }
+
+    .blend-stage {
+      position: relative;
+      height: 160px;
+      margin-top: 28px;
+      border-radius: 32px;
+      background: #f1c04d;
+      overflow: hidden;
+    }
+
+    .blend-stage::before,
+    .blend-stage::after {
+      position: absolute;
+      content: "";
+      width: 190px;
+      height: 110px;
+      top: 25px;
+      border-radius: 38px;
+    }
+
+    .blend-stage::before {
+      left: calc(50% - 150px);
+      background: #ff3f8f;
+    }
+
+    .blend-stage::after {
+      left: calc(50% - 40px);
+      background: #35e7cf;
+      mix-blend-mode: multiply;
+    }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>Shared WebCore stroke geometry</h1>
+    <div class="grid">
+      <div class="sample solid">Solid</div>
+      <div class="sample dotted">Dotted</div>
+      <div class="sample dashed">Dashed</div>
+      <div class="sample double">Double</div>
+    </div>
+    <div class="blend-stage" aria-label="Rounded rectangle multiply blend"></div>
+  </main>
+</body>
+</html>
