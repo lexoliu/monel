@@ -340,6 +340,15 @@ struct GraphicsState {
 struct PaintBrush {
     brush: Brush,
     transform: Option<Affine>,
+    pattern: Option<PatternPaint>,
+}
+
+#[derive(Clone)]
+struct PatternPaint {
+    image: ExternalImage,
+    image_to_user: Affine,
+    repeat_x: bool,
+    repeat_y: bool,
 }
 
 impl PaintBrush {
@@ -347,6 +356,7 @@ impl PaintBrush {
         Self {
             brush: Brush::Solid(color),
             transform: None,
+            pattern: None,
         }
     }
 
@@ -355,11 +365,46 @@ impl PaintBrush {
         Self {
             brush: Brush::Gradient(gradient),
             transform: Some(transform),
+            pattern: None,
         }
     }
 
-    fn with_alpha(&self, alpha: f32) -> Brush {
-        self.brush.clone().multiply_alpha(alpha)
+    fn pattern(
+        image: ExternalImage,
+        image_to_user: Transform2d,
+        repeat_x: bool,
+        repeat_y: bool,
+        interpolation_quality: u8,
+    ) -> Self {
+        let image_to_user = image_to_user.affine();
+        assert!(
+            image_to_user.determinant().is_finite() && image_to_user.determinant() != 0.0,
+            "WebCore supplied a singular Vello brush-pattern transform"
+        );
+        let x_extend = if repeat_x {
+            Extend::Repeat
+        } else {
+            Extend::Pad
+        };
+        let y_extend = if repeat_y {
+            Extend::Repeat
+        } else {
+            Extend::Pad
+        };
+        let brush = ImageBrush::new(image.image.clone())
+            .with_x_extend(x_extend)
+            .with_y_extend(y_extend)
+            .with_quality(image_quality(interpolation_quality));
+        Self {
+            brush: Brush::Image(brush),
+            transform: Some(image_to_user),
+            pattern: Some(PatternPaint {
+                image,
+                image_to_user,
+                repeat_x,
+                repeat_y,
+            }),
+        }
     }
 }
 
@@ -584,6 +629,54 @@ impl VelloScene {
         gradient_space_transform: Transform2d,
     ) {
         self.state.stroke = PaintBrush::gradient(definition, gradient_space_transform);
+        self.operation_count += 1;
+    }
+
+    /// Sets the current fill brush to a GPU-resident external-image pattern.
+    #[allow(clippy::too_many_arguments)]
+    pub fn set_fill_external_pattern(
+        &mut self,
+        native_handle: usize,
+        width: NonZeroU32,
+        height: NonZeroU32,
+        pattern_transform: Transform2d,
+        repeat_x: bool,
+        repeat_y: bool,
+        interpolation_quality: u8,
+        pixel_format: u8,
+    ) {
+        let image = Self::external_image(native_handle, width, height, pixel_format);
+        self.state.fill = PaintBrush::pattern(
+            image,
+            pattern_transform,
+            repeat_x,
+            repeat_y,
+            interpolation_quality,
+        );
+        self.operation_count += 1;
+    }
+
+    /// Sets the current stroke brush to a GPU-resident external-image pattern.
+    #[allow(clippy::too_many_arguments)]
+    pub fn set_stroke_external_pattern(
+        &mut self,
+        native_handle: usize,
+        width: NonZeroU32,
+        height: NonZeroU32,
+        pattern_transform: Transform2d,
+        repeat_x: bool,
+        repeat_y: bool,
+        interpolation_quality: u8,
+        pixel_format: u8,
+    ) {
+        let image = Self::external_image(native_handle, width, height, pixel_format);
+        self.state.stroke = PaintBrush::pattern(
+            image,
+            pattern_transform,
+            repeat_x,
+            repeat_y,
+            interpolation_quality,
+        );
         self.operation_count += 1;
     }
 
@@ -836,13 +929,8 @@ impl VelloScene {
     /// Fills a rectangle using the current state.
     pub fn fill_rect(&mut self, rect: Rect) {
         self.draw_rounded_rect_shadow(rect, 0.0);
-        self.fill_shape(
-            Fill::NonZero,
-            &self.state.fill.with_alpha(self.state.alpha),
-            self.state.fill.transform,
-            &rect,
-            self.state.composite,
-        );
+        let paint = self.state.fill.clone();
+        self.fill_paint(Fill::NonZero, &paint, &rect, self.state.composite);
         self.operation_count += 1;
     }
 
@@ -911,13 +999,8 @@ impl VelloScene {
         self.assert_no_stroke_shadow();
         let mut stroke = self.state.stroke_style.clone();
         stroke.width = width;
-        self.stroke_shape(
-            &stroke,
-            &self.state.stroke.with_alpha(self.state.alpha),
-            self.state.stroke.transform,
-            &rect,
-            self.state.composite,
-        );
+        let paint = self.state.stroke.clone();
+        self.stroke_paint(&stroke, &paint, &rect, self.state.composite);
         self.operation_count += 1;
     }
 
@@ -925,10 +1008,10 @@ impl VelloScene {
     pub fn draw_line(&mut self, start: Point, end: Point) {
         self.assert_no_stroke_shadow();
         let stroke = self.state.stroke_style.clone();
-        self.stroke_shape(
+        let paint = self.state.stroke.clone();
+        self.stroke_paint(
             &stroke,
-            &self.state.stroke.with_alpha(self.state.alpha),
-            self.state.stroke.transform,
+            &paint,
             &Line::new(start, end),
             self.state.composite,
         );
@@ -946,10 +1029,10 @@ impl VelloScene {
             self.state.drop_shadow.is_none(),
             "WebCore requested a Vello ellipse fill with a drop shadow"
         );
-        self.fill_shape(
+        let paint = self.state.fill.clone();
+        self.fill_paint(
             Fill::NonZero,
-            &self.state.fill.with_alpha(self.state.alpha),
-            self.state.fill.transform,
+            &paint,
             &Ellipse::from_rect(rect),
             self.state.composite,
         );
@@ -960,10 +1043,10 @@ impl VelloScene {
     pub fn stroke_ellipse(&mut self, rect: Rect) {
         self.assert_no_stroke_shadow();
         let stroke = self.state.stroke_style.clone();
-        self.stroke_shape(
+        let paint = self.state.stroke.clone();
+        self.stroke_paint(
             &stroke,
-            &self.state.stroke.with_alpha(self.state.alpha),
-            self.state.stroke.transform,
+            &paint,
             &Ellipse::from_rect(rect),
             self.state.composite,
         );
@@ -982,10 +1065,10 @@ impl VelloScene {
             );
             self.draw_rounded_rect_shadow(rect, corner_radius);
         }
-        self.fill_shape(
+        let paint = self.state.fill.clone();
+        self.fill_paint(
             Fill::NonZero,
-            &self.state.fill.with_alpha(self.state.alpha),
-            self.state.fill.transform,
+            &paint,
             &RoundedRect::from_rect(rect, radii),
             self.state.composite,
         );
@@ -1412,13 +1495,8 @@ impl VelloScene {
             Fill::NonZero
         };
         self.draw_shape_shadow(fill, &path);
-        self.fill_shape(
-            fill,
-            &self.state.fill.with_alpha(self.state.alpha),
-            self.state.fill.transform,
-            &path,
-            self.state.composite,
-        );
+        let paint = self.state.fill.clone();
+        self.fill_paint(fill, &paint, &path, self.state.composite);
         self.operation_count += 1;
     }
 
@@ -1431,13 +1509,8 @@ impl VelloScene {
         let path = self.take_path();
         self.assert_no_stroke_shadow();
         let stroke = self.state.stroke_style.clone();
-        self.stroke_shape(
-            &stroke,
-            &self.state.stroke.with_alpha(self.state.alpha),
-            self.state.stroke.transform,
-            &path,
-            self.state.composite,
-        );
+        let paint = self.state.stroke.clone();
+        self.stroke_paint(&stroke, &paint, &path, self.state.composite);
         self.operation_count += 1;
     }
 
@@ -1573,6 +1646,94 @@ impl VelloScene {
         path
     }
 
+    fn fill_paint(
+        &mut self,
+        fill: Fill,
+        paint: &PaintBrush,
+        shape: &impl Shape,
+        composite: CompositeState,
+    ) {
+        let pattern_clip = paint
+            .pattern
+            .as_ref()
+            .and_then(|pattern| self.pattern_clip(pattern));
+        if let Some(clip) = &pattern_clip {
+            self.scene
+                .push_clip_layer(Fill::NonZero, Affine::IDENTITY, clip);
+        }
+        self.fill_shape(
+            fill,
+            &paint.brush.clone().multiply_alpha(self.state.alpha),
+            paint.transform,
+            shape,
+            composite,
+        );
+        if pattern_clip.is_some() {
+            self.scene.pop_layer();
+        }
+        if let Some(pattern) = &paint.pattern {
+            self.external_images.push(pattern.image.clone());
+        }
+    }
+
+    fn stroke_paint(
+        &mut self,
+        stroke: &Stroke,
+        paint: &PaintBrush,
+        shape: &impl Shape,
+        composite: CompositeState,
+    ) {
+        let pattern_clip = paint
+            .pattern
+            .as_ref()
+            .and_then(|pattern| self.pattern_clip(pattern));
+        if let Some(clip) = &pattern_clip {
+            self.scene
+                .push_clip_layer(Fill::NonZero, Affine::IDENTITY, clip);
+        }
+        self.stroke_shape(
+            stroke,
+            &paint.brush.clone().multiply_alpha(self.state.alpha),
+            paint.transform,
+            shape,
+            composite,
+        );
+        if pattern_clip.is_some() {
+            self.scene.pop_layer();
+        }
+        if let Some(pattern) = &paint.pattern {
+            self.external_images.push(pattern.image.clone());
+        }
+    }
+
+    fn pattern_clip(&self, pattern: &PatternPaint) -> Option<BezPath> {
+        if pattern.repeat_x && pattern.repeat_y {
+            return None;
+        }
+        let image_to_device = self.state.transform * pattern.image_to_user;
+        let determinant = image_to_device.determinant();
+        assert!(
+            determinant.is_finite(),
+            "WebCore supplied a non-finite Vello brush-pattern transform"
+        );
+        if determinant == 0.0 {
+            return Some(BezPath::new());
+        }
+        let page_in_image = image_to_device
+            .inverse()
+            .transform_rect_bbox(self.extent.rect());
+        let image_rect = pattern_domain(
+            page_in_image,
+            f64::from(pattern.image.width.get()),
+            f64::from(pattern.image.height.get()),
+            pattern.repeat_x,
+            pattern.repeat_y,
+        );
+        let mut clip: BezPath = image_rect.path_elements(0.1).collect();
+        clip.apply_affine(image_to_device);
+        Some(clip)
+    }
+
     fn fill_shape<'a>(
         &mut self,
         fill: Fill,
@@ -1691,6 +1852,29 @@ impl VelloScene {
             }
         }
     }
+}
+
+fn pattern_domain(
+    page_in_image: Rect,
+    image_width: f64,
+    image_height: f64,
+    repeat_x: bool,
+    repeat_y: bool,
+) -> Rect {
+    Rect::new(
+        if repeat_x { page_in_image.x0 } else { 0.0 },
+        if repeat_y { page_in_image.y0 } else { 0.0 },
+        if repeat_x {
+            page_in_image.x1
+        } else {
+            image_width
+        },
+        if repeat_y {
+            page_in_image.y1
+        } else {
+            image_height
+        },
+    )
 }
 
 struct PatternCell {
@@ -1837,7 +2021,7 @@ fn webcore_blend_mode(composite_operator: u8, blend_mode: u8) -> BlendMode {
 
 #[cfg(test)]
 mod tests {
-    use super::{PageExtent, PatternCell, Rgba8, Transform2d, VelloScene};
+    use super::{PageExtent, PatternCell, Rgba8, Transform2d, VelloScene, pattern_domain};
     use vello::kurbo::{Point, Rect};
 
     #[test]
@@ -1928,5 +2112,22 @@ mod tests {
         assert!((30.0..31.0).contains(&cell.height));
         assert_eq!(cell.pixel_width.get(), 40);
         assert_eq!(cell.pixel_height.get(), 31);
+    }
+
+    #[test]
+    fn pattern_domain_clips_only_non_repeated_axes() {
+        let visible = Rect::new(-17.0, -23.0, 301.0, 227.0);
+        assert_eq!(
+            pattern_domain(visible, 24.0, 32.0, true, false),
+            Rect::new(-17.0, 0.0, 301.0, 32.0)
+        );
+        assert_eq!(
+            pattern_domain(visible, 24.0, 32.0, false, true),
+            Rect::new(0.0, -23.0, 24.0, 227.0)
+        );
+        assert_eq!(
+            pattern_domain(visible, 24.0, 32.0, false, false),
+            Rect::new(0.0, 0.0, 24.0, 32.0)
+        );
     }
 }

@@ -195,6 +195,19 @@ mod ffi {
         pixel_format: u8,
     }
 
+    /// One GPU-resident IOSurface graphics-state pattern.
+    #[derive(Debug, Clone, Copy)]
+    struct VelloExternalPatternBrush {
+        native_handle: usize,
+        width: u32,
+        height: u32,
+        pattern_transform: VelloTransform,
+        repeat_x: bool,
+        repeat_y: bool,
+        interpolation_quality: u8,
+        pixel_format: u8,
+    }
+
     extern "Rust" {
         type NetworkSessionBridge;
         type NetworkTaskBridge;
@@ -300,6 +313,14 @@ mod ffi {
         );
         fn draw_iosurface_image(self: &mut VelloSceneBridge, draw: VelloExternalImageDraw);
         fn draw_iosurface_pattern(self: &mut VelloSceneBridge, draw: VelloExternalImagePattern);
+        fn set_fill_iosurface_pattern(
+            self: &mut VelloSceneBridge,
+            pattern: VelloExternalPatternBrush,
+        );
+        fn set_stroke_iosurface_pattern(
+            self: &mut VelloSceneBridge,
+            pattern: VelloExternalPatternBrush,
+        );
         fn stroke_rect(self: &mut VelloSceneBridge, rect: VelloRect, line_width: f64);
         fn draw_line(self: &mut VelloSceneBridge, start: VelloPoint, end: VelloPoint);
         fn fill_ellipse(self: &mut VelloSceneBridge, rect: VelloRect);
@@ -603,6 +624,36 @@ impl VelloSceneBridge {
             draw.composite_operator,
             draw.blend_mode,
             draw.pixel_format,
+        );
+    }
+
+    fn set_fill_iosurface_pattern(&mut self, pattern: ffi::VelloExternalPatternBrush) {
+        self.scene.set_fill_external_pattern(
+            pattern.native_handle,
+            NonZeroU32::new(pattern.width)
+                .expect("WebCore supplied a zero-width Vello fill pattern"),
+            NonZeroU32::new(pattern.height)
+                .expect("WebCore supplied a zero-height Vello fill pattern"),
+            transform2d(pattern.pattern_transform),
+            pattern.repeat_x,
+            pattern.repeat_y,
+            pattern.interpolation_quality,
+            pattern.pixel_format,
+        );
+    }
+
+    fn set_stroke_iosurface_pattern(&mut self, pattern: ffi::VelloExternalPatternBrush) {
+        self.scene.set_stroke_external_pattern(
+            pattern.native_handle,
+            NonZeroU32::new(pattern.width)
+                .expect("WebCore supplied a zero-width Vello stroke pattern"),
+            NonZeroU32::new(pattern.height)
+                .expect("WebCore supplied a zero-height Vello stroke pattern"),
+            transform2d(pattern.pattern_transform),
+            pattern.repeat_x,
+            pattern.repeat_y,
+            pattern.interpolation_quality,
+            pattern.pixel_format,
         );
     }
 

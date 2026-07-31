@@ -45,6 +45,15 @@
       transform: rotate(-4deg) scale(0.96);
     }
 
+    canvas {
+      display: block;
+      width: 300px;
+      height: 220px;
+      border: 1px solid #42638a;
+      border-radius: 24px;
+      background: #142238;
+    }
+
     figcaption {
       margin-top: 20px;
       font-weight: 700;
@@ -60,5 +69,14 @@
     <div class="pattern transformed" aria-label="Transformed repeated image pattern"></div>
     <figcaption>Transformed repeat</figcaption>
   </figure>
+  <figure>
+    <canvas id="fill-pattern" width="600" height="440" aria-label="Canvas fill patterns"></canvas>
+    <figcaption>Canvas fill patterns</figcaption>
+  </figure>
+  <figure>
+    <canvas id="stroke-pattern" width="600" height="440" aria-label="Canvas stroke patterns"></canvas>
+    <figcaption>Canvas stroke patterns</figcaption>
+  </figure>
+  <script src="/pattern.js"></script>
 </body>
 </html>
