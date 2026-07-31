@@ -2,11 +2,14 @@
 
 use std::num::NonZeroU32;
 
+use bytemuck::{Pod, Zeroable};
+use num_traits::ToPrimitive;
 use thiserror::Error;
 use vello::peniko::Color;
+use wgpu::util::DeviceExt;
 
 use crate::renderer::{PageRenderer, PageTexture, RenderSize};
-use crate::scene::{ExternalImage, NativeImageFormat, SceneSubmission};
+use crate::scene::{ExternalImage, FilteredImage, NativeImageFormat, SceneSubmission};
 
 /// Failure to initialize or execute the production GPU renderer.
 #[derive(Debug, Error)]
@@ -45,6 +48,7 @@ pub struct RenderRuntime {
     renderer: PageRenderer,
     bgra_to_rgba: TextureConverter,
     opaque_source_to_rgba: TextureConverter,
+    gaussian_blur: GaussianBlur,
     presenters: PresentationPipelines,
 }
 
@@ -93,6 +97,7 @@ impl RenderRuntime {
             wgpu::TextureFormat::Rgba8Unorm,
             include_str!("shaders/preserve_opaque_iosurface.wgsl"),
         );
+        let gaussian_blur = GaussianBlur::new(&device);
         let presenters = PresentationPipelines {
             rgba: TextureConverter::new(
                 &device,
@@ -119,6 +124,7 @@ impl RenderRuntime {
             renderer,
             bgra_to_rgba,
             opaque_source_to_rgba,
+            gaussian_blur,
             presenters,
         })
     }
@@ -135,6 +141,7 @@ impl RenderRuntime {
         target_format: NativeImageFormat,
         preserve_contents: bool,
     ) -> Result<(), RenderRuntimeError> {
+        self.bind_filtered_images(&submission.filtered_images)?;
         self.bind_external_images(&submission.external_images);
         let base_color = Color::from_rgba8(0, 0, 0, 0);
         let render_target = PageTexture::new(
@@ -185,6 +192,37 @@ impl RenderRuntime {
         for image in &submission.external_images {
             self.renderer.clear_image_override(&image.image);
         }
+        for image in &submission.filtered_images {
+            self.renderer.clear_image_override(&image.image);
+        }
+        Ok(())
+    }
+
+    fn bind_filtered_images(&mut self, images: &[FilteredImage]) -> Result<(), RenderRuntimeError> {
+        for image in images {
+            let size = RenderSize {
+                width: NonZeroU32::new(image.image.width)
+                    .expect("filtered Vello image has zero width"),
+                height: NonZeroU32::new(image.image.height)
+                    .expect("filtered Vello image has zero height"),
+            };
+            let source = PageTexture::new(&self.device, size, Some("Monel Vello filtered source"));
+            self.renderer.render(
+                &self.device,
+                &self.queue,
+                &image.scene,
+                &source,
+                Color::from_rgba8(0, 0, 0, 0),
+            )?;
+            let filtered = self.gaussian_blur.blur(
+                &self.device,
+                &self.queue,
+                source.texture(),
+                size,
+                image.blur_sigma,
+            );
+            self.renderer.override_image(&image.image, filtered);
+        }
         Ok(())
     }
 
@@ -193,7 +231,7 @@ impl RenderRuntime {
         for image in images {
             let source = unsafe {
                 self.import_iosurface(
-                    image.native_handle as *mut objc2_io_surface::IOSurfaceRef,
+                    image.native_handle.as_ptr().cast(),
                     image.width,
                     image.height,
                     image.format,
@@ -352,6 +390,199 @@ impl RenderRuntime {
     }
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct GaussianBlurParameters {
+    direction: [i32; 2],
+    sigma: f32,
+    radius: u32,
+}
+
+struct GaussianBlur {
+    bind_group_layout: wgpu::BindGroupLayout,
+    pipeline: wgpu::ComputePipeline,
+}
+
+impl GaussianBlur {
+    const WORKGROUP_SIZE: u32 = 8;
+
+    fn new(device: &wgpu::Device) -> Self {
+        let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("Monel Gaussian blur"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::StorageTexture {
+                        access: wgpu::StorageTextureAccess::WriteOnly,
+                        format: wgpu::TextureFormat::Rgba8Unorm,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+            ],
+        });
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("Monel Gaussian blur"),
+            bind_group_layouts: &[Some(&bind_group_layout)],
+            immediate_size: 0,
+        });
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("Monel Gaussian blur"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("shaders/gaussian_blur.wgsl").into()),
+        });
+        let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("Monel Gaussian blur"),
+            layout: Some(&pipeline_layout),
+            module: &shader,
+            entry_point: Some("blur"),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            cache: None,
+        });
+        Self {
+            bind_group_layout,
+            pipeline,
+        }
+    }
+
+    fn blur(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        source: &wgpu::Texture,
+        size: RenderSize,
+        sigma: f32,
+    ) -> wgpu::Texture {
+        assert!(
+            sigma.is_finite() && sigma > 0.0,
+            "Vello Gaussian blur requires a finite positive sigma"
+        );
+        let radius = (sigma * 2.5)
+            .ceil()
+            .to_u32()
+            .expect("Vello Gaussian blur radius exceeds wgpu limits");
+        let intermediate = rgba_storage_texture(device, size, "Monel horizontal shadow blur");
+        let destination = rgba_storage_texture(device, size, "Monel vertical shadow blur");
+        self.dispatch(
+            device,
+            queue,
+            source,
+            &intermediate,
+            size,
+            GaussianBlurParameters {
+                direction: [1, 0],
+                sigma,
+                radius,
+            },
+        );
+        self.dispatch(
+            device,
+            queue,
+            &intermediate,
+            &destination,
+            size,
+            GaussianBlurParameters {
+                direction: [0, 1],
+                sigma,
+                radius,
+            },
+        );
+        destination
+    }
+
+    fn dispatch(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        source: &wgpu::Texture,
+        destination: &wgpu::Texture,
+        size: RenderSize,
+        parameters: GaussianBlurParameters,
+    ) {
+        let parameters = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("Monel Gaussian blur parameters"),
+            contents: bytemuck::bytes_of(&parameters),
+            usage: wgpu::BufferUsages::UNIFORM,
+        });
+        let source_view = source.create_view(&wgpu::TextureViewDescriptor::default());
+        let destination_view = destination.create_view(&wgpu::TextureViewDescriptor::default());
+        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("Monel Gaussian blur bind group"),
+            layout: &self.bind_group_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&source_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&destination_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: parameters.as_entire_binding(),
+                },
+            ],
+        });
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("Monel Gaussian blur encoder"),
+        });
+        {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("Monel Gaussian blur pass"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&self.pipeline);
+            pass.set_bind_group(0, &bind_group, &[]);
+            pass.dispatch_workgroups(
+                size.width.get().div_ceil(Self::WORKGROUP_SIZE),
+                size.height.get().div_ceil(Self::WORKGROUP_SIZE),
+                1,
+            );
+        }
+        queue.submit([encoder.finish()]);
+    }
+}
+
+fn rgba_storage_texture(device: &wgpu::Device, size: RenderSize, label: &str) -> wgpu::Texture {
+    device.create_texture(&wgpu::TextureDescriptor {
+        label: Some(label),
+        size: wgpu::Extent3d {
+            width: size.width.get(),
+            height: size.height.get(),
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8Unorm,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING
+            | wgpu::TextureUsages::STORAGE_BINDING
+            | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+    })
+}
+
 struct TextureConverter {
     bind_group_layout: wgpu::BindGroupLayout,
     pipeline: wgpu::ComputePipeline,
@@ -462,7 +693,7 @@ impl TextureConverter {
 mod tests {
     use std::num::NonZeroU32;
 
-    use vello::kurbo::Rect;
+    use vello::kurbo::{Point, Rect};
 
     use super::RenderRuntime;
     use crate::{
@@ -527,5 +758,102 @@ mod tests {
             &pixels[(16 * 32 + 16) * 4..(16 * 32 + 16) * 4 + 4],
             &[210, 80, 10, 255]
         );
+    }
+
+    #[test]
+    fn renders_path_shadows_through_gpu_gaussian_filtering() {
+        let mut runtime = RenderRuntime::new().expect("real Monel render runtime");
+        let size = RenderSize {
+            width: NonZeroU32::new(64).expect("nonzero width"),
+            height: NonZeroU32::new(64).expect("nonzero height"),
+        };
+        let target = PageTexture::new_bgra(&runtime.device, size, Some("Monel shadow test"));
+        let extent = PageExtent::new(64.0, 64.0).expect("page extent");
+        let mut scene = VelloScene::new(extent);
+        scene.set_drop_shadow(
+            8.0,
+            0.0,
+            8.0,
+            Rgba8 {
+                red: 255,
+                green: 0,
+                blue: 0,
+                alpha: 255,
+            },
+            1.0,
+        );
+        scene.begin_path();
+        scene.path_move_to(Point::new(16.0, 16.0));
+        scene.path_line_to(Point::new(32.0, 16.0));
+        scene.path_line_to(Point::new(32.0, 32.0));
+        scene.path_line_to(Point::new(16.0, 32.0));
+        scene.path_close();
+        scene.fill_path(false);
+        runtime
+            .render(
+                &scene.finish_submission(),
+                &target,
+                NativeImageFormat::Bgra8,
+                false,
+            )
+            .expect("path shadow render");
+
+        let pixels = readback_rgba8(&runtime.device, &runtime.queue, &target);
+        let shadow = &pixels[(24 * 64 + 38) * 4..][..4];
+        assert!(shadow[2] > 0);
+        assert!(shadow[3] > 0);
+    }
+
+    #[test]
+    fn transparency_layers_apply_the_active_composite_mode() {
+        let mut runtime = RenderRuntime::new().expect("real Monel render runtime");
+        let size = RenderSize {
+            width: NonZeroU32::new(32).expect("nonzero width"),
+            height: NonZeroU32::new(32).expect("nonzero height"),
+        };
+        let target = PageTexture::new_bgra(
+            &runtime.device,
+            size,
+            Some("Monel transparency composite test"),
+        );
+        let extent = PageExtent::new(32.0, 32.0).expect("page extent");
+        let mut scene = VelloScene::new(extent);
+        scene.begin_transparency_layer(1.0);
+        scene.fill_rect_with_color(
+            Rect::new(0.0, 0.0, 32.0, 32.0),
+            Rgba8 {
+                red: 80,
+                green: 140,
+                blue: 240,
+                alpha: 255,
+            },
+        );
+        scene.set_composite_mode(7, 1);
+        scene.begin_transparency_layer(1.0);
+        scene.fill_rect_with_color(
+            Rect::new(0.0, 0.0, 16.0, 32.0),
+            Rgba8 {
+                red: 255,
+                green: 255,
+                blue: 255,
+                alpha: 255,
+            },
+        );
+        scene.end_transparency_layer();
+        scene.end_transparency_layer();
+        runtime
+            .render(
+                &scene.finish_submission(),
+                &target,
+                NativeImageFormat::Bgra8,
+                false,
+            )
+            .expect("transparency composite render");
+
+        let pixels = readback_rgba8(&runtime.device, &runtime.queue, &target);
+        let masked_in = &pixels[(16 * 32 + 8) * 4..][..4];
+        assert_eq!(masked_in, &[240, 140, 80, 255]);
+        let masked_out = &pixels[(16 * 32 + 24) * 4..][..4];
+        assert_eq!(masked_out, &[0, 0, 0, 0]);
     }
 }

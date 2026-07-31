@@ -286,11 +286,18 @@ pub(crate) fn readback_rgba8(
 
 #[cfg(test)]
 mod tests {
-    use std::num::NonZeroU32;
+    use std::{num::NonZeroU32, sync::Arc};
 
     use super::{PageRenderer, PageTexture, RenderSize, readback_rgba8};
     use crate::scene::{PageExtent, Rgba8, Transform2d, VelloScene};
-    use vello::kurbo::{Point, Rect};
+    use vello::{
+        Scene,
+        kurbo::{Affine, Point, Rect},
+        peniko::{
+            BlendMode, Blob, Color, Compose, Fill, ImageAlphaType, ImageBrush, ImageData,
+            ImageFormat, Mix,
+        },
+    };
 
     #[test]
     fn renders_a_scene_through_the_real_gpu_pipeline() {
@@ -331,6 +338,25 @@ mod tests {
         scene.path_line_to(Point::new(580.0, 360.0));
         scene.path_close();
         scene.fill_path(false);
+        scene.reset_clip();
+        scene.set_transform(Transform2d::IDENTITY);
+        scene.set_fill_color(Rgba8 {
+            red: 255,
+            green: 0,
+            blue: 0,
+            alpha: 255,
+        });
+        scene.fill_rect(Rect::new(700.0, 700.0, 900.0, 900.0));
+        scene.set_fill_color(Rgba8 {
+            red: 0,
+            green: 0,
+            blue: 255,
+            alpha: 255,
+        });
+        scene.set_composite_mode(2, 2);
+        scene.fill_rect(Rect::new(750.0, 750.0, 850.0, 850.0));
+        scene.set_composite_mode(8, 1);
+        scene.fill_rect(Rect::new(775.0, 775.0, 825.0, 825.0));
         let scene = scene.take_submission_scene().finish();
         let target = PageTexture::new(&device, size, Some("Monel Vello test target"));
         let mut renderer = PageRenderer::new(&device).expect("Vello renderer");
@@ -366,5 +392,80 @@ mod tests {
             }),
             "Vello path edge was not area-antialiased"
         );
+        let red = (725 * 1024 + 725) * 4;
+        assert_eq!(&pixels[red..red + 4], &[255, 0, 0, 255]);
+        let multiplied = (760 * 1024 + 760) * 4;
+        assert_eq!(&pixels[multiplied..multiplied + 4], &[0, 0, 0, 255]);
+        let removed = (800 * 1024 + 800) * 4;
+        assert_eq!(&pixels[removed..removed + 4], &[0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn image_mask_composition_uses_source_alpha() {
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        let adapter =
+            pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
+                .expect("Monel Vello test requires a GPU adapter");
+        let (device, queue) =
+            pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
+                .expect("Monel Vello test requires a GPU device");
+        let size = RenderSize {
+            width: NonZeroU32::new(64).expect("nonzero width"),
+            height: NonZeroU32::new(64).expect("nonzero height"),
+        };
+        let target = PageTexture::new(&device, size, Some("Monel image-mask test target"));
+        let bounds = Rect::new(0.0, 0.0, 64.0, 64.0);
+        let mask = ImageData {
+            data: Blob::new(Arc::new(vec![255, 255, 255, 255, 0, 0, 0, 0])),
+            format: ImageFormat::Rgba8,
+            alpha_type: ImageAlphaType::AlphaPremultiplied,
+            width: 2,
+            height: 1,
+        };
+        let mut scene = Scene::new();
+        scene.push_layer(
+            Fill::NonZero,
+            BlendMode::default(),
+            1.0,
+            Affine::IDENTITY,
+            &bounds,
+        );
+        scene.fill(
+            Fill::NonZero,
+            Affine::IDENTITY,
+            Color::from_rgba8(255, 0, 0, 255),
+            None,
+            &bounds,
+        );
+        scene.push_layer(
+            Fill::NonZero,
+            BlendMode::new(Mix::Normal, Compose::DestIn),
+            1.0,
+            Affine::IDENTITY,
+            &bounds,
+        );
+        scene.draw_image(
+            &ImageBrush::new(mask),
+            Affine::scale_non_uniform(32.0, 64.0),
+        );
+        scene.pop_layer();
+        scene.pop_layer();
+
+        let mut renderer = PageRenderer::new(&device).expect("Vello renderer");
+        renderer
+            .render(
+                &device,
+                &queue,
+                &scene,
+                &target,
+                Color::from_rgba8(0, 0, 0, 0),
+            )
+            .expect("masked Vello render");
+        let pixels = readback_rgba8(&device, &queue, &target);
+        let opaque = &pixels[(32 * 64 + 16) * 4..][..4];
+        assert_eq!(&opaque[..3], &[255, 0, 0]);
+        assert!(opaque[3] >= 240);
+        let transparent = &pixels[(32 * 64 + 48) * 4..][..4];
+        assert!(transparent.iter().all(|component| *component <= 8));
     }
 }

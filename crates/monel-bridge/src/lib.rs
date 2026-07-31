@@ -221,6 +221,17 @@ mod ffi {
         fn concatenate_transform(self: &mut VelloSceneBridge, transform: VelloTransform);
         fn set_fill_color(self: &mut VelloSceneBridge, color: VelloColor);
         fn set_stroke_color(self: &mut VelloSceneBridge, color: VelloColor);
+        fn set_fill_gradient(
+            self: &mut VelloSceneBridge,
+            gradient: VelloGradient,
+            gradient_space_transform: VelloTransform,
+        );
+        fn set_stroke_gradient(
+            self: &mut VelloSceneBridge,
+            gradient: VelloGradient,
+            gradient_space_transform: VelloTransform,
+        );
+        fn set_composite_mode(self: &mut VelloSceneBridge, composite_operator: u8, blend_mode: u8);
         fn set_alpha(self: &mut VelloSceneBridge, alpha: f32);
         fn set_drop_shadow(
             self: &mut VelloSceneBridge,
@@ -239,6 +250,14 @@ mod ffi {
         fn set_line_dash(self: &mut VelloSceneBridge, pattern: Vec<f64>, offset: f64);
         fn clip_rect(self: &mut VelloSceneBridge, rect: VelloRect);
         fn clip_out_path(self: &mut VelloSceneBridge);
+        fn clip_to_iosurface_mask(
+            self: &mut VelloSceneBridge,
+            native_handle: usize,
+            width: u32,
+            height: u32,
+            destination: VelloRect,
+            pixel_format: u8,
+        );
         fn reset_clip(self: &mut VelloSceneBridge);
         fn begin_transparency_layer(self: &mut VelloSceneBridge, opacity: f32);
         fn end_transparency_layer(self: &mut VelloSceneBridge);
@@ -374,6 +393,29 @@ impl VelloSceneBridge {
         self.scene.set_stroke_color(rgba8(color));
     }
 
+    fn set_fill_gradient(
+        &mut self,
+        gradient: ffi::VelloGradient,
+        gradient_space_transform: ffi::VelloTransform,
+    ) {
+        self.scene
+            .set_fill_gradient(gradient.into(), transform2d(gradient_space_transform));
+    }
+
+    fn set_stroke_gradient(
+        &mut self,
+        gradient: ffi::VelloGradient,
+        gradient_space_transform: ffi::VelloTransform,
+    ) {
+        self.scene
+            .set_stroke_gradient(gradient.into(), transform2d(gradient_space_transform));
+    }
+
+    fn set_composite_mode(&mut self, composite_operator: u8, blend_mode: u8) {
+        self.scene
+            .set_composite_mode(composite_operator, blend_mode);
+    }
+
     fn set_alpha(&mut self, alpha: f32) {
         self.scene.set_alpha(alpha);
     }
@@ -436,6 +478,23 @@ impl VelloSceneBridge {
 
     fn clip_out_path(&mut self) {
         self.scene.clip_out_path();
+    }
+
+    fn clip_to_iosurface_mask(
+        &mut self,
+        native_handle: usize,
+        width: u32,
+        height: u32,
+        destination: ffi::VelloRect,
+        pixel_format: u8,
+    ) {
+        self.scene.clip_to_external_image(
+            native_handle,
+            NonZeroU32::new(width).expect("WebCore supplied a zero-width Vello image mask"),
+            NonZeroU32::new(height).expect("WebCore supplied a zero-height Vello image mask"),
+            destination.into(),
+            pixel_format,
+        );
     }
 
     fn reset_clip(&mut self) {

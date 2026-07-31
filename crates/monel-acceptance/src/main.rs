@@ -14,8 +14,10 @@ use tracing::info;
 use tracing_subscriber::EnvFilter;
 
 const INDEX_HTML: &str = include_str!("../../../acceptance/index.html");
+const MASK_HTML: &str = include_str!("../../../acceptance/mask.html");
 const APP_JS: &str = include_str!("../../../acceptance/app.js");
 const STYLES_CSS: &str = include_str!("../../../acceptance/styles.css");
+const SEARCH_SVG: &str = include_str!("../../../acceptance/search.svg");
 
 #[derive(Debug, Parser)]
 #[command(name = "monel-acceptance")]
@@ -46,8 +48,10 @@ async fn main() {
 fn application() -> Router {
     Router::new()
         .route("/", get(index))
+        .route("/mask", get(mask))
         .route("/app.js", get(javascript))
         .route("/styles.css", get(stylesheet))
+        .route("/search.svg", get(search_svg))
         .route("/echo", post(echo))
         .route("/redirect-303", post(redirect_303))
         .route("/redirect-target", get(redirect_target))
@@ -56,6 +60,10 @@ fn application() -> Router {
 
 async fn index() -> Html<&'static str> {
     Html(INDEX_HTML)
+}
+
+async fn mask() -> Html<&'static str> {
+    Html(MASK_HTML)
 }
 
 async fn javascript() -> Response {
@@ -70,6 +78,14 @@ async fn stylesheet() -> Response {
     (
         [(header::CONTENT_TYPE, "text/css; charset=utf-8")],
         STYLES_CSS,
+    )
+        .into_response()
+}
+
+async fn search_svg() -> Response {
+    (
+        [(header::CONTENT_TYPE, "image/svg+xml; charset=utf-8")],
+        SEARCH_SVG,
     )
         .into_response()
 }

@@ -1,7 +1,15 @@
 //! Vello scene recording for `WebCore` display-list operations.
 
-use std::{num::NonZeroU32, sync::Arc};
+use std::{num::NonZeroU32, rc::Rc, sync::Arc};
 
+#[cfg(target_os = "macos")]
+use std::ptr::NonNull;
+
+use num_traits::ToPrimitive;
+#[cfg(target_os = "macos")]
+use objc2_core_foundation::CFRetained;
+#[cfg(target_os = "macos")]
+use objc2_io_surface::IOSurfaceRef;
 use thiserror::Error;
 use vello::{
     Scene,
@@ -10,8 +18,9 @@ use vello::{
         Shape, Stroke,
     },
     peniko::{
-        BlendMode, Blob, Color, ColorStop, Compose, Extend, Fill, Gradient, ImageAlphaType,
-        ImageBrush, ImageData, ImageFormat, ImageQuality, InterpolationAlphaSpace, Mix,
+        BlendMode, Blob, Brush, BrushRef, Color, ColorStop, Compose, Extend, Fill, Gradient,
+        ImageAlphaType, ImageBrush, ImageData, ImageFormat, ImageQuality, InterpolationAlphaSpace,
+        Mix,
         color::{ColorSpaceTag, DynamicColor, Flags},
     },
 };
@@ -39,6 +48,29 @@ impl PageExtent {
 
     fn rect(self) -> Rect {
         Rect::new(0.0, 0.0, self.width, self.height)
+    }
+
+    fn pixel_size(self) -> (NonZeroU32, NonZeroU32) {
+        let width = self.width.ceil();
+        let height = self.height.ceil();
+        assert!(
+            width <= f64::from(u32::MAX) && height <= f64::from(u32::MAX),
+            "Vello filtered image exceeds native texture dimensions"
+        );
+        (
+            NonZeroU32::new(
+                width
+                    .to_u32()
+                    .expect("validated Vello filtered-image width"),
+            )
+            .expect("validated Vello filtered-image width"),
+            NonZeroU32::new(
+                height
+                    .to_u32()
+                    .expect("validated Vello filtered-image height"),
+            )
+            .expect("validated Vello filtered-image height"),
+        )
     }
 }
 
@@ -139,9 +171,10 @@ pub struct GradientDefinition {
 }
 
 /// One GPU-resident external image referenced by a Vello submission.
+#[derive(Clone)]
 pub struct ExternalImage {
     /// Platform-native image handle valid for the submission lifetime.
-    pub native_handle: usize,
+    pub native_handle: ExternalImageHandle,
     /// Physical source width.
     pub width: NonZeroU32,
     /// Physical source height.
@@ -150,6 +183,45 @@ pub struct ExternalImage {
     pub format: NativeImageFormat,
     /// Placeholder whose resource identity is overridden by the GPU texture.
     pub image: ImageData,
+}
+
+/// Retained platform-native image storage for one Vello submission.
+#[derive(Clone)]
+pub struct ExternalImageHandle {
+    #[cfg(target_os = "macos")]
+    surface: CFRetained<IOSurfaceRef>,
+    #[cfg(not(target_os = "macos"))]
+    raw: usize,
+}
+
+impl ExternalImageHandle {
+    fn retain(raw: usize) -> Self {
+        #[cfg(target_os = "macos")]
+        {
+            let surface = NonNull::new(raw as *mut IOSurfaceRef)
+                .expect("WebCore supplied a null Vello IOSurface");
+            Self {
+                surface: unsafe { CFRetained::retain(surface) },
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            assert_ne!(raw, 0, "WebCore supplied a null native Vello image");
+            Self { raw }
+        }
+    }
+
+    /// Returns the retained platform object pointer.
+    pub fn as_ptr(&self) -> *mut std::ffi::c_void {
+        #[cfg(target_os = "macos")]
+        {
+            CFRetained::as_ptr(&self.surface).as_ptr().cast()
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            self.raw as *mut std::ffi::c_void
+        }
+    }
 }
 
 /// Native 8-bit `IOSurface` channel order.
@@ -186,6 +258,18 @@ pub struct SceneSubmission {
     pub scene: Scene,
     /// External images referenced by the scene.
     pub external_images: Vec<ExternalImage>,
+    /// GPU-generated images referenced by the scene.
+    pub filtered_images: Vec<FilteredImage>,
+}
+
+/// One GPU-generated image produced by rendering and filtering a Vello scene.
+pub struct FilteredImage {
+    /// Placeholder resource overridden by the generated GPU texture.
+    pub image: ImageData,
+    /// Source scene rendered into an offscreen GPU texture.
+    pub scene: Scene,
+    /// Gaussian standard deviation in pixels.
+    pub blur_sigma: f32,
 }
 
 /// Stroke cap semantics shared with `WebCore`.
@@ -233,12 +317,57 @@ impl StrokeJoin {
 #[derive(Clone)]
 struct GraphicsState {
     transform: Affine,
-    fill: Color,
-    stroke: Color,
+    fill: PaintBrush,
+    stroke: PaintBrush,
     stroke_style: Stroke,
+    composite: CompositeState,
     alpha: f32,
     drop_shadow: Option<DropShadow>,
     shadows_ignore_transforms: bool,
+}
+
+#[derive(Clone)]
+struct PaintBrush {
+    brush: Brush,
+    transform: Option<Affine>,
+}
+
+impl PaintBrush {
+    fn solid(color: Color) -> Self {
+        Self {
+            brush: Brush::Solid(color),
+            transform: None,
+        }
+    }
+
+    fn gradient(definition: GradientDefinition, transform: Transform2d) -> Self {
+        let (gradient, transform) = webcore_gradient(definition, transform.affine());
+        Self {
+            brush: Brush::Gradient(gradient),
+            transform: Some(transform),
+        }
+    }
+
+    fn with_alpha(&self, alpha: f32) -> Brush {
+        self.brush.clone().multiply_alpha(alpha)
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct CompositeState {
+    blend: BlendMode,
+}
+
+impl CompositeState {
+    fn from_webcore(composite_operator: u8, blend_mode: u8) -> Self {
+        Self {
+            blend: webcore_blend_mode(composite_operator, blend_mode),
+        }
+    }
+
+    fn is_default(self) -> bool {
+        self.blend == BlendMode::default()
+    }
 }
 
 #[derive(Clone)]
@@ -253,9 +382,10 @@ impl Default for GraphicsState {
     fn default() -> Self {
         Self {
             transform: Affine::IDENTITY,
-            fill: Color::BLACK,
-            stroke: Color::BLACK,
+            fill: PaintBrush::solid(Color::BLACK),
+            stroke: PaintBrush::solid(Color::BLACK),
             stroke_style: Stroke::new(1.0),
+            composite: CompositeState::default(),
             alpha: 1.0,
             drop_shadow: None,
             shadows_ignore_transforms: false,
@@ -268,10 +398,44 @@ struct SavedState {
     layers: Vec<LayerKind>,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Clone)]
 enum LayerKind {
     Clip { even_odd: bool, path: BezPath },
-    Transparency,
+    ImageMask(Rc<ImageMaskLayer>),
+    Transparency { parent_composite: CompositeState },
+}
+
+impl PartialEq for LayerKind {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (
+                Self::Clip {
+                    even_odd: left_rule,
+                    path: left_path,
+                },
+                Self::Clip {
+                    even_odd: right_rule,
+                    path: right_path,
+                },
+            ) => left_rule == right_rule && left_path == right_path,
+            (Self::ImageMask(left), Self::ImageMask(right)) => Rc::ptr_eq(left, right),
+            (
+                Self::Transparency {
+                    parent_composite: left,
+                },
+                Self::Transparency {
+                    parent_composite: right,
+                },
+            ) => left == right,
+            _ => false,
+        }
+    }
+}
+
+struct ImageMaskLayer {
+    image: ExternalImage,
+    image_transform: Affine,
+    clip: BezPath,
 }
 
 /// Production Vello representation of one `WebCore` display list.
@@ -283,6 +447,7 @@ pub struct VelloScene {
     layers: Vec<LayerKind>,
     current_path: Option<BezPath>,
     external_images: Vec<ExternalImage>,
+    filtered_images: Vec<FilteredImage>,
     operation_count: usize,
 }
 
@@ -297,6 +462,7 @@ impl VelloScene {
             layers: Vec::new(),
             current_path: None,
             external_images: Vec::new(),
+            filtered_images: Vec::new(),
             operation_count: 0,
         }
     }
@@ -324,8 +490,11 @@ impl VelloScene {
             && self.layers[..saved.layers.len()] == saved.layers;
         if saved_is_prefix {
             while self.layers.len() > saved.layers.len() {
-                self.scene.pop_layer();
-                self.layers.pop();
+                let layer = self
+                    .layers
+                    .pop()
+                    .expect("Vello layer depth was checked before restore");
+                self.close_layer(&layer);
             }
         } else {
             assert!(
@@ -333,7 +502,7 @@ impl VelloScene {
                     .layers
                     .iter()
                     .chain(saved.layers.iter())
-                    .any(|layer| matches!(layer, LayerKind::Transparency)),
+                    .any(|layer| matches!(layer, LayerKind::Transparency { .. })),
                 "WebCore restored Vello clips across a transparency-layer reset"
             );
             self.close_layers();
@@ -376,13 +545,44 @@ impl VelloScene {
 
     /// Sets the solid fill brush.
     pub fn set_fill_color(&mut self, color: Rgba8) {
-        self.state.fill = color.color();
+        self.state.fill = PaintBrush::solid(color.color());
         self.operation_count += 1;
     }
 
     /// Sets the solid stroke brush.
     pub fn set_stroke_color(&mut self, color: Rgba8) {
-        self.state.stroke = color.color();
+        self.state.stroke = PaintBrush::solid(color.color());
+        self.operation_count += 1;
+    }
+
+    /// Sets the current fill brush to a `WebCore` gradient.
+    pub fn set_fill_gradient(
+        &mut self,
+        definition: GradientDefinition,
+        gradient_space_transform: Transform2d,
+    ) {
+        self.state.fill = PaintBrush::gradient(definition, gradient_space_transform);
+        self.operation_count += 1;
+    }
+
+    /// Sets the current stroke brush to a `WebCore` gradient.
+    pub fn set_stroke_gradient(
+        &mut self,
+        definition: GradientDefinition,
+        gradient_space_transform: Transform2d,
+    ) {
+        self.state.stroke = PaintBrush::gradient(definition, gradient_space_transform);
+        self.operation_count += 1;
+    }
+
+    /// Sets the current `WebCore` Porter-Duff operator and CSS blend mode.
+    ///
+    /// # Panics
+    ///
+    /// Panics when either discriminant is unknown or cannot be represented by
+    /// Vello.
+    pub fn set_composite_mode(&mut self, composite_operator: u8, blend_mode: u8) {
+        self.state.composite = CompositeState::from_webcore(composite_operator, blend_mode);
         self.operation_count += 1;
     }
 
@@ -499,6 +699,51 @@ impl VelloScene {
         self.operation_count += 1;
     }
 
+    /// Intersects subsequent drawing with a GPU-resident alpha mask.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the destination is empty or has non-finite dimensions, or
+    /// when the external image format is unsupported.
+    pub fn clip_to_external_image(
+        &mut self,
+        native_handle: usize,
+        width: NonZeroU32,
+        height: NonZeroU32,
+        destination: Rect,
+        pixel_format: u8,
+    ) {
+        assert!(
+            destination.width().is_finite()
+                && destination.height().is_finite()
+                && destination.width() > 0.0
+                && destination.height() > 0.0,
+            "WebCore supplied an invalid Vello image-mask destination"
+        );
+        let image = Self::external_image(native_handle, width, height, pixel_format);
+        let image_transform = self.state.transform
+            * Affine::translate((destination.x0, destination.y0))
+            * Affine::scale_non_uniform(
+                destination.width() / f64::from(width.get()),
+                destination.height() / f64::from(height.get()),
+            );
+        let clip = self.transformed_path(&destination);
+        self.scene.push_layer(
+            Fill::NonZero,
+            BlendMode::default(),
+            1.0,
+            Affine::IDENTITY,
+            &clip,
+        );
+        self.layers
+            .push(LayerKind::ImageMask(Rc::new(ImageMaskLayer {
+                image,
+                image_transform,
+                clip,
+            })));
+        self.operation_count += 1;
+    }
+
     /// Removes every active clip and restores the full render target.
     ///
     /// # Panics
@@ -509,23 +754,35 @@ impl VelloScene {
             !self
                 .layers
                 .iter()
-                .any(|layer| matches!(layer, LayerKind::Transparency)),
+                .any(|layer| matches!(layer, LayerKind::Transparency { .. })),
             "WebCore reset the Vello clip inside a transparency layer"
         );
         self.close_layers();
         self.operation_count += 1;
     }
 
-    /// Begins a source-over transparency layer.
+    /// Begins a transparency layer using the active composite mode.
+    ///
+    /// # Panics
+    ///
+    /// Panics when opacity is not finite or is outside the inclusive unit
+    /// range.
     pub fn begin_transparency_layer(&mut self, opacity: f32) {
+        assert!(
+            opacity.is_finite() && (0.0..=1.0).contains(&opacity),
+            "WebCore supplied an invalid Vello transparency opacity"
+        );
+        let parent_composite = self.state.composite;
         self.scene.push_layer(
             Fill::NonZero,
-            BlendMode::default(),
+            parent_composite.blend,
             opacity,
             Affine::IDENTITY,
             &self.extent.rect(),
         );
-        self.layers.push(LayerKind::Transparency);
+        self.layers
+            .push(LayerKind::Transparency { parent_composite });
+        self.state.composite = CompositeState::default();
         self.operation_count += 1;
     }
 
@@ -535,24 +792,24 @@ impl VelloScene {
     ///
     /// Panics when no Vello layer is active.
     pub fn end_transparency_layer(&mut self) {
-        assert!(
-            matches!(self.layers.last(), Some(LayerKind::Transparency)),
-            "WebCore ended Vello transparency while the active layer was not transparency"
-        );
+        let Some(LayerKind::Transparency { parent_composite }) = self.layers.last().cloned() else {
+            panic!("WebCore ended Vello transparency while the active layer was not transparency");
+        };
         self.scene.pop_layer();
         self.layers.pop();
+        self.state.composite = parent_composite;
         self.operation_count += 1;
     }
 
     /// Fills a rectangle using the current state.
     pub fn fill_rect(&mut self, rect: Rect) {
         self.draw_rounded_rect_shadow(rect, 0.0);
-        self.scene.fill(
+        self.fill_shape(
             Fill::NonZero,
-            self.state.transform,
-            self.state.fill.multiply_alpha(self.state.alpha),
-            None,
+            &self.state.fill.with_alpha(self.state.alpha),
+            self.state.fill.transform,
             &rect,
+            self.state.composite,
         );
         self.operation_count += 1;
     }
@@ -560,12 +817,12 @@ impl VelloScene {
     /// Fills a rectangle with an explicit solid color.
     pub fn fill_rect_with_color(&mut self, rect: Rect, color: Rgba8) {
         self.draw_rounded_rect_shadow(rect, 0.0);
-        self.scene.fill(
+        self.fill_shape(
             Fill::NonZero,
-            self.state.transform,
             color.color().multiply_alpha(self.state.alpha),
             None,
             &rect,
+            self.state.composite,
         );
         self.operation_count += 1;
     }
@@ -582,21 +839,13 @@ impl VelloScene {
         composite_operator: u8,
         blend_mode: u8,
     ) {
-        self.scene.push_layer(
+        self.fill_shape(
             Fill::NonZero,
-            webcore_blend_mode(composite_operator, blend_mode),
-            1.0,
-            self.state.transform,
-            &rect,
-        );
-        self.scene.fill(
-            Fill::NonZero,
-            self.state.transform,
             color.color().multiply_alpha(self.state.alpha),
             None,
             &rect,
+            CompositeState::from_webcore(composite_operator, blend_mode),
         );
-        self.scene.pop_layer();
         self.operation_count += 1;
     }
 
@@ -612,116 +861,79 @@ impl VelloScene {
         gradient_space_transform: Transform2d,
     ) {
         self.draw_rounded_rect_shadow(rect, 0.0);
-        let mut brush_transform = gradient_space_transform.affine();
-        let mut gradient = match definition.geometry {
-            GradientGeometry::Linear { start, end } => Gradient::new_linear(start, end),
-            GradientGeometry::Radial {
-                start_center,
-                end_center,
-                start_radius,
-                end_radius,
-                aspect_ratio,
-            } => {
-                assert!(
-                    aspect_ratio.is_finite() && aspect_ratio > 0.0,
-                    "WebCore supplied an invalid Vello radial-gradient aspect ratio"
-                );
-                if (aspect_ratio - 1.0).abs() > f32::EPSILON {
-                    let aspect_transform = Affine::translate(start_center.to_vec2())
-                        * Affine::scale_non_uniform(1.0, 1.0 / f64::from(aspect_ratio))
-                        * Affine::translate(-start_center.to_vec2());
-                    brush_transform *= aspect_transform;
-                }
-                Gradient::new_two_point_radial(start_center, start_radius, end_center, end_radius)
-            }
-            GradientGeometry::Conic {
-                center,
-                angle_radians,
-            } => Gradient::new_sweep(
-                center,
-                angle_radians - std::f32::consts::FRAC_PI_2,
-                angle_radians + std::f32::consts::TAU - std::f32::consts::FRAC_PI_2,
-            ),
-        };
-        gradient.extend = match definition.spread_method {
-            0 => Extend::Pad,
-            1 => Extend::Reflect,
-            2 => Extend::Repeat,
-            _ => panic!("WebCore supplied an unknown Vello gradient spread method"),
-        };
-        gradient.interpolation_cs = ColorSpaceTag::Srgb;
-        gradient.interpolation_alpha_space = if definition.alpha_premultiplied {
-            InterpolationAlphaSpace::Premultiplied
-        } else {
-            InterpolationAlphaSpace::Unpremultiplied
-        };
-        gradient
-            .stops
-            .extend(definition.stops.into_iter().map(|stop| ColorStop {
-                offset: stop.offset,
-                color: DynamicColor {
-                    cs: ColorSpaceTag::Srgb,
-                    flags: Flags::default(),
-                    components: stop.components,
-                },
-            }));
+        let (gradient, brush_transform) =
+            webcore_gradient(definition, gradient_space_transform.affine());
         let gradient = gradient.multiply_alpha(self.state.alpha);
-        self.scene.fill(
+        self.fill_shape(
             Fill::NonZero,
-            self.state.transform,
             &gradient,
             Some(brush_transform),
             &rect,
+            self.state.composite,
         );
         self.operation_count += 1;
     }
 
     /// Strokes a rectangle using the current state.
     pub fn stroke_rect(&mut self, rect: Rect, width: f64) {
+        self.assert_no_stroke_shadow();
         let mut stroke = self.state.stroke_style.clone();
         stroke.width = width;
-        self.scene.stroke(
+        self.stroke_shape(
             &stroke,
-            self.state.transform,
-            self.state.stroke.multiply_alpha(self.state.alpha),
-            None,
+            &self.state.stroke.with_alpha(self.state.alpha),
+            self.state.stroke.transform,
             &rect,
+            self.state.composite,
         );
         self.operation_count += 1;
     }
 
     /// Draws a line using the current stroke state.
     pub fn draw_line(&mut self, start: Point, end: Point) {
-        self.scene.stroke(
-            &self.state.stroke_style,
-            self.state.transform,
-            self.state.stroke.multiply_alpha(self.state.alpha),
-            None,
+        self.assert_no_stroke_shadow();
+        let stroke = self.state.stroke_style.clone();
+        self.stroke_shape(
+            &stroke,
+            &self.state.stroke.with_alpha(self.state.alpha),
+            self.state.stroke.transform,
             &Line::new(start, end),
+            self.state.composite,
         );
         self.operation_count += 1;
     }
 
     /// Fills an ellipse bounded by a rectangle.
+    ///
+    /// # Panics
+    ///
+    /// Panics when a drop shadow is active because ellipse shadows are not yet
+    /// represented by the filtered-image path.
     pub fn fill_ellipse(&mut self, rect: Rect) {
-        self.scene.fill(
+        assert!(
+            self.state.drop_shadow.is_none(),
+            "WebCore requested a Vello ellipse fill with a drop shadow"
+        );
+        self.fill_shape(
             Fill::NonZero,
-            self.state.transform,
-            self.state.fill.multiply_alpha(self.state.alpha),
-            None,
+            &self.state.fill.with_alpha(self.state.alpha),
+            self.state.fill.transform,
             &Ellipse::from_rect(rect),
+            self.state.composite,
         );
         self.operation_count += 1;
     }
 
     /// Strokes an ellipse bounded by a rectangle.
     pub fn stroke_ellipse(&mut self, rect: Rect) {
-        self.scene.stroke(
-            &self.state.stroke_style,
-            self.state.transform,
-            self.state.stroke.multiply_alpha(self.state.alpha),
-            None,
+        self.assert_no_stroke_shadow();
+        let stroke = self.state.stroke_style.clone();
+        self.stroke_shape(
+            &stroke,
+            &self.state.stroke.with_alpha(self.state.alpha),
+            self.state.stroke.transform,
             &Ellipse::from_rect(rect),
+            self.state.composite,
         );
         self.operation_count += 1;
     }
@@ -738,12 +950,12 @@ impl VelloScene {
             );
             self.draw_rounded_rect_shadow(rect, corner_radius);
         }
-        self.scene.fill(
+        self.fill_shape(
             Fill::NonZero,
-            self.state.transform,
-            self.state.fill.multiply_alpha(self.state.alpha),
-            None,
+            &self.state.fill.with_alpha(self.state.alpha),
+            self.state.fill.transform,
             &RoundedRect::from_rect(rect, radii),
+            self.state.composite,
         );
         self.operation_count += 1;
     }
@@ -769,14 +981,6 @@ impl VelloScene {
             blend_mode,
             pixel_format,
         } = draw;
-        let format = match pixel_format {
-            0 => NativeImageFormat::Rgba8,
-            1 => NativeImageFormat::Bgrx8,
-            2 => NativeImageFormat::Bgra8,
-            _ => panic!(
-                "WebCore supplied unfinished Vello external-image pixel format {pixel_format}"
-            ),
-        };
         assert!(
             source.width().is_finite()
                 && source.height().is_finite()
@@ -798,14 +1002,8 @@ impl VelloScene {
             4 => ImageQuality::High,
             _ => panic!("WebCore supplied an unknown Vello image interpolation quality"),
         };
-        let image = ImageData {
-            data: Blob::new(Arc::new(Vec::<u8>::new())),
-            format: ImageFormat::Rgba8,
-            alpha_type: ImageAlphaType::AlphaPremultiplied,
-            width: width.get(),
-            height: height.get(),
-        };
-        let brush = ImageBrush::new(image.clone())
+        let image = Self::external_image(native_handle, width, height, pixel_format);
+        let brush = ImageBrush::new(image.image.clone())
             .with_quality(quality)
             .multiply_alpha(self.state.alpha);
         let scale_x = destination.width() / source.width();
@@ -826,20 +1024,47 @@ impl VelloScene {
         );
         self.scene.draw_image(&brush, image_transform);
         self.scene.pop_layer();
-        self.external_images.push(ExternalImage {
-            native_handle,
+        self.external_images.push(image);
+        self.operation_count += 1;
+    }
+
+    fn external_image(
+        native_handle: usize,
+        width: NonZeroU32,
+        height: NonZeroU32,
+        pixel_format: u8,
+    ) -> ExternalImage {
+        let format = match pixel_format {
+            0 => NativeImageFormat::Rgba8,
+            1 => NativeImageFormat::Bgrx8,
+            2 => NativeImageFormat::Bgra8,
+            _ => panic!(
+                "WebCore supplied unfinished Vello external-image pixel format {pixel_format}"
+            ),
+        };
+        ExternalImage {
+            native_handle: ExternalImageHandle::retain(native_handle),
             width,
             height,
             format,
-            image,
-        });
-        self.operation_count += 1;
+            image: ImageData {
+                data: Blob::new(Arc::new(Vec::<u8>::new())),
+                format: ImageFormat::Rgba8,
+                alpha_type: ImageAlphaType::AlphaPremultiplied,
+                width: width.get(),
+                height: height.get(),
+            },
+        }
     }
 
     fn draw_rounded_rect_shadow(&mut self, rect: Rect, corner_radius: f64) {
         let Some(shadow) = &self.state.drop_shadow else {
             return;
         };
+        assert!(
+            self.state.composite.is_default(),
+            "WebCore requested a Vello drop shadow with non-default compositing"
+        );
         assert!(
             !self.state.shadows_ignore_transforms,
             "WebCore requested a Vello shadow that ignores the current transform"
@@ -865,6 +1090,52 @@ impl VelloScene {
             corner_radius,
             shadow.radius / 2.0,
         );
+    }
+
+    fn draw_shape_shadow(&mut self, fill: Fill, shape: &impl Shape) {
+        let Some(shadow) = &self.state.drop_shadow else {
+            return;
+        };
+        assert!(
+            self.state.composite.is_default(),
+            "WebCore requested a Vello path shadow with non-default compositing"
+        );
+        assert!(
+            !self.state.shadows_ignore_transforms,
+            "WebCore requested a Vello path shadow that ignores the current transform"
+        );
+        if shadow.color.components[3] <= 0.0 {
+            return;
+        }
+        let transform =
+            self.state.transform * Affine::translate((shadow.offset.0, shadow.offset.1));
+        let color = shadow
+            .color
+            .multiply_alpha(shadow.opacity * self.state.alpha);
+        if shadow.radius == 0.0 {
+            self.scene.fill(fill, transform, color, None, shape);
+            return;
+        }
+
+        let mut source = Scene::new();
+        source.fill(fill, transform, color, None, shape);
+        let (width, height) = self.extent.pixel_size();
+        let image = ImageData {
+            data: Blob::new(Arc::new(Vec::<u8>::new())),
+            format: ImageFormat::Rgba8,
+            alpha_type: ImageAlphaType::AlphaPremultiplied,
+            width: width.get(),
+            height: height.get(),
+        };
+        self.scene
+            .draw_image(&ImageBrush::new(image.clone()), Affine::IDENTITY);
+        self.filtered_images.push(FilteredImage {
+            image,
+            scene: source,
+            blur_sigma: (shadow.radius / 2.0)
+                .to_f32()
+                .expect("WebCore drop-shadow radius exceeds Vello precision"),
+        });
     }
 
     /// Begins a path that must be consumed by a fill, stroke, or clip command.
@@ -937,12 +1208,13 @@ impl VelloScene {
         } else {
             Fill::NonZero
         };
-        self.scene.fill(
+        self.draw_shape_shadow(fill, &path);
+        self.fill_shape(
             fill,
-            self.state.transform,
-            self.state.fill.multiply_alpha(self.state.alpha),
-            None,
+            &self.state.fill.with_alpha(self.state.alpha),
+            self.state.fill.transform,
             &path,
+            self.state.composite,
         );
         self.operation_count += 1;
     }
@@ -954,12 +1226,14 @@ impl VelloScene {
     /// Panics when no path is active.
     pub fn stroke_path(&mut self) {
         let path = self.take_path();
-        self.scene.stroke(
-            &self.state.stroke_style,
-            self.state.transform,
-            self.state.stroke.multiply_alpha(self.state.alpha),
-            None,
+        self.assert_no_stroke_shadow();
+        let stroke = self.state.stroke_style.clone();
+        self.stroke_shape(
+            &stroke,
+            &self.state.stroke.with_alpha(self.state.alpha),
+            self.state.stroke.transform,
             &path,
+            self.state.composite,
         );
         self.operation_count += 1;
     }
@@ -992,7 +1266,7 @@ impl VelloScene {
             !self
                 .layers
                 .iter()
-                .any(|layer| matches!(layer, LayerKind::Transparency)),
+                .any(|layer| matches!(layer, LayerKind::Transparency { .. })),
             "WebCore submitted a Vello scene inside a transparency layer"
         );
         let layers = self.layers.clone();
@@ -1009,6 +1283,7 @@ impl VelloScene {
             layers: Vec::new(),
             current_path: None,
             external_images: std::mem::take(&mut self.external_images),
+            filtered_images: std::mem::take(&mut self.filtered_images),
             operation_count: 0,
         }
     }
@@ -1040,8 +1315,8 @@ impl VelloScene {
     pub fn finish(self) -> Scene {
         let submission = self.finish_submission();
         assert!(
-            submission.external_images.is_empty(),
-            "Vello scene with external images requires submission-aware rendering"
+            submission.external_images.is_empty() && submission.filtered_images.is_empty(),
+            "Vello scene with dependent images requires submission-aware rendering"
         );
         submission.scene
     }
@@ -1069,6 +1344,7 @@ impl VelloScene {
         SceneSubmission {
             scene: self.scene,
             external_images: self.external_images,
+            filtered_images: self.filtered_images,
         }
     }
 
@@ -1090,6 +1366,65 @@ impl VelloScene {
         path
     }
 
+    fn fill_shape<'a>(
+        &mut self,
+        fill: Fill,
+        brush: impl Into<BrushRef<'a>>,
+        brush_transform: Option<Affine>,
+        shape: &impl Shape,
+        composite: CompositeState,
+    ) {
+        if composite.is_default() {
+            self.scene
+                .fill(fill, self.state.transform, brush, brush_transform, shape);
+            return;
+        }
+
+        self.scene
+            .push_layer(fill, composite.blend, 1.0, self.state.transform, shape);
+        self.scene.fill(
+            Fill::NonZero,
+            Affine::IDENTITY,
+            brush,
+            brush_transform.map(|transform| self.state.transform * transform),
+            &self.extent.rect(),
+        );
+        self.scene.pop_layer();
+    }
+
+    fn stroke_shape<'a>(
+        &mut self,
+        stroke: &Stroke,
+        brush: impl Into<BrushRef<'a>>,
+        brush_transform: Option<Affine>,
+        shape: &impl Shape,
+        composite: CompositeState,
+    ) {
+        if composite.is_default() {
+            self.scene
+                .stroke(stroke, self.state.transform, brush, brush_transform, shape);
+            return;
+        }
+
+        self.scene
+            .push_layer(stroke, composite.blend, 1.0, self.state.transform, shape);
+        self.scene.fill(
+            Fill::NonZero,
+            Affine::IDENTITY,
+            brush,
+            brush_transform.map(|transform| self.state.transform * transform),
+            &self.extent.rect(),
+        );
+        self.scene.pop_layer();
+    }
+
+    fn assert_no_stroke_shadow(&self) {
+        assert!(
+            self.state.drop_shadow.is_none(),
+            "WebCore requested a Vello stroke with a drop shadow"
+        );
+    }
+
     fn push_clip(&mut self, even_odd: bool, path: BezPath) {
         let fill = if even_odd {
             Fill::EvenOdd
@@ -1101,10 +1436,28 @@ impl VelloScene {
     }
 
     fn close_layers(&mut self) {
-        for _ in 0..self.layers.len() {
-            self.scene.pop_layer();
+        while let Some(layer) = self.layers.pop() {
+            self.close_layer(&layer);
         }
-        self.layers.clear();
+    }
+
+    fn close_layer(&mut self, layer: &LayerKind) {
+        if let LayerKind::ImageMask(mask) = layer {
+            self.scene.push_layer(
+                Fill::NonZero,
+                BlendMode::new(Mix::Normal, Compose::DestIn),
+                1.0,
+                Affine::IDENTITY,
+                &mask.clip,
+            );
+            self.scene.draw_image(
+                &ImageBrush::new(mask.image.image.clone()).with_quality(ImageQuality::Medium),
+                mask.image_transform,
+            );
+            self.scene.pop_layer();
+            self.external_images.push(mask.image.clone());
+        }
+        self.scene.pop_layer();
     }
 
     fn reopen_layers(&mut self) {
@@ -1118,12 +1471,78 @@ impl VelloScene {
                     };
                     self.scene.push_clip_layer(fill, Affine::IDENTITY, path);
                 }
-                LayerKind::Transparency => {
+                LayerKind::ImageMask(mask) => self.scene.push_layer(
+                    Fill::NonZero,
+                    BlendMode::default(),
+                    1.0,
+                    Affine::IDENTITY,
+                    &mask.clip,
+                ),
+                LayerKind::Transparency { .. } => {
                     unreachable!("transparency layers cannot cross a Vello submission")
                 }
             }
         }
     }
+}
+
+fn webcore_gradient(
+    definition: GradientDefinition,
+    mut brush_transform: Affine,
+) -> (Gradient, Affine) {
+    let mut gradient = match definition.geometry {
+        GradientGeometry::Linear { start, end } => Gradient::new_linear(start, end),
+        GradientGeometry::Radial {
+            start_center,
+            end_center,
+            start_radius,
+            end_radius,
+            aspect_ratio,
+        } => {
+            assert!(
+                aspect_ratio.is_finite() && aspect_ratio > 0.0,
+                "WebCore supplied an invalid Vello radial-gradient aspect ratio"
+            );
+            if (aspect_ratio - 1.0).abs() > f32::EPSILON {
+                let aspect_transform = Affine::translate(start_center.to_vec2())
+                    * Affine::scale_non_uniform(1.0, 1.0 / f64::from(aspect_ratio))
+                    * Affine::translate(-start_center.to_vec2());
+                brush_transform *= aspect_transform;
+            }
+            Gradient::new_two_point_radial(start_center, start_radius, end_center, end_radius)
+        }
+        GradientGeometry::Conic {
+            center,
+            angle_radians,
+        } => Gradient::new_sweep(
+            center,
+            angle_radians - std::f32::consts::FRAC_PI_2,
+            angle_radians + std::f32::consts::TAU - std::f32::consts::FRAC_PI_2,
+        ),
+    };
+    gradient.extend = match definition.spread_method {
+        0 => Extend::Pad,
+        1 => Extend::Reflect,
+        2 => Extend::Repeat,
+        _ => panic!("WebCore supplied an unknown Vello gradient spread method"),
+    };
+    gradient.interpolation_cs = ColorSpaceTag::Srgb;
+    gradient.interpolation_alpha_space = if definition.alpha_premultiplied {
+        InterpolationAlphaSpace::Premultiplied
+    } else {
+        InterpolationAlphaSpace::Unpremultiplied
+    };
+    gradient
+        .stops
+        .extend(definition.stops.into_iter().map(|stop| ColorStop {
+            offset: stop.offset,
+            color: DynamicColor {
+                cs: ColorSpaceTag::Srgb,
+                flags: Flags::default(),
+                components: stop.components,
+            },
+        }));
+    (gradient, brush_transform)
 }
 
 fn webcore_blend_mode(composite_operator: u8, blend_mode: u8) -> BlendMode {

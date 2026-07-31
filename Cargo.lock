@@ -3261,7 +3261,10 @@ version = "0.1.0"
 name = "monel-gpu-process"
 version = "0.1.0"
 dependencies = [
+ "bytemuck",
+ "num-traits",
  "objc2",
+ "objc2-core-foundation",
  "objc2-io-surface",
  "objc2-metal",
  "pollster",

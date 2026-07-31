@@ -85,6 +85,15 @@ article p {
   color: #b9c4d5;
 }
 
+.mask-icon {
+  display: inline-block;
+  width: 1em;
+  height: 1em;
+  margin-right: 0.45rem;
+  background: #8eb8ff;
+  mask: url("/search.svg") center / contain no-repeat;
+}
+
 @container (width < 42rem) {
   .feature-grid {
     grid-template-columns: 1fr;
