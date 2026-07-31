@@ -15,6 +15,8 @@ use tracing_subscriber::EnvFilter;
 
 const INDEX_HTML: &str = include_str!("../../../acceptance/index.html");
 const MASK_HTML: &str = include_str!("../../../acceptance/mask.html");
+const FOCUS_HTML: &str = include_str!("../../../acceptance/focus.html");
+const FOCUS_JS: &str = include_str!("../../../acceptance/focus.js");
 const APP_JS: &str = include_str!("../../../acceptance/app.js");
 const STYLES_CSS: &str = include_str!("../../../acceptance/styles.css");
 const SEARCH_SVG: &str = include_str!("../../../acceptance/search.svg");
@@ -49,6 +51,8 @@ fn application() -> Router {
     Router::new()
         .route("/", get(index))
         .route("/mask", get(mask))
+        .route("/focus", get(focus))
+        .route("/focus.js", get(focus_javascript))
         .route("/app.js", get(javascript))
         .route("/styles.css", get(stylesheet))
         .route("/search.svg", get(search_svg))
@@ -64,6 +68,18 @@ async fn index() -> Html<&'static str> {
 
 async fn mask() -> Html<&'static str> {
     Html(MASK_HTML)
+}
+
+async fn focus() -> Html<&'static str> {
+    Html(FOCUS_HTML)
+}
+
+async fn focus_javascript() -> Response {
+    (
+        [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
+        FOCUS_JS,
+    )
+        .into_response()
 }
 
 async fn javascript() -> Response {

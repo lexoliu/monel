@@ -1,0 +1,52 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Monel Focus Ring Acceptance</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      font-family: system-ui, sans-serif;
+      background: #0d1420;
+      color: #f4f7fb;
+    }
+
+    body {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 240px));
+      place-content: center;
+      gap: 72px;
+      min-height: 100vh;
+      margin: 0;
+    }
+
+    button,
+    canvas {
+      box-sizing: border-box;
+      width: 240px;
+      height: 160px;
+      border: 1px solid #3a5575;
+      border-radius: 24px;
+      background: #162338;
+      color: inherit;
+    }
+
+    button {
+      font: 700 20px system-ui, sans-serif;
+    }
+
+    #rect-focus:focus-visible {
+      outline: auto;
+      outline-offset: 8px;
+    }
+  </style>
+</head>
+<body>
+  <button id="rect-focus" autofocus>Rectangle focus ring</button>
+  <canvas id="path-focus" width="240" height="160">
+    <button id="path-control" type="button">Triangle path focus</button>
+  </canvas>
+  <script type="module" src="/focus.js"></script>
+</body>
+</html>
