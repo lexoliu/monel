@@ -1,0 +1,81 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Monel GPU filter acceptance</title>
+  <style>
+    :root {
+      color: #f4f1ff;
+      background: #100c1f;
+      font: 18px system-ui, sans-serif;
+    }
+
+    body {
+      margin: 0;
+      min-height: 100vh;
+      display: grid;
+      place-items: center;
+    }
+
+    main {
+      width: min(760px, calc(100vw - 48px));
+    }
+
+    h1 {
+      font-size: 32px;
+      margin: 0 0 24px;
+    }
+
+    .row {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 32px;
+    }
+
+    figure {
+      margin: 0;
+    }
+
+    .sample {
+      height: 220px;
+      border-radius: 28px;
+      background:
+        radial-gradient(circle at 28% 32%, #fff 0 12%, transparent 13%),
+        linear-gradient(135deg, #ff3f8f 0 30%, #6f51ff 30% 62%, #2ee6c5 62%);
+    }
+
+    .filtered {
+      filter: blur(10px);
+    }
+
+    .shadowed {
+      filter: drop-shadow(16px 14px 9px rgba(255, 184, 63, 0.82));
+    }
+
+    figcaption {
+      margin-top: 20px;
+      color: #b8aecf;
+    }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>GPU-resident Gaussian filter</h1>
+    <div class="row">
+      <figure>
+        <div class="sample"></div>
+        <figcaption>Source</figcaption>
+      </figure>
+      <figure>
+        <div class="sample filtered"></div>
+        <figcaption>Gaussian blur</figcaption>
+      </figure>
+      <figure>
+        <div class="sample shadowed"></div>
+        <figcaption>Drop shadow</figcaption>
+      </figure>
+    </div>
+  </main>
+</body>
+</html>

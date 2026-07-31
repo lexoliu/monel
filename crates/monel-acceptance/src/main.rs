@@ -21,6 +21,7 @@ const FOCUS_JS: &str = include_str!("../../../acceptance/focus.js");
 const PATTERN_HTML: &str = include_str!("../../../acceptance/pattern.html");
 const PATTERN_JS: &str = include_str!("../../../acceptance/pattern.js");
 const TILE_SVG: &str = include_str!("../../../acceptance/tile.svg");
+const FILTER_HTML: &str = include_str!("../../../acceptance/filter.html");
 const ORIENTATION_HTML: &str = include_str!("../../../acceptance/orientation.html");
 const ORIENTATION_JS: &str = include_str!("../../../acceptance/orientation.js");
 const ORIENTATION_IMAGES: [&[u8]; 8] = [
@@ -72,6 +73,7 @@ fn application() -> Router {
         .route("/pattern", get(pattern))
         .route("/pattern.js", get(pattern_javascript))
         .route("/tile.svg", get(tile_svg))
+        .route("/filter", get(filter))
         .route("/orientation", get(orientation))
         .route("/orientation.js", get(orientation_javascript))
         .route("/orientation/{fixture}", get(orientation_fixture))
@@ -122,6 +124,10 @@ async fn tile_svg() -> Response {
         TILE_SVG,
     )
         .into_response()
+}
+
+async fn filter() -> Html<&'static str> {
+    Html(FILTER_HTML)
 }
 
 async fn orientation() -> Html<&'static str> {

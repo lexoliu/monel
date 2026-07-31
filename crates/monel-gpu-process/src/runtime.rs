@@ -10,7 +10,8 @@ use wgpu::util::DeviceExt;
 
 use crate::renderer::{PageRenderer, PageTexture, RenderSize};
 use crate::scene::{
-    ExternalImage, FilteredImage, NativeImageFormat, PatternImage, SceneSubmission,
+    ExternalImage, FilteredImage, ImageFilterOperation, NativeImageFormat, PatternImage,
+    SceneSubmission,
 };
 
 /// Failure to initialize or execute the production GPU renderer.
@@ -51,6 +52,7 @@ pub struct RenderRuntime {
     bgra_to_rgba: TextureConverter,
     opaque_source_to_rgba: TextureConverter,
     gaussian_blur: GaussianBlur,
+    drop_shadow: DropShadowCompositor,
     presenters: PresentationPipelines,
 }
 
@@ -100,6 +102,7 @@ impl RenderRuntime {
             include_str!("shaders/preserve_opaque_iosurface.wgsl"),
         );
         let gaussian_blur = GaussianBlur::new(&device);
+        let drop_shadow = DropShadowCompositor::new(&device);
         let presenters = PresentationPipelines {
             rgba: TextureConverter::new(
                 &device,
@@ -127,6 +130,7 @@ impl RenderRuntime {
             bgra_to_rgba,
             opaque_source_to_rgba,
             gaussian_blur,
+            drop_shadow,
             presenters,
         })
     }
@@ -242,13 +246,62 @@ impl RenderRuntime {
                 &source,
                 Color::from_rgba8(0, 0, 0, 0),
             )?;
-            let filtered = self.gaussian_blur.blur(
-                &self.device,
-                &self.queue,
-                source.texture(),
-                size,
-                image.blur_sigma,
-            );
+            let mut filtered = source.into_texture();
+            for operation in &image.operations {
+                filtered = match operation {
+                    ImageFilterOperation::GaussianBlur {
+                        sigma_x,
+                        sigma_y,
+                        edge_mode,
+                    } => self.gaussian_blur.blur(
+                        &self.device,
+                        &self.queue,
+                        &filtered,
+                        size,
+                        GaussianBlurSpec {
+                            sigma_x: *sigma_x,
+                            sigma_y: *sigma_y,
+                            edge_mode: *edge_mode,
+                        },
+                    ),
+                    ImageFilterOperation::DropShadow {
+                        sigma_x,
+                        sigma_y,
+                        offset_x,
+                        offset_y,
+                        color,
+                        opacity,
+                    } => {
+                        let blurred = (*sigma_x > 0.0 || *sigma_y > 0.0).then(|| {
+                            self.gaussian_blur.blur(
+                                &self.device,
+                                &self.queue,
+                                &filtered,
+                                size,
+                                GaussianBlurSpec {
+                                    sigma_x: *sigma_x,
+                                    sigma_y: *sigma_y,
+                                    edge_mode: 0,
+                                },
+                            )
+                        });
+                        self.drop_shadow.compose(
+                            &self.device,
+                            &self.queue,
+                            &filtered,
+                            blurred.as_ref().unwrap_or(&filtered),
+                            size,
+                            [*offset_x, *offset_y],
+                            [
+                                f32::from(color.red) / 255.0,
+                                f32::from(color.green) / 255.0,
+                                f32::from(color.blue) / 255.0,
+                                f32::from(color.alpha) / 255.0 * *opacity,
+                            ],
+                        )
+                    }
+                };
+            }
             self.renderer.override_image(&image.image, filtered);
         }
         Ok(())
@@ -424,6 +477,15 @@ struct GaussianBlurParameters {
     direction: [i32; 2],
     sigma: f32,
     radius: u32,
+    edge_mode: u32,
+    _padding: [u32; 3],
+}
+
+#[derive(Clone, Copy)]
+struct GaussianBlurSpec {
+    sigma_x: f32,
+    sigma_y: f32,
+    edge_mode: u8,
 }
 
 struct GaussianBlur {
@@ -499,40 +561,66 @@ impl GaussianBlur {
         queue: &wgpu::Queue,
         source: &wgpu::Texture,
         size: RenderSize,
-        sigma: f32,
+        spec: GaussianBlurSpec,
     ) -> wgpu::Texture {
+        let GaussianBlurSpec {
+            sigma_x,
+            sigma_y,
+            edge_mode,
+        } = spec;
         assert!(
-            sigma.is_finite() && sigma > 0.0,
-            "Vello Gaussian blur requires a finite positive sigma"
+            sigma_x.is_finite()
+                && sigma_y.is_finite()
+                && sigma_x >= 0.0
+                && sigma_y >= 0.0
+                && (sigma_x > 0.0 || sigma_y > 0.0),
+            "Vello Gaussian blur requires at least one finite positive sigma"
         );
-        let radius = (sigma * 2.5)
-            .ceil()
-            .to_u32()
-            .expect("Vello Gaussian blur radius exceeds wgpu limits");
-        let intermediate = rgba_storage_texture(device, size, "Monel horizontal shadow blur");
-        let destination = rgba_storage_texture(device, size, "Monel vertical shadow blur");
+        assert!(
+            edge_mode <= 2,
+            "Vello Gaussian blur received an unknown edge mode"
+        );
+        let horizontal = (sigma_x > 0.0).then(|| {
+            let destination = rgba_storage_texture(device, size, "Monel horizontal Gaussian blur");
+            self.dispatch(
+                device,
+                queue,
+                source,
+                &destination,
+                size,
+                GaussianBlurParameters {
+                    direction: [1, 0],
+                    sigma: sigma_x,
+                    radius: (sigma_x * 2.5)
+                        .ceil()
+                        .to_u32()
+                        .expect("Vello horizontal Gaussian radius exceeds wgpu limits"),
+                    edge_mode: u32::from(edge_mode),
+                    _padding: [0; 3],
+                },
+            );
+            destination
+        });
+        let vertical_source = horizontal.as_ref().unwrap_or(source);
+        if sigma_y == 0.0 {
+            return horizontal.expect("horizontal Gaussian stage must exist");
+        }
+        let destination = rgba_storage_texture(device, size, "Monel vertical Gaussian blur");
         self.dispatch(
             device,
             queue,
-            source,
-            &intermediate,
-            size,
-            GaussianBlurParameters {
-                direction: [1, 0],
-                sigma,
-                radius,
-            },
-        );
-        self.dispatch(
-            device,
-            queue,
-            &intermediate,
+            vertical_source,
             &destination,
             size,
             GaussianBlurParameters {
                 direction: [0, 1],
-                sigma,
-                radius,
+                sigma: sigma_y,
+                radius: (sigma_y * 2.5)
+                    .ceil()
+                    .to_u32()
+                    .expect("Vello vertical Gaussian radius exceeds wgpu limits"),
+                edge_mode: u32::from(edge_mode),
+                _padding: [0; 3],
             },
         );
         destination
@@ -589,6 +677,158 @@ impl GaussianBlur {
             );
         }
         queue.submit([encoder.finish()]);
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct DropShadowParameters {
+    offset: [f32; 2],
+    _padding: [f32; 2],
+    color: [f32; 4],
+}
+
+struct DropShadowCompositor {
+    bind_group_layout: wgpu::BindGroupLayout,
+    pipeline: wgpu::ComputePipeline,
+}
+
+impl DropShadowCompositor {
+    const WORKGROUP_SIZE: u32 = 8;
+
+    fn new(device: &wgpu::Device) -> Self {
+        let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("Monel drop shadow"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::StorageTexture {
+                        access: wgpu::StorageTextureAccess::WriteOnly,
+                        format: wgpu::TextureFormat::Rgba8Unorm,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+            ],
+        });
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("Monel drop shadow"),
+            bind_group_layouts: &[Some(&bind_group_layout)],
+            immediate_size: 0,
+        });
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("Monel drop shadow"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("shaders/drop_shadow.wgsl").into()),
+        });
+        let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("Monel drop shadow"),
+            layout: Some(&pipeline_layout),
+            module: &shader,
+            entry_point: Some("compose"),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            cache: None,
+        });
+        Self {
+            bind_group_layout,
+            pipeline,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn compose(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        source: &wgpu::Texture,
+        blurred: &wgpu::Texture,
+        size: RenderSize,
+        offset: [f32; 2],
+        color: [f32; 4],
+    ) -> wgpu::Texture {
+        let parameters = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("Monel drop-shadow parameters"),
+            contents: bytemuck::bytes_of(&DropShadowParameters {
+                offset,
+                _padding: [0.0; 2],
+                color,
+            }),
+            usage: wgpu::BufferUsages::UNIFORM,
+        });
+        let destination = rgba_storage_texture(device, size, "Monel drop-shadow result");
+        let source_view = source.create_view(&wgpu::TextureViewDescriptor::default());
+        let blurred_view = blurred.create_view(&wgpu::TextureViewDescriptor::default());
+        let destination_view = destination.create_view(&wgpu::TextureViewDescriptor::default());
+        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("Monel drop-shadow bind group"),
+            layout: &self.bind_group_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&source_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&blurred_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::TextureView(&destination_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: parameters.as_entire_binding(),
+                },
+            ],
+        });
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("Monel drop-shadow encoder"),
+        });
+        {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("Monel drop-shadow pass"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&self.pipeline);
+            pass.set_bind_group(0, &bind_group, &[]);
+            pass.dispatch_workgroups(
+                size.width.get().div_ceil(Self::WORKGROUP_SIZE),
+                size.height.get().div_ceil(Self::WORKGROUP_SIZE),
+                1,
+            );
+        }
+        queue.submit([encoder.finish()]);
+        destination
     }
 }
 

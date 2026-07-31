@@ -270,8 +270,85 @@ pub struct FilteredImage {
     pub image: ImageData,
     /// Source scene rendered into an offscreen GPU texture.
     pub scene: Scene,
-    /// Gaussian standard deviation in pixels.
-    pub blur_sigma: f32,
+    /// Ordered GPU filter operations applied to the rendered source.
+    pub operations: Vec<ImageFilterOperation>,
+}
+
+/// One typed operation in a GPU image-filter pipeline.
+pub enum ImageFilterOperation {
+    /// An anisotropic Gaussian blur with `WebCore` edge semantics.
+    GaussianBlur {
+        /// Horizontal standard deviation in logical pixels.
+        sigma_x: f32,
+        /// Vertical standard deviation in logical pixels.
+        sigma_y: f32,
+        /// `WebCore` `EdgeModeType` discriminant.
+        edge_mode: u8,
+    },
+    /// A blurred, colored alpha silhouette composited below its input.
+    DropShadow {
+        /// Horizontal standard deviation in logical pixels.
+        sigma_x: f32,
+        /// Vertical standard deviation in logical pixels.
+        sigma_y: f32,
+        /// Horizontal shadow offset in logical pixels.
+        offset_x: f32,
+        /// Vertical shadow offset in logical pixels.
+        offset_y: f32,
+        /// Unpremultiplied shadow color.
+        color: Rgba8,
+        /// Additional shadow opacity.
+        opacity: f32,
+    },
+}
+
+impl ImageFilterOperation {
+    fn validate(&self) {
+        match self {
+            Self::GaussianBlur {
+                sigma_x,
+                sigma_y,
+                edge_mode,
+            } => {
+                assert!(
+                    sigma_x.is_finite()
+                        && sigma_y.is_finite()
+                        && *sigma_x >= 0.0
+                        && *sigma_y >= 0.0
+                        && (*sigma_x > 0.0 || *sigma_y > 0.0),
+                    "WebCore supplied invalid Vello Gaussian standard deviations"
+                );
+                assert!(
+                    *edge_mode <= 2,
+                    "WebCore supplied an unknown Vello Gaussian edge mode"
+                );
+            }
+            Self::DropShadow {
+                sigma_x,
+                sigma_y,
+                offset_x,
+                offset_y,
+                opacity,
+                ..
+            } => {
+                assert!(
+                    sigma_x.is_finite()
+                        && sigma_y.is_finite()
+                        && *sigma_x >= 0.0
+                        && *sigma_y >= 0.0,
+                    "WebCore supplied invalid Vello drop-shadow standard deviations"
+                );
+                assert!(
+                    offset_x.is_finite() && offset_y.is_finite(),
+                    "WebCore supplied a non-finite Vello drop-shadow offset"
+                );
+                assert!(
+                    opacity.is_finite() && (0.0..=1.0).contains(opacity),
+                    "WebCore supplied an invalid Vello drop-shadow opacity"
+                );
+            }
+        }
+    }
 }
 
 /// One repeat cell generated entirely on the GPU from an external image.
@@ -1132,6 +1209,89 @@ impl VelloScene {
         self.operation_count += 1;
     }
 
+    /// Draws a GPU-resident external image through ordered Gaussian stages.
+    ///
+    /// The source scene, intermediate textures, and final composition remain
+    /// GPU-resident. The operation list is non-empty and every stage carries
+    /// finite parameters valid for its operation type.
+    ///
+    /// # Panics
+    ///
+    /// Panics when geometry, transforms, image metadata, or a filter operation
+    /// violates the typed WebCore-to-Vello contract.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_external_filter(
+        &mut self,
+        native_handle: usize,
+        width: NonZeroU32,
+        height: NonZeroU32,
+        source_rect: Rect,
+        image_transform: Transform2d,
+        interpolation_quality: u8,
+        pixel_format: u8,
+        operations: Vec<ImageFilterOperation>,
+    ) {
+        assert!(
+            source_rect.width().is_finite()
+                && source_rect.height().is_finite()
+                && source_rect.width() > 0.0
+                && source_rect.height() > 0.0,
+            "WebCore supplied an invalid Vello filtered-image source rectangle"
+        );
+        assert!(
+            !operations.is_empty(),
+            "WebCore supplied an empty Vello image-filter pipeline"
+        );
+        assert!(
+            self.state.drop_shadow.is_none(),
+            "WebCore requested a filtered Vello image with a graphics-state drop shadow"
+        );
+        operations.iter().for_each(ImageFilterOperation::validate);
+
+        let quality = image_quality(interpolation_quality);
+        let external = Self::external_image(native_handle, width, height, pixel_format);
+        let source_brush = ImageBrush::new(external.image.clone()).with_quality(quality);
+        let image_transform = image_transform.affine();
+        assert!(
+            image_transform.determinant().is_finite() && image_transform.determinant() != 0.0,
+            "WebCore supplied a singular Vello filtered-image transform"
+        );
+        let source_clip: BezPath = source_rect.path_elements(0.1).collect();
+        let mut source_scene = Scene::new();
+        source_scene.push_clip_layer(Fill::NonZero, Affine::IDENTITY, &source_clip);
+        source_scene.draw_image(&source_brush, image_transform);
+        source_scene.pop_layer();
+
+        let (page_width, page_height) = self.extent.pixel_size();
+        let filtered_image = ImageData {
+            data: Blob::new(Arc::new(Vec::<u8>::new())),
+            format: ImageFormat::Rgba8,
+            alpha_type: ImageAlphaType::AlphaPremultiplied,
+            width: page_width.get(),
+            height: page_height.get(),
+        };
+        let page = self.extent.rect();
+        self.scene.push_layer(
+            Fill::NonZero,
+            self.state.composite.blend,
+            self.state.alpha,
+            self.state.transform,
+            &page,
+        );
+        self.scene.draw_image(
+            &ImageBrush::new(filtered_image.clone()),
+            self.state.transform,
+        );
+        self.scene.pop_layer();
+        self.external_images.push(external);
+        self.filtered_images.push(FilteredImage {
+            image: filtered_image,
+            scene: source_scene,
+            operations,
+        });
+        self.operation_count += 1;
+    }
+
     /// Draws a repeated, transformed external-image tile through a
     /// GPU-generated repeat cell.
     ///
@@ -1345,9 +1505,15 @@ impl VelloScene {
         self.filtered_images.push(FilteredImage {
             image,
             scene: source,
-            blur_sigma: (shadow.radius / 2.0)
-                .to_f32()
-                .expect("WebCore drop-shadow radius exceeds Vello precision"),
+            operations: vec![ImageFilterOperation::GaussianBlur {
+                sigma_x: (shadow.radius / 2.0)
+                    .to_f32()
+                    .expect("WebCore drop-shadow radius exceeds Vello precision"),
+                sigma_y: (shadow.radius / 2.0)
+                    .to_f32()
+                    .expect("WebCore drop-shadow radius exceeds Vello precision"),
+                edge_mode: 0,
+            }],
         });
     }
 
@@ -1409,9 +1575,15 @@ impl VelloScene {
             self.filtered_images.push(FilteredImage {
                 image,
                 scene: source,
-                blur_sigma: (shadow.radius / 2.0)
-                    .to_f32()
-                    .expect("WebCore inset-shadow radius exceeds Vello precision"),
+                operations: vec![ImageFilterOperation::GaussianBlur {
+                    sigma_x: (shadow.radius / 2.0)
+                        .to_f32()
+                        .expect("WebCore inset-shadow radius exceeds Vello precision"),
+                    sigma_y: (shadow.radius / 2.0)
+                        .to_f32()
+                        .expect("WebCore inset-shadow radius exceeds Vello precision"),
+                    edge_mode: 0,
+                }],
             });
         }
         self.scene.pop_layer();

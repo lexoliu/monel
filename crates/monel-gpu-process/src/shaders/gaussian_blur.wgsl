@@ -2,6 +2,7 @@ struct Parameters {
     direction: vec2<i32>,
     sigma: f32,
     radius: u32,
+    edge_mode: u32,
 }
 
 @group(0) @binding(0)
@@ -29,7 +30,12 @@ fn blur(@builtin(global_invocation_id) invocation: vec3<u32>) {
         let distance = f32(offset);
         let weight = exp(-0.5 * distance * distance / variance);
         total_weight += weight;
-        let source = destination + parameters.direction * offset;
+        var source = destination + parameters.direction * offset;
+        if parameters.edge_mode == 1u {
+            source = clamp(source, vec2<i32>(0), vec2<i32>(dimensions) - vec2<i32>(1));
+        } else if parameters.edge_mode == 2u {
+            source = (source % vec2<i32>(dimensions) + vec2<i32>(dimensions)) % vec2<i32>(dimensions);
+        }
         if all(source >= vec2<i32>(0)) && all(source < vec2<i32>(dimensions)) {
             accumulated += textureLoad(source_texture, source, 0) * weight;
         }

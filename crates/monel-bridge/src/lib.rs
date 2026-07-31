@@ -208,6 +208,32 @@ mod ffi {
         pixel_format: u8,
     }
 
+    /// One typed stage in an ordered GPU image-filter pipeline.
+    #[derive(Debug, Clone, Copy)]
+    struct VelloImageFilterStage {
+        kind: u8,
+        sigma_x: f32,
+        sigma_y: f32,
+        edge_mode: u8,
+        offset_x: f32,
+        offset_y: f32,
+        color: VelloColor,
+        opacity: f32,
+    }
+
+    /// A GPU-resident IOSurface passed through ordered image-filter stages.
+    #[derive(Debug)]
+    struct VelloExternalImageFilter {
+        native_handle: usize,
+        width: u32,
+        height: u32,
+        source: VelloRect,
+        image_transform: VelloTransform,
+        interpolation_quality: u8,
+        pixel_format: u8,
+        stages: Vec<VelloImageFilterStage>,
+    }
+
     extern "Rust" {
         type NetworkSessionBridge;
         type NetworkTaskBridge;
@@ -312,6 +338,7 @@ mod ffi {
             gradient_space_transform: VelloTransform,
         );
         fn draw_iosurface_image(self: &mut VelloSceneBridge, draw: VelloExternalImageDraw);
+        fn draw_iosurface_filter(self: &mut VelloSceneBridge, filter: VelloExternalImageFilter);
         fn draw_iosurface_pattern(self: &mut VelloSceneBridge, draw: VelloExternalImagePattern);
         fn set_fill_iosurface_pattern(
             self: &mut VelloSceneBridge,
@@ -606,6 +633,40 @@ impl VelloSceneBridge {
                 blend_mode: draw.blend_mode,
                 pixel_format: draw.pixel_format,
             },
+        );
+    }
+
+    fn draw_iosurface_filter(&mut self, filter: ffi::VelloExternalImageFilter) {
+        self.scene.draw_external_filter(
+            filter.native_handle,
+            NonZeroU32::new(filter.width)
+                .expect("WebCore supplied a zero-width Vello filtered image"),
+            NonZeroU32::new(filter.height)
+                .expect("WebCore supplied a zero-height Vello filtered image"),
+            filter.source.into(),
+            transform2d(filter.image_transform),
+            filter.interpolation_quality,
+            filter.pixel_format,
+            filter
+                .stages
+                .into_iter()
+                .map(|stage| match stage.kind {
+                    0 => monel_gpu_process::scene::ImageFilterOperation::GaussianBlur {
+                        sigma_x: stage.sigma_x,
+                        sigma_y: stage.sigma_y,
+                        edge_mode: stage.edge_mode,
+                    },
+                    1 => monel_gpu_process::scene::ImageFilterOperation::DropShadow {
+                        sigma_x: stage.sigma_x,
+                        sigma_y: stage.sigma_y,
+                        offset_x: stage.offset_x,
+                        offset_y: stage.offset_y,
+                        color: rgba8(stage.color),
+                        opacity: stage.opacity,
+                    },
+                    kind => panic!("WebCore supplied unfinished Vello image-filter kind {kind}"),
+                })
+                .collect(),
         );
     }
 
