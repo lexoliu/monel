@@ -275,6 +275,7 @@ pub struct FilteredImage {
 }
 
 /// One typed operation in a GPU image-filter pipeline.
+#[derive(Clone)]
 pub enum ImageFilterOperation {
     /// An anisotropic Gaussian blur with `WebCore` edge semantics.
     GaussianBlur {
@@ -299,6 +300,11 @@ pub enum ImageFilterOperation {
         color: Rgba8,
         /// Additional shadow opacity.
         opacity: f32,
+    },
+    /// A 4 by 5 unpremultiplied RGBA color matrix.
+    ColorMatrix {
+        /// Row-major matrix values, including one bias value per output row.
+        values: [f32; 20],
     },
 }
 
@@ -345,6 +351,12 @@ impl ImageFilterOperation {
                 assert!(
                     opacity.is_finite() && (0.0..=1.0).contains(opacity),
                     "WebCore supplied an invalid Vello drop-shadow opacity"
+                );
+            }
+            Self::ColorMatrix { values } => {
+                assert!(
+                    values.iter().all(|value| value.is_finite()),
+                    "WebCore supplied a non-finite Vello color matrix"
                 );
             }
         }
@@ -410,6 +422,7 @@ struct GraphicsState {
     composite: CompositeState,
     alpha: f32,
     drop_shadow: Option<DropShadow>,
+    style: Option<ImageFilterOperation>,
     shadows_ignore_transforms: bool,
 }
 
@@ -520,6 +533,7 @@ impl Default for GraphicsState {
             composite: CompositeState::default(),
             alpha: 1.0,
             drop_shadow: None,
+            style: None,
             shadows_ignore_transforms: false,
         }
     }
@@ -535,6 +549,7 @@ enum LayerKind {
     Clip { even_odd: bool, path: BezPath },
     ImageMask(Rc<ImageMaskLayer>),
     Transparency { restore_composite: CompositeState },
+    FilteredTransparency { restore_composite: CompositeState },
 }
 
 impl PartialEq for LayerKind {
@@ -558,6 +573,14 @@ impl PartialEq for LayerKind {
                 Self::Transparency {
                     restore_composite: right,
                 },
+            )
+            | (
+                Self::FilteredTransparency {
+                    restore_composite: left,
+                },
+                Self::FilteredTransparency {
+                    restore_composite: right,
+                },
             ) => left == right,
             _ => false,
         }
@@ -570,6 +593,14 @@ struct ImageMaskLayer {
     clip: BezPath,
 }
 
+struct FilteredTransparencyLayer {
+    parent_scene: Scene,
+    reopened_layers: Vec<LayerKind>,
+    operations: Vec<ImageFilterOperation>,
+    opacity: f32,
+    composite: CompositeState,
+}
+
 /// Production Vello representation of one `WebCore` display list.
 pub struct VelloScene {
     scene: Scene,
@@ -577,6 +608,7 @@ pub struct VelloScene {
     state: GraphicsState,
     saved_states: Vec<SavedState>,
     layers: Vec<LayerKind>,
+    filtered_transparency_layers: Vec<FilteredTransparencyLayer>,
     current_path: Option<BezPath>,
     external_images: Vec<ExternalImage>,
     filtered_images: Vec<FilteredImage>,
@@ -593,6 +625,7 @@ impl VelloScene {
             state: GraphicsState::default(),
             saved_states: Vec::new(),
             layers: Vec::new(),
+            filtered_transparency_layers: Vec::new(),
             current_path: None,
             external_images: Vec::new(),
             filtered_images: Vec::new(),
@@ -632,11 +665,12 @@ impl VelloScene {
             }
         } else {
             assert!(
-                !self
-                    .layers
-                    .iter()
-                    .chain(saved.layers.iter())
-                    .any(|layer| matches!(layer, LayerKind::Transparency { .. })),
+                !self.layers.iter().chain(saved.layers.iter()).any(|layer| {
+                    matches!(
+                        layer,
+                        LayerKind::Transparency { .. } | LayerKind::FilteredTransparency { .. }
+                    )
+                }),
                 "WebCore restored Vello clips across a transparency-layer reset"
             );
             self.close_layers();
@@ -819,6 +853,54 @@ impl VelloScene {
         self.operation_count += 1;
     }
 
+    /// Applies a drop-shadow style to the next transparency group.
+    pub fn set_graphics_drop_shadow(
+        &mut self,
+        offset_x: f32,
+        offset_y: f32,
+        radius: f32,
+        color: Rgba8,
+        opacity: f32,
+    ) {
+        let operation = ImageFilterOperation::DropShadow {
+            sigma_x: radius,
+            sigma_y: radius,
+            offset_x,
+            offset_y,
+            color,
+            opacity,
+        };
+        operation.validate();
+        self.state.style = Some(operation);
+        self.operation_count += 1;
+    }
+
+    /// Applies an anisotropic Gaussian style to the next transparency group.
+    pub fn set_graphics_gaussian_blur(&mut self, radius_x: f32, radius_y: f32) {
+        let operation = ImageFilterOperation::GaussianBlur {
+            sigma_x: radius_x,
+            sigma_y: radius_y,
+            edge_mode: 0,
+        };
+        operation.validate();
+        self.state.style = Some(operation);
+        self.operation_count += 1;
+    }
+
+    /// Applies a row-major 4 by 5 color matrix to the next transparency group.
+    pub fn set_graphics_color_matrix(&mut self, values: [f32; 20]) {
+        let operation = ImageFilterOperation::ColorMatrix { values };
+        operation.validate();
+        self.state.style = Some(operation);
+        self.operation_count += 1;
+    }
+
+    /// Clears the current transparency-group graphics style.
+    pub fn clear_graphics_style(&mut self) {
+        self.state.style = None;
+        self.operation_count += 1;
+    }
+
     /// Selects whether shadow geometry ignores the current transform.
     pub fn set_shadows_ignore_transforms(&mut self, ignore: bool) {
         self.state.shadows_ignore_transforms = ignore;
@@ -933,10 +1015,12 @@ impl VelloScene {
     /// Panics when reset occurs inside a transparency layer.
     pub fn reset_clip(&mut self) {
         assert!(
-            !self
-                .layers
-                .iter()
-                .any(|layer| matches!(layer, LayerKind::Transparency { .. })),
+            !self.layers.iter().any(|layer| {
+                matches!(
+                    layer,
+                    LayerKind::Transparency { .. } | LayerKind::FilteredTransparency { .. }
+                )
+            }),
             "WebCore reset the Vello clip inside a transparency layer"
         );
         self.close_layers();
@@ -974,6 +1058,31 @@ impl VelloScene {
             "WebCore supplied an invalid Vello transparency opacity"
         );
         let restore_composite = self.state.composite;
+        if let Some(style) = self.state.style.clone() {
+            let parent_scene = std::mem::replace(&mut self.scene, Scene::new());
+            let reopened_layers = self
+                .layers
+                .iter()
+                .filter(|layer| matches!(layer, LayerKind::Clip { .. } | LayerKind::ImageMask(_)))
+                .cloned()
+                .collect::<Vec<_>>();
+            for layer in &reopened_layers {
+                Self::reopen_layer(&mut self.scene, layer);
+            }
+            self.filtered_transparency_layers
+                .push(FilteredTransparencyLayer {
+                    parent_scene,
+                    reopened_layers,
+                    operations: vec![style],
+                    opacity,
+                    composite,
+                });
+            self.layers
+                .push(LayerKind::FilteredTransparency { restore_composite });
+            self.state.composite = CompositeState::default();
+            self.operation_count += 1;
+            return;
+        }
         self.scene.push_layer(
             Fill::NonZero,
             composite.blend,
@@ -993,11 +1102,51 @@ impl VelloScene {
     ///
     /// Panics when no Vello layer is active.
     pub fn end_transparency_layer(&mut self) {
-        let Some(LayerKind::Transparency { restore_composite }) = self.layers.last().cloned()
-        else {
-            panic!("WebCore ended Vello transparency while the active layer was not transparency");
+        let restore_composite = match self.layers.last().cloned() {
+            Some(LayerKind::Transparency { restore_composite }) => {
+                self.scene.pop_layer();
+                restore_composite
+            }
+            Some(LayerKind::FilteredTransparency { restore_composite }) => {
+                let filtered_layer = self
+                    .filtered_transparency_layers
+                    .pop()
+                    .expect("Vello filtered transparency lost its parent scene");
+                for layer in filtered_layer.reopened_layers.iter().rev() {
+                    self.close_layer(layer);
+                }
+                let source_scene = std::mem::replace(&mut self.scene, filtered_layer.parent_scene);
+                let (page_width, page_height) = self.extent.pixel_size();
+                let filtered_image = ImageData {
+                    data: Blob::new(Arc::new(Vec::<u8>::new())),
+                    format: ImageFormat::Rgba8,
+                    alpha_type: ImageAlphaType::AlphaPremultiplied,
+                    width: page_width.get(),
+                    height: page_height.get(),
+                };
+                self.scene.push_layer(
+                    Fill::NonZero,
+                    filtered_layer.composite.blend,
+                    filtered_layer.opacity,
+                    Affine::IDENTITY,
+                    &self.extent.rect(),
+                );
+                self.scene
+                    .draw_image(&ImageBrush::new(filtered_image.clone()), Affine::IDENTITY);
+                self.scene.pop_layer();
+                self.filtered_images.push(FilteredImage {
+                    image: filtered_image,
+                    scene: source_scene,
+                    operations: filtered_layer.operations,
+                });
+                restore_composite
+            }
+            _ => {
+                panic!(
+                    "WebCore ended Vello transparency while the active layer was not transparency"
+                );
+            }
         };
-        self.scene.pop_layer();
         self.layers.pop();
         self.state.composite = restore_composite;
         self.operation_count += 1;
@@ -1705,10 +1854,12 @@ impl VelloScene {
             "WebCore submitted a Vello scene with an unconsumed path"
         );
         assert!(
-            !self
-                .layers
-                .iter()
-                .any(|layer| matches!(layer, LayerKind::Transparency { .. })),
+            !self.layers.iter().any(|layer| {
+                matches!(
+                    layer,
+                    LayerKind::Transparency { .. } | LayerKind::FilteredTransparency { .. }
+                )
+            }),
             "WebCore submitted a Vello scene inside a transparency layer"
         );
         let layers = self.layers.clone();
@@ -1723,6 +1874,7 @@ impl VelloScene {
             state: GraphicsState::default(),
             saved_states: Vec::new(),
             layers: Vec::new(),
+            filtered_transparency_layers: Vec::new(),
             current_path: None,
             external_images: std::mem::take(&mut self.external_images),
             filtered_images: std::mem::take(&mut self.filtered_images),
@@ -1785,6 +1937,10 @@ impl VelloScene {
             self.layers.len(),
             0,
             "WebCore finished a Vello scene with active layers"
+        );
+        assert!(
+            self.filtered_transparency_layers.is_empty(),
+            "WebCore finished a Vello scene with detached filtered transparency groups"
         );
         SceneSubmission {
             scene: self.scene,
@@ -1996,26 +2152,35 @@ impl VelloScene {
 
     fn reopen_layers(&mut self) {
         for layer in &self.layers {
-            match layer {
-                LayerKind::Clip { even_odd, path } => {
-                    let fill = if *even_odd {
-                        Fill::EvenOdd
-                    } else {
-                        Fill::NonZero
-                    };
-                    self.scene.push_clip_layer(fill, Affine::IDENTITY, path);
-                }
-                LayerKind::ImageMask(mask) => self.scene.push_layer(
-                    Fill::NonZero,
-                    BlendMode::default(),
-                    1.0,
-                    Affine::IDENTITY,
-                    &mask.clip,
+            assert!(
+                !matches!(
+                    layer,
+                    LayerKind::Transparency { .. } | LayerKind::FilteredTransparency { .. }
                 ),
-                LayerKind::Transparency { .. } => {
-                    unreachable!("transparency layers cannot cross a Vello submission")
-                }
+                "transparency layers cannot cross a Vello submission"
+            );
+            Self::reopen_layer(&mut self.scene, layer);
+        }
+    }
+
+    fn reopen_layer(scene: &mut Scene, layer: &LayerKind) {
+        match layer {
+            LayerKind::Clip { even_odd, path } => {
+                let fill = if *even_odd {
+                    Fill::EvenOdd
+                } else {
+                    Fill::NonZero
+                };
+                scene.push_clip_layer(fill, Affine::IDENTITY, path);
             }
+            LayerKind::ImageMask(mask) => scene.push_layer(
+                Fill::NonZero,
+                BlendMode::default(),
+                1.0,
+                Affine::IDENTITY,
+                &mask.clip,
+            ),
+            LayerKind::Transparency { .. } | LayerKind::FilteredTransparency { .. } => {}
         }
     }
 }

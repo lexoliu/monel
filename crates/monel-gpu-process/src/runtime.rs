@@ -53,6 +53,7 @@ pub struct RenderRuntime {
     opaque_source_to_rgba: TextureConverter,
     gaussian_blur: GaussianBlur,
     drop_shadow: DropShadowCompositor,
+    color_matrix: ColorMatrixFilter,
     presenters: PresentationPipelines,
 }
 
@@ -103,6 +104,7 @@ impl RenderRuntime {
         );
         let gaussian_blur = GaussianBlur::new(&device);
         let drop_shadow = DropShadowCompositor::new(&device);
+        let color_matrix = ColorMatrixFilter::new(&device);
         let presenters = PresentationPipelines {
             rgba: TextureConverter::new(
                 &device,
@@ -131,6 +133,7 @@ impl RenderRuntime {
             opaque_source_to_rgba,
             gaussian_blur,
             drop_shadow,
+            color_matrix,
             presenters,
         })
     }
@@ -299,6 +302,10 @@ impl RenderRuntime {
                                 f32::from(color.alpha) / 255.0 * *opacity,
                             ],
                         )
+                    }
+                    ImageFilterOperation::ColorMatrix { values } => {
+                        self.color_matrix
+                            .apply(&self.device, &self.queue, &filtered, size, *values)
                     }
                 };
             }
@@ -832,6 +839,145 @@ impl DropShadowCompositor {
     }
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct ColorMatrixParameters {
+    red: [f32; 4],
+    green: [f32; 4],
+    blue: [f32; 4],
+    alpha: [f32; 4],
+    bias: [f32; 4],
+}
+
+struct ColorMatrixFilter {
+    bind_group_layout: wgpu::BindGroupLayout,
+    pipeline: wgpu::ComputePipeline,
+}
+
+impl ColorMatrixFilter {
+    const WORKGROUP_SIZE: u32 = 8;
+
+    fn new(device: &wgpu::Device) -> Self {
+        let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("Monel color matrix"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::StorageTexture {
+                        access: wgpu::StorageTextureAccess::WriteOnly,
+                        format: wgpu::TextureFormat::Rgba8Unorm,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+            ],
+        });
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("Monel color matrix"),
+            bind_group_layouts: &[Some(&bind_group_layout)],
+            immediate_size: 0,
+        });
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("Monel color matrix"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("shaders/color_matrix.wgsl").into()),
+        });
+        let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("Monel color matrix"),
+            layout: Some(&pipeline_layout),
+            module: &shader,
+            entry_point: Some("apply"),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            cache: None,
+        });
+        Self {
+            bind_group_layout,
+            pipeline,
+        }
+    }
+
+    fn apply(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        source: &wgpu::Texture,
+        size: RenderSize,
+        values: [f32; 20],
+    ) -> wgpu::Texture {
+        let parameters = ColorMatrixParameters {
+            red: values[0..4].try_into().expect("red color-matrix row"),
+            green: values[5..9].try_into().expect("green color-matrix row"),
+            blue: values[10..14].try_into().expect("blue color-matrix row"),
+            alpha: values[15..19].try_into().expect("alpha color-matrix row"),
+            bias: [values[4], values[9], values[14], values[19]],
+        };
+        let parameter_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("Monel color-matrix parameters"),
+            contents: bytemuck::bytes_of(&parameters),
+            usage: wgpu::BufferUsages::UNIFORM,
+        });
+        let destination = rgba_storage_texture(device, size, "Monel color-matrix result");
+        let source_view = source.create_view(&wgpu::TextureViewDescriptor::default());
+        let destination_view = destination.create_view(&wgpu::TextureViewDescriptor::default());
+        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("Monel color-matrix bind group"),
+            layout: &self.bind_group_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&source_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&destination_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: parameter_buffer.as_entire_binding(),
+                },
+            ],
+        });
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("Monel color-matrix encoder"),
+        });
+        {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("Monel color-matrix pass"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&self.pipeline);
+            pass.set_bind_group(0, &bind_group, &[]);
+            pass.dispatch_workgroups(
+                size.width.get().div_ceil(Self::WORKGROUP_SIZE),
+                size.height.get().div_ceil(Self::WORKGROUP_SIZE),
+                1,
+            );
+        }
+        queue.submit([encoder.finish()]);
+        destination
+    }
+}
+
 fn rgba_storage_texture(device: &wgpu::Device, size: RenderSize, label: &str) -> wgpu::Texture {
     device.create_texture(&wgpu::TextureDescriptor {
         label: Some(label),
@@ -1191,5 +1337,51 @@ mod tests {
         assert_eq!(restored_source_over, &[40, 80, 240, 255]);
         let post_layer_source_over = &pixels[(28 * 32 + 28) * 4..][..4];
         assert_eq!(post_layer_source_over, &[100, 200, 40, 255]);
+    }
+
+    #[test]
+    fn graphics_color_matrix_filters_a_complete_transparency_group() {
+        let mut runtime = RenderRuntime::new().expect("real Monel render runtime");
+        let size = RenderSize {
+            width: NonZeroU32::new(32).expect("nonzero width"),
+            height: NonZeroU32::new(32).expect("nonzero height"),
+        };
+        let target =
+            PageTexture::new_bgra(&runtime.device, size, Some("Monel color matrix style test"));
+        let extent = PageExtent::new(32.0, 32.0).expect("page extent");
+        let mut scene = VelloScene::new(extent);
+        scene.set_graphics_color_matrix([
+            0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+            0.0, 1.0, 0.0,
+        ]);
+        scene.begin_transparency_layer(1.0);
+        scene.fill_rect_with_color(
+            Rect::new(8.0, 8.0, 24.0, 24.0),
+            Rgba8 {
+                red: 200,
+                green: 40,
+                blue: 20,
+                alpha: 255,
+            },
+        );
+        scene.end_transparency_layer();
+        runtime
+            .render(
+                &scene.finish_submission(),
+                &target,
+                NativeImageFormat::Bgra8,
+                false,
+            )
+            .expect("color matrix style render");
+
+        let pixels = readback_rgba8(&runtime.device, &runtime.queue, &target);
+        assert_eq!(
+            &pixels[(16 * 32 + 16) * 4..(16 * 32 + 16) * 4 + 4],
+            &[200, 40, 20, 255]
+        );
+        assert_eq!(
+            &pixels[(2 * 32 + 2) * 4..(2 * 32 + 2) * 4 + 4],
+            &[0, 0, 0, 0]
+        );
     }
 }

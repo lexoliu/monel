@@ -299,6 +299,17 @@ mod ffi {
         );
         fn clear_drop_shadow(self: &mut VelloSceneBridge);
         fn set_shadows_ignore_transforms(self: &mut VelloSceneBridge, ignore: bool);
+        fn set_graphics_drop_shadow(
+            self: &mut VelloSceneBridge,
+            offset_x: f32,
+            offset_y: f32,
+            radius: f32,
+            color: VelloColor,
+            opacity: f32,
+        );
+        fn set_graphics_gaussian_blur(self: &mut VelloSceneBridge, radius_x: f32, radius_y: f32);
+        fn set_graphics_color_matrix(self: &mut VelloSceneBridge, values: Vec<f32>);
+        fn clear_graphics_style(self: &mut VelloSceneBridge);
         fn set_stroke_width(self: &mut VelloSceneBridge, width: f64);
         fn set_line_cap(self: &mut VelloSceneBridge, cap: u8);
         fn set_line_join(self: &mut VelloSceneBridge, join: u8);
@@ -510,6 +521,34 @@ impl VelloSceneBridge {
 
     fn set_shadows_ignore_transforms(&mut self, ignore: bool) {
         self.scene.set_shadows_ignore_transforms(ignore);
+    }
+
+    fn set_graphics_drop_shadow(
+        &mut self,
+        offset_x: f32,
+        offset_y: f32,
+        radius: f32,
+        color: ffi::VelloColor,
+        opacity: f32,
+    ) {
+        self.scene
+            .set_graphics_drop_shadow(offset_x, offset_y, radius, rgba8(color), opacity);
+    }
+
+    fn set_graphics_gaussian_blur(&mut self, radius_x: f32, radius_y: f32) {
+        self.scene.set_graphics_gaussian_blur(radius_x, radius_y);
+    }
+
+    fn set_graphics_color_matrix(&mut self, values: Vec<f32>) {
+        self.scene.set_graphics_color_matrix(
+            values
+                .try_into()
+                .expect("WebCore supplied a Vello color matrix without exactly 20 values"),
+        );
+    }
+
+    fn clear_graphics_style(&mut self) {
+        self.scene.clear_graphics_style();
     }
 
     fn set_stroke_width(&mut self, width: f64) {
