@@ -402,7 +402,7 @@ struct SavedState {
 enum LayerKind {
     Clip { even_odd: bool, path: BezPath },
     ImageMask(Rc<ImageMaskLayer>),
-    Transparency { parent_composite: CompositeState },
+    Transparency { restore_composite: CompositeState },
 }
 
 impl PartialEq for LayerKind {
@@ -421,10 +421,10 @@ impl PartialEq for LayerKind {
             (Self::ImageMask(left), Self::ImageMask(right)) => Rc::ptr_eq(left, right),
             (
                 Self::Transparency {
-                    parent_composite: left,
+                    restore_composite: left,
                 },
                 Self::Transparency {
-                    parent_composite: right,
+                    restore_composite: right,
                 },
             ) => left == right,
             _ => false,
@@ -768,20 +768,39 @@ impl VelloScene {
     /// Panics when opacity is not finite or is outside the inclusive unit
     /// range.
     pub fn begin_transparency_layer(&mut self, opacity: f32) {
+        self.begin_transparency_layer_with_composite(self.state.composite, opacity);
+    }
+
+    /// Begins a transparency layer with an explicit composite mode and the
+    /// active global alpha.
+    ///
+    /// # Panics
+    ///
+    /// Panics when `WebCore` supplies an unknown composite operator or blend
+    /// mode, or when the active global alpha is not finite or is outside the
+    /// inclusive unit range.
+    pub fn begin_transparency_layer_with_mode(&mut self, composite_operator: u8, blend_mode: u8) {
+        self.begin_transparency_layer_with_composite(
+            CompositeState::from_webcore(composite_operator, blend_mode),
+            self.state.alpha,
+        );
+    }
+
+    fn begin_transparency_layer_with_composite(&mut self, composite: CompositeState, opacity: f32) {
         assert!(
             opacity.is_finite() && (0.0..=1.0).contains(&opacity),
             "WebCore supplied an invalid Vello transparency opacity"
         );
-        let parent_composite = self.state.composite;
+        let restore_composite = self.state.composite;
         self.scene.push_layer(
             Fill::NonZero,
-            parent_composite.blend,
+            composite.blend,
             opacity,
             Affine::IDENTITY,
             &self.extent.rect(),
         );
         self.layers
-            .push(LayerKind::Transparency { parent_composite });
+            .push(LayerKind::Transparency { restore_composite });
         self.state.composite = CompositeState::default();
         self.operation_count += 1;
     }
@@ -792,12 +811,13 @@ impl VelloScene {
     ///
     /// Panics when no Vello layer is active.
     pub fn end_transparency_layer(&mut self) {
-        let Some(LayerKind::Transparency { parent_composite }) = self.layers.last().cloned() else {
+        let Some(LayerKind::Transparency { restore_composite }) = self.layers.last().cloned()
+        else {
             panic!("WebCore ended Vello transparency while the active layer was not transparency");
         };
         self.scene.pop_layer();
         self.layers.pop();
-        self.state.composite = parent_composite;
+        self.state.composite = restore_composite;
         self.operation_count += 1;
     }
 
@@ -1136,6 +1156,73 @@ impl VelloScene {
                 .to_f32()
                 .expect("WebCore drop-shadow radius exceeds Vello precision"),
         });
+    }
+
+    /// Draws the active drop shadow inside the active hole path.
+    ///
+    /// The shadow source is the even-odd area between `outer` and the hole.
+    /// Its blurred result is clipped back to the unshifted hole, producing
+    /// `WebCore`'s inset-shadow semantics without CPU image transport.
+    ///
+    /// # Panics
+    ///
+    /// Panics when no path is active, compositing is non-default, or the
+    /// active shadow ignores transforms.
+    pub fn draw_inset_shadow(&mut self, outer: Rect) {
+        let hole = self.take_path();
+        let Some(shadow) = self.state.drop_shadow.clone() else {
+            self.operation_count += 1;
+            return;
+        };
+        assert!(
+            self.state.composite.is_default(),
+            "WebCore requested a Vello inset shadow with non-default compositing"
+        );
+        assert!(
+            !self.state.shadows_ignore_transforms,
+            "WebCore requested a Vello inset shadow that ignores the current transform"
+        );
+        if shadow.color.components[3] <= 0.0 {
+            self.operation_count += 1;
+            return;
+        }
+
+        let mut source_shape: BezPath = outer.path_elements(0.1).collect();
+        source_shape.extend(hole.clone());
+        let source_transform =
+            self.state.transform * Affine::translate((shadow.offset.0, shadow.offset.1));
+        let color = shadow
+            .color
+            .multiply_alpha(shadow.opacity * self.state.alpha);
+        let clip = self.transformed_path(&hole);
+        self.scene
+            .push_clip_layer(Fill::NonZero, Affine::IDENTITY, &clip);
+        if shadow.radius == 0.0 {
+            self.scene
+                .fill(Fill::EvenOdd, source_transform, color, None, &source_shape);
+        } else {
+            let mut source = Scene::new();
+            source.fill(Fill::EvenOdd, source_transform, color, None, &source_shape);
+            let (width, height) = self.extent.pixel_size();
+            let image = ImageData {
+                data: Blob::new(Arc::new(Vec::<u8>::new())),
+                format: ImageFormat::Rgba8,
+                alpha_type: ImageAlphaType::AlphaPremultiplied,
+                width: width.get(),
+                height: height.get(),
+            };
+            self.scene
+                .draw_image(&ImageBrush::new(image.clone()), Affine::IDENTITY);
+            self.filtered_images.push(FilteredImage {
+                image,
+                scene: source,
+                blur_sigma: (shadow.radius / 2.0)
+                    .to_f32()
+                    .expect("WebCore inset-shadow radius exceeds Vello precision"),
+            });
+        }
+        self.scene.pop_layer();
+        self.operation_count += 1;
     }
 
     /// Begins a path that must be consumed by a fill, stroke, or clip command.

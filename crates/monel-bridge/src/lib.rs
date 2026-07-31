@@ -260,6 +260,11 @@ mod ffi {
         );
         fn reset_clip(self: &mut VelloSceneBridge);
         fn begin_transparency_layer(self: &mut VelloSceneBridge, opacity: f32);
+        fn begin_transparency_layer_with_mode(
+            self: &mut VelloSceneBridge,
+            composite_operator: u8,
+            blend_mode: u8,
+        );
         fn end_transparency_layer(self: &mut VelloSceneBridge);
         fn fill_rect(self: &mut VelloSceneBridge, rect: VelloRect);
         fn fill_rect_with_color(self: &mut VelloSceneBridge, rect: VelloRect, color: VelloColor);
@@ -294,6 +299,7 @@ mod ffi {
         );
         fn path_close(self: &mut VelloSceneBridge);
         fn fill_path(self: &mut VelloSceneBridge, even_odd: bool);
+        fn draw_inset_shadow(self: &mut VelloSceneBridge, outer: VelloRect);
         fn stroke_path(self: &mut VelloSceneBridge);
         fn clip_path(self: &mut VelloSceneBridge, even_odd: bool);
         fn render_iosurface(
@@ -505,6 +511,11 @@ impl VelloSceneBridge {
         self.scene.begin_transparency_layer(opacity);
     }
 
+    fn begin_transparency_layer_with_mode(&mut self, composite_operator: u8, blend_mode: u8) {
+        self.scene
+            .begin_transparency_layer_with_mode(composite_operator, blend_mode);
+    }
+
     fn end_transparency_layer(&mut self) {
         self.scene.end_transparency_layer();
     }
@@ -611,6 +622,10 @@ impl VelloSceneBridge {
 
     fn fill_path(&mut self, even_odd: bool) {
         self.scene.fill_path(even_odd);
+    }
+
+    fn draw_inset_shadow(&mut self, outer: ffi::VelloRect) {
+        self.scene.draw_inset_shadow(outer.into());
     }
 
     fn stroke_path(&mut self) {

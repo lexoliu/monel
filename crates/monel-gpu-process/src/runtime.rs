@@ -805,7 +805,54 @@ mod tests {
     }
 
     #[test]
-    fn transparency_layers_apply_the_active_composite_mode() {
+    fn renders_inset_shadows_inside_the_hole() {
+        let mut runtime = RenderRuntime::new().expect("real Monel render runtime");
+        let size = RenderSize {
+            width: NonZeroU32::new(64).expect("nonzero width"),
+            height: NonZeroU32::new(64).expect("nonzero height"),
+        };
+        let target = PageTexture::new_bgra(&runtime.device, size, Some("Monel inset shadow test"));
+        let extent = PageExtent::new(64.0, 64.0).expect("page extent");
+        let mut scene = VelloScene::new(extent);
+        scene.set_drop_shadow(
+            0.0,
+            0.0,
+            12.0,
+            Rgba8 {
+                red: 255,
+                green: 0,
+                blue: 0,
+                alpha: 255,
+            },
+            1.0,
+        );
+        scene.begin_path();
+        scene.path_move_to(Point::new(16.0, 16.0));
+        scene.path_line_to(Point::new(48.0, 16.0));
+        scene.path_line_to(Point::new(48.0, 48.0));
+        scene.path_line_to(Point::new(16.0, 48.0));
+        scene.path_close();
+        scene.draw_inset_shadow(Rect::new(0.0, 0.0, 64.0, 64.0));
+        runtime
+            .render(
+                &scene.finish_submission(),
+                &target,
+                NativeImageFormat::Bgra8,
+                false,
+            )
+            .expect("inset shadow render");
+
+        let pixels = readback_rgba8(&runtime.device, &runtime.queue, &target);
+        let edge = &pixels[(32 * 64 + 17) * 4..][..4];
+        let center = &pixels[(32 * 64 + 32) * 4..][..4];
+        let outside = &pixels[(32 * 64 + 8) * 4..][..4];
+        assert!(edge[2] > center[2]);
+        assert!(edge[3] > center[3]);
+        assert_eq!(outside, &[0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn transparency_layers_apply_and_restore_explicit_composite_modes() {
         let mut runtime = RenderRuntime::new().expect("real Monel render runtime");
         let size = RenderSize {
             width: NonZeroU32::new(32).expect("nonzero width"),
@@ -828,8 +875,7 @@ mod tests {
                 alpha: 255,
             },
         );
-        scene.set_composite_mode(7, 1);
-        scene.begin_transparency_layer(1.0);
+        scene.begin_transparency_layer_with_mode(7, 1);
         scene.fill_rect_with_color(
             Rect::new(0.0, 0.0, 16.0, 32.0),
             Rgba8 {
@@ -840,7 +886,25 @@ mod tests {
             },
         );
         scene.end_transparency_layer();
+        scene.fill_rect_with_color(
+            Rect::new(24.0, 0.0, 32.0, 8.0),
+            Rgba8 {
+                red: 240,
+                green: 80,
+                blue: 40,
+                alpha: 255,
+            },
+        );
         scene.end_transparency_layer();
+        scene.fill_rect_with_color(
+            Rect::new(24.0, 24.0, 32.0, 32.0),
+            Rgba8 {
+                red: 40,
+                green: 200,
+                blue: 100,
+                alpha: 255,
+            },
+        );
         runtime
             .render(
                 &scene.finish_submission(),
@@ -855,5 +919,9 @@ mod tests {
         assert_eq!(masked_in, &[240, 140, 80, 255]);
         let masked_out = &pixels[(16 * 32 + 24) * 4..][..4];
         assert_eq!(masked_out, &[0, 0, 0, 0]);
+        let restored_source_over = &pixels[(4 * 32 + 28) * 4..][..4];
+        assert_eq!(restored_source_over, &[40, 80, 240, 255]);
+        let post_layer_source_over = &pixels[(28 * 32 + 28) * 4..][..4];
+        assert_eq!(post_layer_source_over, &[100, 200, 40, 255]);
     }
 }
