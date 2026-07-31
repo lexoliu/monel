@@ -260,6 +260,8 @@ pub struct SceneSubmission {
     pub external_images: Vec<ExternalImage>,
     /// GPU-generated images referenced by the scene.
     pub filtered_images: Vec<FilteredImage>,
+    /// GPU-generated repeat cells referenced by the scene.
+    pub pattern_images: Vec<PatternImage>,
 }
 
 /// One GPU-generated image produced by rendering and filtering a Vello scene.
@@ -270,6 +272,14 @@ pub struct FilteredImage {
     pub scene: Scene,
     /// Gaussian standard deviation in pixels.
     pub blur_sigma: f32,
+}
+
+/// One repeat cell generated entirely on the GPU from an external image.
+pub struct PatternImage {
+    /// Placeholder resource overridden by the generated GPU texture.
+    pub image: ImageData,
+    /// Source scene that crops the tile and preserves transparent spacing.
+    pub scene: Scene,
 }
 
 /// Stroke cap semantics shared with `WebCore`.
@@ -448,6 +458,7 @@ pub struct VelloScene {
     current_path: Option<BezPath>,
     external_images: Vec<ExternalImage>,
     filtered_images: Vec<FilteredImage>,
+    pattern_images: Vec<PatternImage>,
     operation_count: usize,
 }
 
@@ -463,6 +474,7 @@ impl VelloScene {
             current_path: None,
             external_images: Vec::new(),
             filtered_images: Vec::new(),
+            pattern_images: Vec::new(),
             operation_count: 0,
         }
     }
@@ -1016,12 +1028,7 @@ impl VelloScene {
             self.state.drop_shadow.is_none(),
             "WebCore requested a Vello external image with a drop shadow"
         );
-        let quality = match interpolation_quality {
-            0 | 2 => ImageQuality::Medium,
-            1 | 3 => ImageQuality::Low,
-            4 => ImageQuality::High,
-            _ => panic!("WebCore supplied an unknown Vello image interpolation quality"),
-        };
+        let quality = image_quality(interpolation_quality);
         let image = Self::external_image(native_handle, width, height, pixel_format);
         let brush = ImageBrush::new(image.image.clone())
             .with_quality(quality)
@@ -1045,6 +1052,115 @@ impl VelloScene {
         self.scene.draw_image(&brush, image_transform);
         self.scene.pop_layer();
         self.external_images.push(image);
+        self.operation_count += 1;
+    }
+
+    /// Draws a repeated, transformed external-image tile through a
+    /// GPU-generated repeat cell.
+    ///
+    /// # Panics
+    ///
+    /// Panics for invalid geometry, a singular pattern transform, an unknown
+    /// image option, or an active drop shadow.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_external_image_pattern(
+        &mut self,
+        native_handle: usize,
+        width: NonZeroU32,
+        height: NonZeroU32,
+        destination: Rect,
+        tile: Rect,
+        pattern_transform: Transform2d,
+        phase: Point,
+        spacing: (f64, f64),
+        interpolation_quality: u8,
+        composite_operator: u8,
+        blend_mode: u8,
+        pixel_format: u8,
+    ) {
+        let image_width = f64::from(width.get());
+        let image_height = f64::from(height.get());
+        assert!(
+            destination.width().is_finite()
+                && destination.height().is_finite()
+                && destination.width() > 0.0
+                && destination.height() > 0.0
+                && tile.x0.is_finite()
+                && tile.y0.is_finite()
+                && tile.width().is_finite()
+                && tile.height().is_finite()
+                && tile.x0 >= 0.0
+                && tile.y0 >= 0.0
+                && tile.width() > 0.0
+                && tile.height() > 0.0
+                && tile.x1 <= image_width
+                && tile.y1 <= image_height
+                && phase.x.is_finite()
+                && phase.y.is_finite()
+                && spacing.0.is_finite()
+                && spacing.1.is_finite()
+                && spacing.0 >= 0.0
+                && spacing.1 >= 0.0,
+            "WebCore supplied invalid Vello pattern geometry"
+        );
+        assert!(
+            self.state.drop_shadow.is_none(),
+            "WebCore requested a Vello image pattern with a drop shadow"
+        );
+        let pattern = pattern_transform.affine();
+        let cell = PatternCell::new(tile, pattern, spacing);
+        let cell_scale_x = f64::from(cell.pixel_width.get()) / cell.width;
+        let cell_scale_y = f64::from(cell.pixel_height.get()) / cell.height;
+
+        let external = Self::external_image(native_handle, width, height, pixel_format);
+        let quality = image_quality(interpolation_quality);
+        let mut source = Scene::new();
+        let tile_destination = Rect::new(
+            0.0,
+            0.0,
+            tile.width() * cell_scale_x,
+            tile.height() * cell_scale_y,
+        );
+        source.push_clip_layer(Fill::NonZero, Affine::IDENTITY, &tile_destination);
+        source.draw_image(
+            &ImageBrush::new(external.image.clone()).with_quality(quality),
+            Affine::scale_non_uniform(cell_scale_x, cell_scale_y)
+                * Affine::translate((-tile.x0, -tile.y0)),
+        );
+        source.pop_layer();
+
+        let pattern_image = ImageData {
+            data: Blob::new(Arc::new(Vec::<u8>::new())),
+            format: ImageFormat::Rgba8,
+            alpha_type: ImageAlphaType::AlphaPremultiplied,
+            width: cell.pixel_width.get(),
+            height: cell.pixel_height.get(),
+        };
+        let transformed_tile_origin = pattern * Point::new(tile.x0, tile.y0);
+        let brush_transform = Affine::translate((
+            phase.x + transformed_tile_origin.x,
+            phase.y + transformed_tile_origin.y,
+        )) * pattern
+            * Affine::scale_non_uniform(
+                cell.width / f64::from(cell.pixel_width.get()),
+                cell.height / f64::from(cell.pixel_height.get()),
+            );
+        let brush = ImageBrush::new(pattern_image.clone())
+            .with_extend(Extend::Repeat)
+            .with_quality(quality)
+            .multiply_alpha(self.state.alpha);
+        self.fill_shape(
+            Fill::NonZero,
+            &brush,
+            Some(brush_transform),
+            &destination,
+            CompositeState::from_webcore(composite_operator, blend_mode),
+        );
+        self.external_images.push(external);
+        self.pattern_images.push(PatternImage {
+            image: pattern_image,
+            scene: source,
+        });
         self.operation_count += 1;
     }
 
@@ -1371,6 +1487,7 @@ impl VelloScene {
             current_path: None,
             external_images: std::mem::take(&mut self.external_images),
             filtered_images: std::mem::take(&mut self.filtered_images),
+            pattern_images: std::mem::take(&mut self.pattern_images),
             operation_count: 0,
         }
     }
@@ -1402,7 +1519,9 @@ impl VelloScene {
     pub fn finish(self) -> Scene {
         let submission = self.finish_submission();
         assert!(
-            submission.external_images.is_empty() && submission.filtered_images.is_empty(),
+            submission.external_images.is_empty()
+                && submission.filtered_images.is_empty()
+                && submission.pattern_images.is_empty(),
             "Vello scene with dependent images requires submission-aware rendering"
         );
         submission.scene
@@ -1432,6 +1551,7 @@ impl VelloScene {
             scene: self.scene,
             external_images: self.external_images,
             filtered_images: self.filtered_images,
+            pattern_images: self.pattern_images,
         }
     }
 
@@ -1573,6 +1693,44 @@ impl VelloScene {
     }
 }
 
+struct PatternCell {
+    width: f64,
+    height: f64,
+    pixel_width: NonZeroU32,
+    pixel_height: NonZeroU32,
+}
+
+impl PatternCell {
+    fn new(tile: Rect, pattern: Affine, spacing: (f64, f64)) -> Self {
+        assert!(
+            pattern.determinant().is_finite() && pattern.determinant() != 0.0,
+            "WebCore supplied a singular Vello pattern transform"
+        );
+        let coefficients = pattern.as_coeffs();
+        let horizontal_scale = coefficients[0].hypot(coefficients[1]);
+        let vertical_scale = coefficients[2].hypot(coefficients[3]);
+        let width = tile.width() + spacing.0 / horizontal_scale;
+        let height = tile.height() + spacing.1 / vertical_scale;
+        let extent = PageExtent::new(width, height).expect("validated Vello pattern cell");
+        let (pixel_width, pixel_height) = extent.pixel_size();
+        Self {
+            width,
+            height,
+            pixel_width,
+            pixel_height,
+        }
+    }
+}
+
+fn image_quality(interpolation_quality: u8) -> ImageQuality {
+    match interpolation_quality {
+        0 | 2 => ImageQuality::Medium,
+        1 | 3 => ImageQuality::Low,
+        4 => ImageQuality::High,
+        _ => panic!("WebCore supplied an unknown Vello image interpolation quality"),
+    }
+}
+
 fn webcore_gradient(
     definition: GradientDefinition,
     mut brush_transform: Affine,
@@ -1679,7 +1837,7 @@ fn webcore_blend_mode(composite_operator: u8, blend_mode: u8) -> BlendMode {
 
 #[cfg(test)]
 mod tests {
-    use super::{PageExtent, Rgba8, Transform2d, VelloScene};
+    use super::{PageExtent, PatternCell, Rgba8, Transform2d, VelloScene};
     use vello::kurbo::{Point, Rect};
 
     #[test]
@@ -1748,5 +1906,27 @@ mod tests {
         scene.fill_rect(Rect::new(0.0, 0.0, 32.0, 32.0));
         assert_eq!(scene.operation_count(), 3);
         let _ = scene.finish();
+    }
+
+    #[test]
+    fn external_image_pattern_cell_preserves_affine_spacing() {
+        let cell = PatternCell::new(
+            Rect::new(6.0, 5.0, 38.0, 29.0),
+            Transform2d {
+                a: 1.25,
+                b: 0.25,
+                c: -0.125,
+                d: 0.75,
+                e: 0.0,
+                f: 0.0,
+            }
+            .affine(),
+            (9.0, 5.0),
+        );
+
+        assert!((39.0..40.0).contains(&cell.width));
+        assert!((30.0..31.0).contains(&cell.height));
+        assert_eq!(cell.pixel_width.get(), 40);
+        assert_eq!(cell.pixel_height.get(), 31);
     }
 }

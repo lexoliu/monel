@@ -178,6 +178,23 @@ mod ffi {
         pixel_format: u8,
     }
 
+    /// One GPU-resident IOSurface pattern draw.
+    #[derive(Debug, Clone, Copy)]
+    struct VelloExternalImagePattern {
+        native_handle: usize,
+        width: u32,
+        height: u32,
+        destination: VelloRect,
+        tile: VelloRect,
+        pattern_transform: VelloTransform,
+        phase: VelloPoint,
+        spacing: VelloPoint,
+        interpolation_quality: u8,
+        composite_operator: u8,
+        blend_mode: u8,
+        pixel_format: u8,
+    }
+
     extern "Rust" {
         type NetworkSessionBridge;
         type NetworkTaskBridge;
@@ -282,6 +299,7 @@ mod ffi {
             gradient_space_transform: VelloTransform,
         );
         fn draw_iosurface_image(self: &mut VelloSceneBridge, draw: VelloExternalImageDraw);
+        fn draw_iosurface_pattern(self: &mut VelloSceneBridge, draw: VelloExternalImagePattern);
         fn stroke_rect(self: &mut VelloSceneBridge, rect: VelloRect, line_width: f64);
         fn draw_line(self: &mut VelloSceneBridge, start: VelloPoint, end: VelloPoint);
         fn fill_ellipse(self: &mut VelloSceneBridge, rect: VelloRect);
@@ -567,6 +585,24 @@ impl VelloSceneBridge {
                 blend_mode: draw.blend_mode,
                 pixel_format: draw.pixel_format,
             },
+        );
+    }
+
+    fn draw_iosurface_pattern(&mut self, draw: ffi::VelloExternalImagePattern) {
+        self.scene.draw_external_image_pattern(
+            draw.native_handle,
+            NonZeroU32::new(draw.width).expect("WebCore supplied a zero-width Vello pattern image"),
+            NonZeroU32::new(draw.height)
+                .expect("WebCore supplied a zero-height Vello pattern image"),
+            draw.destination.into(),
+            draw.tile.into(),
+            transform2d(draw.pattern_transform),
+            draw.phase.into(),
+            (draw.spacing.x, draw.spacing.y),
+            draw.interpolation_quality,
+            draw.composite_operator,
+            draw.blend_mode,
+            draw.pixel_format,
         );
     }
 

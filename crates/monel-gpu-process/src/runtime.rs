@@ -9,7 +9,9 @@ use vello::peniko::Color;
 use wgpu::util::DeviceExt;
 
 use crate::renderer::{PageRenderer, PageTexture, RenderSize};
-use crate::scene::{ExternalImage, FilteredImage, NativeImageFormat, SceneSubmission};
+use crate::scene::{
+    ExternalImage, FilteredImage, NativeImageFormat, PatternImage, SceneSubmission,
+};
 
 /// Failure to initialize or execute the production GPU renderer.
 #[derive(Debug, Error)]
@@ -141,8 +143,9 @@ impl RenderRuntime {
         target_format: NativeImageFormat,
         preserve_contents: bool,
     ) -> Result<(), RenderRuntimeError> {
-        self.bind_filtered_images(&submission.filtered_images)?;
         self.bind_external_images(&submission.external_images);
+        self.bind_pattern_images(&submission.pattern_images)?;
+        self.bind_filtered_images(&submission.filtered_images)?;
         let base_color = Color::from_rgba8(0, 0, 0, 0);
         let render_target = PageTexture::new(
             &self.device,
@@ -194,6 +197,31 @@ impl RenderRuntime {
         }
         for image in &submission.filtered_images {
             self.renderer.clear_image_override(&image.image);
+        }
+        for image in &submission.pattern_images {
+            self.renderer.clear_image_override(&image.image);
+        }
+        Ok(())
+    }
+
+    fn bind_pattern_images(&mut self, images: &[PatternImage]) -> Result<(), RenderRuntimeError> {
+        for image in images {
+            let size = RenderSize {
+                width: NonZeroU32::new(image.image.width)
+                    .expect("pattern Vello image has zero width"),
+                height: NonZeroU32::new(image.image.height)
+                    .expect("pattern Vello image has zero height"),
+            };
+            let texture = PageTexture::new(&self.device, size, Some("Monel Vello pattern cell"));
+            self.renderer.render(
+                &self.device,
+                &self.queue,
+                &image.scene,
+                &texture,
+                Color::from_rgba8(0, 0, 0, 0),
+            )?;
+            self.renderer
+                .override_image(&image.image, texture.into_texture());
         }
         Ok(())
     }

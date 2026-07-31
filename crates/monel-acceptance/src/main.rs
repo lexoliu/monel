@@ -17,6 +17,8 @@ const INDEX_HTML: &str = include_str!("../../../acceptance/index.html");
 const MASK_HTML: &str = include_str!("../../../acceptance/mask.html");
 const FOCUS_HTML: &str = include_str!("../../../acceptance/focus.html");
 const FOCUS_JS: &str = include_str!("../../../acceptance/focus.js");
+const PATTERN_HTML: &str = include_str!("../../../acceptance/pattern.html");
+const TILE_SVG: &str = include_str!("../../../acceptance/tile.svg");
 const APP_JS: &str = include_str!("../../../acceptance/app.js");
 const STYLES_CSS: &str = include_str!("../../../acceptance/styles.css");
 const SEARCH_SVG: &str = include_str!("../../../acceptance/search.svg");
@@ -53,6 +55,8 @@ fn application() -> Router {
         .route("/mask", get(mask))
         .route("/focus", get(focus))
         .route("/focus.js", get(focus_javascript))
+        .route("/pattern", get(pattern))
+        .route("/tile.svg", get(tile_svg))
         .route("/app.js", get(javascript))
         .route("/styles.css", get(stylesheet))
         .route("/search.svg", get(search_svg))
@@ -78,6 +82,18 @@ async fn focus_javascript() -> Response {
     (
         [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
         FOCUS_JS,
+    )
+        .into_response()
+}
+
+async fn pattern() -> Html<&'static str> {
+    Html(PATTERN_HTML)
+}
+
+async fn tile_svg() -> Response {
+    (
+        [(header::CONTENT_TYPE, "image/svg+xml; charset=utf-8")],
+        TILE_SVG,
     )
         .into_response()
 }

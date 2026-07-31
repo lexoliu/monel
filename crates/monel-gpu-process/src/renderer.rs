@@ -81,6 +81,11 @@ impl PageTexture {
         &self.texture
     }
 
+    /// Transfers the owned GPU texture into a retained Vello image override.
+    pub(crate) fn into_texture(self) -> wgpu::Texture {
+        self.texture
+    }
+
     /// Returns the physical dimensions.
     pub const fn size(&self) -> RenderSize {
         self.size

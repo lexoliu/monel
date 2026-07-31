@@ -1,0 +1,64 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Monel Image Pattern Acceptance</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      font-family: system-ui, sans-serif;
+      background: #0d1420;
+      color: #f4f7fb;
+    }
+
+    body {
+      display: grid;
+      grid-template-columns: repeat(2, 300px);
+      place-content: center;
+      gap: 64px;
+      min-height: 100vh;
+      margin: 0;
+    }
+
+    figure {
+      margin: 0;
+      text-align: center;
+    }
+
+    .pattern {
+      height: 220px;
+      border: 1px solid #42638a;
+      border-radius: 24px;
+      background-color: #142238;
+      background-image: url("/tile.svg");
+      background-repeat: repeat;
+    }
+
+    .scaled {
+      background-size: 48px 48px;
+      background-position: 12px 18px;
+    }
+
+    .transformed {
+      background-size: 32px 32px;
+      transform: rotate(-4deg) scale(0.96);
+    }
+
+    figcaption {
+      margin-top: 20px;
+      font-weight: 700;
+    }
+  </style>
+</head>
+<body>
+  <figure>
+    <div class="pattern scaled" aria-label="Scaled repeated image pattern"></div>
+    <figcaption>Scaled and phased</figcaption>
+  </figure>
+  <figure>
+    <div class="pattern transformed" aria-label="Transformed repeated image pattern"></div>
+    <figcaption>Transformed repeat</figcaption>
+  </figure>
+</body>
+</html>
