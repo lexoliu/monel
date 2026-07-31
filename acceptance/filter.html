@@ -29,7 +29,7 @@
 
     .row {
       display: grid;
-      grid-template-columns: repeat(3, 1fr);
+      grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
       gap: 32px;
     }
 
@@ -53,6 +53,14 @@
       filter: drop-shadow(16px 14px 9px rgba(255, 184, 63, 0.82));
     }
 
+    .matrix {
+      filter: sepia(0.9) saturate(1.8) hue-rotate(32deg);
+    }
+
+    .transfer {
+      filter: brightness(1.35) contrast(0.72) opacity(0.76);
+    }
+
     figcaption {
       margin-top: 20px;
       color: #b8aecf;
@@ -74,6 +82,14 @@
       <figure>
         <div class="sample shadowed"></div>
         <figcaption>Drop shadow</figcaption>
+      </figure>
+      <figure>
+        <div class="sample matrix"></div>
+        <figcaption>Color matrix chain</figcaption>
+      </figure>
+      <figure>
+        <div class="sample transfer"></div>
+        <figcaption>Component transfer chain</figcaption>
       </figure>
     </div>
   </main>

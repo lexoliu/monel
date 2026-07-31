@@ -306,6 +306,11 @@ pub enum ImageFilterOperation {
         /// Row-major matrix values, including one bias value per output row.
         values: [f32; 20],
     },
+    /// Four exact 8-bit channel lookup tables in RGBA order.
+    ComponentTransfer {
+        /// Concatenated red, green, blue, and alpha lookup tables.
+        values: Box<[u8; 1024]>,
+    },
 }
 
 impl ImageFilterOperation {
@@ -359,6 +364,7 @@ impl ImageFilterOperation {
                     "WebCore supplied a non-finite Vello color matrix"
                 );
             }
+            Self::ComponentTransfer { .. } => {}
         }
     }
 }
@@ -890,6 +896,14 @@ impl VelloScene {
     /// Applies a row-major 4 by 5 color matrix to the next transparency group.
     pub fn set_graphics_color_matrix(&mut self, values: [f32; 20]) {
         let operation = ImageFilterOperation::ColorMatrix { values };
+        operation.validate();
+        self.state.style = Some(operation);
+        self.operation_count += 1;
+    }
+
+    /// Applies exact RGBA lookup tables to the next transparency group.
+    pub fn set_graphics_component_transfer(&mut self, values: Box<[u8; 1024]>) {
+        let operation = ImageFilterOperation::ComponentTransfer { values };
         operation.validate();
         self.state.style = Some(operation);
         self.operation_count += 1;

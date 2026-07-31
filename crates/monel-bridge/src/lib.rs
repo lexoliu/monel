@@ -219,6 +219,8 @@ mod ffi {
         offset_y: f32,
         color: VelloColor,
         opacity: f32,
+        values: [f32; 20],
+        component_transfer: [u8; 1024],
     }
 
     /// A GPU-resident IOSurface passed through ordered image-filter stages.
@@ -702,6 +704,12 @@ impl VelloSceneBridge {
                         offset_y: stage.offset_y,
                         color: rgba8(stage.color),
                         opacity: stage.opacity,
+                    },
+                    2 => monel_gpu_process::scene::ImageFilterOperation::ColorMatrix {
+                        values: stage.values,
+                    },
+                    3 => monel_gpu_process::scene::ImageFilterOperation::ComponentTransfer {
+                        values: Box::new(stage.component_transfer),
                     },
                     kind => panic!("WebCore supplied unfinished Vello image-filter kind {kind}"),
                 })

@@ -54,6 +54,7 @@ pub struct RenderRuntime {
     gaussian_blur: GaussianBlur,
     drop_shadow: DropShadowCompositor,
     color_matrix: ColorMatrixFilter,
+    component_transfer: ComponentTransferFilter,
     presenters: PresentationPipelines,
 }
 
@@ -105,6 +106,7 @@ impl RenderRuntime {
         let gaussian_blur = GaussianBlur::new(&device);
         let drop_shadow = DropShadowCompositor::new(&device);
         let color_matrix = ColorMatrixFilter::new(&device);
+        let component_transfer = ComponentTransferFilter::new(&device);
         let presenters = PresentationPipelines {
             rgba: TextureConverter::new(
                 &device,
@@ -134,6 +136,7 @@ impl RenderRuntime {
             gaussian_blur,
             drop_shadow,
             color_matrix,
+            component_transfer,
             presenters,
         })
     }
@@ -307,6 +310,9 @@ impl RenderRuntime {
                         self.color_matrix
                             .apply(&self.device, &self.queue, &filtered, size, *values)
                     }
+                    ImageFilterOperation::ComponentTransfer { values } => self
+                        .component_transfer
+                        .apply(&self.device, &self.queue, &filtered, size, values),
                 };
             }
             self.renderer.override_image(&image.image, filtered);
@@ -850,16 +856,105 @@ struct ColorMatrixParameters {
 }
 
 struct ColorMatrixFilter {
-    bind_group_layout: wgpu::BindGroupLayout,
-    pipeline: wgpu::ComputePipeline,
+    filter: ParameterizedUnaryFilter,
 }
 
 impl ColorMatrixFilter {
+    fn new(device: &wgpu::Device) -> Self {
+        Self {
+            filter: ParameterizedUnaryFilter::new(
+                device,
+                "Monel color matrix",
+                wgpu::BufferBindingType::Uniform,
+                wgpu::BufferUsages::UNIFORM,
+                include_str!("shaders/color_matrix.wgsl"),
+            ),
+        }
+    }
+
+    fn apply(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        source: &wgpu::Texture,
+        size: RenderSize,
+        values: [f32; 20],
+    ) -> wgpu::Texture {
+        let parameters = ColorMatrixParameters {
+            red: values[0..4].try_into().expect("red color-matrix row"),
+            green: values[5..9].try_into().expect("green color-matrix row"),
+            blue: values[10..14].try_into().expect("blue color-matrix row"),
+            alpha: values[15..19].try_into().expect("alpha color-matrix row"),
+            bias: [values[4], values[9], values[14], values[19]],
+        };
+        self.filter.apply(device, queue, source, size, &parameters)
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct ComponentTransferParameters {
+    values: [[u32; 4]; 256],
+}
+
+struct ComponentTransferFilter {
+    filter: ParameterizedUnaryFilter,
+}
+
+impl ComponentTransferFilter {
+    fn new(device: &wgpu::Device) -> Self {
+        Self {
+            filter: ParameterizedUnaryFilter::new(
+                device,
+                "Monel component transfer",
+                wgpu::BufferBindingType::Storage { read_only: true },
+                wgpu::BufferUsages::STORAGE,
+                include_str!("shaders/component_transfer.wgsl"),
+            ),
+        }
+    }
+
+    fn apply(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        source: &wgpu::Texture,
+        size: RenderSize,
+        values: &[u8; 1024],
+    ) -> wgpu::Texture {
+        let parameters = ComponentTransferParameters {
+            values: std::array::from_fn(|index| {
+                [
+                    u32::from(values[index]),
+                    u32::from(values[256 + index]),
+                    u32::from(values[512 + index]),
+                    u32::from(values[768 + index]),
+                ]
+            }),
+        };
+        self.filter.apply(device, queue, source, size, &parameters)
+    }
+}
+
+struct ParameterizedUnaryFilter {
+    label: &'static str,
+    bind_group_layout: wgpu::BindGroupLayout,
+    pipeline: wgpu::ComputePipeline,
+    parameter_usage: wgpu::BufferUsages,
+}
+
+impl ParameterizedUnaryFilter {
     const WORKGROUP_SIZE: u32 = 8;
 
-    fn new(device: &wgpu::Device) -> Self {
+    fn new(
+        device: &wgpu::Device,
+        label: &'static str,
+        parameter_type: wgpu::BufferBindingType,
+        parameter_usage: wgpu::BufferUsages,
+        shader: &'static str,
+    ) -> Self {
         let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("Monel color matrix"),
+            label: Some(label),
             entries: &[
                 wgpu::BindGroupLayoutEntry {
                     binding: 0,
@@ -885,7 +980,7 @@ impl ColorMatrixFilter {
                     binding: 2,
                     visibility: wgpu::ShaderStages::COMPUTE,
                     ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
+                        ty: parameter_type,
                         has_dynamic_offset: false,
                         min_binding_size: None,
                     },
@@ -894,16 +989,16 @@ impl ColorMatrixFilter {
             ],
         });
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("Monel color matrix"),
+            label: Some(label),
             bind_group_layouts: &[Some(&bind_group_layout)],
             immediate_size: 0,
         });
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("Monel color matrix"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("shaders/color_matrix.wgsl").into()),
+            label: Some(label),
+            source: wgpu::ShaderSource::Wgsl(shader.into()),
         });
         let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some("Monel color matrix"),
+            label: Some(label),
             layout: Some(&pipeline_layout),
             module: &shader,
             entry_point: Some("apply"),
@@ -911,36 +1006,31 @@ impl ColorMatrixFilter {
             cache: None,
         });
         Self {
+            label,
             bind_group_layout,
             pipeline,
+            parameter_usage,
         }
     }
 
-    fn apply(
+    fn apply<Parameters: Pod>(
         &self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         source: &wgpu::Texture,
         size: RenderSize,
-        values: [f32; 20],
+        parameters: &Parameters,
     ) -> wgpu::Texture {
-        let parameters = ColorMatrixParameters {
-            red: values[0..4].try_into().expect("red color-matrix row"),
-            green: values[5..9].try_into().expect("green color-matrix row"),
-            blue: values[10..14].try_into().expect("blue color-matrix row"),
-            alpha: values[15..19].try_into().expect("alpha color-matrix row"),
-            bias: [values[4], values[9], values[14], values[19]],
-        };
         let parameter_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("Monel color-matrix parameters"),
-            contents: bytemuck::bytes_of(&parameters),
-            usage: wgpu::BufferUsages::UNIFORM,
+            label: Some(self.label),
+            contents: bytemuck::bytes_of(parameters),
+            usage: self.parameter_usage,
         });
-        let destination = rgba_storage_texture(device, size, "Monel color-matrix result");
+        let destination = rgba_storage_texture(device, size, self.label);
         let source_view = source.create_view(&wgpu::TextureViewDescriptor::default());
         let destination_view = destination.create_view(&wgpu::TextureViewDescriptor::default());
         let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("Monel color-matrix bind group"),
+            label: Some(self.label),
             layout: &self.bind_group_layout,
             entries: &[
                 wgpu::BindGroupEntry {
@@ -958,11 +1048,11 @@ impl ColorMatrixFilter {
             ],
         });
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("Monel color-matrix encoder"),
+            label: Some(self.label),
         });
         {
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("Monel color-matrix pass"),
+                label: Some(self.label),
                 timestamp_writes: None,
             });
             pass.set_pipeline(&self.pipeline);
@@ -1383,5 +1473,101 @@ mod tests {
             &pixels[(2 * 32 + 2) * 4..(2 * 32 + 2) * 4 + 4],
             &[0, 0, 0, 0]
         );
+    }
+
+    #[test]
+    fn component_transfer_filters_a_complete_transparency_group() {
+        let mut runtime = RenderRuntime::new().expect("real Monel render runtime");
+        let size = RenderSize {
+            width: NonZeroU32::new(32).expect("nonzero width"),
+            height: NonZeroU32::new(32).expect("nonzero height"),
+        };
+        let target =
+            PageTexture::new_bgra(&runtime.device, size, Some("Monel component transfer test"));
+        let extent = PageExtent::new(32.0, 32.0).expect("page extent");
+        let mut scene = VelloScene::new(extent);
+        let transfer = Box::new(std::array::from_fn(|index| match index / 256 {
+            0 => u8::MAX - u8::try_from(index).expect("red table index"),
+            _ => u8::try_from(index % 256).expect("component table index"),
+        }));
+        scene.set_graphics_component_transfer(transfer);
+        scene.begin_transparency_layer(1.0);
+        scene.fill_rect_with_color(
+            Rect::new(8.0, 8.0, 24.0, 24.0),
+            Rgba8 {
+                red: 200,
+                green: 40,
+                blue: 20,
+                alpha: 255,
+            },
+        );
+        scene.end_transparency_layer();
+        runtime
+            .render(
+                &scene.finish_submission(),
+                &target,
+                NativeImageFormat::Bgra8,
+                false,
+            )
+            .expect("component transfer render");
+
+        let pixels = readback_rgba8(&runtime.device, &runtime.queue, &target);
+        assert_eq!(
+            &pixels[(16 * 32 + 16) * 4..(16 * 32 + 16) * 4 + 4],
+            &[20, 40, 55, 255]
+        );
+    }
+
+    #[test]
+    fn drop_shadow_filter_preserves_source_and_adds_offset_alpha() {
+        let mut runtime = RenderRuntime::new().expect("real Monel render runtime");
+        let size = RenderSize {
+            width: NonZeroU32::new(64).expect("nonzero width"),
+            height: NonZeroU32::new(64).expect("nonzero height"),
+        };
+        let target =
+            PageTexture::new_bgra(&runtime.device, size, Some("Monel drop shadow filter test"));
+        let extent = PageExtent::new(64.0, 64.0).expect("page extent");
+        let mut scene = VelloScene::new(extent);
+        scene.set_graphics_drop_shadow(
+            12.0,
+            8.0,
+            4.0,
+            Rgba8 {
+                red: 255,
+                green: 0,
+                blue: 0,
+                alpha: 255,
+            },
+            1.0,
+        );
+        scene.begin_transparency_layer(1.0);
+        scene.fill_rect_with_color(
+            Rect::new(12.0, 12.0, 28.0, 28.0),
+            Rgba8 {
+                red: 20,
+                green: 160,
+                blue: 240,
+                alpha: 255,
+            },
+        );
+        scene.end_transparency_layer();
+        runtime
+            .render(
+                &scene.finish_submission(),
+                &target,
+                NativeImageFormat::Bgra8,
+                false,
+            )
+            .expect("drop shadow filter render");
+
+        let pixels = readback_rgba8(&runtime.device, &runtime.queue, &target);
+        assert_eq!(
+            &pixels[(20 * 64 + 20) * 4..(20 * 64 + 20) * 4 + 4],
+            &[240, 160, 20, 255]
+        );
+        let shadow = &pixels[(26 * 64 + 36) * 4..(26 * 64 + 36) * 4 + 4];
+        assert!(shadow[2] > 0);
+        assert!(shadow[3] > 0);
     }
 }
