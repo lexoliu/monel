@@ -1,0 +1,54 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Monel Image Orientation Acceptance</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      font-family: system-ui, sans-serif;
+      background: #0d1420;
+      color: #f4f7fb;
+    }
+
+    body {
+      display: grid;
+      grid-template-columns: repeat(4, 150px);
+      place-content: center;
+      gap: 28px;
+      min-height: 100vh;
+      margin: 0;
+    }
+
+    figure {
+      margin: 0;
+      text-align: center;
+    }
+
+    img,
+    canvas {
+      display: block;
+      width: 150px;
+      height: 100px;
+      border: 1px solid #42638a;
+      border-radius: 14px;
+      background: #142238;
+      object-fit: contain;
+      image-orientation: from-image;
+    }
+
+    canvas {
+      margin-top: 8px;
+    }
+
+    figcaption {
+      margin-top: 8px;
+      font-weight: 700;
+    }
+  </style>
+</head>
+<body>
+  <script src="/orientation.js"></script>
+</body>
+</html>

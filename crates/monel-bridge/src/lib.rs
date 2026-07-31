@@ -170,8 +170,8 @@ mod ffi {
         native_handle: usize,
         width: u32,
         height: u32,
-        source: VelloRect,
         destination: VelloRect,
+        image_transform: VelloTransform,
         interpolation_quality: u8,
         composite_operator: u8,
         blend_mode: u8,
@@ -599,8 +599,8 @@ impl VelloSceneBridge {
             NonZeroU32::new(draw.height)
                 .expect("WebCore supplied a zero-height Vello external image"),
             ExternalImageDraw {
-                source: draw.source.into(),
                 destination: draw.destination.into(),
+                image_transform: transform2d(draw.image_transform),
                 interpolation_quality: draw.interpolation_quality,
                 composite_operator: draw.composite_operator,
                 blend_mode: draw.blend_mode,

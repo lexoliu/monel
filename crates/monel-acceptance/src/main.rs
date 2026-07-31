@@ -5,6 +5,7 @@ use std::net::SocketAddr;
 use axum::{
     Router,
     body::Body,
+    extract::Path,
     http::{StatusCode, header},
     response::{Html, IntoResponse, Response},
     routing::{get, post},
@@ -20,6 +21,18 @@ const FOCUS_JS: &str = include_str!("../../../acceptance/focus.js");
 const PATTERN_HTML: &str = include_str!("../../../acceptance/pattern.html");
 const PATTERN_JS: &str = include_str!("../../../acceptance/pattern.js");
 const TILE_SVG: &str = include_str!("../../../acceptance/tile.svg");
+const ORIENTATION_HTML: &str = include_str!("../../../acceptance/orientation.html");
+const ORIENTATION_JS: &str = include_str!("../../../acceptance/orientation.js");
+const ORIENTATION_IMAGES: [&[u8]; 8] = [
+    include_bytes!("../../../WebKit/LayoutTests/fast/images/resources/exif-orientation-1-ul.jpg"),
+    include_bytes!("../../../WebKit/LayoutTests/fast/images/resources/exif-orientation-2-ur.jpg"),
+    include_bytes!("../../../WebKit/LayoutTests/fast/images/resources/exif-orientation-3-lr.jpg"),
+    include_bytes!("../../../WebKit/LayoutTests/fast/images/resources/exif-orientation-4-lol.jpg"),
+    include_bytes!("../../../WebKit/LayoutTests/fast/images/resources/exif-orientation-5-lu.jpg"),
+    include_bytes!("../../../WebKit/LayoutTests/fast/images/resources/exif-orientation-6-ru.jpg"),
+    include_bytes!("../../../WebKit/LayoutTests/fast/images/resources/exif-orientation-7-rl.jpg"),
+    include_bytes!("../../../WebKit/LayoutTests/fast/images/resources/exif-orientation-8-llo.jpg"),
+];
 const APP_JS: &str = include_str!("../../../acceptance/app.js");
 const STYLES_CSS: &str = include_str!("../../../acceptance/styles.css");
 const SEARCH_SVG: &str = include_str!("../../../acceptance/search.svg");
@@ -59,6 +72,9 @@ fn application() -> Router {
         .route("/pattern", get(pattern))
         .route("/pattern.js", get(pattern_javascript))
         .route("/tile.svg", get(tile_svg))
+        .route("/orientation", get(orientation))
+        .route("/orientation.js", get(orientation_javascript))
+        .route("/orientation/{fixture}", get(orientation_fixture))
         .route("/app.js", get(javascript))
         .route("/styles.css", get(stylesheet))
         .route("/search.svg", get(search_svg))
@@ -104,6 +120,33 @@ async fn tile_svg() -> Response {
     (
         [(header::CONTENT_TYPE, "image/svg+xml; charset=utf-8")],
         TILE_SVG,
+    )
+        .into_response()
+}
+
+async fn orientation() -> Html<&'static str> {
+    Html(ORIENTATION_HTML)
+}
+
+async fn orientation_javascript() -> Response {
+    (
+        [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
+        ORIENTATION_JS,
+    )
+        .into_response()
+}
+
+async fn orientation_fixture(Path(fixture): Path<String>) -> Response {
+    let orientation = fixture
+        .strip_suffix(".jpg")
+        .and_then(|value| value.parse::<usize>().ok())
+        .filter(|value| (1..=ORIENTATION_IMAGES.len()).contains(value));
+    let Some(orientation) = orientation else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    (
+        [(header::CONTENT_TYPE, "image/jpeg")],
+        ORIENTATION_IMAGES[orientation - 1],
     )
         .into_response()
 }

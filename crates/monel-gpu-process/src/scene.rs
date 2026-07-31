@@ -238,10 +238,10 @@ pub enum NativeImageFormat {
 /// Geometry and compositing state for one external image draw.
 #[derive(Clone, Copy)]
 pub struct ExternalImageDraw {
-    /// Physical source rectangle.
-    pub source: Rect,
     /// Logical destination rectangle.
     pub destination: Rect,
+    /// Physical image coordinates mapped into logical destination space.
+    pub image_transform: Transform2d,
     /// `WebCore` interpolation-quality discriminant.
     pub interpolation_quality: u8,
     /// `WebCore` composite-operator discriminant.
@@ -1089,19 +1089,15 @@ impl VelloScene {
         draw: ExternalImageDraw,
     ) {
         let ExternalImageDraw {
-            source,
             destination,
+            image_transform,
             interpolation_quality,
             composite_operator,
             blend_mode,
             pixel_format,
         } = draw;
         assert!(
-            source.width().is_finite()
-                && source.height().is_finite()
-                && source.width() > 0.0
-                && source.height() > 0.0
-                && destination.width().is_finite()
+            destination.width().is_finite()
                 && destination.height().is_finite()
                 && destination.width() > 0.0
                 && destination.height() > 0.0,
@@ -1116,14 +1112,12 @@ impl VelloScene {
         let brush = ImageBrush::new(image.image.clone())
             .with_quality(quality)
             .multiply_alpha(self.state.alpha);
-        let scale_x = destination.width() / source.width();
-        let scale_y = destination.height() / source.height();
-        let image_transform = self.state.transform
-            * Affine::translate((
-                destination.x0 - source.x0 * scale_x,
-                destination.y0 - source.y0 * scale_y,
-            ))
-            * Affine::scale_non_uniform(scale_x, scale_y);
+        let image_transform = image_transform.affine();
+        assert!(
+            image_transform.determinant().is_finite() && image_transform.determinant() != 0.0,
+            "WebCore supplied a singular Vello external-image transform"
+        );
+        let image_transform = self.state.transform * image_transform;
         let clip = self.transformed_path(&destination);
         self.scene.push_layer(
             Fill::NonZero,
