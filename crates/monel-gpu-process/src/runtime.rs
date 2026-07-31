@@ -51,6 +51,7 @@ pub struct RenderRuntime {
     renderer: PageRenderer,
     bgra_to_rgba: TextureConverter,
     opaque_source_to_rgba: TextureConverter,
+    luminance_mask: TextureConverter,
     gaussian_blur: GaussianBlur,
     drop_shadow: DropShadowCompositor,
     color_matrix: ColorMatrixFilter,
@@ -103,6 +104,12 @@ impl RenderRuntime {
             wgpu::TextureFormat::Rgba8Unorm,
             include_str!("shaders/preserve_opaque_iosurface.wgsl"),
         );
+        let luminance_mask = TextureConverter::new(
+            &device,
+            "Monel luminance mask converter",
+            wgpu::TextureFormat::Rgba8Unorm,
+            include_str!("shaders/luminance_mask.wgsl"),
+        );
         let gaussian_blur = GaussianBlur::new(&device);
         let drop_shadow = DropShadowCompositor::new(&device);
         let color_matrix = ColorMatrixFilter::new(&device);
@@ -133,6 +140,7 @@ impl RenderRuntime {
             renderer,
             bgra_to_rgba,
             opaque_source_to_rgba,
+            luminance_mask,
             gaussian_blur,
             drop_shadow,
             color_matrix,
@@ -211,6 +219,41 @@ impl RenderRuntime {
         for image in &submission.pattern_images {
             self.renderer.clear_image_override(&image.image);
         }
+        Ok(())
+    }
+
+    /// Converts a native texture to a luminance alpha mask without a CPU
+    /// readback.
+    ///
+    /// # Errors
+    ///
+    /// Returns the exact device completion failure.
+    pub fn convert_to_luminance_mask(
+        &mut self,
+        target: &PageTexture,
+        target_format: NativeImageFormat,
+    ) -> Result<(), RenderRuntimeError> {
+        let mask = self.create_rgba_texture(target.size(), "Monel luminance mask");
+        self.luminance_mask.convert(
+            &self.device,
+            &self.queue,
+            target.texture(),
+            &mask,
+            target.size(),
+        );
+        let presenter = match target_format {
+            NativeImageFormat::Rgba8 => &self.presenters.rgba,
+            NativeImageFormat::Bgrx8 => &self.presenters.bgrx,
+            NativeImageFormat::Bgra8 => &self.presenters.bgra,
+        };
+        presenter.convert(
+            &self.device,
+            &self.queue,
+            &mask,
+            target.texture(),
+            target.size(),
+        );
+        self.device.poll(wgpu::PollType::wait_indefinitely())?;
         Ok(())
     }
 
@@ -1472,6 +1515,45 @@ mod tests {
         assert_eq!(
             &pixels[(2 * 32 + 2) * 4..(2 * 32 + 2) * 4 + 4],
             &[0, 0, 0, 0]
+        );
+    }
+
+    #[test]
+    fn converts_native_texture_to_luminance_mask() {
+        let mut runtime = RenderRuntime::new().expect("real Monel render runtime");
+        let size = RenderSize {
+            width: NonZeroU32::new(16).expect("nonzero width"),
+            height: NonZeroU32::new(16).expect("nonzero height"),
+        };
+        let target =
+            PageTexture::new_bgra(&runtime.device, size, Some("Monel luminance mask test"));
+        let extent = PageExtent::new(16.0, 16.0).expect("page extent");
+        let mut scene = VelloScene::new(extent);
+        scene.fill_rect_with_color(
+            Rect::new(0.0, 0.0, 16.0, 16.0),
+            Rgba8 {
+                red: 200,
+                green: 40,
+                blue: 20,
+                alpha: 128,
+            },
+        );
+        runtime
+            .render(
+                &scene.finish_submission(),
+                &target,
+                NativeImageFormat::Bgra8,
+                false,
+            )
+            .expect("luminance mask source render");
+        runtime
+            .convert_to_luminance_mask(&target, NativeImageFormat::Bgra8)
+            .expect("GPU luminance mask conversion");
+
+        let pixels = readback_rgba8(&runtime.device, &runtime.queue, &target);
+        assert_eq!(
+            &pixels[(8 * 16 + 8) * 4..(8 * 16 + 8) * 4 + 4],
+            &[0, 0, 0, 36]
         );
     }
 

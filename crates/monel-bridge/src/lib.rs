@@ -390,6 +390,13 @@ mod ffi {
             pixel_format: u8,
             preserve_contents: bool,
         );
+        fn convert_iosurface_to_luminance_mask(
+            self: &mut VelloRendererBridge,
+            surface: usize,
+            width: u32,
+            height: u32,
+            pixel_format: u8,
+        );
     }
 }
 
@@ -867,6 +874,36 @@ impl VelloRendererBridge {
             .render(&scene, &target, format, preserve_contents)
             .expect("Vello failed to render the WebCore display list");
     }
+
+    fn convert_iosurface_to_luminance_mask(
+        &mut self,
+        surface: usize,
+        width: u32,
+        height: u32,
+        pixel_format: u8,
+    ) {
+        let width = std::num::NonZeroU32::new(width)
+            .expect("WebCore supplied a zero-width luminance-mask IOSurface");
+        let height = std::num::NonZeroU32::new(height)
+            .expect("WebCore supplied a zero-height luminance-mask IOSurface");
+        let format = match pixel_format {
+            0 => NativeImageFormat::Rgba8,
+            1 => NativeImageFormat::Bgrx8,
+            2 => NativeImageFormat::Bgra8,
+            _ => panic!("WebCore supplied unfinished luminance-mask pixel format {pixel_format}"),
+        };
+        let target = unsafe {
+            self.runtime.import_iosurface(
+                surface as *mut objc2_io_surface::IOSurfaceRef,
+                width,
+                height,
+                format,
+            )
+        };
+        self.runtime
+            .convert_to_luminance_mask(&target, format)
+            .expect("Vello failed to convert the WebCore luminance mask");
+    }
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -881,6 +918,16 @@ impl VelloRendererBridge {
         _preserve_contents: bool,
     ) {
         panic!("IOSurface rendering is available only in the macOS Monel adapter");
+    }
+
+    fn convert_iosurface_to_luminance_mask(
+        &mut self,
+        _surface: usize,
+        _width: u32,
+        _height: u32,
+        _pixel_format: u8,
+    ) {
+        panic!("IOSurface luminance masks are available only in the macOS Monel adapter");
     }
 }
 

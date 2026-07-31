@@ -16,7 +16,7 @@
     }
     main {
       display: grid;
-      grid-template-columns: repeat(3, 12rem);
+      grid-template-columns: repeat(4, 12rem);
       gap: 3rem;
       text-align: center;
       font: 600 1rem/1.5 system-ui;
@@ -33,6 +33,10 @@
     .gradient-mask {
       mask-image: linear-gradient(90deg, transparent 50%, black 50%);
     }
+    .luminance-mask {
+      mask-image: linear-gradient(90deg, white 50%, black 50%);
+      mask-mode: luminance;
+    }
     .clip-path {
       clip-path: circle(50%);
     }
@@ -47,6 +51,10 @@
     <div>
       <div class="shape gradient-mask" aria-label="Blue right half"></div>
       Gradient mask
+    </div>
+    <div>
+      <div class="shape luminance-mask" aria-label="Blue left half"></div>
+      Luminance mask
     </div>
     <div>
       <div class="shape clip-path" aria-label="Blue circle"></div>
