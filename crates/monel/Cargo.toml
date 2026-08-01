@@ -12,6 +12,7 @@ monel-platform.workspace = true
 monel-process.workspace = true
 thiserror.workspace = true
 url.workspace = true
+zeroize.workspace = true
 
 [target.'cfg(target_os = "android")'.dependencies]
 monel-android.workspace = true

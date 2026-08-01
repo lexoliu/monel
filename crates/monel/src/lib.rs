@@ -1,5 +1,14 @@
 //! Public Rust API foundations for the Monel `WebView`.
 
+mod decision;
+
+pub use decision::{
+    AuthenticationChallenge, AuthenticationDecision, AuthenticationResolver, Credential,
+    DecisionIdentifier, DownloadDecision, DownloadRequest, DownloadResolver, NavigationDecision,
+    NavigationRequest, NavigationResolver, PermissionDecision, PermissionRequest,
+    PermissionResolver,
+};
+
 #[cfg(target_os = "ios")]
 compile_error!("Monel does not support iOS");
 
