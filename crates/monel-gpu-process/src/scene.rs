@@ -449,6 +449,29 @@ pub enum ImageFilterOperation {
         /// Physical-to-filter coordinate scale.
         filter_scale: [f32; 2],
     },
+    /// Lights the input alpha height field with an SVG light source.
+    Lighting {
+        /// Whether this is specular rather than diffuse lighting.
+        specular: bool,
+        /// `WebCore::LightType` discriminant.
+        light_type: u8,
+        /// Resolved sRGB lighting color.
+        lighting_color: Rgba8,
+        /// Height represented by fully opaque input alpha.
+        surface_scale: f32,
+        /// Diffuse or specular reflection constant.
+        constant: f32,
+        /// Specular reflection exponent.
+        specular_exponent: f32,
+        /// Distant angles or absolute point/spot position.
+        light_position: [f32; 3],
+        /// Normalized spot direction.
+        light_direction: [f32; 3],
+        /// Spot-light intensity exponent.
+        light_specular_exponent: f32,
+        /// Spot-light limiting cone angle.
+        limiting_cone_angle: f32,
+    },
     /// An anisotropic Gaussian blur with `WebCore` edge semantics.
     GaussianBlur {
         /// Horizontal standard deviation in logical pixels.
@@ -495,6 +518,7 @@ impl ImageFilterOperation {
             | Self::Morphology { .. }
             | Self::ConvolveMatrix { .. }
             | Self::Tile { .. }
+            | Self::Lighting { .. }
             | Self::GaussianBlur { .. }
             | Self::DropShadow { .. }
             | Self::ColorMatrix { .. }
@@ -514,6 +538,7 @@ impl ImageFilterOperation {
             | Self::ConvolveMatrix { .. }
             | Self::Tile { .. }) => operation.validate_spatial(),
             operation @ (Self::Turbulence { .. }
+            | Self::Lighting { .. }
             | Self::GaussianBlur { .. }
             | Self::DropShadow { .. }
             | Self::ColorMatrix { .. }) => operation.validate_advanced(),
@@ -680,6 +705,7 @@ impl ImageFilterOperation {
                     "WebCore supplied invalid Vello turbulence parameters"
                 );
             }
+            Self::Lighting { .. } => self.validate_lighting(),
             Self::GaussianBlur {
                 sigma_x,
                 sigma_y,
@@ -730,6 +756,37 @@ impl ImageFilterOperation {
             }
             _ => unreachable!("typed Vello advanced validation invariant was violated"),
         }
+    }
+
+    fn validate_lighting(&self) {
+        let Self::Lighting {
+            light_type,
+            surface_scale,
+            constant,
+            specular_exponent,
+            light_position,
+            light_direction,
+            light_specular_exponent,
+            limiting_cone_angle,
+            ..
+        } = self
+        else {
+            unreachable!("typed Vello lighting validation invariant was violated");
+        };
+        assert!(
+            *light_type <= 2,
+            "WebCore supplied an unknown Vello light type"
+        );
+        assert!(
+            surface_scale.is_finite()
+                && constant.is_finite()
+                && specular_exponent.is_finite()
+                && light_position.iter().all(|value| value.is_finite())
+                && light_direction.iter().all(|value| value.is_finite())
+                && light_specular_exponent.is_finite()
+                && limiting_cone_angle.is_finite(),
+            "WebCore supplied invalid Vello lighting parameters"
+        );
     }
 }
 

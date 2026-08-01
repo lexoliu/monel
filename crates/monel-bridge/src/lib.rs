@@ -14,8 +14,9 @@ use hyper::{
 use monel_gpu_process::{
     runtime::RenderRuntime,
     scene::{
-        ExternalImageDraw, GradientDefinition, GradientGeometry, GradientStop, NativeImageFormat,
-        PageExtent, Rgba8, StrokeCap, StrokeJoin, Transform2d, VelloScene,
+        ExternalImageDraw, GradientDefinition, GradientGeometry, GradientStop,
+        ImageFilterOperation, NativeImageFormat, PageExtent, Rgba8, StrokeCap, StrokeJoin,
+        Transform2d, VelloScene,
     },
 };
 use monel_network::{
@@ -716,96 +717,7 @@ impl VelloSceneBridge {
                     .get(input_offset..input_end)
                     .expect("Vello filter input range is out of bounds")
                     .to_vec();
-                let operation = match stage.kind {
-                    0 => monel_gpu_process::scene::ImageFilterOperation::GaussianBlur {
-                        sigma_x: stage.sigma_x,
-                        sigma_y: stage.sigma_y,
-                        edge_mode: stage.edge_mode,
-                    },
-                    1 => monel_gpu_process::scene::ImageFilterOperation::DropShadow {
-                        sigma_x: stage.sigma_x,
-                        sigma_y: stage.sigma_y,
-                        offset_x: stage.offset_x,
-                        offset_y: stage.offset_y,
-                        color: rgba8(stage.color),
-                        opacity: stage.opacity,
-                    },
-                    2 => monel_gpu_process::scene::ImageFilterOperation::ColorMatrix {
-                        values: stage.values,
-                    },
-                    3 => monel_gpu_process::scene::ImageFilterOperation::ComponentTransfer {
-                        values: Box::new(stage.component_transfer),
-                    },
-                    4 => monel_gpu_process::scene::ImageFilterOperation::SourceAlpha,
-                    5 => monel_gpu_process::scene::ImageFilterOperation::Flood {
-                        color: rgba8(stage.color),
-                        opacity: stage.opacity,
-                    },
-                    6 => monel_gpu_process::scene::ImageFilterOperation::Offset {
-                        x: stage.offset_x,
-                        y: stage.offset_y,
-                    },
-                    7 => monel_gpu_process::scene::ImageFilterOperation::Blend {
-                        mode: stage.edge_mode,
-                    },
-                    8 => monel_gpu_process::scene::ImageFilterOperation::Composite {
-                        operator: stage.edge_mode,
-                        coefficients: stage.values[..4]
-                            .try_into()
-                            .expect("Vello composite coefficients"),
-                    },
-                    9 => monel_gpu_process::scene::ImageFilterOperation::Morphology {
-                        operator: stage.edge_mode,
-                        radius_x: stage.sigma_x,
-                        radius_y: stage.sigma_y,
-                    },
-                    10 => monel_gpu_process::scene::ImageFilterOperation::DisplacementMap {
-                        x_channel: stage.edge_mode,
-                        y_channel: stage.secondary_mode,
-                        scale_x: stage.offset_x,
-                        scale_y: stage.offset_y,
-                    },
-                    11 => {
-                        let data_offset = usize::try_from(stage.data_offset)
-                            .expect("Vello filter data offset exceeds usize");
-                        let data_count = usize::try_from(stage.data_count)
-                            .expect("Vello filter data count exceeds usize");
-                        let data_end = data_offset
-                            .checked_add(data_count)
-                            .expect("Vello filter data range overflowed");
-                        monel_gpu_process::scene::ImageFilterOperation::ConvolveMatrix {
-                            kernel_size: [stage.integer_values[0], stage.integer_values[1]],
-                            kernel: data
-                                .get(data_offset..data_end)
-                                .expect("Vello filter data range is out of bounds")
-                                .to_vec(),
-                            divisor: stage.values[2],
-                            bias: stage.values[3],
-                            target: [stage.integer_values[2], stage.integer_values[3]],
-                            edge_mode: stage.edge_mode,
-                            unit_length: [stage.sigma_x, stage.sigma_y],
-                            preserve_alpha: stage.secondary_mode != 0,
-                        }
-                    }
-                    12 => monel_gpu_process::scene::ImageFilterOperation::Tile {
-                        tile_rect: vello::kurbo::Rect::new(
-                            f64::from(stage.values[0]),
-                            f64::from(stage.values[1]),
-                            f64::from(stage.values[0] + stage.values[2]),
-                            f64::from(stage.values[1] + stage.values[3]),
-                        ),
-                    },
-                    13 => monel_gpu_process::scene::ImageFilterOperation::Turbulence {
-                        turbulence_type: stage.edge_mode,
-                        base_frequency: [stage.sigma_x, stage.sigma_y],
-                        num_octaves: stage.integer_values[0],
-                        seed: stage.offset_x,
-                        stitch_tiles: stage.secondary_mode != 0,
-                        tile_size: [stage.values[0], stage.values[1]],
-                        filter_scale: [stage.values[2], stage.values[3]],
-                    },
-                    kind => panic!("WebCore supplied unfinished Vello image-filter kind {kind}"),
-                };
+                let operation = decode_image_filter_operation(&stage, &data);
                 monel_gpu_process::scene::ImageFilterNode {
                     inputs: node_inputs,
                     operation,
@@ -1113,6 +1025,123 @@ const fn rgba8(color: ffi::VelloColor) -> Rgba8 {
         green: color.green,
         blue: color.blue,
         alpha: color.alpha,
+    }
+}
+
+fn decode_image_filter_operation(
+    stage: &ffi::VelloImageFilterStage,
+    data: &[f32],
+) -> ImageFilterOperation {
+    match stage.kind {
+        0 => ImageFilterOperation::GaussianBlur {
+            sigma_x: stage.sigma_x,
+            sigma_y: stage.sigma_y,
+            edge_mode: stage.edge_mode,
+        },
+        1 => ImageFilterOperation::DropShadow {
+            sigma_x: stage.sigma_x,
+            sigma_y: stage.sigma_y,
+            offset_x: stage.offset_x,
+            offset_y: stage.offset_y,
+            color: rgba8(stage.color),
+            opacity: stage.opacity,
+        },
+        2 => ImageFilterOperation::ColorMatrix {
+            values: stage.values,
+        },
+        3 => ImageFilterOperation::ComponentTransfer {
+            values: Box::new(stage.component_transfer),
+        },
+        4 => ImageFilterOperation::SourceAlpha,
+        5 => ImageFilterOperation::Flood {
+            color: rgba8(stage.color),
+            opacity: stage.opacity,
+        },
+        6 => ImageFilterOperation::Offset {
+            x: stage.offset_x,
+            y: stage.offset_y,
+        },
+        7 => ImageFilterOperation::Blend {
+            mode: stage.edge_mode,
+        },
+        8 => ImageFilterOperation::Composite {
+            operator: stage.edge_mode,
+            coefficients: stage.values[..4]
+                .try_into()
+                .expect("Vello composite coefficients"),
+        },
+        9 => ImageFilterOperation::Morphology {
+            operator: stage.edge_mode,
+            radius_x: stage.sigma_x,
+            radius_y: stage.sigma_y,
+        },
+        10 => ImageFilterOperation::DisplacementMap {
+            x_channel: stage.edge_mode,
+            y_channel: stage.secondary_mode,
+            scale_x: stage.offset_x,
+            scale_y: stage.offset_y,
+        },
+        _ => decode_extended_image_filter_operation(stage, data),
+    }
+}
+
+fn decode_extended_image_filter_operation(
+    stage: &ffi::VelloImageFilterStage,
+    data: &[f32],
+) -> ImageFilterOperation {
+    match stage.kind {
+        11 => {
+            let data_offset =
+                usize::try_from(stage.data_offset).expect("Vello filter data offset exceeds usize");
+            let data_count =
+                usize::try_from(stage.data_count).expect("Vello filter data count exceeds usize");
+            let data_end = data_offset
+                .checked_add(data_count)
+                .expect("Vello filter data range overflowed");
+            ImageFilterOperation::ConvolveMatrix {
+                kernel_size: [stage.integer_values[0], stage.integer_values[1]],
+                kernel: data
+                    .get(data_offset..data_end)
+                    .expect("Vello filter data range is out of bounds")
+                    .to_vec(),
+                divisor: stage.values[2],
+                bias: stage.values[3],
+                target: [stage.integer_values[2], stage.integer_values[3]],
+                edge_mode: stage.edge_mode,
+                unit_length: [stage.sigma_x, stage.sigma_y],
+                preserve_alpha: stage.secondary_mode != 0,
+            }
+        }
+        12 => ImageFilterOperation::Tile {
+            tile_rect: vello::kurbo::Rect::new(
+                f64::from(stage.values[0]),
+                f64::from(stage.values[1]),
+                f64::from(stage.values[0] + stage.values[2]),
+                f64::from(stage.values[1] + stage.values[3]),
+            ),
+        },
+        13 => ImageFilterOperation::Turbulence {
+            turbulence_type: stage.edge_mode,
+            base_frequency: [stage.sigma_x, stage.sigma_y],
+            num_octaves: stage.integer_values[0],
+            seed: stage.offset_x,
+            stitch_tiles: stage.secondary_mode != 0,
+            tile_size: [stage.values[0], stage.values[1]],
+            filter_scale: [stage.values[2], stage.values[3]],
+        },
+        14 => ImageFilterOperation::Lighting {
+            specular: stage.edge_mode != 0,
+            light_type: stage.secondary_mode,
+            lighting_color: rgba8(stage.color),
+            surface_scale: stage.opacity,
+            constant: stage.sigma_x,
+            specular_exponent: stage.sigma_y,
+            light_position: [stage.values[0], stage.values[1], stage.values[2]],
+            light_direction: [stage.values[3], stage.values[4], stage.values[5]],
+            light_specular_exponent: stage.values[6],
+            limiting_cone_angle: stage.values[7],
+        },
+        kind => panic!("WebCore supplied unfinished Vello image-filter kind {kind}"),
     }
 }
 

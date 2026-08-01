@@ -12,7 +12,7 @@ use wgpu::util::DeviceExt;
 use crate::renderer::{PageRenderer, PageTexture, RenderSize};
 use crate::scene::{
     ExternalImage, FilteredImage, ImageFilterNode, ImageFilterOperation, NativeImageFormat,
-    PatternImage, SceneSubmission,
+    PatternImage, Rgba8, SceneSubmission,
 };
 
 /// Failure to initialize or execute the production GPU renderer.
@@ -60,6 +60,7 @@ pub struct RenderRuntime {
     svg_filter: SvgFilterKernel,
     convolve_matrix: ConvolveMatrixFilter,
     turbulence: TurbulenceKernel,
+    lighting: LightingKernel,
     filter_bounds: ParameterizedUnaryFilter,
     presenters: PresentationPipelines,
 }
@@ -122,6 +123,7 @@ impl RenderRuntime {
         let svg_filter = SvgFilterKernel::new(&device);
         let convolve_matrix = ConvolveMatrixFilter::new(&device);
         let turbulence = TurbulenceKernel::new(&device);
+        let lighting = LightingKernel::new(&device);
         let filter_bounds = ParameterizedUnaryFilter::new(
             &device,
             "Monel filter bounds",
@@ -163,6 +165,7 @@ impl RenderRuntime {
             svg_filter,
             convolve_matrix,
             turbulence,
+            lighting,
             filter_bounds,
             presenters,
         })
@@ -449,11 +452,12 @@ impl RenderRuntime {
             ),
             operation @ (ImageFilterOperation::ConvolveMatrix { .. }
             | ImageFilterOperation::Turbulence { .. }
+            | ImageFilterOperation::Lighting { .. }
             | ImageFilterOperation::GaussianBlur { .. }
             | ImageFilterOperation::DropShadow { .. }
             | ImageFilterOperation::ColorMatrix { .. }
             | ImageFilterOperation::ComponentTransfer { .. }) => {
-                self.execute_special_filter(operation, input, size)
+                self.execute_special_filter(operation, input, size, node.bounds)
             }
         }
     }
@@ -482,6 +486,7 @@ impl RenderRuntime {
         operation: &ImageFilterOperation,
         input: &wgpu::Texture,
         size: RenderSize,
+        bounds: vello::kurbo::Rect,
     ) -> wgpu::Texture {
         match operation {
             ImageFilterOperation::ConvolveMatrix {
@@ -531,6 +536,9 @@ impl RenderRuntime {
                     filter_scale: *filter_scale,
                 },
             ),
+            operation @ ImageFilterOperation::Lighting { .. } => {
+                self.execute_lighting_filter(operation, input, size, bounds)
+            }
             ImageFilterOperation::GaussianBlur {
                 sigma_x,
                 sigma_y,
@@ -575,6 +583,49 @@ impl RenderRuntime {
             }
             _ => unreachable!("typed Vello special-filter dispatch invariant was violated"),
         }
+    }
+
+    fn execute_lighting_filter(
+        &self,
+        operation: &ImageFilterOperation,
+        input: &wgpu::Texture,
+        size: RenderSize,
+        bounds: vello::kurbo::Rect,
+    ) -> wgpu::Texture {
+        let ImageFilterOperation::Lighting {
+            specular,
+            light_type,
+            lighting_color,
+            surface_scale,
+            constant,
+            specular_exponent,
+            light_position,
+            light_direction,
+            light_specular_exponent,
+            limiting_cone_angle,
+        } = operation
+        else {
+            unreachable!("typed Vello lighting dispatch invariant was violated");
+        };
+        self.lighting.apply(
+            &self.device,
+            &self.queue,
+            input,
+            size,
+            &LightingSpec {
+                specular: *specular,
+                light_type: *light_type,
+                lighting_color: *lighting_color,
+                surface_scale: *surface_scale,
+                constant: *constant,
+                specular_exponent: *specular_exponent,
+                light_position: *light_position,
+                light_direction: *light_direction,
+                light_specular_exponent: *light_specular_exponent,
+                limiting_cone_angle: *limiting_cone_angle,
+                bounds,
+            },
+        )
     }
 
     fn execute_drop_shadow(
@@ -770,6 +821,185 @@ impl RenderRuntime {
                 .create_texture_from_hal::<Metal>(texture, &descriptor)
         };
         PageTexture::from_imported(texture, size)
+    }
+}
+
+struct LightingSpec {
+    specular: bool,
+    light_type: u8,
+    lighting_color: Rgba8,
+    surface_scale: f32,
+    constant: f32,
+    specular_exponent: f32,
+    light_position: [f32; 3],
+    light_direction: [f32; 3],
+    light_specular_exponent: f32,
+    limiting_cone_angle: f32,
+    bounds: vello::kurbo::Rect,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct LightingParameters {
+    header: [u32; 4],
+    lighting_color: [f32; 4],
+    coefficients: [f32; 4],
+    light_position: [f32; 4],
+    light_direction: [f32; 4],
+    bounds: [f32; 4],
+}
+
+struct LightingKernel {
+    bind_group_layout: wgpu::BindGroupLayout,
+    pipeline: wgpu::ComputePipeline,
+}
+
+impl LightingKernel {
+    const WORKGROUP_SIZE: u32 = 8;
+
+    fn new(device: &wgpu::Device) -> Self {
+        let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("Monel SVG lighting"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::StorageTexture {
+                        access: wgpu::StorageTextureAccess::WriteOnly,
+                        format: wgpu::TextureFormat::Rgba8Unorm,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+            ],
+        });
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("Monel SVG lighting pipeline"),
+            bind_group_layouts: &[Some(&bind_group_layout)],
+            immediate_size: 0,
+        });
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("Monel SVG lighting shader"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("shaders/lighting.wgsl").into()),
+        });
+        let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("Monel SVG lighting pipeline"),
+            layout: Some(&pipeline_layout),
+            module: &shader,
+            entry_point: Some("apply"),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            cache: None,
+        });
+        Self {
+            bind_group_layout,
+            pipeline,
+        }
+    }
+
+    fn apply(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        input: &wgpu::Texture,
+        size: RenderSize,
+        spec: &LightingSpec,
+    ) -> wgpu::Texture {
+        let parameters = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("Monel SVG lighting parameters"),
+            contents: bytemuck::bytes_of(&LightingParameters {
+                header: [u32::from(spec.specular), u32::from(spec.light_type), 0, 0],
+                lighting_color: [
+                    f32::from(spec.lighting_color.red) / 255.0,
+                    f32::from(spec.lighting_color.green) / 255.0,
+                    f32::from(spec.lighting_color.blue) / 255.0,
+                    f32::from(spec.lighting_color.alpha) / 255.0,
+                ],
+                coefficients: [
+                    spec.surface_scale,
+                    spec.constant,
+                    spec.specular_exponent,
+                    spec.light_specular_exponent,
+                ],
+                light_position: [
+                    spec.light_position[0],
+                    spec.light_position[1],
+                    spec.light_position[2],
+                    0.0,
+                ],
+                light_direction: [
+                    spec.light_direction[0],
+                    spec.light_direction[1],
+                    spec.light_direction[2],
+                    spec.limiting_cone_angle,
+                ],
+                bounds: [
+                    spec.bounds.x0.to_f32().expect("lighting bound exceeds f32"),
+                    spec.bounds.y0.to_f32().expect("lighting bound exceeds f32"),
+                    spec.bounds.x1.to_f32().expect("lighting bound exceeds f32"),
+                    spec.bounds.y1.to_f32().expect("lighting bound exceeds f32"),
+                ],
+            }),
+            usage: wgpu::BufferUsages::UNIFORM,
+        });
+        let destination = rgba_storage_texture(device, size, "Monel SVG lighting result");
+        let source_view = input.create_view(&wgpu::TextureViewDescriptor::default());
+        let destination_view = destination.create_view(&wgpu::TextureViewDescriptor::default());
+        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("Monel SVG lighting bind group"),
+            layout: &self.bind_group_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&source_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&destination_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: parameters.as_entire_binding(),
+                },
+            ],
+        });
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("Monel SVG lighting encoder"),
+        });
+        {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("Monel SVG lighting pass"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&self.pipeline);
+            pass.set_bind_group(0, &bind_group, &[]);
+            pass.dispatch_workgroups(
+                size.width.get().div_ceil(Self::WORKGROUP_SIZE),
+                size.height.get().div_ceil(Self::WORKGROUP_SIZE),
+                1,
+            );
+        }
+        queue.submit([encoder.finish()]);
+        destination
     }
 }
 
@@ -2301,6 +2531,67 @@ mod tests {
             let top = &pixels[coordinate * 4..][..4];
             let bottom = &pixels[(32 * 33 + coordinate) * 4..][..4];
             assert_eq!(top, bottom, "vertical turbulence seam at {coordinate}");
+        }
+    }
+
+    #[test]
+    fn distant_and_point_lighting_preserve_a_flat_opaque_height_field() {
+        let mut runtime = RenderRuntime::new().expect("real Monel render runtime");
+        let size = RenderSize {
+            width: NonZeroU32::new(16).expect("nonzero width"),
+            height: NonZeroU32::new(16).expect("nonzero height"),
+        };
+        let source = PageTexture::new(&runtime.device, size, Some("Monel lighting source"));
+        let mut source_scene = vello::Scene::new();
+        source_scene.fill(
+            vello::peniko::Fill::NonZero,
+            vello::kurbo::Affine::IDENTITY,
+            Color::WHITE,
+            None,
+            &Rect::new(0.0, 0.0, 16.0, 16.0),
+        );
+        runtime
+            .renderer
+            .render(
+                &runtime.device,
+                &runtime.queue,
+                &source_scene,
+                &source,
+                Color::from_rgba8(0, 0, 0, 0),
+            )
+            .expect("lighting source render");
+        for (light_type, light_position) in [(0, [0.0, 90.0, 0.0]), (1, [8.0, 8.0, 100.0])] {
+            let filtered = runtime.lighting.apply(
+                &runtime.device,
+                &runtime.queue,
+                source.texture(),
+                size,
+                &super::LightingSpec {
+                    specular: false,
+                    light_type,
+                    lighting_color: Rgba8 {
+                        red: 255,
+                        green: 0,
+                        blue: 0,
+                        alpha: 255,
+                    },
+                    surface_scale: 5.0,
+                    constant: 1.0,
+                    specular_exponent: 1.0,
+                    light_position,
+                    light_direction: [0.0; 3],
+                    light_specular_exponent: 1.0,
+                    limiting_cone_angle: 0.0,
+                    bounds: Rect::new(0.0, 0.0, 16.0, 16.0),
+                },
+            );
+            let filtered = PageTexture::from_imported(filtered, size);
+            let pixels = readback_rgba8(&runtime.device, &runtime.queue, &filtered);
+            assert_eq!(
+                &pixels[(8 * 16 + 8) * 4..][..4],
+                &[255, 0, 0, 255],
+                "flat diffuse lighting mismatch for light type {light_type}"
+            );
         }
     }
 

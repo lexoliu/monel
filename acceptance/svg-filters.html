@@ -114,6 +114,35 @@
       </svg>
       <figcaption>Stitched fractal turbulence</figcaption>
     </figure>
+    <figure>
+      <svg viewBox="0 0 240 180">
+        <defs>
+          <filter id="diffuse-light" x="0" y="0" width="240" height="180" filterUnits="userSpaceOnUse">
+            <feGaussianBlur in="SourceAlpha" stdDeviation="9" result="height"/>
+            <feDiffuseLighting in="height" surfaceScale="12" diffuseConstant="2" lighting-color="#ff8d3a">
+              <fePointLight x="120" y="90" z="180"/>
+            </feDiffuseLighting>
+          </filter>
+        </defs>
+        <circle cx="120" cy="90" r="58" fill="white" filter="url(#diffuse-light)"/>
+      </svg>
+      <figcaption>Point diffuse lighting</figcaption>
+    </figure>
+    <figure>
+      <svg viewBox="0 0 240 180">
+        <defs>
+          <filter id="specular-light" x="0" y="0" width="240" height="180" filterUnits="userSpaceOnUse">
+            <feGaussianBlur in="SourceAlpha" stdDeviation="7" result="height"/>
+            <feSpecularLighting in="height" surfaceScale="10" specularConstant="3" specularExponent="8" lighting-color="#38cfff" result="shine">
+              <feSpotLight x="170" y="35" z="130" pointsAtX="120" pointsAtY="90" pointsAtZ="0" specularExponent="6" limitingConeAngle="48"/>
+            </feSpecularLighting>
+            <feComposite in="shine" in2="SourceGraphic" operator="in"/>
+          </filter>
+        </defs>
+        <circle cx="120" cy="90" r="58" fill="#30364a" filter="url(#specular-light)"/>
+      </svg>
+      <figcaption>Spot specular lighting</figcaption>
+    </figure>
   </section>
   <div id="result" role="status">PASS: the SVG filter DAG reached final composition.</div>
 </main>
