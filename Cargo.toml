@@ -27,6 +27,7 @@ repository = "https://github.com/lexoliu/monel"
 [workspace.dependencies]
 async-channel = "=2.5.0"
 async-stream = "=0.3.6"
+ash = "=0.38.0"
 axum = "=0.8.9"
 bytes = "=1.12.1"
 bytemuck = { version = "1.23", features = ["derive"] }

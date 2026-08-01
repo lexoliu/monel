@@ -42,7 +42,9 @@ objc2-metal.workspace = true
 wgpu-hal.workspace = true
 
 [target.'cfg(target_os = "android")'.dependencies]
+ash.workspace = true
 ndk.workspace = true
+wgpu-hal.workspace = true
 
 [target.'cfg(target_os = "windows")'.dependencies]
 wgpu-hal.workspace = true

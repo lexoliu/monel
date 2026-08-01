@@ -3272,6 +3272,7 @@ version = "0.1.0"
 name = "monel-gpu-process"
 version = "0.1.0"
 dependencies = [
+ "ash",
  "bytemuck",
  "lru",
  "ndk",

@@ -676,9 +676,18 @@ impl RenderRuntime {
         destination_rect: vello::kurbo::Rect,
         size: RenderSize,
     ) -> wgpu::Texture {
-        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        #[cfg(any(target_os = "android", target_os = "macos", target_os = "windows"))]
         {
             let (width, height) = source.size();
+            #[cfg(target_os = "android")]
+            let imported = unsafe {
+                self.import_android_hardware_buffer(
+                    source.native_handle().hardware_buffer(),
+                    width,
+                    height,
+                    source.format(),
+                )
+            };
             #[cfg(target_os = "macos")]
             let imported = unsafe {
                 self.import_iosurface(
@@ -706,16 +715,25 @@ impl RenderRuntime {
                 destination_rect,
             )
         }
-        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        #[cfg(not(any(target_os = "android", target_os = "macos", target_os = "windows")))]
         {
             let _ = (source, source_rect, destination_rect, size);
             panic!("FEImage import is not implemented for this Monel platform adapter");
         }
     }
 
-    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    #[cfg(any(target_os = "android", target_os = "macos", target_os = "windows"))]
     fn bind_external_images(&mut self, images: &[ExternalImage]) {
         for image in images {
+            #[cfg(target_os = "android")]
+            let source = unsafe {
+                self.import_android_hardware_buffer(
+                    image.native_handle.hardware_buffer(),
+                    image.width,
+                    image.height,
+                    image.format,
+                )
+            };
             #[cfg(target_os = "macos")]
             let source = unsafe {
                 self.import_iosurface(
@@ -756,7 +774,7 @@ impl RenderRuntime {
         }
     }
 
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    #[cfg(not(any(target_os = "android", target_os = "macos", target_os = "windows")))]
     fn bind_external_images(&mut self, images: &[ExternalImage]) {
         assert!(
             images.is_empty(),
@@ -999,6 +1017,288 @@ impl RenderRuntime {
                 .create_texture_from_hal::<Dx12>(texture, &descriptor)
         };
         PageTexture::from_imported(texture, size)
+    }
+
+    /// Imports one strong `AHardwareBuffer` reference as a sampled Vulkan
+    /// texture without a CPU copy.
+    ///
+    /// # Safety
+    ///
+    /// `buffer` must have been produced by an adapter compatible with this
+    /// runtime. The caller must complete the associated sync-fence wait before
+    /// submitting commands that read the returned texture.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the runtime is not using Vulkan, the required Android
+    /// external-memory extension is unavailable, or the buffer metadata does
+    /// not match the typed image description.
+    #[cfg(target_os = "android")]
+    pub unsafe fn import_android_hardware_buffer(
+        &self,
+        buffer: &ndk::hardware_buffer::HardwareBuffer,
+        width: NonZeroU32,
+        height: NonZeroU32,
+        format: NativeImageFormat,
+    ) -> PageTexture {
+        unsafe { android_hardware_buffer::import(&self.device, buffer, width, height, format) }
+    }
+}
+
+#[cfg(target_os = "android")]
+mod android_hardware_buffer {
+    use std::num::NonZeroU32;
+
+    use ash::vk;
+    use ndk::{
+        hardware_buffer::{HardwareBuffer, HardwareBufferUsage},
+        hardware_buffer_format::HardwareBufferFormat,
+    };
+    use wgpu_hal::api::Vulkan;
+
+    use crate::{
+        renderer::{PageTexture, RenderSize},
+        scene::NativeImageFormat,
+    };
+
+    struct BufferProperties {
+        allocation_size: u64,
+        memory_type_bits: u32,
+        format: vk::Format,
+    }
+
+    pub(super) unsafe fn import(
+        device: &wgpu::Device,
+        buffer: &HardwareBuffer,
+        width: NonZeroU32,
+        height: NonZeroU32,
+        format: NativeImageFormat,
+    ) -> PageTexture {
+        validate_description(buffer, width, height, format);
+        let descriptor = texture_descriptor(width, height);
+        let hal_texture = {
+            let hal_device = unsafe { device.as_hal::<Vulkan>() }
+                .expect("Monel AHardwareBuffer import requires the wgpu Vulkan backend");
+            validate_extension(&hal_device);
+            let properties = unsafe { query_properties(&hal_device, buffer) };
+            let image =
+                unsafe { create_external_image(&hal_device, &descriptor, properties.format) };
+            let memory = unsafe { import_memory(&hal_device, buffer, image, &properties) };
+            unsafe { wrap_texture(&hal_device, image, memory, &descriptor) }
+        };
+        let texture = unsafe { device.create_texture_from_hal::<Vulkan>(hal_texture, &descriptor) };
+        PageTexture::from_imported(texture, RenderSize { width, height })
+    }
+
+    fn validate_description(
+        buffer: &HardwareBuffer,
+        width: NonZeroU32,
+        height: NonZeroU32,
+        format: NativeImageFormat,
+    ) {
+        match format {
+            NativeImageFormat::Rgba8 => {}
+            NativeImageFormat::Bgrx8 | NativeImageFormat::Bgra8 => {
+                panic!("Monel Android external images require RGBA8 AHardwareBuffer storage")
+            }
+        }
+        let description = buffer.describe();
+        assert_eq!(
+            description.width,
+            width.get(),
+            "Monel received an AHardwareBuffer with the wrong width"
+        );
+        assert_eq!(
+            description.height,
+            height.get(),
+            "Monel received an AHardwareBuffer with the wrong height"
+        );
+        assert_eq!(
+            description.layers, 1,
+            "Monel external AHardwareBuffer images must have one layer"
+        );
+        assert_eq!(
+            description.format,
+            HardwareBufferFormat::R8G8B8A8_UNORM,
+            "Monel received an AHardwareBuffer with the wrong pixel format"
+        );
+        assert!(
+            description
+                .usage
+                .contains(HardwareBufferUsage::GPU_SAMPLED_IMAGE),
+            "Monel external AHardwareBuffer is not GPU-sampleable"
+        );
+    }
+
+    fn texture_descriptor(
+        width: NonZeroU32,
+        height: NonZeroU32,
+    ) -> wgpu::TextureDescriptor<'static> {
+        wgpu::TextureDescriptor {
+            label: Some("Monel Vello Android hardware buffer"),
+            size: wgpu::Extent3d {
+                width: width.get(),
+                height: height.get(),
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        }
+    }
+
+    fn validate_extension(device: &wgpu_hal::vulkan::Device) {
+        assert!(
+            device
+                .enabled_device_extensions()
+                .contains(&ash::android::external_memory_android_hardware_buffer::NAME),
+            "Monel Vulkan device lacks VK_ANDROID_external_memory_android_hardware_buffer"
+        );
+    }
+
+    unsafe fn query_properties(
+        device: &wgpu_hal::vulkan::Device,
+        buffer: &HardwareBuffer,
+    ) -> BufferProperties {
+        let external_memory = ash::android::external_memory_android_hardware_buffer::Device::new(
+            device.shared_instance().raw_instance(),
+            device.raw_device(),
+        );
+        let (allocation_size, memory_type_bits, format) = {
+            let mut format_properties = vk::AndroidHardwareBufferFormatPropertiesANDROID::default();
+            let mut properties = vk::AndroidHardwareBufferPropertiesANDROID::default()
+                .push_next(&mut format_properties);
+            unsafe {
+                external_memory
+                    .get_android_hardware_buffer_properties(buffer.as_ptr().cast(), &mut properties)
+                    .expect("Vulkan rejected the Monel AHardwareBuffer properties query");
+            }
+            (
+                properties.allocation_size,
+                properties.memory_type_bits,
+                format_properties.format,
+            )
+        };
+        assert_eq!(
+            format,
+            vk::Format::R8G8B8A8_UNORM,
+            "Vulkan reported an unexpected Monel AHardwareBuffer format"
+        );
+        BufferProperties {
+            allocation_size,
+            memory_type_bits,
+            format,
+        }
+    }
+
+    unsafe fn create_external_image(
+        device: &wgpu_hal::vulkan::Device,
+        descriptor: &wgpu::TextureDescriptor<'_>,
+        format: vk::Format,
+    ) -> vk::Image {
+        let mut external = vk::ExternalMemoryImageCreateInfo::default()
+            .handle_types(vk::ExternalMemoryHandleTypeFlags::ANDROID_HARDWARE_BUFFER_ANDROID);
+        let info = vk::ImageCreateInfo::default()
+            .image_type(vk::ImageType::TYPE_2D)
+            .format(format)
+            .extent(vk::Extent3D {
+                width: descriptor.size.width,
+                height: descriptor.size.height,
+                depth: 1,
+            })
+            .mip_levels(1)
+            .array_layers(1)
+            .samples(vk::SampleCountFlags::TYPE_1)
+            .tiling(vk::ImageTiling::OPTIMAL)
+            .usage(vk::ImageUsageFlags::SAMPLED)
+            .sharing_mode(vk::SharingMode::EXCLUSIVE)
+            .initial_layout(vk::ImageLayout::UNDEFINED)
+            .push_next(&mut external);
+        unsafe {
+            device
+                .raw_device()
+                .create_image(&info, None)
+                .expect("Vulkan failed to create the Monel AHardwareBuffer image")
+        }
+    }
+
+    unsafe fn import_memory(
+        device: &wgpu_hal::vulkan::Device,
+        buffer: &HardwareBuffer,
+        image: vk::Image,
+        properties: &BufferProperties,
+    ) -> vk::DeviceMemory {
+        let requirements = unsafe { device.raw_device().get_image_memory_requirements(image) };
+        let compatible_types = requirements.memory_type_bits & properties.memory_type_bits;
+        let memory_type_index = unsafe { memory_type_index(device, compatible_types) };
+        let mut dedicated = vk::MemoryDedicatedAllocateInfo::default().image(image);
+        let mut import =
+            vk::ImportAndroidHardwareBufferInfoANDROID::default().buffer(buffer.as_ptr().cast());
+        let info = vk::MemoryAllocateInfo::default()
+            .allocation_size(properties.allocation_size)
+            .memory_type_index(memory_type_index)
+            .push_next(&mut import)
+            .push_next(&mut dedicated);
+        let memory = unsafe {
+            device
+                .raw_device()
+                .allocate_memory(&info, None)
+                .expect("Vulkan failed to import the Monel AHardwareBuffer memory")
+        };
+        unsafe {
+            device
+                .raw_device()
+                .bind_image_memory(image, memory, 0)
+                .expect("Vulkan failed to bind the Monel AHardwareBuffer image");
+        }
+        memory
+    }
+
+    unsafe fn memory_type_index(device: &wgpu_hal::vulkan::Device, compatible_types: u32) -> u32 {
+        let properties = unsafe {
+            device
+                .shared_instance()
+                .raw_instance()
+                .get_physical_device_memory_properties(device.raw_physical_device())
+        };
+        (0..properties.memory_type_count)
+            .find(|index| {
+                compatible_types & (1 << index) != 0
+                    && properties.memory_types[*index as usize]
+                        .property_flags
+                        .contains(vk::MemoryPropertyFlags::DEVICE_LOCAL)
+            })
+            .expect("Monel AHardwareBuffer has no device-local Vulkan memory type")
+    }
+
+    unsafe fn wrap_texture(
+        device: &wgpu_hal::vulkan::Device,
+        image: vk::Image,
+        memory: vk::DeviceMemory,
+        descriptor: &wgpu::TextureDescriptor<'_>,
+    ) -> wgpu_hal::vulkan::Texture {
+        let hal_descriptor = wgpu_hal::TextureDescriptor {
+            label: descriptor.label,
+            size: descriptor.size,
+            mip_level_count: descriptor.mip_level_count,
+            sample_count: descriptor.sample_count,
+            dimension: descriptor.dimension,
+            format: descriptor.format,
+            usage: wgpu::TextureUses::RESOURCE,
+            memory_flags: wgpu_hal::MemoryFlags::empty(),
+            view_formats: Vec::new(),
+        };
+        unsafe {
+            device.texture_from_raw(
+                image,
+                &hal_descriptor,
+                None,
+                wgpu_hal::vulkan::TextureMemory::Dedicated(memory),
+            )
+        }
     }
 }
 
