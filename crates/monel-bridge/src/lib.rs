@@ -211,6 +211,8 @@ mod ffi {
     /// One typed stage in an ordered GPU image-filter pipeline.
     #[derive(Debug, Clone, Copy)]
     struct VelloImageFilterStage {
+        input_offset: u32,
+        input_count: u32,
         kind: u8,
         sigma_x: f32,
         sigma_y: f32,
@@ -234,6 +236,8 @@ mod ffi {
         interpolation_quality: u8,
         pixel_format: u8,
         stages: Vec<VelloImageFilterStage>,
+        inputs: Vec<u32>,
+        output: u32,
     }
 
     extern "Rust" {
@@ -685,20 +689,27 @@ impl VelloSceneBridge {
     }
 
     fn draw_iosurface_filter(&mut self, filter: ffi::VelloExternalImageFilter) {
-        self.scene.draw_external_filter(
-            filter.native_handle,
-            NonZeroU32::new(filter.width)
-                .expect("WebCore supplied a zero-width Vello filtered image"),
-            NonZeroU32::new(filter.height)
-                .expect("WebCore supplied a zero-height Vello filtered image"),
-            filter.source.into(),
-            transform2d(filter.image_transform),
-            filter.interpolation_quality,
-            filter.pixel_format,
-            filter
-                .stages
-                .into_iter()
-                .map(|stage| match stage.kind {
+        let inputs = filter
+            .inputs
+            .into_iter()
+            .map(|input| usize::try_from(input).expect("Vello filter input exceeds usize"))
+            .collect::<Vec<_>>();
+        let nodes = filter
+            .stages
+            .into_iter()
+            .map(|stage| {
+                let input_offset = usize::try_from(stage.input_offset)
+                    .expect("Vello filter input offset exceeds usize");
+                let input_count = usize::try_from(stage.input_count)
+                    .expect("Vello filter input count exceeds usize");
+                let input_end = input_offset
+                    .checked_add(input_count)
+                    .expect("Vello filter input range overflowed");
+                let node_inputs = inputs
+                    .get(input_offset..input_end)
+                    .expect("Vello filter input range is out of bounds")
+                    .to_vec();
+                let operation = match stage.kind {
                     0 => monel_gpu_process::scene::ImageFilterOperation::GaussianBlur {
                         sigma_x: stage.sigma_x,
                         sigma_y: stage.sigma_y,
@@ -718,9 +729,46 @@ impl VelloSceneBridge {
                     3 => monel_gpu_process::scene::ImageFilterOperation::ComponentTransfer {
                         values: Box::new(stage.component_transfer),
                     },
+                    4 => monel_gpu_process::scene::ImageFilterOperation::SourceAlpha,
+                    5 => monel_gpu_process::scene::ImageFilterOperation::Flood {
+                        color: rgba8(stage.color),
+                        opacity: stage.opacity,
+                    },
+                    6 => monel_gpu_process::scene::ImageFilterOperation::Offset {
+                        x: stage.offset_x,
+                        y: stage.offset_y,
+                    },
+                    7 => monel_gpu_process::scene::ImageFilterOperation::Blend {
+                        mode: stage.edge_mode,
+                    },
+                    8 => monel_gpu_process::scene::ImageFilterOperation::Composite {
+                        operator: stage.edge_mode,
+                        coefficients: stage.values[..4]
+                            .try_into()
+                            .expect("Vello composite coefficients"),
+                    },
                     kind => panic!("WebCore supplied unfinished Vello image-filter kind {kind}"),
-                })
-                .collect(),
+                };
+                monel_gpu_process::scene::ImageFilterNode {
+                    inputs: node_inputs,
+                    operation,
+                }
+            })
+            .collect();
+        self.scene.draw_external_filter_graph(
+            filter.native_handle,
+            NonZeroU32::new(filter.width)
+                .expect("WebCore supplied a zero-width Vello filtered image"),
+            NonZeroU32::new(filter.height)
+                .expect("WebCore supplied a zero-height Vello filtered image"),
+            filter.source.into(),
+            transform2d(filter.image_transform),
+            filter.interpolation_quality,
+            filter.pixel_format,
+            monel_gpu_process::scene::ImageFilterGraph {
+                nodes,
+                output: usize::try_from(filter.output).expect("Vello filter output exceeds usize"),
+            },
         );
     }
 

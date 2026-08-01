@@ -1,0 +1,62 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Monel SVG Filter Graph</title>
+<style>
+  body { margin: 0; padding: 28px; font: 16px system-ui; color: #20182d; background: #f6f2fb; }
+  main { max-width: 920px; margin: auto; }
+  h1 { margin: 0 0 8px; }
+  p { margin: 0 0 24px; color: #5b506c; }
+  section { display: grid; grid-template-columns: repeat(3, 1fr); gap: 18px; }
+  figure { margin: 0; padding: 16px; border-radius: 16px; background: white; box-shadow: 0 8px 28px #3724561a; }
+  svg { display: block; width: 100%; aspect-ratio: 4 / 3; border-radius: 10px; background: #eee8f6; }
+  figcaption { margin-top: 10px; font-weight: 700; }
+  #result { margin-top: 20px; padding: 12px; border-radius: 10px; color: #164b28; background: #dff7e6; font-weight: 700; }
+</style>
+<main>
+  <h1>GPU SVG filter graph</h1>
+  <p>Every card uses a multi-node WebCore SVG filter rendered by the wgpu graph.</p>
+  <section>
+    <figure>
+      <svg viewBox="0 0 240 180">
+        <defs>
+          <filter id="alpha-flood" x="-20%" y="-20%" width="140%" height="140%">
+            <feOffset in="SourceAlpha" dx="14" dy="12" result="offset"/>
+            <feFlood flood-color="#372456" flood-opacity="0.55" result="color"/>
+            <feComposite in="color" in2="offset" operator="in" result="shadow"/>
+            <feMerge><feMergeNode in="shadow"/><feMergeNode in="SourceGraphic"/></feMerge>
+          </filter>
+        </defs>
+        <rect x="52" y="38" width="122" height="92" rx="22" fill="#7653e6" filter="url(#alpha-flood)"/>
+      </svg>
+      <figcaption>Alpha, flood, offset, merge</figcaption>
+    </figure>
+    <figure>
+      <svg viewBox="0 0 240 180">
+        <defs>
+          <filter id="blend" x="0" y="0" width="100%" height="100%">
+            <feFlood flood-color="#43c6ac" result="teal"/>
+            <feBlend in="SourceGraphic" in2="teal" mode="multiply"/>
+          </filter>
+        </defs>
+        <circle cx="120" cy="90" r="58" fill="#ff8a5b" filter="url(#blend)"/>
+      </svg>
+      <figcaption>Multiply blend</figcaption>
+    </figure>
+    <figure>
+      <svg viewBox="0 0 240 180">
+        <defs>
+          <filter id="arithmetic" x="0" y="0" width="100%" height="100%">
+            <feFlood flood-color="#7653e6" flood-opacity="0.65" result="purple"/>
+            <feComposite in="SourceGraphic" in2="purple" operator="arithmetic" k1="0" k2="0.65" k3="0.65" k4="0"/>
+          </filter>
+        </defs>
+        <path d="M120 24 181 142H59Z" fill="#43c6ac" filter="url(#arithmetic)"/>
+      </svg>
+      <figcaption>Arithmetic composite</figcaption>
+    </figure>
+  </section>
+  <div id="result" role="status">PASS: the SVG filter DAG reached final composition.</div>
+</main>
+</html>

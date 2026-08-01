@@ -270,13 +270,112 @@ pub struct FilteredImage {
     pub image: ImageData,
     /// Source scene rendered into an offscreen GPU texture.
     pub scene: Scene,
-    /// Ordered GPU filter operations applied to the rendered source.
-    pub operations: Vec<ImageFilterOperation>,
+    /// Validated GPU filter graph applied to the rendered source.
+    pub graph: ImageFilterGraph,
+}
+
+/// A topologically ordered GPU filter graph.
+///
+/// Texture index zero is always the rendered source. Node `n` produces texture
+/// index `n + 1`, so every input index necessarily names an earlier value.
+pub struct ImageFilterGraph {
+    /// Topologically ordered operation nodes.
+    pub nodes: Vec<ImageFilterNode>,
+    /// Texture index drawn as the graph result.
+    pub output: usize,
+}
+
+impl ImageFilterGraph {
+    /// Builds the common one-input filter chain without weakening the graph
+    /// representation used by SVG filters.
+    fn linear(operations: Vec<ImageFilterOperation>) -> Self {
+        assert!(
+            !operations.is_empty(),
+            "WebCore supplied an empty Vello image-filter graph"
+        );
+        let nodes = operations
+            .into_iter()
+            .enumerate()
+            .map(|(index, operation)| ImageFilterNode {
+                inputs: vec![index],
+                operation,
+            })
+            .collect::<Vec<_>>();
+        Self {
+            output: nodes.len(),
+            nodes,
+        }
+    }
+
+    pub(crate) fn validate(&self) {
+        assert!(
+            !self.nodes.is_empty(),
+            "WebCore supplied an empty Vello image-filter graph"
+        );
+        for (node_index, node) in self.nodes.iter().enumerate() {
+            node.validate(node_index + 1);
+        }
+        assert!(
+            self.output > 0 && self.output <= self.nodes.len(),
+            "WebCore supplied an invalid Vello image-filter graph output"
+        );
+    }
+}
+
+/// One operation and its typed graph edges.
+pub struct ImageFilterNode {
+    /// Indices of source or previously produced textures.
+    pub inputs: Vec<usize>,
+    /// Operation producing this node's texture.
+    pub operation: ImageFilterOperation,
+}
+
+impl ImageFilterNode {
+    fn validate(&self, output: usize) {
+        assert_eq!(
+            self.inputs.len(),
+            self.operation.input_count(),
+            "WebCore supplied the wrong Vello filter input count"
+        );
+        assert!(
+            self.inputs.iter().all(|input| *input < output),
+            "WebCore supplied a cyclic or forward Vello filter edge"
+        );
+        self.operation.validate();
+    }
 }
 
 /// One typed operation in a GPU image-filter pipeline.
 #[derive(Clone)]
 pub enum ImageFilterOperation {
+    /// Converts the input to a black image carrying only its alpha channel.
+    SourceAlpha,
+    /// Produces a constant premultiplied color over the filter region.
+    Flood {
+        /// Unpremultiplied flood color.
+        color: Rgba8,
+        /// Additional flood opacity.
+        opacity: f32,
+    },
+    /// Translates the input with transparent pixels outside its extent.
+    Offset {
+        /// Horizontal offset in logical pixels.
+        x: f32,
+        /// Vertical offset in logical pixels.
+        y: f32,
+    },
+    /// Blends the first input over the second with a WebCore blend mode.
+    Blend {
+        /// `WebCore::BlendMode` discriminant.
+        mode: u8,
+    },
+    /// Composites the first input with the second using SVG semantics.
+    Composite {
+        /// `WebCore::CompositeOperationType` discriminant.
+        operator: u8,
+        /// Arithmetic coefficients, used only by operator six.
+        coefficients: [f32; 4],
+    },
     /// An anisotropic Gaussian blur with `WebCore` edge semantics.
     GaussianBlur {
         /// Horizontal standard deviation in logical pixels.
@@ -314,8 +413,53 @@ pub enum ImageFilterOperation {
 }
 
 impl ImageFilterOperation {
+    const fn input_count(&self) -> usize {
+        match self {
+            Self::Flood { .. } => 0,
+            Self::Blend { .. } | Self::Composite { .. } => 2,
+            Self::SourceAlpha
+            | Self::Offset { .. }
+            | Self::GaussianBlur { .. }
+            | Self::DropShadow { .. }
+            | Self::ColorMatrix { .. }
+            | Self::ComponentTransfer { .. } => 1,
+        }
+    }
+
     fn validate(&self) {
         match self {
+            Self::SourceAlpha => {}
+            Self::Flood { opacity, .. } => {
+                assert!(
+                    opacity.is_finite() && (0.0..=1.0).contains(opacity),
+                    "WebCore supplied an invalid Vello flood opacity"
+                );
+            }
+            Self::Offset { x, y } => {
+                assert!(
+                    x.is_finite() && y.is_finite(),
+                    "WebCore supplied a non-finite Vello filter offset"
+                );
+            }
+            Self::Blend { mode } => {
+                assert!(
+                    (1..=18).contains(mode),
+                    "WebCore supplied an unknown Vello blend mode"
+                );
+            }
+            Self::Composite {
+                operator,
+                coefficients,
+            } => {
+                assert!(
+                    (1..=7).contains(operator),
+                    "WebCore supplied an unknown Vello composite operator"
+                );
+                assert!(
+                    coefficients.iter().all(|value| value.is_finite()),
+                    "WebCore supplied non-finite Vello arithmetic coefficients"
+                );
+            }
             Self::GaussianBlur {
                 sigma_x,
                 sigma_y,
@@ -1151,7 +1295,7 @@ impl VelloScene {
                 self.filtered_images.push(FilteredImage {
                     image: filtered_image,
                     scene: source_scene,
-                    operations: filtered_layer.operations,
+                    graph: ImageFilterGraph::linear(filtered_layer.operations),
                 });
                 restore_composite
             }
@@ -1383,7 +1527,7 @@ impl VelloScene {
     /// Panics when geometry, transforms, image metadata, or a filter operation
     /// violates the typed WebCore-to-Vello contract.
     #[allow(clippy::too_many_arguments)]
-    pub fn draw_external_filter(
+    pub fn draw_external_filter_graph(
         &mut self,
         native_handle: usize,
         width: NonZeroU32,
@@ -1392,7 +1536,7 @@ impl VelloScene {
         image_transform: Transform2d,
         interpolation_quality: u8,
         pixel_format: u8,
-        operations: Vec<ImageFilterOperation>,
+        graph: ImageFilterGraph,
     ) {
         assert!(
             source_rect.width().is_finite()
@@ -1402,14 +1546,14 @@ impl VelloScene {
             "WebCore supplied an invalid Vello filtered-image source rectangle"
         );
         assert!(
-            !operations.is_empty(),
+            !graph.nodes.is_empty(),
             "WebCore supplied an empty Vello image-filter pipeline"
         );
         assert!(
             self.state.drop_shadow.is_none(),
             "WebCore requested a filtered Vello image with a graphics-state drop shadow"
         );
-        operations.iter().for_each(ImageFilterOperation::validate);
+        graph.validate();
 
         let quality = image_quality(interpolation_quality);
         let external = Self::external_image(native_handle, width, height, pixel_format);
@@ -1450,7 +1594,7 @@ impl VelloScene {
         self.filtered_images.push(FilteredImage {
             image: filtered_image,
             scene: source_scene,
-            operations,
+            graph,
         });
         self.operation_count += 1;
     }
@@ -1668,7 +1812,7 @@ impl VelloScene {
         self.filtered_images.push(FilteredImage {
             image,
             scene: source,
-            operations: vec![ImageFilterOperation::GaussianBlur {
+            graph: ImageFilterGraph::linear(vec![ImageFilterOperation::GaussianBlur {
                 sigma_x: (shadow.radius / 2.0)
                     .to_f32()
                     .expect("WebCore drop-shadow radius exceeds Vello precision"),
@@ -1676,7 +1820,7 @@ impl VelloScene {
                     .to_f32()
                     .expect("WebCore drop-shadow radius exceeds Vello precision"),
                 edge_mode: 0,
-            }],
+            }]),
         });
     }
 
@@ -1738,7 +1882,7 @@ impl VelloScene {
             self.filtered_images.push(FilteredImage {
                 image,
                 scene: source,
-                operations: vec![ImageFilterOperation::GaussianBlur {
+                graph: ImageFilterGraph::linear(vec![ImageFilterOperation::GaussianBlur {
                     sigma_x: (shadow.radius / 2.0)
                         .to_f32()
                         .expect("WebCore inset-shadow radius exceeds Vello precision"),
@@ -1746,7 +1890,7 @@ impl VelloScene {
                         .to_f32()
                         .expect("WebCore inset-shadow radius exceeds Vello precision"),
                     edge_mode: 0,
-                }],
+                }]),
             });
         }
         self.scene.pop_layer();

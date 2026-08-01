@@ -56,6 +56,7 @@ pub struct RenderRuntime {
     drop_shadow: DropShadowCompositor,
     color_matrix: ColorMatrixFilter,
     component_transfer: ComponentTransferFilter,
+    svg_filter: SvgFilterKernel,
     presenters: PresentationPipelines,
 }
 
@@ -114,6 +115,7 @@ impl RenderRuntime {
         let drop_shadow = DropShadowCompositor::new(&device);
         let color_matrix = ColorMatrixFilter::new(&device);
         let component_transfer = ComponentTransferFilter::new(&device);
+        let svg_filter = SvgFilterKernel::new(&device);
         let presenters = PresentationPipelines {
             rgba: TextureConverter::new(
                 &device,
@@ -145,6 +147,7 @@ impl RenderRuntime {
             drop_shadow,
             color_matrix,
             component_transfer,
+            svg_filter,
             presenters,
         })
     }
@@ -295,9 +298,85 @@ impl RenderRuntime {
                 &source,
                 Color::from_rgba8(0, 0, 0, 0),
             )?;
-            let mut filtered = source.into_texture();
-            for operation in &image.operations {
-                filtered = match operation {
+            image.graph.validate();
+            let mut textures = Vec::with_capacity(image.graph.nodes.len() + 1);
+            textures.push(Some(source.into_texture()));
+            for node in &image.graph.nodes {
+                let input = textures[*node.inputs.first().unwrap_or(&0)]
+                    .as_ref()
+                    .expect("Vello filter graph input was already consumed");
+                let input2 = textures[*node.inputs.get(1).unwrap_or(&0)]
+                    .as_ref()
+                    .expect("Vello filter graph second input was already consumed");
+                let filtered = match &node.operation {
+                    ImageFilterOperation::SourceAlpha => self.svg_filter.apply(
+                        &self.device,
+                        &self.queue,
+                        input,
+                        input2,
+                        size,
+                        SvgFilterSpec {
+                            kind: 0,
+                            mode: 0,
+                            vector: [0.0; 4],
+                        },
+                    ),
+                    ImageFilterOperation::Flood { color, opacity } => self.svg_filter.apply(
+                        &self.device,
+                        &self.queue,
+                        input,
+                        input2,
+                        size,
+                        SvgFilterSpec {
+                            kind: 1,
+                            mode: 0,
+                            vector: [
+                                f32::from(color.red) / 255.0,
+                                f32::from(color.green) / 255.0,
+                                f32::from(color.blue) / 255.0,
+                                f32::from(color.alpha) / 255.0 * *opacity,
+                            ],
+                        },
+                    ),
+                    ImageFilterOperation::Offset { x, y } => self.svg_filter.apply(
+                        &self.device,
+                        &self.queue,
+                        input,
+                        input2,
+                        size,
+                        SvgFilterSpec {
+                            kind: 2,
+                            mode: 0,
+                            vector: [*x, *y, 0.0, 0.0],
+                        },
+                    ),
+                    ImageFilterOperation::Blend { mode } => self.svg_filter.apply(
+                        &self.device,
+                        &self.queue,
+                        input,
+                        input2,
+                        size,
+                        SvgFilterSpec {
+                            kind: 3,
+                            mode: u32::from(*mode),
+                            vector: [0.0; 4],
+                        },
+                    ),
+                    ImageFilterOperation::Composite {
+                        operator,
+                        coefficients,
+                    } => self.svg_filter.apply(
+                        &self.device,
+                        &self.queue,
+                        input,
+                        input2,
+                        size,
+                        SvgFilterSpec {
+                            kind: 4,
+                            mode: u32::from(*operator),
+                            vector: *coefficients,
+                        },
+                    ),
                     ImageFilterOperation::GaussianBlur {
                         sigma_x,
                         sigma_y,
@@ -305,7 +384,7 @@ impl RenderRuntime {
                     } => self.gaussian_blur.blur(
                         &self.device,
                         &self.queue,
-                        &filtered,
+                        input,
                         size,
                         GaussianBlurSpec {
                             sigma_x: *sigma_x,
@@ -325,7 +404,7 @@ impl RenderRuntime {
                             self.gaussian_blur.blur(
                                 &self.device,
                                 &self.queue,
-                                &filtered,
+                                input,
                                 size,
                                 GaussianBlurSpec {
                                     sigma_x: *sigma_x,
@@ -337,8 +416,8 @@ impl RenderRuntime {
                         self.drop_shadow.compose(
                             &self.device,
                             &self.queue,
-                            &filtered,
-                            blurred.as_ref().unwrap_or(&filtered),
+                            input,
+                            blurred.as_ref().unwrap_or(input),
                             size,
                             [*offset_x, *offset_y],
                             [
@@ -351,13 +430,17 @@ impl RenderRuntime {
                     }
                     ImageFilterOperation::ColorMatrix { values } => {
                         self.color_matrix
-                            .apply(&self.device, &self.queue, &filtered, size, *values)
+                            .apply(&self.device, &self.queue, input, size, *values)
                     }
                     ImageFilterOperation::ComponentTransfer { values } => self
                         .component_transfer
-                        .apply(&self.device, &self.queue, &filtered, size, values),
+                        .apply(&self.device, &self.queue, input, size, values),
                 };
+                textures.push(Some(filtered));
             }
+            let filtered = textures[image.graph.output]
+                .take()
+                .expect("Vello filter graph output was already consumed");
             self.renderer.override_image(&image.image, filtered);
         }
         Ok(())
@@ -942,6 +1025,185 @@ struct ComponentTransferParameters {
 
 struct ComponentTransferFilter {
     filter: ParameterizedUnaryFilter,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct SvgFilterParameters {
+    kind: u32,
+    mode: u32,
+    _padding: [u32; 2],
+    vector: [f32; 4],
+}
+
+#[derive(Clone, Copy)]
+struct SvgFilterSpec {
+    kind: u32,
+    mode: u32,
+    vector: [f32; 4],
+}
+
+struct SvgFilterKernel {
+    bind_group_layout: wgpu::BindGroupLayout,
+    pipeline: wgpu::ComputePipeline,
+    sampler: wgpu::Sampler,
+}
+
+impl SvgFilterKernel {
+    const WORKGROUP_SIZE: u32 = 8;
+
+    fn new(device: &wgpu::Device) -> Self {
+        let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("Monel SVG filter"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::StorageTexture {
+                        access: wgpu::StorageTextureAccess::WriteOnly,
+                        format: wgpu::TextureFormat::Rgba8Unorm,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 4,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("Monel SVG filter"),
+            bind_group_layouts: &[Some(&bind_group_layout)],
+            immediate_size: 0,
+        });
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("Monel SVG filter"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("shaders/svg_filter.wgsl").into()),
+        });
+        let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("Monel SVG filter"),
+            layout: Some(&pipeline_layout),
+            module: &shader,
+            entry_point: Some("apply"),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            cache: None,
+        });
+        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("Monel SVG filter linear sampler"),
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
+        Self {
+            bind_group_layout,
+            pipeline,
+            sampler,
+        }
+    }
+
+    fn apply(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        input: &wgpu::Texture,
+        input2: &wgpu::Texture,
+        size: RenderSize,
+        spec: SvgFilterSpec,
+    ) -> wgpu::Texture {
+        let parameters = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("Monel SVG filter parameters"),
+            contents: bytemuck::bytes_of(&SvgFilterParameters {
+                kind: spec.kind,
+                mode: spec.mode,
+                _padding: [0; 2],
+                vector: spec.vector,
+            }),
+            usage: wgpu::BufferUsages::UNIFORM,
+        });
+        let destination = rgba_storage_texture(device, size, "Monel SVG filter result");
+        let input_view = input.create_view(&wgpu::TextureViewDescriptor::default());
+        let input2_view = input2.create_view(&wgpu::TextureViewDescriptor::default());
+        let destination_view = destination.create_view(&wgpu::TextureViewDescriptor::default());
+        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("Monel SVG filter bind group"),
+            layout: &self.bind_group_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&input_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&input2_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::TextureView(&destination_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: parameters.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: wgpu::BindingResource::Sampler(&self.sampler),
+                },
+            ],
+        });
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("Monel SVG filter encoder"),
+        });
+        {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("Monel SVG filter pass"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&self.pipeline);
+            pass.set_bind_group(0, &bind_group, &[]);
+            pass.dispatch_workgroups(
+                size.width.get().div_ceil(Self::WORKGROUP_SIZE),
+                size.height.get().div_ceil(Self::WORKGROUP_SIZE),
+                1,
+            );
+        }
+        queue.submit([encoder.finish()]);
+        destination
+    }
 }
 
 impl ComponentTransferFilter {
