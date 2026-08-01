@@ -3,6 +3,15 @@
 #[cfg(target_os = "ios")]
 compile_error!("Monel does not support iOS");
 
+#[cfg(target_os = "android")]
+pub use monel_android::AndroidPlatform as NativePlatform;
+#[cfg(target_os = "linux")]
+pub use monel_linux::LinuxPlatform as NativePlatform;
+#[cfg(target_os = "macos")]
+pub use monel_macos::MacOsPlatform as NativePlatform;
+#[cfg(target_os = "windows")]
+pub use monel_windows::WindowsPlatform as NativePlatform;
+
 use std::{
     marker::PhantomData,
     num::NonZeroU64,
@@ -227,11 +236,95 @@ impl<P: Platform, Policy: Persistence> WebViewBuilder<P, Policy> {
 
 #[cfg(test)]
 mod tests {
-    use super::{DataStoreError, WebsiteDataStore};
+    use super::{DataStoreError, NativePlatform, WebsiteDataStore};
+    use monel_platform::{
+        AccessibilityHost, MediaHost, NativeProcessLauncher, PermissionBroker, Platform,
+        SandboxPolicy, SystemNetwork,
+    };
+    use monel_process::ProcessRole;
+    use std::future::Future;
+
+    #[derive(Debug)]
+    struct TestAccessibility;
+
+    impl AccessibilityHost for TestAccessibility {
+        type Update = ();
+        type Error = std::convert::Infallible;
+
+        fn publish(&self, (): Self::Update) -> Result<(), Self::Error> {
+            Ok(())
+        }
+    }
+
+    #[derive(Debug)]
+    struct TestNetwork;
+
+    impl SystemNetwork for TestNetwork {
+        type Policy = ();
+
+        fn policy(&self) -> Self::Policy {}
+    }
+
+    #[derive(Debug)]
+    struct TestPermissions;
+
+    impl PermissionBroker for TestPermissions {
+        type Request = ();
+        type Response = ();
+        type Error = std::convert::Infallible;
+
+        fn request(
+            &self,
+            (): Self::Request,
+        ) -> impl Future<Output = Result<Self::Response, Self::Error>> + Send {
+            std::future::ready(Ok(()))
+        }
+    }
+
+    #[derive(Debug)]
+    struct TestMedia;
+
+    impl MediaHost for TestMedia {
+        type Command = ();
+        type Response = ();
+        type Error = std::convert::Infallible;
+
+        fn execute(
+            &self,
+            (): Self::Command,
+        ) -> impl Future<Output = Result<Self::Response, Self::Error>> + Send {
+            std::future::ready(Ok(()))
+        }
+    }
+
+    #[derive(Debug)]
+    struct TestSandbox;
+
+    impl SandboxPolicy for TestSandbox {
+        type Error = std::convert::Infallible;
+
+        fn apply<R: ProcessRole>(&self) -> Result<(), Self::Error> {
+            Ok(())
+        }
+    }
+
+    type TestPlatform = NativePlatform<
+        NativeProcessLauncher,
+        TestAccessibility,
+        TestNetwork,
+        TestPermissions,
+        TestMedia,
+        TestSandbox,
+    >;
 
     #[test]
     fn persistent_store_rejects_relative_paths() {
         let error = WebsiteDataStore::persistent("relative/path").expect_err("relative path");
         assert!(matches!(error, DataStoreError::RelativePath(_)));
+    }
+
+    #[test]
+    fn native_platform_is_selected_entirely_at_compile_time() {
+        assert_eq!(<TestPlatform as Platform>::NAME, std::env::consts::OS);
     }
 }

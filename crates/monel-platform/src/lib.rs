@@ -269,6 +269,98 @@ pub trait Platform: Send + Sync + Sized + 'static {
     type SandboxPolicy: SandboxPolicy;
 }
 
+/// Supplies the compile-time name for one native platform binding.
+pub trait PlatformName: Send + Sync + 'static {
+    /// Stable target name used in build products and tracing.
+    const NAME: &'static str;
+}
+
+struct TypeMarker<T>(PhantomData<fn() -> T>);
+
+/// A platform assembled entirely from concrete service types.
+///
+/// The binding contains no runtime platform discriminator or service state.
+/// [`PlatformServices`] owns the service values, while this type proves that
+/// every service belongs to one statically selected native platform.
+pub struct PlatformBinding<
+    Name,
+    Launcher,
+    RunLoop,
+    Graphics,
+    Windows,
+    Input,
+    Accessibility,
+    Network,
+    Permissions,
+    Media,
+    Sandbox,
+>(
+    TypeMarker<Name>,
+    TypeMarker<Launcher>,
+    TypeMarker<RunLoop>,
+    TypeMarker<Graphics>,
+    TypeMarker<Windows>,
+    TypeMarker<Input>,
+    TypeMarker<Accessibility>,
+    TypeMarker<Network>,
+    TypeMarker<Permissions>,
+    TypeMarker<Media>,
+    TypeMarker<Sandbox>,
+);
+
+impl<
+    Name,
+    Launcher,
+    RunLoop,
+    Graphics,
+    Windows,
+    Input,
+    Accessibility,
+    Network,
+    Permissions,
+    Media,
+    Sandbox,
+> Platform
+    for PlatformBinding<
+        Name,
+        Launcher,
+        RunLoop,
+        Graphics,
+        Windows,
+        Input,
+        Accessibility,
+        Network,
+        Permissions,
+        Media,
+        Sandbox,
+    >
+where
+    Name: PlatformName,
+    Launcher: ProcessLauncher,
+    RunLoop: RunLoopBridge,
+    Windows: WindowHost,
+    Graphics: GraphicsInterop<Window = Windows::Window>,
+    Input: InputHost,
+    Accessibility: AccessibilityHost,
+    Network: SystemNetwork,
+    Permissions: PermissionBroker,
+    Media: MediaHost,
+    Sandbox: SandboxPolicy,
+{
+    const NAME: &'static str = Name::NAME;
+
+    type ProcessLauncher = Launcher;
+    type RunLoopBridge = RunLoop;
+    type GraphicsInterop = Graphics;
+    type WindowHost = Windows;
+    type InputHost = Input;
+    type AccessibilityHost = Accessibility;
+    type SystemNetwork = Network;
+    type PermissionBroker = Permissions;
+    type MediaHost = Media;
+    type SandboxPolicy = Sandbox;
+}
+
 /// Owned services for exactly one compile-time platform.
 pub struct PlatformServices<P: Platform> {
     /// Auxiliary-process launcher.

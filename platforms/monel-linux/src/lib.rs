@@ -9,16 +9,39 @@ use std::{
 };
 
 use monel_frame::FrameTransport;
-use monel_platform::{GraphicsInterop, RunLoopBridge, WindowHost};
+use monel_platform::{
+    GraphicsInterop, InputHost, PlatformBinding, PlatformName, RunLoopBridge, WindowHost,
+};
 use rustix::{
     event::{EventfdFlags, eventfd},
     io::{read, write},
 };
-use wayland_client::protocol::wl_surface::WlSurface;
+use wayland_client::protocol::{wl_keyboard, wl_pointer, wl_surface::WlSurface, wl_touch};
 
 /// Selects the Linux Monel implementation at compile time.
 #[derive(Debug)]
 pub struct Linux;
+
+impl PlatformName for Linux {
+    const NAME: &'static str = "linux";
+}
+
+/// Statically assembled Linux platform with application-selected policy
+/// services and Monel's fixed `Wayland`, `Vulkan`, and run-loop adapters.
+pub type LinuxPlatform<Launcher, Accessibility, Network, Permissions, Media, Sandbox> =
+    PlatformBinding<
+        Linux,
+        Launcher,
+        LinuxRunLoop,
+        LinuxGraphicsInterop,
+        LinuxWindowHost,
+        LinuxInputHost,
+        Accessibility,
+        Network,
+        Permissions,
+        Media,
+        Sandbox,
+    >;
 
 /// Cloneable write authority for the eventfd registered with the Linux loop.
 #[derive(Debug, Clone)]
@@ -134,6 +157,25 @@ impl WindowHost for LinuxWindowHost {
             surface: configuration.surface,
         })
     }
+}
+
+/// One event received from the Wayland seat objects owned by a Monel view.
+#[derive(Debug)]
+pub enum LinuxInputEvent {
+    /// Pointer motion, button, axis, or frame event.
+    Pointer(wl_pointer::Event),
+    /// Keyboard focus, key, modifier, or repeat event.
+    Keyboard(wl_keyboard::Event),
+    /// Touch contact or touch-frame event.
+    Touch(wl_touch::Event),
+}
+
+/// Wayland seat input consumed by the UI process.
+#[derive(Debug, Default)]
+pub struct LinuxInputHost;
+
+impl InputHost for LinuxInputHost {
+    type Event = LinuxInputEvent;
 }
 
 /// One owned DMA-BUF plane.

@@ -8,7 +8,9 @@ use std::{
 };
 
 use monel_frame::FrameTransport;
-use monel_platform::{GraphicsInterop, InputHost, RunLoopBridge, WindowHost};
+use monel_platform::{
+    GraphicsInterop, InputHost, PlatformBinding, PlatformName, RunLoopBridge, WindowHost,
+};
 use ndk::{
     event::InputEvent,
     hardware_buffer::HardwareBufferRef,
@@ -19,6 +21,27 @@ use ndk::{
 /// Selects the Android Monel implementation at compile time.
 #[derive(Debug)]
 pub struct Android;
+
+impl PlatformName for Android {
+    const NAME: &'static str = "android";
+}
+
+/// Statically assembled Android platform with host-selected policy services
+/// and Monel's fixed `ALooper`, `Vulkan`, and native-window adapters.
+pub type AndroidPlatform<Launcher, Accessibility, Network, Permissions, Media, Sandbox> =
+    PlatformBinding<
+        Android,
+        Launcher,
+        AndroidRunLoop,
+        AndroidGraphicsInterop,
+        AndroidWindowHost,
+        AndroidInputHost,
+        Accessibility,
+        Network,
+        Permissions,
+        Media,
+        Sandbox,
+    >;
 
 /// Cloneable authority to wake one retained Android ALooper.
 #[derive(Debug, Clone)]

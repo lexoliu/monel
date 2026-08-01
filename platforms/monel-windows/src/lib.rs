@@ -5,7 +5,9 @@
 use std::{num::NonZeroU32, os::windows::io::OwnedHandle};
 
 use monel_frame::FrameTransport;
-use monel_platform::{GraphicsInterop, InputHost, RunLoopBridge, WindowHost};
+use monel_platform::{
+    GraphicsInterop, InputHost, PlatformBinding, PlatformName, RunLoopBridge, WindowHost,
+};
 use windows::Win32::{
     Foundation::{HWND, LPARAM, WPARAM},
     Graphics::Dxgi::Common::DXGI_FORMAT,
@@ -16,6 +18,27 @@ use windows::Win32::{
 /// Selects the Windows Monel implementation at compile time.
 #[derive(Debug)]
 pub struct Windows;
+
+impl PlatformName for Windows {
+    const NAME: &'static str = "windows";
+}
+
+/// Statically assembled Windows platform with application-selected policy
+/// services and Monel's fixed `Win32`, `D3D12`, and message-loop adapters.
+pub type WindowsPlatform<Launcher, Accessibility, Network, Permissions, Media, Sandbox> =
+    PlatformBinding<
+        Windows,
+        Launcher,
+        WindowsRunLoop,
+        WindowsGraphicsInterop,
+        WindowsWindowHost,
+        WindowsInputHost,
+        Accessibility,
+        Network,
+        Permissions,
+        Media,
+        Sandbox,
+    >;
 
 /// Cloneable authority to post a wake message to one Win32 UI thread.
 #[derive(Debug, Clone)]

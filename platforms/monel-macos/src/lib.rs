@@ -12,7 +12,9 @@ use core_foundation::{
     runloop::{CFRunLoop, CFRunLoopWakeUp},
 };
 use monel_frame::FrameTransport;
-use monel_platform::{GraphicsInterop, InputHost, RunLoopBridge, WindowHost};
+use monel_platform::{
+    GraphicsInterop, InputHost, PlatformBinding, PlatformName, RunLoopBridge, WindowHost,
+};
 use objc2::{MainThreadMarker, MainThreadOnly, rc::Retained};
 use objc2_app_kit::{NSBackingStoreType, NSEvent, NSView, NSWindow, NSWindowStyleMask};
 use objc2_foundation::{NSPoint, NSRect, NSSize, NSString};
@@ -21,6 +23,27 @@ use thiserror::Error;
 /// Selects the macOS Monel implementation at compile time.
 #[derive(Debug)]
 pub struct MacOs;
+
+impl PlatformName for MacOs {
+    const NAME: &'static str = "macos";
+}
+
+/// Statically assembled macOS platform with application-selected policy
+/// services and Monel's fixed `AppKit`, `Metal`, and Core Foundation adapters.
+pub type MacOsPlatform<Launcher, Accessibility, Network, Permissions, Media, Sandbox> =
+    PlatformBinding<
+        MacOs,
+        Launcher,
+        MacOsRunLoop,
+        MacOsGraphicsInterop,
+        MacOsWindowHost,
+        MacOsInputHost,
+        Accessibility,
+        Network,
+        Permissions,
+        Media,
+        Sandbox,
+    >;
 
 /// Cloneable wake authority for one retained Core Foundation run loop.
 #[derive(Clone)]
