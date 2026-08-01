@@ -102,6 +102,18 @@
       </svg>
       <figcaption>Primitive-region tiling</figcaption>
     </figure>
+    <figure>
+      <svg viewBox="0 0 240 180">
+        <defs>
+          <filter id="turbulence" filterUnits="userSpaceOnUse" primitiveUnits="userSpaceOnUse" x="0" y="0" width="240" height="180">
+            <feTurbulence type="fractalNoise" baseFrequency="0.025 0.04" numOctaves="4" seed="17" stitchTiles="stitch" result="noise"/>
+            <feComposite in="noise" in2="SourceGraphic" operator="in"/>
+          </filter>
+        </defs>
+        <circle cx="120" cy="90" r="58" fill="white" filter="url(#turbulence)"/>
+      </svg>
+      <figcaption>Stitched fractal turbulence</figcaption>
+    </figure>
   </section>
   <div id="result" role="status">PASS: the SVG filter DAG reached final composition.</div>
 </main>

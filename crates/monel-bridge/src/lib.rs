@@ -795,6 +795,15 @@ impl VelloSceneBridge {
                             f64::from(stage.values[1] + stage.values[3]),
                         ),
                     },
+                    13 => monel_gpu_process::scene::ImageFilterOperation::Turbulence {
+                        turbulence_type: stage.edge_mode,
+                        base_frequency: [stage.sigma_x, stage.sigma_y],
+                        num_octaves: stage.integer_values[0],
+                        seed: stage.offset_x,
+                        stitch_tiles: stage.secondary_mode != 0,
+                        tile_size: [stage.values[0], stage.values[1]],
+                        filter_scale: [stage.values[2], stage.values[3]],
+                    },
                     kind => panic!("WebCore supplied unfinished Vello image-filter kind {kind}"),
                 };
                 monel_gpu_process::scene::ImageFilterNode {

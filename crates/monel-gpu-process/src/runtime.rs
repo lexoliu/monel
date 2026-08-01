@@ -1,8 +1,9 @@
 //! GPUProcess-scoped Vello device and native render-target ownership.
 
-use std::num::NonZeroU32;
+use std::num::{NonZeroU32, NonZeroUsize};
 
 use bytemuck::{Pod, Zeroable};
+use lru::LruCache;
 use num_traits::ToPrimitive;
 use thiserror::Error;
 use vello::peniko::Color;
@@ -10,8 +11,8 @@ use wgpu::util::DeviceExt;
 
 use crate::renderer::{PageRenderer, PageTexture, RenderSize};
 use crate::scene::{
-    ExternalImage, FilteredImage, ImageFilterOperation, NativeImageFormat, PatternImage,
-    SceneSubmission,
+    ExternalImage, FilteredImage, ImageFilterNode, ImageFilterOperation, NativeImageFormat,
+    PatternImage, SceneSubmission,
 };
 
 /// Failure to initialize or execute the production GPU renderer.
@@ -58,6 +59,7 @@ pub struct RenderRuntime {
     component_transfer: ComponentTransferFilter,
     svg_filter: SvgFilterKernel,
     convolve_matrix: ConvolveMatrixFilter,
+    turbulence: TurbulenceKernel,
     filter_bounds: ParameterizedUnaryFilter,
     presenters: PresentationPipelines,
 }
@@ -119,6 +121,7 @@ impl RenderRuntime {
         let component_transfer = ComponentTransferFilter::new(&device);
         let svg_filter = SvgFilterKernel::new(&device);
         let convolve_matrix = ConvolveMatrixFilter::new(&device);
+        let turbulence = TurbulenceKernel::new(&device);
         let filter_bounds = ParameterizedUnaryFilter::new(
             &device,
             "Monel filter bounds",
@@ -159,6 +162,7 @@ impl RenderRuntime {
             component_transfer,
             svg_filter,
             convolve_matrix,
+            turbulence,
             filter_bounds,
             presenters,
         })
@@ -314,221 +318,7 @@ impl RenderRuntime {
             let mut textures = Vec::with_capacity(image.graph.nodes.len() + 1);
             textures.push(Some(source.into_texture()));
             for node in &image.graph.nodes {
-                let input = textures[*node.inputs.first().unwrap_or(&0)]
-                    .as_ref()
-                    .expect("Vello filter graph input was already consumed");
-                let input2 = textures[*node.inputs.get(1).unwrap_or(&0)]
-                    .as_ref()
-                    .expect("Vello filter graph second input was already consumed");
-                let filtered = match &node.operation {
-                    ImageFilterOperation::SourceAlpha => self.svg_filter.apply(
-                        &self.device,
-                        &self.queue,
-                        input,
-                        input2,
-                        size,
-                        SvgFilterSpec {
-                            kind: 0,
-                            mode: 0,
-                            vector: [0.0; 4],
-                        },
-                    ),
-                    ImageFilterOperation::Flood { color, opacity } => self.svg_filter.apply(
-                        &self.device,
-                        &self.queue,
-                        input,
-                        input2,
-                        size,
-                        SvgFilterSpec {
-                            kind: 1,
-                            mode: 0,
-                            vector: [
-                                f32::from(color.red) / 255.0,
-                                f32::from(color.green) / 255.0,
-                                f32::from(color.blue) / 255.0,
-                                f32::from(color.alpha) / 255.0 * *opacity,
-                            ],
-                        },
-                    ),
-                    ImageFilterOperation::Offset { x, y } => self.svg_filter.apply(
-                        &self.device,
-                        &self.queue,
-                        input,
-                        input2,
-                        size,
-                        SvgFilterSpec {
-                            kind: 2,
-                            mode: 0,
-                            vector: [*x, *y, 0.0, 0.0],
-                        },
-                    ),
-                    ImageFilterOperation::Blend { mode } => self.svg_filter.apply(
-                        &self.device,
-                        &self.queue,
-                        input,
-                        input2,
-                        size,
-                        SvgFilterSpec {
-                            kind: 3,
-                            mode: u32::from(*mode),
-                            vector: [0.0; 4],
-                        },
-                    ),
-                    ImageFilterOperation::Composite {
-                        operator,
-                        coefficients,
-                    } => self.svg_filter.apply(
-                        &self.device,
-                        &self.queue,
-                        input,
-                        input2,
-                        size,
-                        SvgFilterSpec {
-                            kind: 4,
-                            mode: u32::from(*operator),
-                            vector: *coefficients,
-                        },
-                    ),
-                    ImageFilterOperation::Morphology {
-                        operator,
-                        radius_x,
-                        radius_y,
-                    } => self.svg_filter.apply(
-                        &self.device,
-                        &self.queue,
-                        input,
-                        input2,
-                        size,
-                        SvgFilterSpec {
-                            kind: 5,
-                            mode: u32::from(*operator),
-                            vector: [*radius_x, *radius_y, 0.0, 0.0],
-                        },
-                    ),
-                    ImageFilterOperation::DisplacementMap {
-                        x_channel,
-                        y_channel,
-                        scale_x,
-                        scale_y,
-                    } => self.svg_filter.apply(
-                        &self.device,
-                        &self.queue,
-                        input,
-                        input2,
-                        size,
-                        SvgFilterSpec {
-                            kind: 6,
-                            mode: u32::from(*x_channel) | (u32::from(*y_channel) << 8),
-                            vector: [*scale_x, *scale_y, 0.0, 0.0],
-                        },
-                    ),
-                    ImageFilterOperation::ConvolveMatrix {
-                        kernel_size,
-                        kernel,
-                        divisor,
-                        bias,
-                        target,
-                        edge_mode,
-                        unit_length,
-                        preserve_alpha,
-                    } => self.convolve_matrix.apply(
-                        &self.device,
-                        &self.queue,
-                        input,
-                        size,
-                        ConvolveMatrixSpec {
-                            kernel_size: *kernel_size,
-                            kernel,
-                            divisor: *divisor,
-                            bias: *bias,
-                            target: *target,
-                            edge_mode: *edge_mode,
-                            unit_length: *unit_length,
-                            preserve_alpha: *preserve_alpha,
-                        },
-                    ),
-                    ImageFilterOperation::Tile { tile_rect } => self.svg_filter.apply(
-                        &self.device,
-                        &self.queue,
-                        input,
-                        input2,
-                        size,
-                        SvgFilterSpec {
-                            kind: 7,
-                            mode: 0,
-                            vector: [
-                                tile_rect.x0.to_f32().expect("Vello tile x exceeds f32"),
-                                tile_rect.y0.to_f32().expect("Vello tile y exceeds f32"),
-                                tile_rect
-                                    .width()
-                                    .to_f32()
-                                    .expect("Vello tile width exceeds f32"),
-                                tile_rect
-                                    .height()
-                                    .to_f32()
-                                    .expect("Vello tile height exceeds f32"),
-                            ],
-                        },
-                    ),
-                    ImageFilterOperation::GaussianBlur {
-                        sigma_x,
-                        sigma_y,
-                        edge_mode,
-                    } => self.gaussian_blur.blur(
-                        &self.device,
-                        &self.queue,
-                        input,
-                        size,
-                        GaussianBlurSpec {
-                            sigma_x: *sigma_x,
-                            sigma_y: *sigma_y,
-                            edge_mode: *edge_mode,
-                        },
-                    ),
-                    ImageFilterOperation::DropShadow {
-                        sigma_x,
-                        sigma_y,
-                        offset_x,
-                        offset_y,
-                        color,
-                        opacity,
-                    } => {
-                        let blurred = (*sigma_x > 0.0 || *sigma_y > 0.0).then(|| {
-                            self.gaussian_blur.blur(
-                                &self.device,
-                                &self.queue,
-                                input,
-                                size,
-                                GaussianBlurSpec {
-                                    sigma_x: *sigma_x,
-                                    sigma_y: *sigma_y,
-                                    edge_mode: 0,
-                                },
-                            )
-                        });
-                        self.drop_shadow.compose(
-                            &self.device,
-                            &self.queue,
-                            input,
-                            blurred.as_ref().unwrap_or(input),
-                            size,
-                            [*offset_x, *offset_y],
-                            [
-                                f32::from(color.red) / 255.0,
-                                f32::from(color.green) / 255.0,
-                                f32::from(color.blue) / 255.0,
-                                f32::from(color.alpha) / 255.0 * *opacity,
-                            ],
-                        )
-                    }
-                    ImageFilterOperation::ColorMatrix { values } => {
-                        self.color_matrix
-                            .apply(&self.device, &self.queue, input, size, *values)
-                    }
-                    ImageFilterOperation::ComponentTransfer { values } => self
-                        .component_transfer
-                        .apply(&self.device, &self.queue, input, size, values),
-                };
+                let filtered = self.execute_filter_node(node, &textures, size);
                 let full_page = node.bounds.x0 <= 0.0
                     && node.bounds.y0 <= 0.0
                     && node.bounds.x1 >= f64::from(size.width.get())
@@ -565,6 +355,258 @@ impl RenderRuntime {
             self.renderer.override_image(&image.image, filtered);
         }
         Ok(())
+    }
+
+    fn execute_filter_node(
+        &mut self,
+        node: &ImageFilterNode,
+        textures: &[Option<wgpu::Texture>],
+        size: RenderSize,
+    ) -> wgpu::Texture {
+        let input = textures[*node.inputs.first().unwrap_or(&0)]
+            .as_ref()
+            .expect("Vello filter graph input was already consumed");
+        let backdrop = textures[*node.inputs.get(1).unwrap_or(&0)]
+            .as_ref()
+            .expect("Vello filter graph second input was already consumed");
+        match &node.operation {
+            ImageFilterOperation::SourceAlpha => {
+                self.apply_svg_filter(input, backdrop, size, 0, 0, [0.0; 4])
+            }
+            ImageFilterOperation::Flood { color, opacity } => self.apply_svg_filter(
+                input,
+                backdrop,
+                size,
+                1,
+                0,
+                [
+                    f32::from(color.red) / 255.0,
+                    f32::from(color.green) / 255.0,
+                    f32::from(color.blue) / 255.0,
+                    f32::from(color.alpha) / 255.0 * *opacity,
+                ],
+            ),
+            ImageFilterOperation::Offset { x, y } => {
+                self.apply_svg_filter(input, backdrop, size, 2, 0, [*x, *y, 0.0, 0.0])
+            }
+            ImageFilterOperation::Blend { mode } => {
+                self.apply_svg_filter(input, backdrop, size, 3, u32::from(*mode), [0.0; 4])
+            }
+            ImageFilterOperation::Composite {
+                operator,
+                coefficients,
+            } => self.apply_svg_filter(
+                input,
+                backdrop,
+                size,
+                4,
+                u32::from(*operator),
+                *coefficients,
+            ),
+            ImageFilterOperation::Morphology {
+                operator,
+                radius_x,
+                radius_y,
+            } => self.apply_svg_filter(
+                input,
+                backdrop,
+                size,
+                5,
+                u32::from(*operator),
+                [*radius_x, *radius_y, 0.0, 0.0],
+            ),
+            ImageFilterOperation::DisplacementMap {
+                x_channel,
+                y_channel,
+                scale_x,
+                scale_y,
+            } => self.apply_svg_filter(
+                input,
+                backdrop,
+                size,
+                6,
+                u32::from(*x_channel) | (u32::from(*y_channel) << 8),
+                [*scale_x, *scale_y, 0.0, 0.0],
+            ),
+            ImageFilterOperation::Tile { tile_rect } => self.apply_svg_filter(
+                input,
+                backdrop,
+                size,
+                7,
+                0,
+                [
+                    tile_rect.x0.to_f32().expect("Vello tile x exceeds f32"),
+                    tile_rect.y0.to_f32().expect("Vello tile y exceeds f32"),
+                    tile_rect
+                        .width()
+                        .to_f32()
+                        .expect("Vello tile width exceeds f32"),
+                    tile_rect
+                        .height()
+                        .to_f32()
+                        .expect("Vello tile height exceeds f32"),
+                ],
+            ),
+            operation @ (ImageFilterOperation::ConvolveMatrix { .. }
+            | ImageFilterOperation::Turbulence { .. }
+            | ImageFilterOperation::GaussianBlur { .. }
+            | ImageFilterOperation::DropShadow { .. }
+            | ImageFilterOperation::ColorMatrix { .. }
+            | ImageFilterOperation::ComponentTransfer { .. }) => {
+                self.execute_special_filter(operation, input, size)
+            }
+        }
+    }
+
+    fn apply_svg_filter(
+        &self,
+        input: &wgpu::Texture,
+        backdrop: &wgpu::Texture,
+        size: RenderSize,
+        kind: u32,
+        mode: u32,
+        vector: [f32; 4],
+    ) -> wgpu::Texture {
+        self.svg_filter.apply(
+            &self.device,
+            &self.queue,
+            input,
+            backdrop,
+            size,
+            SvgFilterSpec { kind, mode, vector },
+        )
+    }
+
+    fn execute_special_filter(
+        &mut self,
+        operation: &ImageFilterOperation,
+        input: &wgpu::Texture,
+        size: RenderSize,
+    ) -> wgpu::Texture {
+        match operation {
+            ImageFilterOperation::ConvolveMatrix {
+                kernel_size,
+                kernel,
+                divisor,
+                bias,
+                target,
+                edge_mode,
+                unit_length,
+                preserve_alpha,
+            } => self.convolve_matrix.apply(
+                &self.device,
+                &self.queue,
+                input,
+                size,
+                ConvolveMatrixSpec {
+                    kernel_size: *kernel_size,
+                    kernel,
+                    divisor: *divisor,
+                    bias: *bias,
+                    target: *target,
+                    edge_mode: *edge_mode,
+                    unit_length: *unit_length,
+                    preserve_alpha: *preserve_alpha,
+                },
+            ),
+            ImageFilterOperation::Turbulence {
+                turbulence_type,
+                base_frequency,
+                num_octaves,
+                seed,
+                stitch_tiles,
+                tile_size,
+                filter_scale,
+            } => self.turbulence.apply(
+                &self.device,
+                &self.queue,
+                size,
+                &TurbulenceSpec {
+                    turbulence_type: *turbulence_type,
+                    base_frequency: *base_frequency,
+                    num_octaves: *num_octaves,
+                    seed: *seed,
+                    stitch_tiles: *stitch_tiles,
+                    tile_size: *tile_size,
+                    filter_scale: *filter_scale,
+                },
+            ),
+            ImageFilterOperation::GaussianBlur {
+                sigma_x,
+                sigma_y,
+                edge_mode,
+            } => self.gaussian_blur.blur(
+                &self.device,
+                &self.queue,
+                input,
+                size,
+                GaussianBlurSpec {
+                    sigma_x: *sigma_x,
+                    sigma_y: *sigma_y,
+                    edge_mode: *edge_mode,
+                },
+            ),
+            ImageFilterOperation::DropShadow {
+                sigma_x,
+                sigma_y,
+                offset_x,
+                offset_y,
+                color,
+                opacity,
+            } => self.execute_drop_shadow(
+                input,
+                size,
+                [*sigma_x, *sigma_y],
+                [*offset_x, *offset_y],
+                [
+                    f32::from(color.red) / 255.0,
+                    f32::from(color.green) / 255.0,
+                    f32::from(color.blue) / 255.0,
+                    f32::from(color.alpha) / 255.0 * *opacity,
+                ],
+            ),
+            ImageFilterOperation::ColorMatrix { values } => {
+                self.color_matrix
+                    .apply(&self.device, &self.queue, input, size, *values)
+            }
+            ImageFilterOperation::ComponentTransfer { values } => {
+                self.component_transfer
+                    .apply(&self.device, &self.queue, input, size, values)
+            }
+            _ => unreachable!("typed Vello special-filter dispatch invariant was violated"),
+        }
+    }
+
+    fn execute_drop_shadow(
+        &self,
+        input: &wgpu::Texture,
+        size: RenderSize,
+        sigma: [f32; 2],
+        offset: [f32; 2],
+        color: [f32; 4],
+    ) -> wgpu::Texture {
+        let blurred = (sigma[0] > 0.0 || sigma[1] > 0.0).then(|| {
+            self.gaussian_blur.blur(
+                &self.device,
+                &self.queue,
+                input,
+                size,
+                GaussianBlurSpec {
+                    sigma_x: sigma[0],
+                    sigma_y: sigma[1],
+                    edge_mode: 0,
+                },
+            )
+        });
+        self.drop_shadow.compose(
+            &self.device,
+            &self.queue,
+            input,
+            blurred.as_ref().unwrap_or(input),
+            size,
+            offset,
+            color,
+        )
     }
 
     #[cfg(target_os = "macos")]
@@ -728,6 +770,297 @@ impl RenderRuntime {
                 .create_texture_from_hal::<Metal>(texture, &descriptor)
         };
         PageTexture::from_imported(texture, size)
+    }
+}
+
+struct TurbulenceSpec {
+    turbulence_type: u8,
+    base_frequency: [f32; 2],
+    num_octaves: u32,
+    seed: f32,
+    stitch_tiles: bool,
+    tile_size: [f32; 2],
+    filter_scale: [f32; 2],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct TurbulenceParameters {
+    header: [u32; 4],
+    base_frequency: [f32; 2],
+    filter_scale: [f32; 2],
+    stitch: [i32; 4],
+}
+
+struct TurbulenceTableBuffers {
+    lattice_selector: wgpu::Buffer,
+    gradients: wgpu::Buffer,
+}
+
+struct TurbulenceKernel {
+    bind_group_layout: wgpu::BindGroupLayout,
+    pipeline: wgpu::ComputePipeline,
+    tables: LruCache<i64, TurbulenceTableBuffers>,
+}
+
+impl TurbulenceKernel {
+    const WORKGROUP_SIZE: u32 = 8;
+    const TABLE_CACHE_CAPACITY: usize = 64;
+    const RANDOM_MAXIMUM: i64 = 2_147_483_647;
+    const BLOCK_SIZE: usize = 256;
+    const LATTICE_SIZE: usize = 2 * Self::BLOCK_SIZE + 2;
+
+    fn new(device: &wgpu::Device) -> Self {
+        let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("Monel turbulence filter"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::StorageTexture {
+                        access: wgpu::StorageTextureAccess::WriteOnly,
+                        format: wgpu::TextureFormat::Rgba8Unorm,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+            ],
+        });
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("Monel turbulence pipeline"),
+            bind_group_layouts: &[Some(&bind_group_layout)],
+            immediate_size: 0,
+        });
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("Monel turbulence shader"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("shaders/turbulence.wgsl").into()),
+        });
+        let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("Monel turbulence pipeline"),
+            layout: Some(&pipeline_layout),
+            module: &shader,
+            entry_point: Some("apply"),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            cache: None,
+        });
+        Self {
+            bind_group_layout,
+            pipeline,
+            tables: LruCache::new(
+                NonZeroUsize::new(Self::TABLE_CACHE_CAPACITY)
+                    .expect("turbulence table cache capacity must be nonzero"),
+            ),
+        }
+    }
+
+    fn normalized_seed(seed: f32) -> i64 {
+        let mut seed = seed
+            .to_i64()
+            .expect("finite WebCore turbulence seed exceeds i64");
+        if seed <= 0 {
+            seed = -(seed % (Self::RANDOM_MAXIMUM - 1)) + 1;
+        }
+        seed.min(Self::RANDOM_MAXIMUM - 1)
+    }
+
+    fn random(seed: &mut i64) -> i64 {
+        const AMPLITUDE: i64 = 16_807;
+        const QUOTIENT: i64 = 127_773;
+        const REMAINDER: i64 = 2_836;
+        let mut result = AMPLITUDE * (*seed % QUOTIENT) - REMAINDER * (*seed / QUOTIENT);
+        if result <= 0 {
+            result += Self::RANDOM_MAXIMUM;
+        }
+        *seed = result;
+        result
+    }
+
+    fn create_tables(device: &wgpu::Device, mut seed: i64) -> TurbulenceTableBuffers {
+        let mut gradients = Vec::with_capacity(4 * Self::BLOCK_SIZE);
+        for _ in 0..4 {
+            for _ in 0..Self::BLOCK_SIZE {
+                let gradient = loop {
+                    let x = ((Self::random(&mut seed) % 512) - 256)
+                        .to_f32()
+                        .expect("bounded turbulence gradient exceeds f32")
+                        / 256.0;
+                    let y = ((Self::random(&mut seed) % 512) - 256)
+                        .to_f32()
+                        .expect("bounded turbulence gradient exceeds f32")
+                        / 256.0;
+                    if x != 0.0 || y != 0.0 {
+                        let normalization = x.hypot(y);
+                        break [x / normalization, y / normalization];
+                    }
+                };
+                gradients.push(gradient);
+            }
+        }
+
+        let mut lattice_selector = [0_u32; Self::LATTICE_SIZE];
+        for (index, selector) in lattice_selector[..Self::BLOCK_SIZE].iter_mut().enumerate() {
+            *selector = u32::try_from(index).expect("turbulence lattice index exceeds u32");
+        }
+        for index in (1..Self::BLOCK_SIZE).rev() {
+            let random_index = usize::try_from(
+                Self::random(&mut seed)
+                    % i64::try_from(Self::BLOCK_SIZE).expect("block size exceeds i64"),
+            )
+            .expect("turbulence random index is negative");
+            lattice_selector.swap(index, random_index);
+        }
+        for index in 0..Self::BLOCK_SIZE + 2 {
+            lattice_selector[Self::BLOCK_SIZE + index] = lattice_selector[index];
+        }
+        TurbulenceTableBuffers {
+            lattice_selector: device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("Monel turbulence lattice selector"),
+                contents: bytemuck::cast_slice(&lattice_selector),
+                usage: wgpu::BufferUsages::STORAGE,
+            }),
+            gradients: device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("Monel turbulence gradients"),
+                contents: bytemuck::cast_slice(&gradients),
+                usage: wgpu::BufferUsages::STORAGE,
+            }),
+        }
+    }
+
+    fn stitching(spec: &TurbulenceSpec) -> ([f32; 2], [i32; 4]) {
+        let mut frequency = spec.base_frequency;
+        if !spec.stitch_tiles {
+            return (frequency, [0; 4]);
+        }
+        let tile_size = [spec.tile_size[0].round(), spec.tile_size[1].round()];
+        for axis in 0..2 {
+            if frequency[axis] == 0.0 {
+                continue;
+            }
+            let low = (tile_size[axis] * frequency[axis]).floor() / tile_size[axis];
+            let high = (tile_size[axis] * frequency[axis]).ceil() / tile_size[axis];
+            frequency[axis] = if frequency[axis] / low < high / frequency[axis] {
+                low
+            } else {
+                high
+            };
+        }
+        let width = (tile_size[0] * frequency[0])
+            .round()
+            .to_i32()
+            .expect("turbulence stitch width exceeds i32");
+        let height = (tile_size[1] * frequency[1])
+            .round()
+            .to_i32()
+            .expect("turbulence stitch height exceeds i32");
+        (
+            [frequency[0], frequency[1]],
+            [width, height, 4096 + width, 4096 + height],
+        )
+    }
+
+    fn apply(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        size: RenderSize,
+        spec: &TurbulenceSpec,
+    ) -> wgpu::Texture {
+        let seed = Self::normalized_seed(spec.seed);
+        if !self.tables.contains(&seed) {
+            self.tables.put(seed, Self::create_tables(device, seed));
+        }
+        let tables = self
+            .tables
+            .get(&seed)
+            .expect("inserted turbulence tables disappeared");
+        let (base_frequency, stitch) = Self::stitching(spec);
+        let parameters = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("Monel turbulence parameters"),
+            contents: bytemuck::bytes_of(&TurbulenceParameters {
+                header: [
+                    u32::from(spec.turbulence_type),
+                    spec.num_octaves,
+                    u32::from(spec.stitch_tiles),
+                    0,
+                ],
+                base_frequency,
+                filter_scale: spec.filter_scale,
+                stitch,
+            }),
+            usage: wgpu::BufferUsages::UNIFORM,
+        });
+        let destination = rgba_storage_texture(device, size, "Monel turbulence result");
+        let destination_view = destination.create_view(&wgpu::TextureViewDescriptor::default());
+        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("Monel turbulence bind group"),
+            layout: &self.bind_group_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&destination_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: parameters.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: tables.lattice_selector.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: tables.gradients.as_entire_binding(),
+                },
+            ],
+        });
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("Monel turbulence encoder"),
+        });
+        {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("Monel turbulence pass"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&self.pipeline);
+            pass.set_bind_group(0, &bind_group, &[]);
+            pass.dispatch_workgroups(
+                size.width.get().div_ceil(Self::WORKGROUP_SIZE),
+                size.height.get().div_ceil(Self::WORKGROUP_SIZE),
+                1,
+            );
+        }
+        queue.submit([encoder.finish()]);
+        destination
     }
 }
 
@@ -1183,6 +1516,7 @@ struct ConvolveMatrixParameters {
     padding: [u32; 2],
 }
 
+#[derive(Clone, Copy)]
 struct ConvolveMatrixSpec<'a> {
     kernel_size: [u32; 2],
     kernel: &'a [f32],
@@ -1455,7 +1789,7 @@ impl SvgFilterKernel {
         });
         let destination = rgba_storage_texture(device, size, "Monel SVG filter result");
         let input_view = input.create_view(&wgpu::TextureViewDescriptor::default());
-        let input2_view = input2.create_view(&wgpu::TextureViewDescriptor::default());
+        let backdrop_view = input2.create_view(&wgpu::TextureViewDescriptor::default());
         let destination_view = destination.create_view(&wgpu::TextureViewDescriptor::default());
         let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("Monel SVG filter bind group"),
@@ -1467,7 +1801,7 @@ impl SvgFilterKernel {
                 },
                 wgpu::BindGroupEntry {
                     binding: 1,
-                    resource: wgpu::BindingResource::TextureView(&input2_view),
+                    resource: wgpu::BindingResource::TextureView(&backdrop_view),
                 },
                 wgpu::BindGroupEntry {
                     binding: 2,
@@ -1858,7 +2192,7 @@ mod tests {
         );
         let filtered = PageTexture::from_imported(filtered, size);
         let pixels = readback_rgba8(&runtime.device, &runtime.queue, &filtered);
-        for pixel in pixels.chunks_exact(4) {
+        for pixel in pixels.as_chunks::<4>().0 {
             if pixel[3] == 0 {
                 continue;
             }
@@ -1924,6 +2258,49 @@ mod tests {
         for (x, y) in [(6, 6), (14, 6), (22, 14), (30, 30)] {
             let pixel = &pixels[(y * 32 + x) * 4..][..4];
             assert_eq!(pixel, &[0, 0, 0, 0], "tile leaked at {x},{y}");
+        }
+    }
+
+    #[test]
+    fn turbulence_uses_the_webcore_random_sequence() {
+        let mut seed = 1;
+        let mut value = 0;
+        for _ in 0..10_000 {
+            value = super::TurbulenceKernel::random(&mut seed);
+        }
+        assert_eq!(value, 1_043_618_065);
+    }
+
+    #[test]
+    fn stitched_turbulence_has_identical_opposite_edges() {
+        let mut runtime = RenderRuntime::new().expect("real Monel render runtime");
+        let size = RenderSize {
+            width: NonZeroU32::new(33).expect("nonzero width"),
+            height: NonZeroU32::new(33).expect("nonzero height"),
+        };
+        let filtered = runtime.turbulence.apply(
+            &runtime.device,
+            &runtime.queue,
+            size,
+            &super::TurbulenceSpec {
+                turbulence_type: 1,
+                base_frequency: [0.125, 0.125],
+                num_octaves: 3,
+                seed: 17.0,
+                stitch_tiles: true,
+                tile_size: [32.0, 32.0],
+                filter_scale: [1.0, 1.0],
+            },
+        );
+        let filtered = PageTexture::from_imported(filtered, size);
+        let pixels = readback_rgba8(&runtime.device, &runtime.queue, &filtered);
+        for coordinate in 0..33 {
+            let left = &pixels[(coordinate * 33) * 4..][..4];
+            let right = &pixels[(coordinate * 33 + 32) * 4..][..4];
+            assert_eq!(left, right, "horizontal turbulence seam at {coordinate}");
+            let top = &pixels[coordinate * 4..][..4];
+            let bottom = &pixels[(32 * 33 + coordinate) * 4..][..4];
+            assert_eq!(top, bottom, "vertical turbulence seam at {coordinate}");
         }
     }
 

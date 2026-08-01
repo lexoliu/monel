@@ -376,7 +376,7 @@ pub enum ImageFilterOperation {
         /// Vertical offset in logical pixels.
         y: f32,
     },
-    /// Blends the first input over the second with a WebCore blend mode.
+    /// Blends the first input over the second with a `WebCore` blend mode.
     Blend {
         /// `WebCore::BlendMode` discriminant.
         mode: u8,
@@ -432,6 +432,23 @@ pub enum ImageFilterOperation {
         /// Absolute logical tile rectangle.
         tile_rect: Rect,
     },
+    /// Generates SVG turbulence or fractal noise directly on the GPU.
+    Turbulence {
+        /// `WebCore::TurbulenceType` discriminant.
+        turbulence_type: u8,
+        /// Base frequencies in filter coordinates.
+        base_frequency: [f32; 2],
+        /// Number of summed noise octaves.
+        num_octaves: u32,
+        /// SVG seed before WebCore-compatible integer conversion.
+        seed: f32,
+        /// Whether opposite primitive-subregion edges stitch seamlessly.
+        stitch_tiles: bool,
+        /// Rounded primitive-subregion extent used for stitching.
+        tile_size: [f32; 2],
+        /// Physical-to-filter coordinate scale.
+        filter_scale: [f32; 2],
+    },
     /// An anisotropic Gaussian blur with `WebCore` edge semantics.
     GaussianBlur {
         /// Horizontal standard deviation in logical pixels.
@@ -471,7 +488,7 @@ pub enum ImageFilterOperation {
 impl ImageFilterOperation {
     const fn input_count(&self) -> usize {
         match self {
-            Self::Flood { .. } => 0,
+            Self::Flood { .. } | Self::Turbulence { .. } => 0,
             Self::Blend { .. } | Self::Composite { .. } | Self::DisplacementMap { .. } => 2,
             Self::SourceAlpha
             | Self::Offset { .. }
@@ -487,7 +504,24 @@ impl ImageFilterOperation {
 
     fn validate(&self) {
         match self {
-            Self::SourceAlpha => {}
+            Self::SourceAlpha | Self::ComponentTransfer { .. } => {}
+            operation @ (Self::Flood { .. }
+            | Self::Offset { .. }
+            | Self::Blend { .. }
+            | Self::Composite { .. }) => operation.validate_composition(),
+            operation @ (Self::Morphology { .. }
+            | Self::DisplacementMap { .. }
+            | Self::ConvolveMatrix { .. }
+            | Self::Tile { .. }) => operation.validate_spatial(),
+            operation @ (Self::Turbulence { .. }
+            | Self::GaussianBlur { .. }
+            | Self::DropShadow { .. }
+            | Self::ColorMatrix { .. }) => operation.validate_advanced(),
+        }
+    }
+
+    fn validate_composition(&self) {
+        match self {
             Self::Flood { opacity, .. } => {
                 assert!(
                     opacity.is_finite() && (0.0..=1.0).contains(opacity),
@@ -519,6 +553,12 @@ impl ImageFilterOperation {
                     "WebCore supplied non-finite Vello arithmetic coefficients"
                 );
             }
+            _ => unreachable!("typed Vello composition validation invariant was violated"),
+        }
+    }
+
+    fn validate_spatial(&self) {
+        match self {
             Self::Morphology {
                 operator,
                 radius_x,
@@ -606,6 +646,40 @@ impl ImageFilterOperation {
                     "WebCore supplied invalid Vello tile geometry"
                 );
             }
+            _ => unreachable!("typed Vello spatial validation invariant was violated"),
+        }
+    }
+
+    fn validate_advanced(&self) {
+        match self {
+            Self::Turbulence {
+                turbulence_type,
+                base_frequency,
+                num_octaves,
+                seed,
+                tile_size,
+                filter_scale,
+                ..
+            } => {
+                assert!(
+                    (1..=2).contains(turbulence_type),
+                    "WebCore supplied an unknown Vello turbulence type"
+                );
+                assert!(
+                    base_frequency
+                        .iter()
+                        .all(|value| value.is_finite() && *value >= 0.0)
+                        && *num_octaves > 0
+                        && seed.is_finite()
+                        && tile_size
+                            .iter()
+                            .all(|value| value.is_finite() && *value > 0.0)
+                        && filter_scale
+                            .iter()
+                            .all(|value| value.is_finite() && *value > 0.0),
+                    "WebCore supplied invalid Vello turbulence parameters"
+                );
+            }
             Self::GaussianBlur {
                 sigma_x,
                 sigma_y,
@@ -654,7 +728,7 @@ impl ImageFilterOperation {
                     "WebCore supplied a non-finite Vello color matrix"
                 );
             }
-            Self::ComponentTransfer { .. } => {}
+            _ => unreachable!("typed Vello advanced validation invariant was violated"),
         }
     }
 }

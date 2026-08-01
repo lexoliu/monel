@@ -17,10 +17,11 @@ media = [
     "dep:waterkit-screen",
     "dep:waterkit-video",
 ]
-rendering = ["dep:pollster", "dep:thiserror", "dep:vello", "dep:wgpu"]
+rendering = ["dep:lru", "dep:pollster", "dep:thiserror", "dep:vello", "dep:wgpu"]
 
 [dependencies]
 bytemuck.workspace = true
+lru = { workspace = true, optional = true }
 num-traits.workspace = true
 pollster = { workspace = true, optional = true }
 thiserror = { workspace = true, optional = true }
