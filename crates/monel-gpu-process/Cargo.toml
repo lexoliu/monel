@@ -46,6 +46,10 @@ ash.workspace = true
 ndk.workspace = true
 wgpu-hal.workspace = true
 
+[target.'cfg(target_os = "linux")'.dependencies]
+ash.workspace = true
+wgpu-hal.workspace = true
+
 [target.'cfg(target_os = "windows")'.dependencies]
 wgpu-hal.workspace = true
 windows.workspace = true

@@ -12,7 +12,7 @@ use wgpu::util::DeviceExt;
 use crate::renderer::{PageRenderer, PageTexture, RenderSize};
 use crate::scene::{
     ExternalImage, FilterImageSource, FilteredImage, ImageFilterNode, ImageFilterOperation,
-    NativeImageFormat, PatternImage, Rgba8, SceneSubmission,
+    NativeImageDescriptor, NativeImageFormat, PatternImage, Rgba8, SceneSubmission,
 };
 
 /// Failure to initialize or execute the production GPU renderer.
@@ -70,6 +70,13 @@ struct PresentationPipelines {
     rgba: TextureConverter,
     bgra: TextureConverter,
     bgrx: TextureConverter,
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy)]
+struct VulkanTextureUsage {
+    api: wgpu::TextureUsages,
+    hal: wgpu::TextureUses,
 }
 
 impl RenderRuntime {
@@ -676,7 +683,12 @@ impl RenderRuntime {
         destination_rect: vello::kurbo::Rect,
         size: RenderSize,
     ) -> wgpu::Texture {
-        #[cfg(any(target_os = "android", target_os = "macos", target_os = "windows"))]
+        #[cfg(any(
+            target_os = "android",
+            target_os = "linux",
+            target_os = "macos",
+            target_os = "windows"
+        ))]
         {
             let (width, height) = source.size();
             #[cfg(target_os = "android")]
@@ -692,6 +704,16 @@ impl RenderRuntime {
             let imported = unsafe {
                 self.import_iosurface(
                     source.native_handle().surface().as_ptr(),
+                    width,
+                    height,
+                    source.format(),
+                )
+            };
+            #[cfg(target_os = "linux")]
+            let imported = unsafe {
+                self.import_dma_buf(
+                    source.native_handle().descriptor(),
+                    source.native_handle().dma_buf_layout(),
                     width,
                     height,
                     source.format(),
@@ -715,14 +737,24 @@ impl RenderRuntime {
                 destination_rect,
             )
         }
-        #[cfg(not(any(target_os = "android", target_os = "macos", target_os = "windows")))]
+        #[cfg(not(any(
+            target_os = "android",
+            target_os = "linux",
+            target_os = "macos",
+            target_os = "windows"
+        )))]
         {
             let _ = (source, source_rect, destination_rect, size);
             panic!("FEImage import is not implemented for this Monel platform adapter");
         }
     }
 
-    #[cfg(any(target_os = "android", target_os = "macos", target_os = "windows"))]
+    #[cfg(any(
+        target_os = "android",
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "windows"
+    ))]
     fn bind_external_images(&mut self, images: &[ExternalImage]) {
         for image in images {
             #[cfg(target_os = "android")]
@@ -738,6 +770,16 @@ impl RenderRuntime {
             let source = unsafe {
                 self.import_iosurface(
                     image.native_handle.surface().as_ptr(),
+                    image.width,
+                    image.height,
+                    image.format,
+                )
+            };
+            #[cfg(target_os = "linux")]
+            let source = unsafe {
+                self.import_dma_buf(
+                    image.native_handle.descriptor(),
+                    image.native_handle.dma_buf_layout(),
                     image.width,
                     image.height,
                     image.format,
@@ -774,7 +816,12 @@ impl RenderRuntime {
         }
     }
 
-    #[cfg(not(any(target_os = "android", target_os = "macos", target_os = "windows")))]
+    #[cfg(not(any(
+        target_os = "android",
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "windows"
+    )))]
     fn bind_external_images(&mut self, images: &[ExternalImage]) {
         assert!(
             images.is_empty(),
@@ -799,6 +846,100 @@ impl RenderRuntime {
                 | wgpu::TextureUsages::STORAGE_BINDING,
             view_formats: &[],
         })
+    }
+
+    /// Imports a platform-native page target with writable GPU usage.
+    ///
+    /// # Safety
+    ///
+    /// The descriptor must name an image created for shader-write access by a
+    /// graphics adapter compatible with this runtime.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the handle cannot be represented on the selected platform
+    /// or the native graphics API rejects the target.
+    pub unsafe fn import_native_render_target(
+        &self,
+        image: NativeImageDescriptor,
+    ) -> (PageTexture, NativeImageFormat) {
+        let format = image.format();
+        #[cfg(target_os = "macos")]
+        let target = unsafe {
+            self.import_iosurface(
+                image.raw_handle() as *mut objc2_io_surface::IOSurfaceRef,
+                image.width(),
+                image.height(),
+                format,
+            )
+        };
+        #[cfg(target_os = "linux")]
+        let target = {
+            use std::os::fd::{BorrowedFd, RawFd};
+
+            let raw = RawFd::try_from(image.raw_handle())
+                .expect("WebCore supplied a DMA-BUF descriptor outside the fd range");
+            assert!(raw >= 0, "WebCore supplied a negative DMA-BUF descriptor");
+            let descriptor = unsafe { BorrowedFd::borrow_raw(raw) };
+            unsafe {
+                self.import_dma_buf_with_usage(
+                    descriptor,
+                    image.dma_buf_layout(),
+                    image.width(),
+                    image.height(),
+                    format,
+                    VulkanTextureUsage {
+                        api: wgpu::TextureUsages::STORAGE_BINDING
+                            | wgpu::TextureUsages::TEXTURE_BINDING
+                            | wgpu::TextureUsages::COPY_SRC,
+                        hal: wgpu::TextureUses::STORAGE_WRITE_ONLY
+                            | wgpu::TextureUses::RESOURCE
+                            | wgpu::TextureUses::COPY_SRC,
+                    },
+                )
+            }
+        };
+        #[cfg(target_os = "windows")]
+        let target = {
+            use std::os::windows::io::{BorrowedHandle, RawHandle};
+
+            let raw = image.raw_handle() as RawHandle;
+            assert!(
+                !raw.is_null(),
+                "WebCore supplied a null D3D12 target handle"
+            );
+            let handle = unsafe { BorrowedHandle::borrow_raw(raw) };
+            unsafe {
+                self.import_d3d12_shared_texture_with_usage(
+                    handle,
+                    image.width(),
+                    image.height(),
+                    format,
+                    wgpu::TextureUsages::STORAGE_BINDING
+                        | wgpu::TextureUsages::TEXTURE_BINDING
+                        | wgpu::TextureUsages::COPY_SRC,
+                    windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                )
+            }
+        };
+        #[cfg(target_os = "android")]
+        let target = {
+            use std::ptr::NonNull;
+
+            let pointer = NonNull::new(image.raw_handle() as *mut _)
+                .expect("WebCore supplied a null target AHardwareBuffer");
+            let borrowed = unsafe { ndk::hardware_buffer::HardwareBuffer::from_ptr(pointer) };
+            unsafe {
+                android_hardware_buffer::import_render_target(
+                    &self.device,
+                    &borrowed,
+                    image.width(),
+                    image.height(),
+                    format,
+                )
+            }
+        };
+        (target, format)
     }
 
     /// Imports an `IOSurface` as a Metal texture in this runtime's wgpu device.
@@ -925,6 +1066,28 @@ impl RenderRuntime {
         height: NonZeroU32,
         format: NativeImageFormat,
     ) -> PageTexture {
+        unsafe {
+            self.import_d3d12_shared_texture_with_usage(
+                handle,
+                width,
+                height,
+                format,
+                wgpu::TextureUsages::TEXTURE_BINDING,
+                windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_FLAG_NONE,
+            )
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    unsafe fn import_d3d12_shared_texture_with_usage(
+        &self,
+        handle: std::os::windows::io::BorrowedHandle<'_>,
+        width: NonZeroU32,
+        height: NonZeroU32,
+        format: NativeImageFormat,
+        usage: wgpu::TextureUsages,
+        required_flags: windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_FLAGS,
+    ) -> PageTexture {
         use std::os::windows::io::AsRawHandle;
         use wgpu_hal::api::Dx12;
         use windows::Win32::{
@@ -955,9 +1118,7 @@ impl RenderRuntime {
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
             format: wgpu_format,
-            usage: wgpu::TextureUsages::STORAGE_BINDING
-                | wgpu::TextureUsages::TEXTURE_BINDING
-                | wgpu::TextureUsages::COPY_SRC,
+            usage,
             view_formats: &[],
         };
         let texture = {
@@ -1001,6 +1162,10 @@ impl RenderRuntime {
                 native_descriptor.SampleDesc.Count, 1,
                 "Monel shared D3D12 page textures must not be multisampled"
             );
+            assert!(
+                native_descriptor.Flags.contains(required_flags),
+                "Monel shared D3D12 texture lacks its required resource flags"
+            );
             unsafe {
                 wgpu_hal::dx12::Device::texture_from_raw(
                     resource,
@@ -1017,6 +1182,108 @@ impl RenderRuntime {
                 .create_texture_from_hal::<Dx12>(texture, &descriptor)
         };
         PageTexture::from_imported(texture, size)
+    }
+
+    /// Imports a single-plane DMA-BUF as a sampled Vulkan texture without a
+    /// CPU copy.
+    ///
+    /// # Safety
+    ///
+    /// The descriptor and explicit plane layout must identify the same
+    /// allocation produced by the compatible Vulkan adapter. The caller must
+    /// wait for the acquire sync file before reading the returned texture.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the runtime is not using Vulkan, the required external
+    /// memory extensions are unavailable, or Vulkan rejects the metadata.
+    #[cfg(target_os = "linux")]
+    pub unsafe fn import_dma_buf(
+        &self,
+        dma_buf: std::os::fd::BorrowedFd<'_>,
+        layout: crate::scene::DmaBufLayout,
+        width: NonZeroU32,
+        height: NonZeroU32,
+        format: NativeImageFormat,
+    ) -> PageTexture {
+        unsafe {
+            self.import_dma_buf_with_usage(
+                dma_buf,
+                layout,
+                width,
+                height,
+                format,
+                VulkanTextureUsage {
+                    api: wgpu::TextureUsages::TEXTURE_BINDING,
+                    hal: wgpu::TextureUses::RESOURCE,
+                },
+            )
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    unsafe fn import_dma_buf_with_usage(
+        &self,
+        dma_buf: std::os::fd::BorrowedFd<'_>,
+        layout: crate::scene::DmaBufLayout,
+        width: NonZeroU32,
+        height: NonZeroU32,
+        format: NativeImageFormat,
+        usage: VulkanTextureUsage,
+    ) -> PageTexture {
+        use wgpu_hal::api::Vulkan;
+
+        let wgpu_format = match format {
+            NativeImageFormat::Rgba8 => wgpu::TextureFormat::Rgba8Unorm,
+            NativeImageFormat::Bgrx8 | NativeImageFormat::Bgra8 => wgpu::TextureFormat::Bgra8Unorm,
+        };
+        let descriptor = wgpu::TextureDescriptor {
+            label: Some("Monel Vello DMA-BUF"),
+            size: wgpu::Extent3d {
+                width: width.get(),
+                height: height.get(),
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu_format,
+            usage: usage.api,
+            view_formats: &[],
+        };
+        let texture = {
+            let hal_device = unsafe { self.device.as_hal::<Vulkan>() }
+                .expect("Monel DMA-BUF import requires the wgpu Vulkan backend");
+            let owned_descriptor = dma_buf
+                .try_clone_to_owned()
+                .expect("Monel failed to transfer DMA-BUF ownership to Vulkan");
+            let hal_descriptor = wgpu_hal::TextureDescriptor {
+                label: descriptor.label,
+                size: descriptor.size,
+                mip_level_count: descriptor.mip_level_count,
+                sample_count: descriptor.sample_count,
+                dimension: descriptor.dimension,
+                format: descriptor.format,
+                usage: usage.hal,
+                memory_flags: wgpu_hal::MemoryFlags::empty(),
+                view_formats: Vec::new(),
+            };
+            unsafe {
+                hal_device.texture_from_dmabuf_fd(
+                    owned_descriptor,
+                    &hal_descriptor,
+                    layout.modifier(),
+                    layout.stride(),
+                    layout.offset(),
+                )
+            }
+            .expect("Vulkan rejected the Monel DMA-BUF image")
+        };
+        let texture = unsafe {
+            self.device
+                .create_texture_from_hal::<Vulkan>(texture, &descriptor)
+        };
+        PageTexture::from_imported(texture, RenderSize { width, height })
     }
 
     /// Imports one strong `AHardwareBuffer` reference as a sampled Vulkan
@@ -1067,6 +1334,13 @@ mod android_hardware_buffer {
         format: vk::Format,
     }
 
+    #[derive(Clone, Copy)]
+    struct ImportUsage {
+        native: HardwareBufferUsage,
+        api: wgpu::TextureUsages,
+        hal: wgpu::TextureUses,
+    }
+
     pub(super) unsafe fn import(
         device: &wgpu::Device,
         buffer: &HardwareBuffer,
@@ -1074,8 +1348,60 @@ mod android_hardware_buffer {
         height: NonZeroU32,
         format: NativeImageFormat,
     ) -> PageTexture {
-        validate_description(buffer, width, height, format);
-        let descriptor = texture_descriptor(width, height);
+        unsafe {
+            import_with_usage(
+                device,
+                buffer,
+                width,
+                height,
+                format,
+                ImportUsage {
+                    native: HardwareBufferUsage::GPU_SAMPLED_IMAGE,
+                    api: wgpu::TextureUsages::TEXTURE_BINDING,
+                    hal: wgpu::TextureUses::RESOURCE,
+                },
+            )
+        }
+    }
+
+    pub(super) unsafe fn import_render_target(
+        device: &wgpu::Device,
+        buffer: &HardwareBuffer,
+        width: NonZeroU32,
+        height: NonZeroU32,
+        format: NativeImageFormat,
+    ) -> PageTexture {
+        unsafe {
+            import_with_usage(
+                device,
+                buffer,
+                width,
+                height,
+                format,
+                ImportUsage {
+                    native: HardwareBufferUsage::GPU_SAMPLED_IMAGE
+                        | HardwareBufferUsage::GPU_FRAMEBUFFER,
+                    api: wgpu::TextureUsages::STORAGE_BINDING
+                        | wgpu::TextureUsages::TEXTURE_BINDING
+                        | wgpu::TextureUsages::COPY_SRC,
+                    hal: wgpu::TextureUses::STORAGE_WRITE_ONLY
+                        | wgpu::TextureUses::RESOURCE
+                        | wgpu::TextureUses::COPY_SRC,
+                },
+            )
+        }
+    }
+
+    unsafe fn import_with_usage(
+        device: &wgpu::Device,
+        buffer: &HardwareBuffer,
+        width: NonZeroU32,
+        height: NonZeroU32,
+        format: NativeImageFormat,
+        usage: ImportUsage,
+    ) -> PageTexture {
+        validate_description(buffer, width, height, format, usage.native);
+        let descriptor = texture_descriptor(width, height, usage.api);
         let hal_texture = {
             let hal_device = unsafe { device.as_hal::<Vulkan>() }
                 .expect("Monel AHardwareBuffer import requires the wgpu Vulkan backend");
@@ -1084,7 +1410,7 @@ mod android_hardware_buffer {
             let image =
                 unsafe { create_external_image(&hal_device, &descriptor, properties.format) };
             let memory = unsafe { import_memory(&hal_device, buffer, image, &properties) };
-            unsafe { wrap_texture(&hal_device, image, memory, &descriptor) }
+            unsafe { wrap_texture(&hal_device, image, memory, &descriptor, usage.hal) }
         };
         let texture = unsafe { device.create_texture_from_hal::<Vulkan>(hal_texture, &descriptor) };
         PageTexture::from_imported(texture, RenderSize { width, height })
@@ -1095,6 +1421,7 @@ mod android_hardware_buffer {
         width: NonZeroU32,
         height: NonZeroU32,
         format: NativeImageFormat,
+        required_usage: HardwareBufferUsage,
     ) {
         match format {
             NativeImageFormat::Rgba8 => {}
@@ -1123,16 +1450,15 @@ mod android_hardware_buffer {
             "Monel received an AHardwareBuffer with the wrong pixel format"
         );
         assert!(
-            description
-                .usage
-                .contains(HardwareBufferUsage::GPU_SAMPLED_IMAGE),
-            "Monel external AHardwareBuffer is not GPU-sampleable"
+            description.usage.contains(required_usage),
+            "Monel external AHardwareBuffer lacks its required GPU usage"
         );
     }
 
     fn texture_descriptor(
         width: NonZeroU32,
         height: NonZeroU32,
+        usage: wgpu::TextureUsages,
     ) -> wgpu::TextureDescriptor<'static> {
         wgpu::TextureDescriptor {
             label: Some("Monel Vello Android hardware buffer"),
@@ -1145,7 +1471,7 @@ mod android_hardware_buffer {
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
             format: wgpu::TextureFormat::Rgba8Unorm,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING,
+            usage,
             view_formats: &[],
         }
     }
@@ -1279,6 +1605,7 @@ mod android_hardware_buffer {
         image: vk::Image,
         memory: vk::DeviceMemory,
         descriptor: &wgpu::TextureDescriptor<'_>,
+        usage: wgpu::TextureUses,
     ) -> wgpu_hal::vulkan::Texture {
         let hal_descriptor = wgpu_hal::TextureDescriptor {
             label: descriptor.label,
@@ -1287,7 +1614,7 @@ mod android_hardware_buffer {
             sample_count: descriptor.sample_count,
             dimension: descriptor.dimension,
             format: descriptor.format,
-            usage: wgpu::TextureUses::RESOURCE,
+            usage,
             memory_flags: wgpu_hal::MemoryFlags::empty(),
             view_formats: Vec::new(),
         };
@@ -3019,9 +3346,11 @@ mod tests {
     use vello::peniko::Color;
 
     use super::RenderRuntime;
+    #[cfg(target_os = "macos")]
+    use crate::scene::{ExternalImageDraw, NativeImageDescriptor, Transform2d};
     use crate::{
         renderer::{PageTexture, RenderSize, readback_rgba8},
-        scene::{ExternalImageDraw, NativeImageFormat, PageExtent, Rgba8, Transform2d, VelloScene},
+        scene::{NativeImageFormat, PageExtent, Rgba8, VelloScene},
     };
 
     #[test]
@@ -3686,16 +4015,21 @@ mod tests {
         });
         scene.fill_rect(Rect::new(0.0, 0.0, 16.0, 16.0));
         scene.draw_external_image(
-            CFRetained::as_ptr(&surface).as_ptr() as usize,
-            width,
-            height,
+            NativeImageDescriptor::from_bridge(
+                CFRetained::as_ptr(&surface).as_ptr() as usize,
+                width.get(),
+                height.get(),
+                2,
+                0,
+                0,
+                0,
+            ),
             ExternalImageDraw {
                 destination: Rect::new(0.0, 0.0, 16.0, 16.0),
                 image_transform: Transform2d::IDENTITY,
                 interpolation_quality: 2,
                 composite_operator: 2,
                 blend_mode: 1,
-                pixel_format: 2,
             },
         );
         let target = PageTexture::new_bgra(

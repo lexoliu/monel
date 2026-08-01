@@ -1,9 +1,6 @@
 //! CXX boundary shared by `WebKit` C++ and Monel Rust services.
 
-use std::{
-    num::{NonZeroU32, NonZeroU64},
-    path::PathBuf,
-};
+use std::{num::NonZeroU64, path::PathBuf};
 
 use async_channel::{Receiver, Sender, TryRecvError};
 use bytes::Bytes;
@@ -15,7 +12,7 @@ use monel_gpu_process::{
     runtime::RenderRuntime,
     scene::{
         ExternalImageDraw, FilterImageSource, GradientDefinition, GradientGeometry, GradientStop,
-        ImageFilterOperation, NativeImageFormat, PageExtent, Rgba8, StrokeCap, StrokeJoin,
+        ImageFilterOperation, NativeImageDescriptor, PageExtent, Rgba8, StrokeCap, StrokeJoin,
         Transform2d, VelloScene,
     },
 };
@@ -165,26 +162,33 @@ mod ffi {
         stops: Vec<VelloGradientStop>,
     }
 
-    /// One GPU-resident IOSurface image draw.
+    /// Complete platform-native image metadata.
     #[derive(Debug, Clone, Copy)]
-    struct VelloExternalImageDraw {
+    struct VelloNativeImage {
         native_handle: usize,
         width: u32,
         height: u32,
+        pixel_format: u8,
+        dma_buf_modifier: u64,
+        dma_buf_stride: u64,
+        dma_buf_offset: u64,
+    }
+
+    /// One GPU-resident external image draw.
+    #[derive(Debug, Clone, Copy)]
+    struct VelloExternalImageDraw {
+        image: VelloNativeImage,
         destination: VelloRect,
         image_transform: VelloTransform,
         interpolation_quality: u8,
         composite_operator: u8,
         blend_mode: u8,
-        pixel_format: u8,
     }
 
-    /// One GPU-resident IOSurface pattern draw.
+    /// One GPU-resident external image pattern draw.
     #[derive(Debug, Clone, Copy)]
     struct VelloExternalImagePattern {
-        native_handle: usize,
-        width: u32,
-        height: u32,
+        image: VelloNativeImage,
         destination: VelloRect,
         tile: VelloRect,
         pattern_transform: VelloTransform,
@@ -193,20 +197,16 @@ mod ffi {
         interpolation_quality: u8,
         composite_operator: u8,
         blend_mode: u8,
-        pixel_format: u8,
     }
 
-    /// One GPU-resident IOSurface graphics-state pattern.
+    /// One GPU-resident external graphics-state pattern.
     #[derive(Debug, Clone, Copy)]
     struct VelloExternalPatternBrush {
-        native_handle: usize,
-        width: u32,
-        height: u32,
+        image: VelloNativeImage,
         pattern_transform: VelloTransform,
         repeat_x: bool,
         repeat_y: bool,
         interpolation_quality: u8,
-        pixel_format: u8,
     }
 
     /// One typed stage in an ordered GPU image-filter pipeline.
@@ -229,24 +229,18 @@ mod ffi {
         values: [f32; 20],
         integer_values: [u32; 4],
         component_transfer: [u8; 1024],
-        native_handle: usize,
-        image_width: u32,
-        image_height: u32,
+        image: VelloNativeImage,
         source_rect: VelloRect,
         destination_rect: VelloRect,
-        pixel_format: u8,
     }
 
-    /// A GPU-resident IOSurface passed through ordered image-filter stages.
+    /// A GPU-resident external image passed through ordered filter stages.
     #[derive(Debug)]
     struct VelloExternalImageFilter {
-        native_handle: usize,
-        width: u32,
-        height: u32,
+        image: VelloNativeImage,
         source: VelloRect,
         image_transform: VelloTransform,
         interpolation_quality: u8,
-        pixel_format: u8,
         stages: Vec<VelloImageFilterStage>,
         inputs: Vec<u32>,
         data: Vec<f32>,
@@ -336,13 +330,10 @@ mod ffi {
         fn set_line_dash(self: &mut VelloSceneBridge, pattern: Vec<f64>, offset: f64);
         fn clip_rect(self: &mut VelloSceneBridge, rect: VelloRect);
         fn clip_out_path(self: &mut VelloSceneBridge);
-        fn clip_to_iosurface_mask(
+        fn clip_to_external_image_mask(
             self: &mut VelloSceneBridge,
-            native_handle: usize,
-            width: u32,
-            height: u32,
+            image: VelloNativeImage,
             destination: VelloRect,
-            pixel_format: u8,
         );
         fn reset_clip(self: &mut VelloSceneBridge);
         fn begin_transparency_layer(self: &mut VelloSceneBridge, opacity: f32);
@@ -367,14 +358,14 @@ mod ffi {
             gradient: VelloGradient,
             gradient_space_transform: VelloTransform,
         );
-        fn draw_iosurface_image(self: &mut VelloSceneBridge, draw: VelloExternalImageDraw);
-        fn draw_iosurface_filter(self: &mut VelloSceneBridge, filter: VelloExternalImageFilter);
-        fn draw_iosurface_pattern(self: &mut VelloSceneBridge, draw: VelloExternalImagePattern);
-        fn set_fill_iosurface_pattern(
+        fn draw_external_image(self: &mut VelloSceneBridge, draw: VelloExternalImageDraw);
+        fn draw_external_filter(self: &mut VelloSceneBridge, filter: VelloExternalImageFilter);
+        fn draw_external_pattern(self: &mut VelloSceneBridge, draw: VelloExternalImagePattern);
+        fn set_fill_external_pattern(
             self: &mut VelloSceneBridge,
             pattern: VelloExternalPatternBrush,
         );
-        fn set_stroke_iosurface_pattern(
+        fn set_stroke_external_pattern(
             self: &mut VelloSceneBridge,
             pattern: VelloExternalPatternBrush,
         );
@@ -398,21 +389,15 @@ mod ffi {
         fn draw_inset_shadow(self: &mut VelloSceneBridge, outer: VelloRect);
         fn stroke_path(self: &mut VelloSceneBridge);
         fn clip_path(self: &mut VelloSceneBridge, even_odd: bool);
-        fn render_iosurface(
+        fn render_external_image(
             self: &mut VelloRendererBridge,
             scene: Box<VelloSceneBridge>,
-            surface: usize,
-            width: u32,
-            height: u32,
-            pixel_format: u8,
+            image: VelloNativeImage,
             preserve_contents: bool,
         );
-        fn convert_iosurface_to_luminance_mask(
+        fn convert_external_image_to_luminance_mask(
             self: &mut VelloRendererBridge,
-            surface: usize,
-            width: u32,
-            height: u32,
-            pixel_format: u8,
+            image: VelloNativeImage,
         );
     }
 }
@@ -617,21 +602,13 @@ impl VelloSceneBridge {
         self.scene.clip_out_path();
     }
 
-    fn clip_to_iosurface_mask(
+    fn clip_to_external_image_mask(
         &mut self,
-        native_handle: usize,
-        width: u32,
-        height: u32,
+        image: ffi::VelloNativeImage,
         destination: ffi::VelloRect,
-        pixel_format: u8,
     ) {
-        self.scene.clip_to_external_image(
-            native_handle,
-            NonZeroU32::new(width).expect("WebCore supplied a zero-width Vello image mask"),
-            NonZeroU32::new(height).expect("WebCore supplied a zero-height Vello image mask"),
-            destination.into(),
-            pixel_format,
-        );
+        self.scene
+            .clip_to_external_image(native_image(image), destination.into());
     }
 
     fn reset_clip(&mut self) {
@@ -683,25 +660,20 @@ impl VelloSceneBridge {
         );
     }
 
-    fn draw_iosurface_image(&mut self, draw: ffi::VelloExternalImageDraw) {
+    fn draw_external_image(&mut self, draw: ffi::VelloExternalImageDraw) {
         self.scene.draw_external_image(
-            draw.native_handle,
-            NonZeroU32::new(draw.width)
-                .expect("WebCore supplied a zero-width Vello external image"),
-            NonZeroU32::new(draw.height)
-                .expect("WebCore supplied a zero-height Vello external image"),
+            native_image(draw.image),
             ExternalImageDraw {
                 destination: draw.destination.into(),
                 image_transform: transform2d(draw.image_transform),
                 interpolation_quality: draw.interpolation_quality,
                 composite_operator: draw.composite_operator,
                 blend_mode: draw.blend_mode,
-                pixel_format: draw.pixel_format,
             },
         );
     }
 
-    fn draw_iosurface_filter(&mut self, filter: ffi::VelloExternalImageFilter) {
+    fn draw_external_filter(&mut self, filter: ffi::VelloExternalImageFilter) {
         let inputs = filter
             .inputs
             .into_iter()
@@ -732,15 +704,10 @@ impl VelloSceneBridge {
             })
             .collect();
         self.scene.draw_external_filter_graph(
-            filter.native_handle,
-            NonZeroU32::new(filter.width)
-                .expect("WebCore supplied a zero-width Vello filtered image"),
-            NonZeroU32::new(filter.height)
-                .expect("WebCore supplied a zero-height Vello filtered image"),
+            native_image(filter.image),
             filter.source.into(),
             transform2d(filter.image_transform),
             filter.interpolation_quality,
-            filter.pixel_format,
             monel_gpu_process::scene::ImageFilterGraph {
                 nodes,
                 output: usize::try_from(filter.output).expect("Vello filter output exceeds usize"),
@@ -748,12 +715,9 @@ impl VelloSceneBridge {
         );
     }
 
-    fn draw_iosurface_pattern(&mut self, draw: ffi::VelloExternalImagePattern) {
+    fn draw_external_pattern(&mut self, draw: ffi::VelloExternalImagePattern) {
         self.scene.draw_external_image_pattern(
-            draw.native_handle,
-            NonZeroU32::new(draw.width).expect("WebCore supplied a zero-width Vello pattern image"),
-            NonZeroU32::new(draw.height)
-                .expect("WebCore supplied a zero-height Vello pattern image"),
+            native_image(draw.image),
             draw.destination.into(),
             draw.tile.into(),
             transform2d(draw.pattern_transform),
@@ -762,37 +726,26 @@ impl VelloSceneBridge {
             draw.interpolation_quality,
             draw.composite_operator,
             draw.blend_mode,
-            draw.pixel_format,
         );
     }
 
-    fn set_fill_iosurface_pattern(&mut self, pattern: ffi::VelloExternalPatternBrush) {
+    fn set_fill_external_pattern(&mut self, pattern: ffi::VelloExternalPatternBrush) {
         self.scene.set_fill_external_pattern(
-            pattern.native_handle,
-            NonZeroU32::new(pattern.width)
-                .expect("WebCore supplied a zero-width Vello fill pattern"),
-            NonZeroU32::new(pattern.height)
-                .expect("WebCore supplied a zero-height Vello fill pattern"),
+            native_image(pattern.image),
             transform2d(pattern.pattern_transform),
             pattern.repeat_x,
             pattern.repeat_y,
             pattern.interpolation_quality,
-            pattern.pixel_format,
         );
     }
 
-    fn set_stroke_iosurface_pattern(&mut self, pattern: ffi::VelloExternalPatternBrush) {
+    fn set_stroke_external_pattern(&mut self, pattern: ffi::VelloExternalPatternBrush) {
         self.scene.set_stroke_external_pattern(
-            pattern.native_handle,
-            NonZeroU32::new(pattern.width)
-                .expect("WebCore supplied a zero-width Vello stroke pattern"),
-            NonZeroU32::new(pattern.height)
-                .expect("WebCore supplied a zero-height Vello stroke pattern"),
+            native_image(pattern.image),
             transform2d(pattern.pattern_transform),
             pattern.repeat_x,
             pattern.repeat_y,
             pattern.interpolation_quality,
-            pattern.pixel_format,
         );
     }
 
@@ -863,30 +816,18 @@ impl VelloSceneBridge {
     }
 }
 
-#[cfg(target_os = "macos")]
 impl VelloRendererBridge {
-    fn render_iosurface(
+    fn render_external_image(
         &mut self,
         scene: Box<VelloSceneBridge>,
-        surface: usize,
-        width: u32,
-        height: u32,
-        pixel_format: u8,
+        image: ffi::VelloNativeImage,
         preserve_contents: bool,
     ) {
-        let width = std::num::NonZeroU32::new(width)
-            .expect("WebCore supplied a zero-width Vello IOSurface");
-        let height = std::num::NonZeroU32::new(height)
-            .expect("WebCore supplied a zero-height Vello IOSurface");
-        let format = native_image_format(pixel_format);
         let target = unsafe {
-            self.runtime.import_iosurface(
-                surface as *mut objc2_io_surface::IOSurfaceRef,
-                width,
-                height,
-                format,
-            )
+            self.runtime
+                .import_native_render_target(native_image(image))
         };
+        let (target, format) = target;
         let VelloSceneBridge { scene } = *scene;
         let scene = scene.finish_submission();
         self.runtime
@@ -894,54 +835,15 @@ impl VelloRendererBridge {
             .expect("Vello failed to render the WebCore display list");
     }
 
-    fn convert_iosurface_to_luminance_mask(
-        &mut self,
-        surface: usize,
-        width: u32,
-        height: u32,
-        pixel_format: u8,
-    ) {
-        let width = std::num::NonZeroU32::new(width)
-            .expect("WebCore supplied a zero-width luminance-mask IOSurface");
-        let height = std::num::NonZeroU32::new(height)
-            .expect("WebCore supplied a zero-height luminance-mask IOSurface");
-        let format = native_image_format(pixel_format);
+    fn convert_external_image_to_luminance_mask(&mut self, image: ffi::VelloNativeImage) {
         let target = unsafe {
-            self.runtime.import_iosurface(
-                surface as *mut objc2_io_surface::IOSurfaceRef,
-                width,
-                height,
-                format,
-            )
+            self.runtime
+                .import_native_render_target(native_image(image))
         };
+        let (target, format) = target;
         self.runtime
             .convert_to_luminance_mask(&target, format)
             .expect("Vello failed to convert the WebCore luminance mask");
-    }
-}
-
-#[cfg(not(target_os = "macos"))]
-impl VelloRendererBridge {
-    fn render_iosurface(
-        &mut self,
-        _scene: Box<VelloSceneBridge>,
-        _surface: usize,
-        _width: u32,
-        _height: u32,
-        _pixel_format: u8,
-        _preserve_contents: bool,
-    ) {
-        panic!("IOSurface rendering is available only in the macOS Monel adapter");
-    }
-
-    fn convert_iosurface_to_luminance_mask(
-        &mut self,
-        _surface: usize,
-        _width: u32,
-        _height: u32,
-        _pixel_format: u8,
-    ) {
-        panic!("IOSurface luminance masks are available only in the macOS Monel adapter");
     }
 }
 
@@ -1024,13 +926,16 @@ const fn rgba8(color: ffi::VelloColor) -> Rgba8 {
     }
 }
 
-const fn native_image_format(pixel_format: u8) -> NativeImageFormat {
-    match pixel_format {
-        0 => NativeImageFormat::Rgba8,
-        1 => NativeImageFormat::Bgrx8,
-        2 => NativeImageFormat::Bgra8,
-        _ => panic!("WebCore supplied unfinished Vello pixel format"),
-    }
+fn native_image(image: ffi::VelloNativeImage) -> NativeImageDescriptor {
+    NativeImageDescriptor::from_bridge(
+        image.native_handle,
+        image.width,
+        image.height,
+        image.pixel_format,
+        image.dma_buf_modifier,
+        image.dma_buf_stride,
+        image.dma_buf_offset,
+    )
 }
 
 fn decode_image_filter_operation(
@@ -1147,14 +1052,7 @@ fn decode_extended_image_filter_operation(
             limiting_cone_angle: stage.values[7],
         },
         15 => ImageFilterOperation::Image {
-            source: FilterImageSource::from_native_handle(
-                stage.native_handle,
-                NonZeroU32::new(stage.image_width)
-                    .expect("WebCore supplied a zero-width Vello FEImage"),
-                NonZeroU32::new(stage.image_height)
-                    .expect("WebCore supplied a zero-height Vello FEImage"),
-                native_image_format(stage.pixel_format),
-            ),
+            source: FilterImageSource::from_native_image(native_image(stage.image)),
             source_rect: stage.source_rect.into(),
             destination_rect: stage.destination_rect.into(),
         },

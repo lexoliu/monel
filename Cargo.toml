@@ -117,3 +117,4 @@ debug = 1
 hyper-util = { path = "third_party/hyper-util" }
 peniko = { path = "third_party/peniko" }
 vello_shaders = { path = "third_party/vello_shaders" }
+wgpu-hal = { path = "third_party/wgpu-hal" }

@@ -191,6 +191,134 @@ pub struct ExternalImage {
     pub image: ImageData,
 }
 
+/// Complete native image metadata crossing the private WebCore bridge.
+///
+/// The platform-specific layout is kept with the native resource so callers
+/// cannot accidentally import a DMA-BUF using unrelated plane metadata.
+#[doc(hidden)]
+#[derive(Clone, Copy)]
+pub struct NativeImageDescriptor {
+    raw_handle: usize,
+    width: NonZeroU32,
+    height: NonZeroU32,
+    format: NativeImageFormat,
+    #[cfg(target_os = "linux")]
+    dma_buf_layout: DmaBufLayout,
+}
+
+/// Single-plane DMA-BUF memory layout required by Vulkan explicit modifiers.
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy)]
+pub struct DmaBufLayout {
+    modifier: u64,
+    stride: u64,
+    offset: u64,
+}
+
+impl NativeImageDescriptor {
+    /// Validates metadata received from the generated CXX bridge.
+    ///
+    /// # Panics
+    ///
+    /// Panics for a zero dimension, an unsupported channel order, or invalid
+    /// DMA-BUF plane metadata.
+    #[doc(hidden)]
+    pub fn from_bridge(
+        raw_handle: usize,
+        width: u32,
+        height: u32,
+        pixel_format: u8,
+        modifier: u64,
+        stride: u64,
+        offset: u64,
+    ) -> Self {
+        let width =
+            NonZeroU32::new(width).expect("WebCore supplied a zero-width Vello external image");
+        let height =
+            NonZeroU32::new(height).expect("WebCore supplied a zero-height Vello external image");
+        let format = match pixel_format {
+            0 => NativeImageFormat::Rgba8,
+            1 => NativeImageFormat::Bgrx8,
+            2 => NativeImageFormat::Bgra8,
+            _ => panic!(
+                "WebCore supplied unfinished Vello external-image pixel format {pixel_format}"
+            ),
+        };
+        #[cfg(target_os = "linux")]
+        let dma_buf_layout = DmaBufLayout::new(modifier, stride, offset, width, format);
+        #[cfg(not(target_os = "linux"))]
+        let _ = (modifier, stride, offset);
+        Self {
+            raw_handle,
+            width,
+            height,
+            format,
+            #[cfg(target_os = "linux")]
+            dma_buf_layout,
+        }
+    }
+
+    pub(crate) const fn raw_handle(self) -> usize {
+        self.raw_handle
+    }
+
+    pub(crate) const fn width(self) -> NonZeroU32 {
+        self.width
+    }
+
+    pub(crate) const fn height(self) -> NonZeroU32 {
+        self.height
+    }
+
+    pub(crate) const fn format(self) -> NativeImageFormat {
+        self.format
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) const fn dma_buf_layout(self) -> DmaBufLayout {
+        self.dma_buf_layout
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl DmaBufLayout {
+    fn new(
+        modifier: u64,
+        stride: u64,
+        offset: u64,
+        width: NonZeroU32,
+        format: NativeImageFormat,
+    ) -> Self {
+        let bytes_per_pixel = match format {
+            NativeImageFormat::Rgba8 | NativeImageFormat::Bgrx8 | NativeImageFormat::Bgra8 => 4_u64,
+        };
+        let minimum_stride = u64::from(width.get())
+            .checked_mul(bytes_per_pixel)
+            .expect("Monel DMA-BUF minimum stride overflowed");
+        assert!(
+            stride >= minimum_stride,
+            "WebCore supplied a DMA-BUF stride smaller than one image row"
+        );
+        Self {
+            modifier,
+            stride,
+            offset,
+        }
+    }
+
+    pub(crate) const fn modifier(self) -> u64 {
+        self.modifier
+    }
+
+    pub(crate) const fn stride(self) -> u64 {
+        self.stride
+    }
+
+    pub(crate) const fn offset(self) -> u64 {
+        self.offset
+    }
+}
+
 /// Retained platform-native image storage for one Vello submission.
 #[derive(Clone)]
 pub struct ExternalImageHandle {
@@ -198,6 +326,8 @@ pub struct ExternalImageHandle {
     buffer: HardwareBufferRef,
     #[cfg(target_os = "linux")]
     descriptor: Arc<OwnedFd>,
+    #[cfg(target_os = "linux")]
+    layout: DmaBufLayout,
     #[cfg(target_os = "macos")]
     surface: CFRetained<IOSurfaceRef>,
     #[cfg(target_os = "windows")]
@@ -205,7 +335,8 @@ pub struct ExternalImageHandle {
 }
 
 impl ExternalImageHandle {
-    fn retain(raw: usize) -> Self {
+    fn retain(image: NativeImageDescriptor) -> Self {
+        let raw = image.raw_handle;
         #[cfg(target_os = "android")]
         {
             let pointer =
@@ -230,6 +361,7 @@ impl ExternalImageHandle {
                         .try_clone_to_owned()
                         .expect("Monel failed to retain the Vello DMA-BUF descriptor"),
                 ),
+                layout: image.dma_buf_layout,
             }
         }
         #[cfg(target_os = "macos")]
@@ -270,6 +402,12 @@ impl ExternalImageHandle {
         self.descriptor.as_fd()
     }
 
+    /// Returns the validated single-plane DMA-BUF layout.
+    #[cfg(target_os = "linux")]
+    pub(crate) const fn dma_buf_layout(&self) -> DmaBufLayout {
+        self.layout
+    }
+
     /// Returns the retained `IOSurface` pointer.
     #[cfg(target_os = "macos")]
     pub(crate) fn surface(&self) -> NonNull<IOSurfaceRef> {
@@ -294,17 +432,12 @@ pub struct FilterImageSource {
 
 impl FilterImageSource {
     /// Retains a platform image handle for the graph submission lifetime.
-    pub fn from_native_handle(
-        raw: usize,
-        width: NonZeroU32,
-        height: NonZeroU32,
-        format: NativeImageFormat,
-    ) -> Self {
+    pub fn from_native_image(image: NativeImageDescriptor) -> Self {
         Self {
-            native_handle: ExternalImageHandle::retain(raw),
-            width,
-            height,
-            format,
+            native_handle: ExternalImageHandle::retain(image),
+            width: image.width,
+            height: image.height,
+            format: image.format,
         }
     }
 
@@ -345,8 +478,6 @@ pub struct ExternalImageDraw {
     pub composite_operator: u8,
     /// `WebCore` blend-mode discriminant.
     pub blend_mode: u8,
-    /// `WebCore` pixel-format discriminant.
-    pub pixel_format: u8,
 }
 
 /// A closed Vello scene plus its GPU-resident image dependencies.
@@ -1308,16 +1439,13 @@ impl VelloScene {
     #[allow(clippy::too_many_arguments)]
     pub fn set_fill_external_pattern(
         &mut self,
-        native_handle: usize,
-        width: NonZeroU32,
-        height: NonZeroU32,
+        image: NativeImageDescriptor,
         pattern_transform: Transform2d,
         repeat_x: bool,
         repeat_y: bool,
         interpolation_quality: u8,
-        pixel_format: u8,
     ) {
-        let image = Self::external_image(native_handle, width, height, pixel_format);
+        let image = Self::external_image(image);
         self.state.fill = PaintBrush::pattern(
             image,
             pattern_transform,
@@ -1332,16 +1460,13 @@ impl VelloScene {
     #[allow(clippy::too_many_arguments)]
     pub fn set_stroke_external_pattern(
         &mut self,
-        native_handle: usize,
-        width: NonZeroU32,
-        height: NonZeroU32,
+        image: NativeImageDescriptor,
         pattern_transform: Transform2d,
         repeat_x: bool,
         repeat_y: bool,
         interpolation_quality: u8,
-        pixel_format: u8,
     ) {
-        let image = Self::external_image(native_handle, width, height, pixel_format);
+        let image = Self::external_image(image);
         self.state.stroke = PaintBrush::pattern(
             image,
             pattern_transform,
@@ -1538,14 +1663,7 @@ impl VelloScene {
     ///
     /// Panics when the destination is empty or has non-finite dimensions, or
     /// when the external image format is unsupported.
-    pub fn clip_to_external_image(
-        &mut self,
-        native_handle: usize,
-        width: NonZeroU32,
-        height: NonZeroU32,
-        destination: Rect,
-        pixel_format: u8,
-    ) {
+    pub fn clip_to_external_image(&mut self, image: NativeImageDescriptor, destination: Rect) {
         assert!(
             destination.width().is_finite()
                 && destination.height().is_finite()
@@ -1553,7 +1671,9 @@ impl VelloScene {
                 && destination.height() > 0.0,
             "WebCore supplied an invalid Vello image-mask destination"
         );
-        let image = Self::external_image(native_handle, width, height, pixel_format);
+        let width = image.width;
+        let height = image.height;
+        let image = Self::external_image(image);
         let image_transform = self.state.transform
             * Affine::translate((destination.x0, destination.y0))
             * Affine::scale_non_uniform(
@@ -1876,20 +1996,13 @@ impl VelloScene {
     ///
     /// Panics for zero-sized source or destination rectangles, an unknown
     /// interpolation quality, or an active drop shadow.
-    pub fn draw_external_image(
-        &mut self,
-        native_handle: usize,
-        width: NonZeroU32,
-        height: NonZeroU32,
-        draw: ExternalImageDraw,
-    ) {
+    pub fn draw_external_image(&mut self, image: NativeImageDescriptor, draw: ExternalImageDraw) {
         let ExternalImageDraw {
             destination,
             image_transform,
             interpolation_quality,
             composite_operator,
             blend_mode,
-            pixel_format,
         } = draw;
         assert!(
             destination.width().is_finite()
@@ -1903,7 +2016,7 @@ impl VelloScene {
             "WebCore requested a Vello external image with a drop shadow"
         );
         let quality = image_quality(interpolation_quality);
-        let image = Self::external_image(native_handle, width, height, pixel_format);
+        let image = Self::external_image(image);
         let brush = ImageBrush::new(image.image.clone())
             .with_quality(quality)
             .multiply_alpha(self.state.alpha);
@@ -1940,13 +2053,10 @@ impl VelloScene {
     #[allow(clippy::too_many_arguments)]
     pub fn draw_external_filter_graph(
         &mut self,
-        native_handle: usize,
-        width: NonZeroU32,
-        height: NonZeroU32,
+        image: NativeImageDescriptor,
         source_rect: Rect,
         image_transform: Transform2d,
         interpolation_quality: u8,
-        pixel_format: u8,
         graph: ImageFilterGraph,
     ) {
         assert!(
@@ -1967,7 +2077,7 @@ impl VelloScene {
         graph.validate();
 
         let quality = image_quality(interpolation_quality);
-        let external = Self::external_image(native_handle, width, height, pixel_format);
+        let external = Self::external_image(image);
         let source_brush = ImageBrush::new(external.image.clone()).with_quality(quality);
         let image_transform = image_transform.affine();
         assert!(
@@ -2020,9 +2130,7 @@ impl VelloScene {
     #[allow(clippy::too_many_arguments)]
     pub fn draw_external_image_pattern(
         &mut self,
-        native_handle: usize,
-        width: NonZeroU32,
-        height: NonZeroU32,
+        image: NativeImageDescriptor,
         destination: Rect,
         tile: Rect,
         pattern_transform: Transform2d,
@@ -2031,8 +2139,9 @@ impl VelloScene {
         interpolation_quality: u8,
         composite_operator: u8,
         blend_mode: u8,
-        pixel_format: u8,
     ) {
+        let width = image.width;
+        let height = image.height;
         let image_width = f64::from(width.get());
         let image_height = f64::from(height.get());
         assert!(
@@ -2067,7 +2176,7 @@ impl VelloScene {
         let cell_scale_x = f64::from(cell.pixel_width.get()) / cell.width;
         let cell_scale_y = f64::from(cell.pixel_height.get()) / cell.height;
 
-        let external = Self::external_image(native_handle, width, height, pixel_format);
+        let external = Self::external_image(image);
         let quality = image_quality(interpolation_quality);
         let mut source = Scene::new();
         let tile_destination = Rect::new(
@@ -2119,31 +2228,18 @@ impl VelloScene {
         self.operation_count += 1;
     }
 
-    fn external_image(
-        native_handle: usize,
-        width: NonZeroU32,
-        height: NonZeroU32,
-        pixel_format: u8,
-    ) -> ExternalImage {
-        let format = match pixel_format {
-            0 => NativeImageFormat::Rgba8,
-            1 => NativeImageFormat::Bgrx8,
-            2 => NativeImageFormat::Bgra8,
-            _ => panic!(
-                "WebCore supplied unfinished Vello external-image pixel format {pixel_format}"
-            ),
-        };
+    fn external_image(descriptor: NativeImageDescriptor) -> ExternalImage {
         ExternalImage {
-            native_handle: ExternalImageHandle::retain(native_handle),
-            width,
-            height,
-            format,
+            native_handle: ExternalImageHandle::retain(descriptor),
+            width: descriptor.width,
+            height: descriptor.height,
+            format: descriptor.format,
             image: ImageData {
                 data: Blob::new(Arc::new(Vec::<u8>::new())),
                 format: ImageFormat::Rgba8,
                 alpha_type: ImageAlphaType::AlphaPremultiplied,
-                width: width.get(),
-                height: height.get(),
+                width: descriptor.width.get(),
+                height: descriptor.height.get(),
             },
         }
     }
@@ -2931,7 +3027,7 @@ fn webcore_blend_mode(composite_operator: u8, blend_mode: u8) -> BlendMode {
 #[cfg(test)]
 mod tests {
     #[cfg(target_os = "linux")]
-    use super::ExternalImageHandle;
+    use super::{ExternalImageHandle, NativeImageDescriptor};
     use super::{PageExtent, PatternCell, Rgba8, Transform2d, VelloScene, pattern_domain};
     #[cfg(target_os = "linux")]
     use std::{
@@ -2954,9 +3050,15 @@ mod tests {
     fn external_image_retains_an_independent_dma_buf_descriptor() {
         let (source, mut writer) = UnixStream::pair().expect("Unix socket pair");
         let original = source.as_raw_fd();
-        let retained = ExternalImageHandle::retain(
+        let retained = ExternalImageHandle::retain(NativeImageDescriptor::from_bridge(
             usize::try_from(original).expect("nonnegative source descriptor"),
-        );
+            16,
+            16,
+            0,
+            0,
+            64,
+            0,
+        ));
         assert_ne!(retained.descriptor().as_raw_fd(), original);
         drop(source);
 
@@ -2970,6 +3072,13 @@ mod tests {
         let mut byte = [0_u8; 1];
         reader.read_exact(&mut byte).expect("read retained byte");
         assert_eq!(byte, [0x5a]);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[should_panic(expected = "DMA-BUF stride smaller than one image row")]
+    fn dma_buf_layout_rejects_an_undersized_row() {
+        let _ = NativeImageDescriptor::from_bridge(0, 16, 16, 0, 0, 63, 0);
     }
 
     #[test]
