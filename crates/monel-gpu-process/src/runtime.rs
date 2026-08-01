@@ -11,8 +11,8 @@ use wgpu::util::DeviceExt;
 
 use crate::renderer::{PageRenderer, PageTexture, RenderSize};
 use crate::scene::{
-    ExternalImage, FilteredImage, ImageFilterNode, ImageFilterOperation, NativeImageFormat,
-    PatternImage, Rgba8, SceneSubmission,
+    ExternalImage, FilterImageSource, FilteredImage, ImageFilterNode, ImageFilterOperation,
+    NativeImageFormat, PatternImage, Rgba8, SceneSubmission,
 };
 
 /// Failure to initialize or execute the production GPU renderer.
@@ -61,6 +61,7 @@ pub struct RenderRuntime {
     convolve_matrix: ConvolveMatrixFilter,
     turbulence: TurbulenceKernel,
     lighting: LightingKernel,
+    image_filter: ImageFilterKernel,
     filter_bounds: ParameterizedUnaryFilter,
     presenters: PresentationPipelines,
 }
@@ -124,6 +125,7 @@ impl RenderRuntime {
         let convolve_matrix = ConvolveMatrixFilter::new(&device);
         let turbulence = TurbulenceKernel::new(&device);
         let lighting = LightingKernel::new(&device);
+        let image_filter = ImageFilterKernel::new(&device);
         let filter_bounds = ParameterizedUnaryFilter::new(
             &device,
             "Monel filter bounds",
@@ -166,6 +168,7 @@ impl RenderRuntime {
             convolve_matrix,
             turbulence,
             lighting,
+            image_filter,
             filter_bounds,
             presenters,
         })
@@ -453,6 +456,7 @@ impl RenderRuntime {
             operation @ (ImageFilterOperation::ConvolveMatrix { .. }
             | ImageFilterOperation::Turbulence { .. }
             | ImageFilterOperation::Lighting { .. }
+            | ImageFilterOperation::Image { .. }
             | ImageFilterOperation::GaussianBlur { .. }
             | ImageFilterOperation::DropShadow { .. }
             | ImageFilterOperation::ColorMatrix { .. }
@@ -539,6 +543,11 @@ impl RenderRuntime {
             operation @ ImageFilterOperation::Lighting { .. } => {
                 self.execute_lighting_filter(operation, input, size, bounds)
             }
+            ImageFilterOperation::Image {
+                source,
+                source_rect,
+                destination_rect,
+            } => self.execute_filter_image(source, *source_rect, *destination_rect, size),
             ImageFilterOperation::GaussianBlur {
                 sigma_x,
                 sigma_y,
@@ -658,6 +667,40 @@ impl RenderRuntime {
             offset,
             color,
         )
+    }
+
+    fn execute_filter_image(
+        &self,
+        source: &FilterImageSource,
+        source_rect: vello::kurbo::Rect,
+        destination_rect: vello::kurbo::Rect,
+        size: RenderSize,
+    ) -> wgpu::Texture {
+        #[cfg(target_os = "macos")]
+        {
+            let (width, height) = source.size();
+            let imported = unsafe {
+                self.import_iosurface(
+                    source.native_handle().as_ptr().cast(),
+                    width,
+                    height,
+                    source.format(),
+                )
+            };
+            self.image_filter.apply(
+                &self.device,
+                &self.queue,
+                imported.texture(),
+                size,
+                source_rect,
+                destination_rect,
+            )
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = (source, source_rect, destination_rect, size);
+            panic!("FEImage import is not implemented for this Monel platform adapter");
+        }
     }
 
     #[cfg(target_os = "macos")]
@@ -821,6 +864,170 @@ impl RenderRuntime {
                 .create_texture_from_hal::<Metal>(texture, &descriptor)
         };
         PageTexture::from_imported(texture, size)
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct ImageFilterParameters {
+    source_rect: [f32; 4],
+    destination_rect: [f32; 4],
+}
+
+struct ImageFilterKernel {
+    bind_group_layout: wgpu::BindGroupLayout,
+    pipeline: wgpu::ComputePipeline,
+    sampler: wgpu::Sampler,
+}
+
+impl ImageFilterKernel {
+    const WORKGROUP_SIZE: u32 = 8;
+
+    fn new(device: &wgpu::Device) -> Self {
+        let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("Monel FEImage"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::StorageTexture {
+                        access: wgpu::StorageTextureAccess::WriteOnly,
+                        format: wgpu::TextureFormat::Rgba8Unorm,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("Monel FEImage pipeline"),
+            bind_group_layouts: &[Some(&bind_group_layout)],
+            immediate_size: 0,
+        });
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("Monel FEImage shader"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("shaders/filter_image.wgsl").into()),
+        });
+        let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("Monel FEImage pipeline"),
+            layout: Some(&pipeline_layout),
+            module: &shader,
+            entry_point: Some("apply"),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            cache: None,
+        });
+        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("Monel FEImage sampler"),
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            ..Default::default()
+        });
+        Self {
+            bind_group_layout,
+            pipeline,
+            sampler,
+        }
+    }
+
+    fn apply(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        source: &wgpu::Texture,
+        size: RenderSize,
+        source_rect: vello::kurbo::Rect,
+        destination_rect: vello::kurbo::Rect,
+    ) -> wgpu::Texture {
+        let rect = |rect: vello::kurbo::Rect, label: &str| {
+            [
+                rect.x0.to_f32().expect(label),
+                rect.y0.to_f32().expect(label),
+                rect.width().to_f32().expect(label),
+                rect.height().to_f32().expect(label),
+            ]
+        };
+        let parameters = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("Monel FEImage parameters"),
+            contents: bytemuck::bytes_of(&ImageFilterParameters {
+                source_rect: rect(source_rect, "FEImage source rectangle exceeds f32"),
+                destination_rect: rect(
+                    destination_rect,
+                    "FEImage destination rectangle exceeds f32",
+                ),
+            }),
+            usage: wgpu::BufferUsages::UNIFORM,
+        });
+        let destination = rgba_storage_texture(device, size, "Monel FEImage result");
+        let source_view = source.create_view(&wgpu::TextureViewDescriptor::default());
+        let destination_view = destination.create_view(&wgpu::TextureViewDescriptor::default());
+        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("Monel FEImage bind group"),
+            layout: &self.bind_group_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&source_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&destination_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: parameters.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::Sampler(&self.sampler),
+                },
+            ],
+        });
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("Monel FEImage encoder"),
+        });
+        {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("Monel FEImage pass"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&self.pipeline);
+            pass.set_bind_group(0, &bind_group, &[]);
+            pass.dispatch_workgroups(
+                size.width.get().div_ceil(Self::WORKGROUP_SIZE),
+                size.height.get().div_ceil(Self::WORKGROUP_SIZE),
+                1,
+            );
+        }
+        queue.submit([encoder.finish()]);
+        destination
     }
 }
 
@@ -2489,6 +2696,50 @@ mod tests {
             let pixel = &pixels[(y * 32 + x) * 4..][..4];
             assert_eq!(pixel, &[0, 0, 0, 0], "tile leaked at {x},{y}");
         }
+    }
+
+    #[test]
+    fn filter_image_samples_the_declared_source_and_destination_rectangles() {
+        let mut runtime = RenderRuntime::new().expect("real Monel render runtime");
+        let source_size = RenderSize {
+            width: NonZeroU32::new(8).expect("nonzero width"),
+            height: NonZeroU32::new(8).expect("nonzero height"),
+        };
+        let source = PageTexture::new(&runtime.device, source_size, Some("Monel FEImage source"));
+        let mut source_scene = vello::Scene::new();
+        source_scene.fill(
+            vello::peniko::Fill::NonZero,
+            vello::kurbo::Affine::IDENTITY,
+            Color::from_rgb8(215, 55, 84),
+            None,
+            &Rect::new(0.0, 0.0, 8.0, 8.0),
+        );
+        runtime
+            .renderer
+            .render(
+                &runtime.device,
+                &runtime.queue,
+                &source_scene,
+                &source,
+                Color::from_rgba8(0, 0, 0, 0),
+            )
+            .expect("FEImage source render");
+        let result_size = RenderSize {
+            width: NonZeroU32::new(32).expect("nonzero width"),
+            height: NonZeroU32::new(32).expect("nonzero height"),
+        };
+        let filtered = runtime.image_filter.apply(
+            &runtime.device,
+            &runtime.queue,
+            source.texture(),
+            result_size,
+            Rect::new(0.0, 0.0, 8.0, 8.0),
+            Rect::new(8.0, 8.0, 24.0, 24.0),
+        );
+        let filtered = PageTexture::from_imported(filtered, result_size);
+        let pixels = readback_rgba8(&runtime.device, &runtime.queue, &filtered);
+        assert_eq!(&pixels[(16 * 32 + 16) * 4..][..4], &[215, 55, 84, 255]);
+        assert_eq!(&pixels[(4 * 32 + 4) * 4..][..4], &[0, 0, 0, 0]);
     }
 
     #[test]

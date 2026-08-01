@@ -224,6 +224,44 @@ impl ExternalImageHandle {
     }
 }
 
+/// One retained native image used as an SVG `FEImage` graph source.
+#[derive(Clone)]
+pub struct FilterImageSource {
+    native_handle: ExternalImageHandle,
+    width: NonZeroU32,
+    height: NonZeroU32,
+    format: NativeImageFormat,
+}
+
+impl FilterImageSource {
+    /// Retains a platform image handle for the graph submission lifetime.
+    pub fn from_native_handle(
+        raw: usize,
+        width: NonZeroU32,
+        height: NonZeroU32,
+        format: NativeImageFormat,
+    ) -> Self {
+        Self {
+            native_handle: ExternalImageHandle::retain(raw),
+            width,
+            height,
+            format,
+        }
+    }
+
+    pub(crate) fn native_handle(&self) -> &ExternalImageHandle {
+        &self.native_handle
+    }
+
+    pub(crate) const fn size(&self) -> (NonZeroU32, NonZeroU32) {
+        (self.width, self.height)
+    }
+
+    pub(crate) const fn format(&self) -> NativeImageFormat {
+        self.format
+    }
+}
+
 /// Native 8-bit `IOSurface` channel order.
 #[derive(Clone, Copy)]
 pub enum NativeImageFormat {
@@ -472,6 +510,15 @@ pub enum ImageFilterOperation {
         /// Spot-light limiting cone angle.
         limiting_cone_angle: f32,
     },
+    /// Draws an external SVG `FEImage` resource into the filter graph.
+    Image {
+        /// Retained GPU-importable source image.
+        source: FilterImageSource,
+        /// Physical source crop.
+        source_rect: Rect,
+        /// Logical destination rectangle.
+        destination_rect: Rect,
+    },
     /// An anisotropic Gaussian blur with `WebCore` edge semantics.
     GaussianBlur {
         /// Horizontal standard deviation in logical pixels.
@@ -511,7 +558,7 @@ pub enum ImageFilterOperation {
 impl ImageFilterOperation {
     const fn input_count(&self) -> usize {
         match self {
-            Self::Flood { .. } | Self::Turbulence { .. } => 0,
+            Self::Flood { .. } | Self::Turbulence { .. } | Self::Image { .. } => 0,
             Self::Blend { .. } | Self::Composite { .. } | Self::DisplacementMap { .. } => 2,
             Self::SourceAlpha
             | Self::Offset { .. }
@@ -539,6 +586,7 @@ impl ImageFilterOperation {
             | Self::Tile { .. }) => operation.validate_spatial(),
             operation @ (Self::Turbulence { .. }
             | Self::Lighting { .. }
+            | Self::Image { .. }
             | Self::GaussianBlur { .. }
             | Self::DropShadow { .. }
             | Self::ColorMatrix { .. }) => operation.validate_advanced(),
@@ -706,6 +754,7 @@ impl ImageFilterOperation {
                 );
             }
             Self::Lighting { .. } => self.validate_lighting(),
+            Self::Image { .. } => self.validate_image(),
             Self::GaussianBlur {
                 sigma_x,
                 sigma_y,
@@ -756,6 +805,32 @@ impl ImageFilterOperation {
             }
             _ => unreachable!("typed Vello advanced validation invariant was violated"),
         }
+    }
+
+    fn validate_image(&self) {
+        let Self::Image {
+            source_rect,
+            destination_rect,
+            ..
+        } = self
+        else {
+            unreachable!("typed Vello FEImage validation invariant was violated");
+        };
+        assert!(
+            source_rect.x0.is_finite()
+                && source_rect.y0.is_finite()
+                && source_rect.width().is_finite()
+                && source_rect.height().is_finite()
+                && source_rect.width() > 0.0
+                && source_rect.height() > 0.0
+                && destination_rect.x0.is_finite()
+                && destination_rect.y0.is_finite()
+                && destination_rect.width().is_finite()
+                && destination_rect.height().is_finite()
+                && destination_rect.width() > 0.0
+                && destination_rect.height() > 0.0,
+            "WebCore supplied invalid Vello FEImage geometry"
+        );
     }
 
     fn validate_lighting(&self) {

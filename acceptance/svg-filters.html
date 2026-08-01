@@ -143,6 +143,35 @@
       </svg>
       <figcaption>Spot specular lighting</figcaption>
     </figure>
+    <figure>
+      <svg viewBox="0 0 240 180">
+        <defs>
+          <filter id="image-source" x="0" y="0" width="240" height="180" filterUnits="userSpaceOnUse" primitiveUnits="userSpaceOnUse">
+            <feImage href="/orientation/1.jpg" x="18" y="18" width="204" height="144" preserveAspectRatio="xMidYMid slice" result="photo"/>
+            <feColorMatrix in="photo" type="saturate" values="0.72"/>
+          </filter>
+        </defs>
+        <rect width="240" height="180" fill="white" filter="url(#image-source)"/>
+      </svg>
+      <figcaption>External FEImage source</figcaption>
+    </figure>
+    <figure>
+      <svg viewBox="0 0 240 180">
+        <defs>
+          <g id="internal-image-art">
+            <rect x="0" y="0" width="160" height="110" rx="18" fill="#24184f"/>
+            <circle cx="48" cy="55" r="30" fill="#ff8a5b"/>
+            <path d="M87 79 118 28l31 51Z" fill="#43c6ac"/>
+          </g>
+          <filter id="internal-image-source" x="0" y="0" width="240" height="180" filterUnits="userSpaceOnUse" primitiveUnits="userSpaceOnUse">
+            <feImage href="#internal-image-art" x="40" y="35" width="160" height="110" result="art"/>
+            <feColorMatrix in="art" type="saturate" values="1.2"/>
+          </filter>
+        </defs>
+        <rect width="240" height="180" fill="white" filter="url(#internal-image-source)"/>
+      </svg>
+      <figcaption>Referenced-element FEImage</figcaption>
+    </figure>
   </section>
   <div id="result" role="status">PASS: the SVG filter DAG reached final composition.</div>
 </main>

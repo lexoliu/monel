@@ -14,7 +14,7 @@ use hyper::{
 use monel_gpu_process::{
     runtime::RenderRuntime,
     scene::{
-        ExternalImageDraw, GradientDefinition, GradientGeometry, GradientStop,
+        ExternalImageDraw, FilterImageSource, GradientDefinition, GradientGeometry, GradientStop,
         ImageFilterOperation, NativeImageFormat, PageExtent, Rgba8, StrokeCap, StrokeJoin,
         Transform2d, VelloScene,
     },
@@ -229,6 +229,12 @@ mod ffi {
         values: [f32; 20],
         integer_values: [u32; 4],
         component_transfer: [u8; 1024],
+        native_handle: usize,
+        image_width: u32,
+        image_height: u32,
+        source_rect: VelloRect,
+        destination_rect: VelloRect,
+        pixel_format: u8,
     }
 
     /// A GPU-resident IOSurface passed through ordered image-filter stages.
@@ -872,12 +878,7 @@ impl VelloRendererBridge {
             .expect("WebCore supplied a zero-width Vello IOSurface");
         let height = std::num::NonZeroU32::new(height)
             .expect("WebCore supplied a zero-height Vello IOSurface");
-        let format = match pixel_format {
-            0 => NativeImageFormat::Rgba8,
-            1 => NativeImageFormat::Bgrx8,
-            2 => NativeImageFormat::Bgra8,
-            _ => panic!("WebCore supplied unfinished Vello target pixel format {pixel_format}"),
-        };
+        let format = native_image_format(pixel_format);
         let target = unsafe {
             self.runtime.import_iosurface(
                 surface as *mut objc2_io_surface::IOSurfaceRef,
@@ -904,12 +905,7 @@ impl VelloRendererBridge {
             .expect("WebCore supplied a zero-width luminance-mask IOSurface");
         let height = std::num::NonZeroU32::new(height)
             .expect("WebCore supplied a zero-height luminance-mask IOSurface");
-        let format = match pixel_format {
-            0 => NativeImageFormat::Rgba8,
-            1 => NativeImageFormat::Bgrx8,
-            2 => NativeImageFormat::Bgra8,
-            _ => panic!("WebCore supplied unfinished luminance-mask pixel format {pixel_format}"),
-        };
+        let format = native_image_format(pixel_format);
         let target = unsafe {
             self.runtime.import_iosurface(
                 surface as *mut objc2_io_surface::IOSurfaceRef,
@@ -1028,6 +1024,15 @@ const fn rgba8(color: ffi::VelloColor) -> Rgba8 {
     }
 }
 
+const fn native_image_format(pixel_format: u8) -> NativeImageFormat {
+    match pixel_format {
+        0 => NativeImageFormat::Rgba8,
+        1 => NativeImageFormat::Bgrx8,
+        2 => NativeImageFormat::Bgra8,
+        _ => panic!("WebCore supplied unfinished Vello pixel format"),
+    }
+}
+
 fn decode_image_filter_operation(
     stage: &ffi::VelloImageFilterStage,
     data: &[f32],
@@ -1140,6 +1145,18 @@ fn decode_extended_image_filter_operation(
             light_direction: [stage.values[3], stage.values[4], stage.values[5]],
             light_specular_exponent: stage.values[6],
             limiting_cone_angle: stage.values[7],
+        },
+        15 => ImageFilterOperation::Image {
+            source: FilterImageSource::from_native_handle(
+                stage.native_handle,
+                NonZeroU32::new(stage.image_width)
+                    .expect("WebCore supplied a zero-width Vello FEImage"),
+                NonZeroU32::new(stage.image_height)
+                    .expect("WebCore supplied a zero-height Vello FEImage"),
+                native_image_format(stage.pixel_format),
+            ),
+            source_rect: stage.source_rect.into(),
+            destination_rect: stage.destination_rect.into(),
         },
         kind => panic!("WebCore supplied unfinished Vello image-filter kind {kind}"),
     }
