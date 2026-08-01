@@ -90,6 +90,18 @@
       </svg>
       <figcaption>Convolution matrix</figcaption>
     </figure>
+    <figure>
+      <svg viewBox="0 0 240 180">
+        <defs>
+          <filter id="tile" filterUnits="userSpaceOnUse" primitiveUnits="userSpaceOnUse" x="0" y="0" width="240" height="180">
+            <feComposite in="SourceGraphic" in2="SourceGraphic" operator="over" x="0" y="0" width="30" height="30" result="cell"/>
+            <feTile in="cell"/>
+          </filter>
+        </defs>
+        <circle cx="15" cy="15" r="9" fill="#7653e6" filter="url(#tile)"/>
+      </svg>
+      <figcaption>Primitive-region tiling</figcaption>
+    </figure>
   </section>
   <div id="result" role="status">PASS: the SVG filter DAG reached final composition.</div>
 </main>

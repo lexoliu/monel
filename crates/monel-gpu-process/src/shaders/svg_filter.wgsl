@@ -214,6 +214,12 @@ fn displace(coordinate: vec2<i32>, dimensions: vec2<u32>, map: vec4<f32>, packed
     return textureLoad(input_texture, sample_coordinate, 0);
 }
 
+fn tile(position: vec2<f32>, tile_rect: vec4<f32>) -> vec4<f32> {
+    let tile_size = tile_rect.zw;
+    let repeated = tile_rect.xy + ((position - tile_rect.xy) % tile_size + tile_size) % tile_size;
+    return textureLoad(input_texture, vec2<i32>(floor(repeated)), 0);
+}
+
 @compute @workgroup_size(8, 8, 1)
 fn apply(@builtin(global_invocation_id) invocation: vec3<u32>) {
     let dimensions = textureDimensions(input_texture);
@@ -236,6 +242,7 @@ fn apply(@builtin(global_invocation_id) invocation: vec3<u32>) {
         case 4u: { result = composite(input, input2, parameters.mode, parameters.vector); }
         case 5u: { result = morphology(coordinate, dimensions, parameters.mode, parameters.vector.xy); }
         case 6u: { result = displace(coordinate, dimensions, input2, parameters.mode, parameters.vector.xy); }
+        case 7u: { result = tile(vec2<f32>(invocation.xy) + vec2<f32>(0.5), parameters.vector); }
         default: { result = vec4<f32>(0.0); }
     }
     textureStore(destination_texture, coordinate, result);

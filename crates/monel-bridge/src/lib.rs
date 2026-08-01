@@ -787,6 +787,14 @@ impl VelloSceneBridge {
                             preserve_alpha: stage.secondary_mode != 0,
                         }
                     }
+                    12 => monel_gpu_process::scene::ImageFilterOperation::Tile {
+                        tile_rect: vello::kurbo::Rect::new(
+                            f64::from(stage.values[0]),
+                            f64::from(stage.values[1]),
+                            f64::from(stage.values[0] + stage.values[2]),
+                            f64::from(stage.values[1] + stage.values[3]),
+                        ),
+                    },
                     kind => panic!("WebCore supplied unfinished Vello image-filter kind {kind}"),
                 };
                 monel_gpu_process::scene::ImageFilterNode {

@@ -427,6 +427,11 @@ pub enum ImageFilterOperation {
         /// Whether alpha passes through unchanged.
         preserve_alpha: bool,
     },
+    /// Repeats an input primitive over the output filter region.
+    Tile {
+        /// Absolute logical tile rectangle.
+        tile_rect: Rect,
+    },
     /// An anisotropic Gaussian blur with `WebCore` edge semantics.
     GaussianBlur {
         /// Horizontal standard deviation in logical pixels.
@@ -472,6 +477,7 @@ impl ImageFilterOperation {
             | Self::Offset { .. }
             | Self::Morphology { .. }
             | Self::ConvolveMatrix { .. }
+            | Self::Tile { .. }
             | Self::GaussianBlur { .. }
             | Self::DropShadow { .. }
             | Self::ColorMatrix { .. }
@@ -587,6 +593,17 @@ impl ImageFilterOperation {
                 assert!(
                     (1..=3).contains(edge_mode),
                     "WebCore supplied an unknown Vello convolution edge mode"
+                );
+            }
+            Self::Tile { tile_rect } => {
+                assert!(
+                    tile_rect.x0.is_finite()
+                        && tile_rect.y0.is_finite()
+                        && tile_rect.width().is_finite()
+                        && tile_rect.height().is_finite()
+                        && tile_rect.width() > 0.0
+                        && tile_rect.height() > 0.0,
+                    "WebCore supplied invalid Vello tile geometry"
                 );
             }
             Self::GaussianBlur {

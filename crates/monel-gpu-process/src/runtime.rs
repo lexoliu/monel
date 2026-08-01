@@ -447,6 +447,29 @@ impl RenderRuntime {
                             preserve_alpha: *preserve_alpha,
                         },
                     ),
+                    ImageFilterOperation::Tile { tile_rect } => self.svg_filter.apply(
+                        &self.device,
+                        &self.queue,
+                        input,
+                        input2,
+                        size,
+                        SvgFilterSpec {
+                            kind: 7,
+                            mode: 0,
+                            vector: [
+                                tile_rect.x0.to_f32().expect("Vello tile x exceeds f32"),
+                                tile_rect.y0.to_f32().expect("Vello tile y exceeds f32"),
+                                tile_rect
+                                    .width()
+                                    .to_f32()
+                                    .expect("Vello tile width exceeds f32"),
+                                tile_rect
+                                    .height()
+                                    .to_f32()
+                                    .expect("Vello tile height exceeds f32"),
+                            ],
+                        },
+                    ),
                     ImageFilterOperation::GaussianBlur {
                         sigma_x,
                         sigma_y,
@@ -1851,6 +1874,56 @@ mod tests {
                 (85..=100).contains(&pixel[2]),
                 "dilation changed the blue channel: {pixel:?}"
             );
+        }
+    }
+
+    #[test]
+    fn tile_repeats_the_declared_primitive_region() {
+        let mut runtime = RenderRuntime::new().expect("real Monel render runtime");
+        let size = RenderSize {
+            width: NonZeroU32::new(32).expect("nonzero width"),
+            height: NonZeroU32::new(32).expect("nonzero height"),
+        };
+        let source = PageTexture::new(&runtime.device, size, Some("Monel tile source"));
+        let mut source_scene = vello::Scene::new();
+        source_scene.fill(
+            vello::peniko::Fill::NonZero,
+            vello::kurbo::Affine::IDENTITY,
+            Color::from_rgb8(118, 83, 230),
+            None,
+            &Rect::new(0.0, 0.0, 4.0, 4.0),
+        );
+        runtime
+            .renderer
+            .render(
+                &runtime.device,
+                &runtime.queue,
+                &source_scene,
+                &source,
+                Color::from_rgba8(0, 0, 0, 0),
+            )
+            .expect("tile source render");
+        let filtered = runtime.svg_filter.apply(
+            &runtime.device,
+            &runtime.queue,
+            source.texture(),
+            source.texture(),
+            size,
+            super::SvgFilterSpec {
+                kind: 7,
+                mode: 0,
+                vector: [0.0, 0.0, 8.0, 8.0],
+            },
+        );
+        let filtered = PageTexture::from_imported(filtered, size);
+        let pixels = readback_rgba8(&runtime.device, &runtime.queue, &filtered);
+        for (x, y) in [(1, 1), (9, 1), (17, 9), (25, 25)] {
+            let pixel = &pixels[(y * 32 + x) * 4..][..4];
+            assert_eq!(pixel, &[118, 83, 230, 255], "tile mismatch at {x},{y}");
+        }
+        for (x, y) in [(6, 6), (14, 6), (22, 14), (30, 30)] {
+            let pixel = &pixels[(y * 32 + x) * 4..][..4];
+            assert_eq!(pixel, &[0, 0, 0, 0], "tile leaked at {x},{y}");
         }
     }
 
