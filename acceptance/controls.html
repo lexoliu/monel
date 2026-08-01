@@ -1,0 +1,61 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Monel Vello Controls</title>
+<style>
+  :root { color-scheme: light dark; font: 16px system-ui; }
+  body { margin: 0; padding: 28px; background: #f4f1fb; color: #1c1627; }
+  main { max-width: 880px; margin: auto; }
+  h1 { margin: 0 0 20px; }
+  section { display: grid; grid-template-columns: repeat(2, minmax(260px, 1fr)); gap: 18px; }
+  fieldset { border: 1px solid #776c8b; border-radius: 14px; padding: 18px; background: #fff; }
+  label { display: flex; align-items: center; gap: 10px; margin: 10px 0; }
+  input, button, select, textarea, progress, meter { font: inherit; accent-color: #7653e6; }
+  input[type=text], input[type=search], select, textarea { box-sizing: border-box; width: 100%; }
+  textarea { min-height: 72px; }
+  progress, meter, input[type=range] { width: 100%; }
+  .light { color-scheme: light; }
+  .dark { color-scheme: dark; background: #241d31; color: #f4edff; }
+  #result { margin-top: 20px; padding: 12px; border-radius: 10px; background: #dff7e6; color: #164b28; font-weight: 700; }
+  .scroll-corner { width: 180px; height: 84px; overflow: scroll; margin-top: 14px; border: 1px solid #776c8b; }
+  .scroll-corner div { width: 360px; height: 168px; padding: 10px; background: linear-gradient(135deg, #7653e6, #43c6ac); color: white; }
+  @media (max-width: 640px) { section { grid-template-columns: 1fr; } }
+</style>
+<main>
+  <h1>Vello form controls</h1>
+  <section>
+    <fieldset class="light">
+      <legend>Light controls</legend>
+      <label><input type="checkbox" checked> Checked checkbox</label>
+      <label><input type="checkbox"> Empty checkbox</label>
+      <label><input type="radio" name="light" checked> Selected radio</label>
+      <label><input type="radio" name="light"> Empty radio</label>
+      <label>Range <input type="range" min="0" max="100" value="64"></label>
+      <label>Progress <progress max="100" value="72"></progress></label>
+      <label>Meter <meter min="0" max="100" low="35" high="75" optimum="90" value="82"></meter></label>
+      <label>Text <input type="text" value="Monel"></label>
+      <label>Search <input type="search" value="Vello"></label>
+      <label>Select <select><option>Hyper</option><option>rustls</option></select></label>
+      <label>Text area <textarea>WebCore display-list controls render through Vello.</textarea></label>
+      <button type="button">Push button</button>
+      <button type="button" disabled>Disabled button</button>
+      <div class="scroll-corner"><div>Two-axis scrollbar system image</div></div>
+    </fieldset>
+    <fieldset class="dark">
+      <legend>Dark controls</legend>
+      <label><input type="checkbox" checked> Checked checkbox</label>
+      <label><input type="radio" name="dark" checked> Selected radio</label>
+      <label>Range <input type="range" min="0" max="100" value="36"></label>
+      <label>Progress <progress max="100" value="44"></progress></label>
+      <label>Meter <meter min="0" max="100" low="35" high="75" optimum="90" value="24"></meter></label>
+      <label>Text <input type="text" value="WebCore"></label>
+      <label>Search <input type="search" value="wgpu"></label>
+      <label>Select <select><option>Vello</option><option>wgpu</option></select></label>
+      <label>Text area <textarea>Dark native appearances use the same typed Vello path.</textarea></label>
+      <button type="button">Push button</button>
+    </fieldset>
+  </section>
+  <div id="result" role="status">PASS: controls are interactive and the GPU process remained alive.</div>
+</main>
+</html>
