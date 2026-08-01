@@ -2,9 +2,15 @@
 
 use std::{num::NonZeroU32, rc::Rc, sync::Arc};
 
-#[cfg(target_os = "macos")]
+#[cfg(target_os = "linux")]
+use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
+#[cfg(target_os = "windows")]
+use std::os::windows::io::{AsHandle, BorrowedHandle, OwnedHandle};
+#[cfg(any(target_os = "android", target_os = "macos"))]
 use std::ptr::NonNull;
 
+#[cfg(target_os = "android")]
+use ndk::hardware_buffer::{HardwareBuffer, HardwareBufferRef};
 use num_traits::ToPrimitive;
 #[cfg(target_os = "macos")]
 use objc2_core_foundation::CFRetained;
@@ -188,14 +194,44 @@ pub struct ExternalImage {
 /// Retained platform-native image storage for one Vello submission.
 #[derive(Clone)]
 pub struct ExternalImageHandle {
+    #[cfg(target_os = "android")]
+    buffer: HardwareBufferRef,
+    #[cfg(target_os = "linux")]
+    descriptor: Arc<OwnedFd>,
     #[cfg(target_os = "macos")]
     surface: CFRetained<IOSurfaceRef>,
-    #[cfg(not(target_os = "macos"))]
-    raw: usize,
+    #[cfg(target_os = "windows")]
+    handle: Arc<OwnedHandle>,
 }
 
 impl ExternalImageHandle {
     fn retain(raw: usize) -> Self {
+        #[cfg(target_os = "android")]
+        {
+            let pointer =
+                NonNull::new(raw as *mut _).expect("WebCore supplied a null Vello AHardwareBuffer");
+            let borrowed = unsafe { HardwareBuffer::from_ptr(pointer) };
+            Self {
+                buffer: borrowed.acquire(),
+            }
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let descriptor = i32::try_from(raw)
+                .expect("WebCore supplied a Vello DMA-BUF descriptor outside the fd range");
+            assert!(
+                descriptor >= 0,
+                "WebCore supplied a negative Vello DMA-BUF descriptor"
+            );
+            let borrowed = unsafe { BorrowedFd::borrow_raw(descriptor) };
+            Self {
+                descriptor: Arc::new(
+                    borrowed
+                        .try_clone_to_owned()
+                        .expect("Monel failed to retain the Vello DMA-BUF descriptor"),
+                ),
+            }
+        }
         #[cfg(target_os = "macos")]
         {
             let surface = NonNull::new(raw as *mut IOSurfaceRef)
@@ -204,23 +240,46 @@ impl ExternalImageHandle {
                 surface: unsafe { CFRetained::retain(surface) },
             }
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(target_os = "windows")]
         {
-            assert_ne!(raw, 0, "WebCore supplied a null native Vello image");
-            Self { raw }
+            let handle = raw as *mut std::ffi::c_void;
+            assert!(
+                !handle.is_null(),
+                "WebCore supplied a null Vello D3D12 handle"
+            );
+            let borrowed = unsafe { BorrowedHandle::borrow_raw(handle) };
+            Self {
+                handle: Arc::new(
+                    borrowed
+                        .try_clone_to_owned()
+                        .expect("Monel failed to retain the Vello D3D12 shared handle"),
+                ),
+            }
         }
     }
 
-    /// Returns the retained platform object pointer.
-    pub fn as_ptr(&self) -> *mut std::ffi::c_void {
-        #[cfg(target_os = "macos")]
-        {
-            CFRetained::as_ptr(&self.surface).as_ptr().cast()
-        }
-        #[cfg(not(target_os = "macos"))]
-        {
-            self.raw as *mut std::ffi::c_void
-        }
+    /// Returns the retained `AHardwareBuffer`.
+    #[cfg(target_os = "android")]
+    pub fn hardware_buffer(&self) -> &HardwareBuffer {
+        &self.buffer
+    }
+
+    /// Returns the retained DMA-BUF descriptor.
+    #[cfg(target_os = "linux")]
+    pub fn descriptor(&self) -> BorrowedFd<'_> {
+        self.descriptor.as_fd()
+    }
+
+    /// Returns the retained `IOSurface` pointer.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn surface(&self) -> NonNull<IOSurfaceRef> {
+        CFRetained::as_ptr(&self.surface)
+    }
+
+    /// Returns the retained `D3D12` shared handle.
+    #[cfg(target_os = "windows")]
+    pub fn shared_handle(&self) -> BorrowedHandle<'_> {
+        self.handle.as_handle()
     }
 }
 
@@ -2871,7 +2930,14 @@ fn webcore_blend_mode(composite_operator: u8, blend_mode: u8) -> BlendMode {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(target_os = "linux")]
+    use super::ExternalImageHandle;
     use super::{PageExtent, PatternCell, Rgba8, Transform2d, VelloScene, pattern_domain};
+    #[cfg(target_os = "linux")]
+    use std::{
+        io::{Read, Write},
+        os::{fd::AsRawFd, unix::net::UnixStream},
+    };
     use vello::kurbo::{Cap, Join, Point, Rect};
 
     #[test]
@@ -2881,6 +2947,29 @@ mod tests {
         assert_eq!(scene.state.stroke_style.start_cap, Cap::Butt);
         assert_eq!(scene.state.stroke_style.end_cap, Cap::Butt);
         assert_eq!(scene.state.stroke_style.join, Join::Miter);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn external_image_retains_an_independent_dma_buf_descriptor() {
+        let (source, mut writer) = UnixStream::pair().expect("Unix socket pair");
+        let original = source.as_raw_fd();
+        let retained = ExternalImageHandle::retain(
+            usize::try_from(original).expect("nonnegative source descriptor"),
+        );
+        assert_ne!(retained.descriptor().as_raw_fd(), original);
+        drop(source);
+
+        writer.write_all(&[0x5a]).expect("write retained byte");
+        let mut reader = UnixStream::from(
+            retained
+                .descriptor()
+                .try_clone_to_owned()
+                .expect("clone retained descriptor"),
+        );
+        let mut byte = [0_u8; 1];
+        reader.read_exact(&mut byte).expect("read retained byte");
+        assert_eq!(byte, [0x5a]);
     }
 
     #[test]

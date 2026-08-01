@@ -676,12 +676,22 @@ impl RenderRuntime {
         destination_rect: vello::kurbo::Rect,
         size: RenderSize,
     ) -> wgpu::Texture {
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
         {
             let (width, height) = source.size();
+            #[cfg(target_os = "macos")]
             let imported = unsafe {
                 self.import_iosurface(
-                    source.native_handle().as_ptr().cast(),
+                    source.native_handle().surface().as_ptr(),
+                    width,
+                    height,
+                    source.format(),
+                )
+            };
+            #[cfg(target_os = "windows")]
+            let imported = unsafe {
+                self.import_d3d12_shared_texture(
+                    source.native_handle().shared_handle(),
                     width,
                     height,
                     source.format(),
@@ -696,19 +706,29 @@ impl RenderRuntime {
                 destination_rect,
             )
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
         {
             let _ = (source, source_rect, destination_rect, size);
             panic!("FEImage import is not implemented for this Monel platform adapter");
         }
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
     fn bind_external_images(&mut self, images: &[ExternalImage]) {
         for image in images {
+            #[cfg(target_os = "macos")]
             let source = unsafe {
                 self.import_iosurface(
-                    image.native_handle.as_ptr().cast(),
+                    image.native_handle.surface().as_ptr(),
+                    image.width,
+                    image.height,
+                    image.format,
+                )
+            };
+            #[cfg(target_os = "windows")]
+            let source = unsafe {
+                self.import_d3d12_shared_texture(
+                    image.native_handle.shared_handle(),
                     image.width,
                     image.height,
                     image.format,
@@ -736,7 +756,7 @@ impl RenderRuntime {
         }
     }
 
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     fn bind_external_images(&mut self, images: &[ExternalImage]) {
         assert!(
             images.is_empty(),
@@ -862,6 +882,121 @@ impl RenderRuntime {
         let texture = unsafe {
             self.device
                 .create_texture_from_hal::<Metal>(texture, &descriptor)
+        };
+        PageTexture::from_imported(texture, size)
+    }
+
+    /// Opens a `D3D12` shared resource and imports it into this runtime's wgpu
+    /// device without copying it through system memory.
+    ///
+    /// # Safety
+    ///
+    /// `handle` must name a shared `ID3D12Resource` created on an adapter
+    /// compatible with this runtime. Its dimensions and format must match the
+    /// typed arguments.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the device is not `D3D12`, the handle cannot be opened, or
+    /// the resource description does not match the `WebCore` image metadata.
+    #[cfg(target_os = "windows")]
+    pub unsafe fn import_d3d12_shared_texture(
+        &self,
+        handle: std::os::windows::io::BorrowedHandle<'_>,
+        width: NonZeroU32,
+        height: NonZeroU32,
+        format: NativeImageFormat,
+    ) -> PageTexture {
+        use std::os::windows::io::AsRawHandle;
+        use wgpu_hal::api::Dx12;
+        use windows::Win32::{
+            Foundation::HANDLE,
+            Graphics::{
+                Direct3D12::{D3D12_RESOURCE_DIMENSION_TEXTURE2D, ID3D12Resource},
+                Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM},
+            },
+        };
+
+        let size = RenderSize { width, height };
+        let (wgpu_format, native_format) = match format {
+            NativeImageFormat::Rgba8 => {
+                (wgpu::TextureFormat::Rgba8Unorm, DXGI_FORMAT_R8G8B8A8_UNORM)
+            }
+            NativeImageFormat::Bgrx8 | NativeImageFormat::Bgra8 => {
+                (wgpu::TextureFormat::Bgra8Unorm, DXGI_FORMAT_B8G8R8A8_UNORM)
+            }
+        };
+        let descriptor = wgpu::TextureDescriptor {
+            label: Some("Monel Vello D3D12 shared texture"),
+            size: wgpu::Extent3d {
+                width: width.get(),
+                height: height.get(),
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu_format,
+            usage: wgpu::TextureUsages::STORAGE_BINDING
+                | wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        };
+        let texture = {
+            let hal_device = unsafe { self.device.as_hal::<Dx12>() }
+                .expect("Monel D3D12 shared textures require the wgpu D3D12 backend");
+            let mut resource = None;
+            unsafe {
+                hal_device
+                    .raw_device()
+                    .OpenSharedHandle::<ID3D12Resource>(
+                        HANDLE(handle.as_raw_handle()),
+                        &raw mut resource,
+                    )
+                    .expect("D3D12 rejected the Monel shared texture handle");
+            }
+            let resource = resource.expect("D3D12 returned a null shared texture resource");
+            let native_descriptor = unsafe { resource.GetDesc() };
+            assert_eq!(
+                native_descriptor.Dimension, D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                "Monel received a shared D3D12 resource that is not a 2D texture"
+            );
+            assert_eq!(
+                native_descriptor.Width,
+                u64::from(width.get()),
+                "Monel received a shared D3D12 texture with the wrong width"
+            );
+            assert_eq!(
+                native_descriptor.Height,
+                height.get(),
+                "Monel received a shared D3D12 texture with the wrong height"
+            );
+            assert_eq!(
+                native_descriptor.Format, native_format,
+                "Monel received a shared D3D12 texture with the wrong pixel format"
+            );
+            assert_eq!(
+                native_descriptor.MipLevels, 1,
+                "Monel shared D3D12 page textures must have one mip level"
+            );
+            assert_eq!(
+                native_descriptor.SampleDesc.Count, 1,
+                "Monel shared D3D12 page textures must not be multisampled"
+            );
+            unsafe {
+                wgpu_hal::dx12::Device::texture_from_raw(
+                    resource,
+                    wgpu_format,
+                    wgpu::TextureDimension::D2,
+                    descriptor.size,
+                    descriptor.mip_level_count,
+                    descriptor.sample_count,
+                )
+            }
+        };
+        let texture = unsafe {
+            self.device
+                .create_texture_from_hal::<Dx12>(texture, &descriptor)
         };
         PageTexture::from_imported(texture, size)
     }

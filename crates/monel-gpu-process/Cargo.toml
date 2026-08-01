@@ -41,5 +41,12 @@ objc2-io-surface.workspace = true
 objc2-metal.workspace = true
 wgpu-hal.workspace = true
 
+[target.'cfg(target_os = "android")'.dependencies]
+ndk.workspace = true
+
+[target.'cfg(target_os = "windows")'.dependencies]
+wgpu-hal.workspace = true
+windows.workspace = true
+
 [lints]
 workspace = true
