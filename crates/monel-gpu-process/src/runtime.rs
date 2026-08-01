@@ -58,6 +58,7 @@ pub struct RenderRuntime {
     component_transfer: ComponentTransferFilter,
     svg_filter: SvgFilterKernel,
     convolve_matrix: ConvolveMatrixFilter,
+    filter_bounds: ParameterizedUnaryFilter,
     presenters: PresentationPipelines,
 }
 
@@ -118,6 +119,13 @@ impl RenderRuntime {
         let component_transfer = ComponentTransferFilter::new(&device);
         let svg_filter = SvgFilterKernel::new(&device);
         let convolve_matrix = ConvolveMatrixFilter::new(&device);
+        let filter_bounds = ParameterizedUnaryFilter::new(
+            &device,
+            "Monel filter bounds",
+            wgpu::BufferBindingType::Uniform,
+            wgpu::BufferUsages::UNIFORM,
+            include_str!("shaders/filter_bounds.wgsl"),
+        );
         let presenters = PresentationPipelines {
             rgba: TextureConverter::new(
                 &device,
@@ -151,6 +159,7 @@ impl RenderRuntime {
             component_transfer,
             svg_filter,
             convolve_matrix,
+            filter_bounds,
             presenters,
         })
     }
@@ -496,6 +505,34 @@ impl RenderRuntime {
                     ImageFilterOperation::ComponentTransfer { values } => self
                         .component_transfer
                         .apply(&self.device, &self.queue, input, size, values),
+                };
+                let full_page = node.bounds.x0 <= 0.0
+                    && node.bounds.y0 <= 0.0
+                    && node.bounds.x1 >= f64::from(size.width.get())
+                    && node.bounds.y1 >= f64::from(size.height.get());
+                let filtered = if full_page {
+                    filtered
+                } else {
+                    let bounds = [
+                        node.bounds
+                            .x0
+                            .to_f32()
+                            .expect("Vello filter bound exceeds f32"),
+                        node.bounds
+                            .y0
+                            .to_f32()
+                            .expect("Vello filter bound exceeds f32"),
+                        node.bounds
+                            .x1
+                            .to_f32()
+                            .expect("Vello filter bound exceeds f32"),
+                        node.bounds
+                            .y1
+                            .to_f32()
+                            .expect("Vello filter bound exceeds f32"),
+                    ];
+                    self.filter_bounds
+                        .apply(&self.device, &self.queue, &filtered, size, &bounds)
                 };
                 textures.push(Some(filtered));
             }

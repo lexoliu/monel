@@ -215,6 +215,7 @@ mod ffi {
         input_count: u32,
         data_offset: u32,
         data_count: u32,
+        bounds: VelloRect,
         kind: u8,
         sigma_x: f32,
         sigma_y: f32,
@@ -791,6 +792,7 @@ impl VelloSceneBridge {
                 monel_gpu_process::scene::ImageFilterNode {
                     inputs: node_inputs,
                     operation,
+                    bounds: stage.bounds.into(),
                 }
             })
             .collect();

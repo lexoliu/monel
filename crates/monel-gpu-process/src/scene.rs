@@ -288,7 +288,7 @@ pub struct ImageFilterGraph {
 impl ImageFilterGraph {
     /// Builds the common one-input filter chain without weakening the graph
     /// representation used by SVG filters.
-    fn linear(operations: Vec<ImageFilterOperation>) -> Self {
+    fn linear(operations: Vec<ImageFilterOperation>, bounds: Rect) -> Self {
         assert!(
             !operations.is_empty(),
             "WebCore supplied an empty Vello image-filter graph"
@@ -299,6 +299,7 @@ impl ImageFilterGraph {
             .map(|(index, operation)| ImageFilterNode {
                 inputs: vec![index],
                 operation,
+                bounds,
             })
             .collect::<Vec<_>>();
         Self {
@@ -328,6 +329,8 @@ pub struct ImageFilterNode {
     pub inputs: Vec<usize>,
     /// Operation producing this node's texture.
     pub operation: ImageFilterOperation,
+    /// Absolute physical pixel bounds of this node's result.
+    pub bounds: Rect,
 }
 
 impl ImageFilterNode {
@@ -340,6 +343,15 @@ impl ImageFilterNode {
         assert!(
             self.inputs.iter().all(|input| *input < output),
             "WebCore supplied a cyclic or forward Vello filter edge"
+        );
+        assert!(
+            self.bounds.x0.is_finite()
+                && self.bounds.y0.is_finite()
+                && self.bounds.x1.is_finite()
+                && self.bounds.y1.is_finite()
+                && self.bounds.width() >= 0.0
+                && self.bounds.height() >= 0.0,
+            "WebCore supplied invalid Vello filter bounds"
         );
         self.operation.validate();
     }
@@ -1412,7 +1424,7 @@ impl VelloScene {
                 self.filtered_images.push(FilteredImage {
                     image: filtered_image,
                     scene: source_scene,
-                    graph: ImageFilterGraph::linear(filtered_layer.operations),
+                    graph: ImageFilterGraph::linear(filtered_layer.operations, self.extent.rect()),
                 });
                 restore_composite
             }
@@ -1929,15 +1941,18 @@ impl VelloScene {
         self.filtered_images.push(FilteredImage {
             image,
             scene: source,
-            graph: ImageFilterGraph::linear(vec![ImageFilterOperation::GaussianBlur {
-                sigma_x: (shadow.radius / 2.0)
-                    .to_f32()
-                    .expect("WebCore drop-shadow radius exceeds Vello precision"),
-                sigma_y: (shadow.radius / 2.0)
-                    .to_f32()
-                    .expect("WebCore drop-shadow radius exceeds Vello precision"),
-                edge_mode: 0,
-            }]),
+            graph: ImageFilterGraph::linear(
+                vec![ImageFilterOperation::GaussianBlur {
+                    sigma_x: (shadow.radius / 2.0)
+                        .to_f32()
+                        .expect("WebCore drop-shadow radius exceeds Vello precision"),
+                    sigma_y: (shadow.radius / 2.0)
+                        .to_f32()
+                        .expect("WebCore drop-shadow radius exceeds Vello precision"),
+                    edge_mode: 0,
+                }],
+                self.extent.rect(),
+            ),
         });
     }
 
@@ -1999,15 +2014,18 @@ impl VelloScene {
             self.filtered_images.push(FilteredImage {
                 image,
                 scene: source,
-                graph: ImageFilterGraph::linear(vec![ImageFilterOperation::GaussianBlur {
-                    sigma_x: (shadow.radius / 2.0)
-                        .to_f32()
-                        .expect("WebCore inset-shadow radius exceeds Vello precision"),
-                    sigma_y: (shadow.radius / 2.0)
-                        .to_f32()
-                        .expect("WebCore inset-shadow radius exceeds Vello precision"),
-                    edge_mode: 0,
-                }]),
+                graph: ImageFilterGraph::linear(
+                    vec![ImageFilterOperation::GaussianBlur {
+                        sigma_x: (shadow.radius / 2.0)
+                            .to_f32()
+                            .expect("WebCore inset-shadow radius exceeds Vello precision"),
+                        sigma_y: (shadow.radius / 2.0)
+                            .to_f32()
+                            .expect("WebCore inset-shadow radius exceeds Vello precision"),
+                        edge_mode: 0,
+                    }],
+                    self.extent.rect(),
+                ),
             });
         }
         self.scene.pop_layer();
