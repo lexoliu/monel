@@ -12,5 +12,10 @@ fn convert(@builtin(global_invocation_id) invocation: vec3<u32>) {
     }
 
     let coordinate = vec2<i32>(invocation.xy);
-    textureStore(destination_texture, coordinate, textureLoad(source_texture, coordinate, 0));
+    let source = textureLoad(source_texture, coordinate, 0);
+    textureStore(
+        destination_texture,
+        coordinate,
+        vec4<f32>(source.rgb * source.a, source.a),
+    );
 }

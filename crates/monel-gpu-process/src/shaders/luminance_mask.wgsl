@@ -13,6 +13,6 @@ fn convert(@builtin(global_invocation_id) invocation: vec3<u32>) {
 
     let coordinate = vec2<i32>(invocation.xy);
     let source = textureLoad(source_texture, coordinate, 0);
-    let luminance = dot(source.rgb, vec3<f32>(0.2125, 0.7154, 0.0721)) * source.a;
+    let luminance = dot(source.rgb, vec3<f32>(0.2125, 0.7154, 0.0721));
     textureStore(destination_texture, coordinate, vec4<f32>(0.0, 0.0, 0.0, luminance));
 }

@@ -2321,7 +2321,7 @@ fn webcore_gradient(
 
 fn webcore_blend_mode(composite_operator: u8, blend_mode: u8) -> BlendMode {
     let mix = match blend_mode {
-        1 | 18 => Mix::Normal,
+        1 | 17 | 18 => Mix::Normal,
         2 => Mix::Multiply,
         3 => Mix::Screen,
         4 => Mix::Darken,
@@ -2337,29 +2337,32 @@ fn webcore_blend_mode(composite_operator: u8, blend_mode: u8) -> BlendMode {
         14 => Mix::Saturation,
         15 => Mix::Color,
         16 => Mix::Luminosity,
-        17 => panic!("WebCore requested PlusDarker, which Vello cannot yet represent"),
         _ => panic!("WebCore supplied an unknown Vello blend mode"),
     };
-    let compose = match composite_operator {
-        0 => Compose::Clear,
-        1 => Compose::Copy,
-        2 | 13 => Compose::SrcOver,
-        3 => Compose::SrcIn,
-        4 => Compose::SrcOut,
-        5 => Compose::SrcAtop,
-        6 => Compose::DestOver,
-        7 => Compose::DestIn,
-        8 => Compose::DestOut,
-        9 => Compose::DestAtop,
-        10 => Compose::Xor,
-        11 => panic!("WebCore requested PlusDarker, which Vello cannot yet represent"),
-        12 => Compose::PlusLighter,
-        _ => panic!("WebCore supplied an unknown Vello composite operator"),
+    let compose = match blend_mode {
+        17 => Compose::PlusDarker,
+        18 => Compose::PlusLighter,
+        _ => match composite_operator {
+            0 => Compose::Clear,
+            1 => Compose::Copy,
+            2 | 13 => Compose::SrcOver,
+            3 => Compose::SrcIn,
+            4 => Compose::SrcOut,
+            5 => Compose::SrcAtop,
+            6 => Compose::DestOver,
+            7 => Compose::DestIn,
+            8 => Compose::DestOut,
+            9 => Compose::DestAtop,
+            10 => Compose::Xor,
+            11 => Compose::PlusDarker,
+            12 => Compose::PlusLighter,
+            _ => panic!("WebCore supplied an unknown Vello composite operator"),
+        },
     };
-    let mix = if composite_operator == 13 {
-        Mix::Difference
-    } else {
-        mix
+    let mix = match (composite_operator, blend_mode) {
+        (_, 17 | 18) | (11, _) => Mix::Normal,
+        (13, _) => Mix::Difference,
+        _ => mix,
     };
     BlendMode::new(mix, compose)
 }

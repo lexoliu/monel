@@ -24,6 +24,7 @@ const TILE_SVG: &str = include_str!("../../../acceptance/tile.svg");
 const FILTER_HTML: &str = include_str!("../../../acceptance/filter.html");
 const DROP_SHADOW_HTML: &str = include_str!("../../../acceptance/drop-shadow.html");
 const STROKE_HTML: &str = include_str!("../../../acceptance/stroke.html");
+const COMPOSITE_HTML: &str = include_str!("../../../acceptance/composite.html");
 const ORIENTATION_HTML: &str = include_str!("../../../acceptance/orientation.html");
 const ORIENTATION_JS: &str = include_str!("../../../acceptance/orientation.js");
 const ORIENTATION_IMAGES: [&[u8]; 8] = [
@@ -78,6 +79,7 @@ fn application() -> Router {
         .route("/filter", get(filter))
         .route("/drop-shadow", get(drop_shadow))
         .route("/stroke", get(stroke))
+        .route("/composite", get(composite))
         .route("/orientation", get(orientation))
         .route("/orientation.js", get(orientation_javascript))
         .route("/orientation/{fixture}", get(orientation_fixture))
@@ -140,6 +142,10 @@ async fn drop_shadow() -> Html<&'static str> {
 
 async fn stroke() -> Html<&'static str> {
     Html(STROKE_HTML)
+}
+
+async fn composite() -> Html<&'static str> {
+    Html(COMPOSITE_HTML)
 }
 
 async fn orientation() -> Html<&'static str> {

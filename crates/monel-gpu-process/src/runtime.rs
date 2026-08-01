@@ -119,7 +119,7 @@ impl RenderRuntime {
                 &device,
                 "Monel RGBA presenter",
                 wgpu::TextureFormat::Rgba8Unorm,
-                include_str!("shaders/preserve_iosurface.wgsl"),
+                include_str!("shaders/present_rgba_iosurface.wgsl"),
             ),
             bgra: TextureConverter::new(
                 &device,
@@ -1240,12 +1240,21 @@ impl TextureConverter {
 mod tests {
     use std::num::NonZeroU32;
 
+    #[cfg(target_os = "macos")]
+    use objc2_core_foundation::{CFDictionary, CFNumber, CFRetained, CFType};
+    #[cfg(target_os = "macos")]
+    use objc2_io_surface::{
+        IOSurfaceLockOptions, IOSurfaceRef, kIOSurfaceBytesPerElement, kIOSurfaceHeight,
+        kIOSurfacePixelFormat, kIOSurfaceWidth,
+    };
+    #[cfg(target_os = "macos")]
+    use objc2_metal::{MTLOrigin, MTLPixelFormat, MTLRegion, MTLSize, MTLTexture};
     use vello::kurbo::{Point, Rect};
 
     use super::RenderRuntime;
     use crate::{
         renderer::{PageTexture, RenderSize, readback_rgba8},
-        scene::{NativeImageFormat, PageExtent, Rgba8, VelloScene},
+        scene::{ExternalImageDraw, NativeImageFormat, PageExtent, Rgba8, Transform2d, VelloScene},
     };
 
     #[test]
@@ -1470,6 +1479,217 @@ mod tests {
         assert_eq!(restored_source_over, &[40, 80, 240, 255]);
         let post_layer_source_over = &pixels[(28 * 32 + 28) * 4..][..4];
         assert_eq!(post_layer_source_over, &[100, 200, 40, 255]);
+    }
+
+    #[test]
+    fn plus_darker_matches_core_graphics_opaque_composition() {
+        let mut runtime = RenderRuntime::new().expect("real Monel render runtime");
+        let size = RenderSize {
+            width: NonZeroU32::new(16).expect("nonzero width"),
+            height: NonZeroU32::new(16).expect("nonzero height"),
+        };
+        let target = PageTexture::new_bgra(&runtime.device, size, Some("Monel plus-darker test"));
+        let extent = PageExtent::new(16.0, 16.0).expect("page extent");
+        let mut scene = VelloScene::new(extent);
+        scene.fill_rect_with_color(
+            Rect::new(0.0, 0.0, 16.0, 16.0),
+            Rgba8 {
+                red: 179,
+                green: 153,
+                blue: 128,
+                alpha: 255,
+            },
+        );
+        scene.fill_composited_rect(
+            Rect::new(0.0, 0.0, 16.0, 16.0),
+            Rgba8 {
+                red: 204,
+                green: 179,
+                blue: 153,
+                alpha: 255,
+            },
+            11,
+            1,
+        );
+        runtime
+            .render(
+                &scene.finish_submission(),
+                &target,
+                NativeImageFormat::Bgra8,
+                false,
+            )
+            .expect("plus-darker Vello render");
+
+        let pixels = readback_rgba8(&runtime.device, &runtime.queue, &target);
+        assert_eq!(
+            &pixels[(8 * 16 + 8) * 4..(8 * 16 + 8) * 4 + 4],
+            &[26, 77, 128, 255]
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    fn premultiplied_test_surface(
+        width: NonZeroU32,
+        height: NonZeroU32,
+    ) -> CFRetained<IOSurfaceRef> {
+        let width_property = CFNumber::new_i64(i64::from(width.get()));
+        let height_property = CFNumber::new_i64(i64::from(height.get()));
+        let bytes_per_element_property = CFNumber::new_i64(4);
+        let bgra_pixel_format_property = CFNumber::new_i32(i32::from_be_bytes(*b"BGRA"));
+        let properties = CFDictionary::<CFType, CFType>::from_slices(
+            &[
+                unsafe { kIOSurfaceWidth }.as_ref(),
+                unsafe { kIOSurfaceHeight }.as_ref(),
+                unsafe { kIOSurfaceBytesPerElement }.as_ref(),
+                unsafe { kIOSurfacePixelFormat }.as_ref(),
+            ],
+            &[
+                width_property.as_ref(),
+                height_property.as_ref(),
+                bytes_per_element_property.as_ref(),
+                bgra_pixel_format_property.as_ref(),
+            ],
+        );
+        let surface = unsafe { IOSurfaceRef::new(properties.as_opaque()) }.expect("test IOSurface");
+        assert_eq!(surface.bytes_per_element(), 4);
+        assert_eq!(surface.pixel_format(), u32::from_be_bytes(*b"BGRA"));
+        assert!(surface.alloc_size() >= surface.bytes_per_row() * height.get() as usize);
+        assert_eq!(
+            unsafe { surface.lock(IOSurfaceLockOptions(0), std::ptr::null_mut()) },
+            0
+        );
+        let byte_length = surface.bytes_per_row() * height.get() as usize;
+        let pixels = unsafe {
+            std::slice::from_raw_parts_mut(
+                surface.base_address().as_ptr().cast::<u8>(),
+                byte_length,
+            )
+        };
+        pixels[..4].copy_from_slice(&[32, 64, 96, 128]);
+        assert_eq!(
+            unsafe { surface.unlock(IOSurfaceLockOptions(0), std::ptr::null_mut()) },
+            0
+        );
+        assert_eq!(
+            unsafe { surface.lock(IOSurfaceLockOptions(0), std::ptr::null_mut()) },
+            0
+        );
+        let retained_bytes = unsafe {
+            std::slice::from_raw_parts(surface.base_address().as_ptr().cast::<u8>(), byte_length)
+        };
+        assert_eq!(&retained_bytes[..4], &[32, 64, 96, 128]);
+        assert_eq!(
+            unsafe { surface.unlock(IOSurfaceLockOptions(0), std::ptr::null_mut()) },
+            0
+        );
+        surface
+    }
+
+    #[cfg(target_os = "macos")]
+    fn assert_imported_metal_pixel(imported: &PageTexture, width: NonZeroU32, height: NonZeroU32) {
+        use wgpu_hal::api::Metal;
+
+        let hal_texture =
+            unsafe { imported.texture().as_hal::<Metal>() }.expect("imported Metal texture");
+        let raw = hal_texture.raw_handle();
+        assert_eq!(raw.pixelFormat(), MTLPixelFormat::BGRA8Unorm);
+        assert_eq!(raw.width(), width.get() as usize);
+        assert_eq!(raw.height(), height.get() as usize);
+        let mut pixels = vec![0_u8; width.get() as usize * height.get() as usize * 4];
+        let pointer =
+            std::ptr::NonNull::new(pixels.as_mut_ptr().cast()).expect("test pixel buffer");
+        unsafe {
+            raw.getBytes_bytesPerRow_fromRegion_mipmapLevel(
+                pointer,
+                width.get() as usize * 4,
+                MTLRegion {
+                    origin: MTLOrigin { x: 0, y: 0, z: 0 },
+                    size: MTLSize {
+                        width: width.get() as usize,
+                        height: height.get() as usize,
+                        depth: 1,
+                    },
+                },
+                0,
+            );
+        }
+        assert_eq!(&pixels[..4], &[32, 64, 96, 128]);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn imported_iosurface_preserves_premultiplied_alpha() {
+        let mut runtime = RenderRuntime::new().expect("real Monel render runtime");
+        let width = NonZeroU32::new(16).expect("nonzero width");
+        let height = NonZeroU32::new(16).expect("nonzero height");
+        let surface = premultiplied_test_surface(width, height);
+
+        let imported = unsafe {
+            runtime.import_iosurface(
+                CFRetained::as_ptr(&surface).as_ptr(),
+                width,
+                height,
+                NativeImageFormat::Bgra8,
+            )
+        };
+        assert_imported_metal_pixel(&imported, width, height);
+        let imported_pixels = readback_rgba8(&runtime.device, &runtime.queue, &imported);
+        assert_eq!(&imported_pixels[..4], &[32, 64, 96, 128]);
+        let rgba =
+            runtime.create_rgba_texture(RenderSize { width, height }, "Monel IOSurface alpha test");
+        runtime.bgra_to_rgba.convert(
+            &runtime.device,
+            &runtime.queue,
+            imported.texture(),
+            &rgba,
+            imported.size(),
+        );
+        runtime
+            .device
+            .poll(wgpu::PollType::wait_indefinitely())
+            .expect("IOSurface conversion completion");
+        let rgba = PageTexture::from_imported(rgba, RenderSize { width, height });
+        let pixels = readback_rgba8(&runtime.device, &runtime.queue, &rgba);
+        assert_eq!(&pixels[..4], &[96, 64, 32, 128]);
+
+        let mut scene =
+            VelloScene::new(PageExtent::new(16.0, 16.0).expect("external image extent"));
+        scene.set_fill_color(Rgba8 {
+            red: 36,
+            green: 27,
+            blue: 60,
+            alpha: 255,
+        });
+        scene.fill_rect(Rect::new(0.0, 0.0, 16.0, 16.0));
+        scene.draw_external_image(
+            CFRetained::as_ptr(&surface).as_ptr() as usize,
+            width,
+            height,
+            ExternalImageDraw {
+                destination: Rect::new(0.0, 0.0, 16.0, 16.0),
+                image_transform: Transform2d::IDENTITY,
+                interpolation_quality: 2,
+                composite_operator: 2,
+                blend_mode: 1,
+                pixel_format: 2,
+            },
+        );
+        let target = PageTexture::new_bgra(
+            &runtime.device,
+            RenderSize { width, height },
+            Some("Monel IOSurface Vello sampling test"),
+        );
+        runtime
+            .render(
+                &scene.finish_submission(),
+                &target,
+                NativeImageFormat::Bgra8,
+                false,
+            )
+            .expect("external image Vello render");
+        let pixels = readback_rgba8(&runtime.device, &runtime.queue, &target);
+        assert_eq!(&pixels[..4], &[62, 77, 114, 255]);
+        assert_eq!(&pixels[8 * 4..8 * 4 + 4], &[60, 27, 36, 255]);
     }
 
     #[test]
