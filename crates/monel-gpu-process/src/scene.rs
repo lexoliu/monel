@@ -396,6 +396,25 @@ pub enum ImageFilterOperation {
         /// Resolved vertical displacement scale in logical pixels.
         scale_y: f32,
     },
+    /// Applies an SVG convolution kernel in resolved filter coordinates.
+    ConvolveMatrix {
+        /// Kernel width and height.
+        kernel_size: [u32; 2],
+        /// Row-major kernel coefficients.
+        kernel: Vec<f32>,
+        /// Normalizing divisor.
+        divisor: f32,
+        /// Bias added to every computed channel.
+        bias: f32,
+        /// Kernel target coordinate.
+        target: [u32; 2],
+        /// `WebCore::EdgeModeType` discriminant.
+        edge_mode: u8,
+        /// Resolved spacing between kernel samples.
+        unit_length: [f32; 2],
+        /// Whether alpha passes through unchanged.
+        preserve_alpha: bool,
+    },
     /// An anisotropic Gaussian blur with `WebCore` edge semantics.
     GaussianBlur {
         /// Horizontal standard deviation in logical pixels.
@@ -440,6 +459,7 @@ impl ImageFilterOperation {
             Self::SourceAlpha
             | Self::Offset { .. }
             | Self::Morphology { .. }
+            | Self::ConvolveMatrix { .. }
             | Self::GaussianBlur { .. }
             | Self::DropShadow { .. }
             | Self::ColorMatrix { .. }
@@ -511,6 +531,50 @@ impl ImageFilterOperation {
                 assert!(
                     scale_x.is_finite() && scale_y.is_finite(),
                     "WebCore supplied a non-finite Vello displacement scale"
+                );
+            }
+            Self::ConvolveMatrix {
+                kernel_size,
+                kernel,
+                divisor,
+                bias,
+                target,
+                edge_mode,
+                unit_length,
+                ..
+            } => {
+                let coefficient_count = usize::try_from(kernel_size[0])
+                    .expect("Vello convolution width exceeds usize")
+                    .checked_mul(
+                        usize::try_from(kernel_size[1])
+                            .expect("Vello convolution height exceeds usize"),
+                    )
+                    .expect("Vello convolution size overflowed");
+                assert_eq!(
+                    kernel.len(),
+                    coefficient_count,
+                    "WebCore supplied the wrong Vello convolution coefficient count"
+                );
+                assert!(
+                    kernel_size[0] > 0
+                        && kernel_size[1] > 0
+                        && target[0] < kernel_size[0]
+                        && target[1] < kernel_size[1],
+                    "WebCore supplied invalid Vello convolution geometry"
+                );
+                assert!(
+                    kernel.iter().all(|value| value.is_finite())
+                        && divisor.is_finite()
+                        && *divisor != 0.0
+                        && bias.is_finite()
+                        && unit_length
+                            .iter()
+                            .all(|value| value.is_finite() && *value > 0.0),
+                    "WebCore supplied invalid Vello convolution parameters"
+                );
+                assert!(
+                    (1..=3).contains(edge_mode),
+                    "WebCore supplied an unknown Vello convolution edge mode"
                 );
             }
             Self::GaussianBlur {

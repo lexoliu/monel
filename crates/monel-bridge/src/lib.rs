@@ -213,6 +213,8 @@ mod ffi {
     struct VelloImageFilterStage {
         input_offset: u32,
         input_count: u32,
+        data_offset: u32,
+        data_count: u32,
         kind: u8,
         sigma_x: f32,
         sigma_y: f32,
@@ -223,6 +225,7 @@ mod ffi {
         color: VelloColor,
         opacity: f32,
         values: [f32; 20],
+        integer_values: [u32; 4],
         component_transfer: [u8; 1024],
     }
 
@@ -238,6 +241,7 @@ mod ffi {
         pixel_format: u8,
         stages: Vec<VelloImageFilterStage>,
         inputs: Vec<u32>,
+        data: Vec<f32>,
         output: u32,
     }
 
@@ -695,6 +699,7 @@ impl VelloSceneBridge {
             .into_iter()
             .map(|input| usize::try_from(input).expect("Vello filter input exceeds usize"))
             .collect::<Vec<_>>();
+        let data = filter.data;
         let nodes = filter
             .stages
             .into_iter()
@@ -759,6 +764,28 @@ impl VelloSceneBridge {
                         scale_x: stage.offset_x,
                         scale_y: stage.offset_y,
                     },
+                    11 => {
+                        let data_offset = usize::try_from(stage.data_offset)
+                            .expect("Vello filter data offset exceeds usize");
+                        let data_count = usize::try_from(stage.data_count)
+                            .expect("Vello filter data count exceeds usize");
+                        let data_end = data_offset
+                            .checked_add(data_count)
+                            .expect("Vello filter data range overflowed");
+                        monel_gpu_process::scene::ImageFilterOperation::ConvolveMatrix {
+                            kernel_size: [stage.integer_values[0], stage.integer_values[1]],
+                            kernel: data
+                                .get(data_offset..data_end)
+                                .expect("Vello filter data range is out of bounds")
+                                .to_vec(),
+                            divisor: stage.values[2],
+                            bias: stage.values[3],
+                            target: [stage.integer_values[2], stage.integer_values[3]],
+                            edge_mode: stage.edge_mode,
+                            unit_length: [stage.sigma_x, stage.sigma_y],
+                            preserve_alpha: stage.secondary_mode != 0,
+                        }
+                    }
                     kind => panic!("WebCore supplied unfinished Vello image-filter kind {kind}"),
                 };
                 monel_gpu_process::scene::ImageFilterNode {

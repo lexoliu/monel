@@ -57,6 +57,7 @@ pub struct RenderRuntime {
     color_matrix: ColorMatrixFilter,
     component_transfer: ComponentTransferFilter,
     svg_filter: SvgFilterKernel,
+    convolve_matrix: ConvolveMatrixFilter,
     presenters: PresentationPipelines,
 }
 
@@ -116,6 +117,7 @@ impl RenderRuntime {
         let color_matrix = ColorMatrixFilter::new(&device);
         let component_transfer = ComponentTransferFilter::new(&device);
         let svg_filter = SvgFilterKernel::new(&device);
+        let convolve_matrix = ConvolveMatrixFilter::new(&device);
         let presenters = PresentationPipelines {
             rgba: TextureConverter::new(
                 &device,
@@ -148,6 +150,7 @@ impl RenderRuntime {
             color_matrix,
             component_transfer,
             svg_filter,
+            convolve_matrix,
             presenters,
         })
     }
@@ -408,6 +411,31 @@ impl RenderRuntime {
                             kind: 6,
                             mode: u32::from(*x_channel) | (u32::from(*y_channel) << 8),
                             vector: [*scale_x, *scale_y, 0.0, 0.0],
+                        },
+                    ),
+                    ImageFilterOperation::ConvolveMatrix {
+                        kernel_size,
+                        kernel,
+                        divisor,
+                        bias,
+                        target,
+                        edge_mode,
+                        unit_length,
+                        preserve_alpha,
+                    } => self.convolve_matrix.apply(
+                        &self.device,
+                        &self.queue,
+                        input,
+                        size,
+                        ConvolveMatrixSpec {
+                            kernel_size: *kernel_size,
+                            kernel,
+                            divisor: *divisor,
+                            bias: *bias,
+                            target: *target,
+                            edge_mode: *edge_mode,
+                            unit_length: *unit_length,
+                            preserve_alpha: *preserve_alpha,
                         },
                     ),
                     ImageFilterOperation::GaussianBlur {
@@ -1080,6 +1108,183 @@ struct SvgFilterKernel {
     bind_group_layout: wgpu::BindGroupLayout,
     pipeline: wgpu::ComputePipeline,
     sampler: wgpu::Sampler,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct ConvolveMatrixParameters {
+    kernel_size: [u32; 2],
+    target: [u32; 2],
+    divisor: f32,
+    bias: f32,
+    edge_mode: u32,
+    preserve_alpha: u32,
+    unit_length: [f32; 2],
+    padding: [u32; 2],
+}
+
+struct ConvolveMatrixSpec<'a> {
+    kernel_size: [u32; 2],
+    kernel: &'a [f32],
+    divisor: f32,
+    bias: f32,
+    target: [u32; 2],
+    edge_mode: u8,
+    unit_length: [f32; 2],
+    preserve_alpha: bool,
+}
+
+struct ConvolveMatrixFilter {
+    bind_group_layout: wgpu::BindGroupLayout,
+    pipeline: wgpu::ComputePipeline,
+}
+
+impl ConvolveMatrixFilter {
+    const WORKGROUP_SIZE: u32 = 8;
+
+    fn new(device: &wgpu::Device) -> Self {
+        let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("Monel convolve matrix"),
+            entries: &[
+                texture_binding(0, true),
+                storage_texture_binding(1),
+                buffer_binding(2, wgpu::BufferBindingType::Uniform),
+                buffer_binding(3, wgpu::BufferBindingType::Storage { read_only: true }),
+            ],
+        });
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("Monel convolve matrix"),
+            bind_group_layouts: &[Some(&bind_group_layout)],
+            immediate_size: 0,
+        });
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("Monel convolve matrix"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("shaders/convolve_matrix.wgsl").into()),
+        });
+        let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("Monel convolve matrix"),
+            layout: Some(&pipeline_layout),
+            module: &shader,
+            entry_point: Some("apply"),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            cache: None,
+        });
+        Self {
+            bind_group_layout,
+            pipeline,
+        }
+    }
+
+    fn apply(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        source: &wgpu::Texture,
+        size: RenderSize,
+        spec: ConvolveMatrixSpec<'_>,
+    ) -> wgpu::Texture {
+        let parameters = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("Monel convolve matrix parameters"),
+            contents: bytemuck::bytes_of(&ConvolveMatrixParameters {
+                kernel_size: spec.kernel_size,
+                target: spec.target,
+                divisor: spec.divisor,
+                bias: spec.bias,
+                edge_mode: u32::from(spec.edge_mode),
+                preserve_alpha: u32::from(spec.preserve_alpha),
+                unit_length: spec.unit_length,
+                padding: [0; 2],
+            }),
+            usage: wgpu::BufferUsages::UNIFORM,
+        });
+        let kernel = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("Monel convolve matrix coefficients"),
+            contents: bytemuck::cast_slice(spec.kernel),
+            usage: wgpu::BufferUsages::STORAGE,
+        });
+        let destination = rgba_storage_texture(device, size, "Monel convolve matrix result");
+        let source_view = source.create_view(&wgpu::TextureViewDescriptor::default());
+        let destination_view = destination.create_view(&wgpu::TextureViewDescriptor::default());
+        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("Monel convolve matrix bind group"),
+            layout: &self.bind_group_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&source_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&destination_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: parameters.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: kernel.as_entire_binding(),
+                },
+            ],
+        });
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("Monel convolve matrix encoder"),
+        });
+        {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("Monel convolve matrix pass"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&self.pipeline);
+            pass.set_bind_group(0, &bind_group, &[]);
+            pass.dispatch_workgroups(
+                size.width.get().div_ceil(Self::WORKGROUP_SIZE),
+                size.height.get().div_ceil(Self::WORKGROUP_SIZE),
+                1,
+            );
+        }
+        queue.submit([encoder.finish()]);
+        destination
+    }
+}
+
+fn texture_binding(binding: u32, filterable: bool) -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility: wgpu::ShaderStages::COMPUTE,
+        ty: wgpu::BindingType::Texture {
+            sample_type: wgpu::TextureSampleType::Float { filterable },
+            view_dimension: wgpu::TextureViewDimension::D2,
+            multisampled: false,
+        },
+        count: None,
+    }
+}
+
+fn storage_texture_binding(binding: u32) -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility: wgpu::ShaderStages::COMPUTE,
+        ty: wgpu::BindingType::StorageTexture {
+            access: wgpu::StorageTextureAccess::WriteOnly,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            view_dimension: wgpu::TextureViewDimension::D2,
+        },
+        count: None,
+    }
+}
+
+fn buffer_binding(binding: u32, ty: wgpu::BufferBindingType) -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility: wgpu::ShaderStages::COMPUTE,
+        ty: wgpu::BindingType::Buffer {
+            ty,
+            has_dynamic_offset: false,
+            min_binding_size: None,
+        },
+        count: None,
+    }
 }
 
 impl SvgFilterKernel {

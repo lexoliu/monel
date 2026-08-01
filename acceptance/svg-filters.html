@@ -79,6 +79,17 @@
       </svg>
       <figcaption>Two-input displacement</figcaption>
     </figure>
+    <figure>
+      <svg viewBox="0 0 240 180">
+        <defs>
+          <filter id="convolve" x="-10%" y="-10%" width="120%" height="120%">
+            <feConvolveMatrix order="3" kernelMatrix="1 0 -1 1 0 -1 1 0 -1" divisor="1" bias="0.5" preserveAlpha="true" edgeMode="duplicate"/>
+          </filter>
+        </defs>
+        <circle cx="120" cy="90" r="58" fill="#7653e6" filter="url(#convolve)"/>
+      </svg>
+      <figcaption>Convolution matrix</figcaption>
+    </figure>
   </section>
   <div id="result" role="status">PASS: the SVG filter DAG reached final composition.</div>
 </main>
