@@ -5,12 +5,16 @@ use std::net::SocketAddr;
 use axum::{
     Router,
     body::Body,
-    extract::Path,
+    extract::{
+        Path,
+        ws::{Message, WebSocket, WebSocketUpgrade},
+    },
     http::{StatusCode, header},
     response::{Html, IntoResponse, Response},
     routing::{get, post},
 };
 use clap::Parser;
+use futures_util::SinkExt;
 use tracing::info;
 use tracing_subscriber::EnvFilter;
 
@@ -40,6 +44,9 @@ const ORIENTATION_IMAGES: [&[u8]; 8] = [
     include_bytes!("../../../WebKit/LayoutTests/fast/images/resources/exif-orientation-8-llo.jpg"),
 ];
 const APP_JS: &str = include_str!("../../../acceptance/app.js");
+const MODULE_PROBE_JS: &str = include_str!("../../../acceptance/module-probe.js");
+const DYNAMIC_PROBE_JS: &str = include_str!("../../../acceptance/dynamic-probe.js");
+const SERVICE_WORKER_JS: &str = include_str!("../../../acceptance/service-worker.js");
 const STYLES_CSS: &str = include_str!("../../../acceptance/styles.css");
 const SEARCH_SVG: &str = include_str!("../../../acceptance/search.svg");
 
@@ -88,6 +95,10 @@ fn application() -> Router {
         .route("/orientation.js", get(orientation_javascript))
         .route("/orientation/{fixture}", get(orientation_fixture))
         .route("/app.js", get(javascript))
+        .route("/module-probe.js", get(module_probe_javascript))
+        .route("/dynamic-probe.js", get(dynamic_probe_javascript))
+        .route("/service-worker.js", get(service_worker_javascript))
+        .route("/websocket", get(websocket))
         .route("/styles.css", get(stylesheet))
         .route("/search.svg", get(search_svg))
         .route("/echo", post(echo))
@@ -193,6 +204,58 @@ async fn javascript() -> Response {
         APP_JS,
     )
         .into_response()
+}
+
+async fn module_probe_javascript() -> Response {
+    javascript_response(MODULE_PROBE_JS)
+}
+
+async fn dynamic_probe_javascript() -> Response {
+    javascript_response(DYNAMIC_PROBE_JS)
+}
+
+async fn service_worker_javascript() -> Response {
+    javascript_response(SERVICE_WORKER_JS)
+}
+
+fn javascript_response(source: &'static str) -> Response {
+    (
+        [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
+        source,
+    )
+        .into_response()
+}
+
+async fn websocket(upgrade: WebSocketUpgrade) -> Response {
+    upgrade.on_upgrade(websocket_echo)
+}
+
+async fn websocket_echo(mut socket: WebSocket) {
+    while let Some(message) = socket.recv().await {
+        let message = message.expect("Monel acceptance WebSocket receive failed");
+        match message {
+            Message::Text(text) => socket
+                .send(Message::Text(text))
+                .await
+                .expect("Monel acceptance WebSocket text echo failed"),
+            Message::Binary(bytes) => socket
+                .send(Message::Binary(bytes))
+                .await
+                .expect("Monel acceptance WebSocket binary echo failed"),
+            Message::Ping(bytes) => socket
+                .send(Message::Pong(bytes))
+                .await
+                .expect("Monel acceptance WebSocket pong failed"),
+            Message::Pong(_) => {}
+            Message::Close(_) => {
+                socket
+                    .flush()
+                    .await
+                    .expect("Monel acceptance WebSocket close flush failed");
+                return;
+            }
+        }
+    }
 }
 
 async fn stylesheet() -> Response {

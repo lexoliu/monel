@@ -22,6 +22,7 @@ body {
 main {
   container-type: inline-size;
   width: min(70rem, calc(100% - 2rem));
+  padding-block: 4rem;
 }
 
 .eyebrow {
@@ -83,6 +84,42 @@ article:hover {
 
 article p {
   color: #b9c4d5;
+}
+
+article[data-result="pass"] h2::before {
+  content: "PASS";
+  display: inline-block;
+  margin-right: 0.55rem;
+  color: #48e29a;
+  font-size: 0.66em;
+  letter-spacing: 0.08em;
+}
+
+.interaction-panel {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.8rem;
+  margin-top: 1rem;
+  padding: 1.25rem;
+  border: 1px solid #40506a;
+  border-radius: 1.25rem;
+  background: #172233;
+}
+
+.interaction-panel input,
+.interaction-panel button,
+.interaction-panel a {
+  min-height: 2.5rem;
+}
+
+#canvas-2d,
+#canvas-gpu,
+#media-output {
+  width: 4rem;
+  height: 4rem;
+  margin: 1rem 0.5rem 0 0;
+  border: 1px solid #40506a;
 }
 
 .mask-icon {

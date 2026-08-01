@@ -1,5 +1,7 @@
 //! Hyper and rustls production transport for the `WebKit` `NetworkProcess`.
 
+pub mod websocket;
+
 use std::{
     convert::Infallible,
     error::Error as StdError,

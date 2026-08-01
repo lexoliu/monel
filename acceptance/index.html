@@ -11,24 +11,23 @@
   <main>
     <p class="eyebrow">MONEL LOCAL ACCEPTANCE</p>
     <h1>Modern Web Platform</h1>
-    <section class="status-card" aria-live="polite">
+    <section class="status-card" aria-live="polite" aria-atomic="true">
       <span class="status-dot" aria-hidden="true"></span>
-      <p id="status">Running streaming Fetch...</p>
+      <p id="status">Running modern Web platform acceptance...</p>
     </section>
-    <section class="feature-grid" aria-label="Acceptance features">
-      <article>
-        <h2>Network</h2>
-        <p>Hyper and rustls with bounded request and response streams.</p>
-      </article>
-      <article>
-        <h2>Engine</h2>
-        <p>WebCore layout and JavaScriptCore modules.</p>
-      </article>
-      <article>
-        <h2><span class="mask-icon" aria-hidden="true"></span>Graphics</h2>
-        <p>GPU-first presentation across every product surface.</p>
-      </article>
+    <section id="results" class="feature-grid" aria-label="Acceptance results">
     </section>
+    <section class="interaction-panel" aria-label="Input and platform controls">
+      <label for="ime-input">Keyboard and IME input</label>
+      <input id="ime-input" autocomplete="off" value="Monel input">
+      <label class="file-label" for="file-input">File selection</label>
+      <input id="file-input" type="file">
+      <button id="clipboard-button" type="button">Write clipboard probe</button>
+      <a id="download-link" download="monel-acceptance.txt" href="data:text/plain,Monel%20acceptance">Download probe</a>
+    </section>
+    <canvas id="canvas-2d" width="64" height="64" aria-label="Canvas 2D output"></canvas>
+    <canvas id="canvas-gpu" width="64" height="64" aria-label="WebGPU output"></canvas>
+    <video id="media-output" muted playsinline aria-label="Media Source output"></video>
   </main>
 </body>
 </html>

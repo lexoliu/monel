@@ -21,6 +21,9 @@ use monel_network::{
     NetworkResponseMetadata, NetworkSessionHyper, NetworkTaskCancellation, NetworkTaskIdentifier,
     NetworkTaskProgress, NetworkTaskStart, NetworkUploadElement, NetworkUploadFile,
     upload_request_body,
+    websocket::{
+        self, WebSocketCommands, WebSocketEvent as TransportWebSocketEvent, WebSocketHandshake,
+    },
 };
 use tokio::{runtime::Runtime, sync::mpsc};
 use tracing::Instrument;
@@ -99,6 +102,31 @@ mod ffi {
         Complete = 4,
         Failed = 5,
         Cancelled = 6,
+    }
+
+    /// ABI event tag for the WebSocket protocol driver.
+    #[derive(Debug)]
+    #[repr(u8)]
+    enum WebSocketEventKind {
+        Pending = 0,
+        Open = 1,
+        Text = 2,
+        Binary = 3,
+        Closed = 4,
+        Failed = 5,
+    }
+
+    /// One complete event from a Rust-owned WebSocket.
+    #[derive(Debug)]
+    struct WebSocketTaskEvent {
+        kind: WebSocketEventKind,
+        response: NetworkResponseHead,
+        protocol: String,
+        extensions: String,
+        data: Vec<u8>,
+        close_code: u16,
+        close_reason: String,
+        error: String,
     }
 
     /// Solid sRGB color crossing the WebCore-to-Vello boundary.
@@ -250,6 +278,7 @@ mod ffi {
     extern "Rust" {
         type NetworkSessionBridge;
         type NetworkTaskBridge;
+        type WebSocketTaskBridge;
         type VelloSceneBridge;
         type VelloRendererBridge;
 
@@ -276,6 +305,17 @@ mod ffi {
         fn upload_sink_state(self: &NetworkTaskBridge) -> NetworkUploadSinkState;
         fn push_upload_data(self: &mut NetworkTaskBridge, data: Vec<u8>) -> bool;
         fn finish_upload(self: &mut NetworkTaskBridge);
+        #[allow(clippy::unnecessary_box_returns)]
+        fn start_websocket(
+            self: &NetworkSessionBridge,
+            url: &str,
+            headers: Vec<NetworkHeader>,
+        ) -> Box<WebSocketTaskBridge>;
+        fn poll_websocket(self: &mut WebSocketTaskBridge) -> WebSocketTaskEvent;
+        fn websocket_send_text(self: &WebSocketTaskBridge, data: Vec<u8>) -> bool;
+        fn websocket_send_binary(self: &WebSocketTaskBridge, data: Vec<u8>) -> bool;
+        fn websocket_close(self: &WebSocketTaskBridge, code: u16, reason: &str) -> bool;
+        fn websocket_cancel(self: &WebSocketTaskBridge);
 
         fn new_vello_scene_bridge(width: f64, height: f64) -> Box<VelloSceneBridge>;
         fn new_vello_renderer_bridge() -> Box<VelloRendererBridge>;
@@ -1075,11 +1115,25 @@ pub struct NetworkTaskBridge {
     terminal_delivered: bool,
 }
 
+/// CXX-owned handle for one asynchronously driven WebSocket.
+pub struct WebSocketTaskBridge {
+    receiver: Box<Receiver<TransportWebSocketEvent>>,
+    commands: WebSocketCommands,
+    terminal_delivered: bool,
+}
+
 impl Drop for NetworkTaskBridge {
     fn drop(&mut self) {
         if let Some(cancellation) = self.cancellation.take() {
             cancellation.cancel();
         }
+        self.receiver.close();
+    }
+}
+
+impl Drop for WebSocketTaskBridge {
+    fn drop(&mut self) {
+        self.commands.cancel();
         self.receiver.close();
     }
 }
@@ -1163,6 +1217,65 @@ impl NetworkSessionBridge {
             upload_sender: None,
             terminal_delivered: false,
         })
+    }
+
+    #[allow(
+        clippy::unnecessary_box_returns,
+        reason = "CXX opaque Rust types must cross the ABI in rust::Box"
+    )]
+    fn start_websocket(
+        &self,
+        url: &str,
+        headers: Vec<ffi::NetworkHeader>,
+    ) -> Box<WebSocketTaskBridge> {
+        let headers = request_headers(headers);
+        let (created, commands) =
+            websocket::create(url, &headers).expect("WebKit supplied an invalid WebSocket request");
+        let (sender, receiver) = async_channel::bounded(EVENT_CHANNEL_CAPACITY);
+        let span = tracing::info_span!("websocket_task", %url);
+        let _driver = self
+            .runtime
+            .spawn(websocket::drive(created, sender).instrument(span));
+        Box::new(WebSocketTaskBridge {
+            receiver: Box::new(receiver),
+            commands,
+            terminal_delivered: false,
+        })
+    }
+}
+
+impl WebSocketTaskBridge {
+    fn poll_websocket(&mut self) -> ffi::WebSocketTaskEvent {
+        assert!(
+            !self.terminal_delivered,
+            "WebSocket task was polled after its terminal event"
+        );
+        match self.receiver.try_recv() {
+            Ok(event) => {
+                self.terminal_delivered = event.is_terminal();
+                websocket_ffi_event(event)
+            }
+            Err(TryRecvError::Empty) => empty_websocket_ffi_event(ffi::WebSocketEventKind::Pending),
+            Err(TryRecvError::Closed) => {
+                panic!("WebSocket event channel closed before a terminal event")
+            }
+        }
+    }
+
+    fn websocket_send_text(&self, data: Vec<u8>) -> bool {
+        self.commands.send_text(data)
+    }
+
+    fn websocket_send_binary(&self, data: Vec<u8>) -> bool {
+        self.commands.send_binary(data)
+    }
+
+    fn websocket_close(&self, code: u16, reason: &str) -> bool {
+        self.commands.close(code, reason.to_owned())
+    }
+
+    fn websocket_cancel(&self) {
+        self.commands.cancel();
     }
 }
 
@@ -1456,5 +1569,77 @@ const fn empty_response_head() -> ffi::NetworkResponseHead {
         version: 0,
         expected_content_length: -1,
         headers: Vec::new(),
+    }
+}
+
+fn websocket_ffi_event(event: TransportWebSocketEvent) -> ffi::WebSocketTaskEvent {
+    match event {
+        TransportWebSocketEvent::Open(handshake) => websocket_open_ffi_event(&handshake),
+        TransportWebSocketEvent::Text(data) => ffi::WebSocketTaskEvent {
+            data,
+            ..empty_websocket_ffi_event(ffi::WebSocketEventKind::Text)
+        },
+        TransportWebSocketEvent::Binary(data) => ffi::WebSocketTaskEvent {
+            data,
+            ..empty_websocket_ffi_event(ffi::WebSocketEventKind::Binary)
+        },
+        TransportWebSocketEvent::Closed { code, reason } => ffi::WebSocketTaskEvent {
+            close_code: code,
+            close_reason: reason,
+            ..empty_websocket_ffi_event(ffi::WebSocketEventKind::Closed)
+        },
+        TransportWebSocketEvent::Failed(error) => ffi::WebSocketTaskEvent {
+            error,
+            ..empty_websocket_ffi_event(ffi::WebSocketEventKind::Failed)
+        },
+    }
+}
+
+fn websocket_open_ffi_event(handshake: &WebSocketHandshake) -> ffi::WebSocketTaskEvent {
+    let protocol = handshake
+        .headers()
+        .get(hyper::header::SEC_WEBSOCKET_PROTOCOL)
+        .map_or_else(String::new, |value| {
+            value
+                .to_str()
+                .expect("WebSocket server returned a non-ASCII subprotocol")
+                .to_owned()
+        });
+    let extensions = handshake
+        .headers()
+        .get(hyper::header::SEC_WEBSOCKET_EXTENSIONS)
+        .map_or_else(String::new, |value| {
+            value
+                .to_str()
+                .expect("WebSocket server returned non-ASCII extensions")
+                .to_owned()
+        });
+    ffi::WebSocketTaskEvent {
+        kind: ffi::WebSocketEventKind::Open,
+        response: ffi::NetworkResponseHead {
+            status: handshake.status().as_u16(),
+            version: 11,
+            expected_content_length: 0,
+            headers: headers_to_ffi(handshake.headers()),
+        },
+        protocol,
+        extensions,
+        data: Vec::new(),
+        close_code: 0,
+        close_reason: String::new(),
+        error: String::new(),
+    }
+}
+
+const fn empty_websocket_ffi_event(kind: ffi::WebSocketEventKind) -> ffi::WebSocketTaskEvent {
+    ffi::WebSocketTaskEvent {
+        kind,
+        response: empty_response_head(),
+        protocol: String::new(),
+        extensions: String::new(),
+        data: Vec::new(),
+        close_code: 0,
+        close_reason: String::new(),
+        error: String::new(),
     }
 }

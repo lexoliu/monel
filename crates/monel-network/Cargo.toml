@@ -9,15 +9,19 @@ repository.workspace = true
 
 [dependencies]
 async-stream.workspace = true
+async-channel.workspace = true
 bytes.workspace = true
+futures-util.workspace = true
 http-body-util.workspace = true
 hyper.workspace = true
 hyper-rustls.workspace = true
 hyper-util.workspace = true
 rustls.workspace = true
+rustls-native-certs.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
+tokio-tungstenite.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
