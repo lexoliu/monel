@@ -217,6 +217,7 @@ mod ffi {
         sigma_x: f32,
         sigma_y: f32,
         edge_mode: u8,
+        secondary_mode: u8,
         offset_x: f32,
         offset_y: f32,
         color: VelloColor,
@@ -746,6 +747,17 @@ impl VelloSceneBridge {
                         coefficients: stage.values[..4]
                             .try_into()
                             .expect("Vello composite coefficients"),
+                    },
+                    9 => monel_gpu_process::scene::ImageFilterOperation::Morphology {
+                        operator: stage.edge_mode,
+                        radius_x: stage.sigma_x,
+                        radius_y: stage.sigma_y,
+                    },
+                    10 => monel_gpu_process::scene::ImageFilterOperation::DisplacementMap {
+                        x_channel: stage.edge_mode,
+                        y_channel: stage.secondary_mode,
+                        scale_x: stage.offset_x,
+                        scale_y: stage.offset_y,
                     },
                     kind => panic!("WebCore supplied unfinished Vello image-filter kind {kind}"),
                 };

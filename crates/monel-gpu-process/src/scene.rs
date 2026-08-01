@@ -376,6 +376,26 @@ pub enum ImageFilterOperation {
         /// Arithmetic coefficients, used only by operator six.
         coefficients: [f32; 4],
     },
+    /// Erodes or dilates every premultiplied channel in a rectangular radius.
+    Morphology {
+        /// `WebCore::MorphologyOperatorType` discriminant.
+        operator: u8,
+        /// Horizontal radius in logical pixels.
+        radius_x: f32,
+        /// Vertical radius in logical pixels.
+        radius_y: f32,
+    },
+    /// Samples the first input at offsets read from the second input.
+    DisplacementMap {
+        /// SVG channel selector for horizontal displacement.
+        x_channel: u8,
+        /// SVG channel selector for vertical displacement.
+        y_channel: u8,
+        /// Resolved horizontal displacement scale in logical pixels.
+        scale_x: f32,
+        /// Resolved vertical displacement scale in logical pixels.
+        scale_y: f32,
+    },
     /// An anisotropic Gaussian blur with `WebCore` edge semantics.
     GaussianBlur {
         /// Horizontal standard deviation in logical pixels.
@@ -416,9 +436,10 @@ impl ImageFilterOperation {
     const fn input_count(&self) -> usize {
         match self {
             Self::Flood { .. } => 0,
-            Self::Blend { .. } | Self::Composite { .. } => 2,
+            Self::Blend { .. } | Self::Composite { .. } | Self::DisplacementMap { .. } => 2,
             Self::SourceAlpha
             | Self::Offset { .. }
+            | Self::Morphology { .. }
             | Self::GaussianBlur { .. }
             | Self::DropShadow { .. }
             | Self::ColorMatrix { .. }
@@ -458,6 +479,38 @@ impl ImageFilterOperation {
                 assert!(
                     coefficients.iter().all(|value| value.is_finite()),
                     "WebCore supplied non-finite Vello arithmetic coefficients"
+                );
+            }
+            Self::Morphology {
+                operator,
+                radius_x,
+                radius_y,
+            } => {
+                assert!(
+                    (1..=2).contains(operator),
+                    "WebCore supplied an unknown Vello morphology operator"
+                );
+                assert!(
+                    radius_x.is_finite()
+                        && radius_y.is_finite()
+                        && *radius_x >= 0.0
+                        && *radius_y >= 0.0,
+                    "WebCore supplied an invalid Vello morphology radius"
+                );
+            }
+            Self::DisplacementMap {
+                x_channel,
+                y_channel,
+                scale_x,
+                scale_y,
+            } => {
+                assert!(
+                    (1..=4).contains(x_channel) && (1..=4).contains(y_channel),
+                    "WebCore supplied an unknown Vello displacement channel"
+                );
+                assert!(
+                    scale_x.is_finite() && scale_y.is_finite(),
+                    "WebCore supplied a non-finite Vello displacement scale"
                 );
             }
             Self::GaussianBlur {

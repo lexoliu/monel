@@ -175,6 +175,45 @@ fn composite(source: vec4<f32>, backdrop: vec4<f32>, operation: u32, coefficient
     }
 }
 
+fn morphology(coordinate: vec2<i32>, dimensions: vec2<u32>, operation: u32, radius: vec2<f32>) -> vec4<f32> {
+    let integer_radius = vec2<i32>(floor(radius));
+    var result = select(vec4<f32>(1.0), vec4<f32>(0.0), operation == 2u);
+    for (var y = -integer_radius.y; y <= integer_radius.y; y += 1) {
+        for (var x = -integer_radius.x; x <= integer_radius.x; x += 1) {
+            let sample_coordinate = clamp(coordinate + vec2<i32>(x, y), vec2<i32>(0), vec2<i32>(dimensions) - vec2<i32>(1));
+            let loaded = textureLoad(input_texture, sample_coordinate, 0);
+            let sample = vec4<f32>(min(loaded.rgb, vec3<f32>(loaded.a)), loaded.a);
+            result = select(min(result, sample), max(result, sample), operation == 2u);
+        }
+    }
+    return result;
+}
+
+fn selected_channel(color: vec4<f32>, selector: u32) -> f32 {
+    let straight = vec4<f32>(straight_rgb(color), color.a);
+    switch selector {
+        case 1u: { return straight.r; }
+        case 2u: { return straight.g; }
+        case 3u: { return straight.b; }
+        case 4u: { return straight.a; }
+        default: { return 0.0; }
+    }
+}
+
+fn displace(coordinate: vec2<i32>, dimensions: vec2<u32>, map: vec4<f32>, packed_channels: u32, scale: vec2<f32>) -> vec4<f32> {
+    let x_channel = packed_channels & 255u;
+    let y_channel = (packed_channels >> 8u) & 255u;
+    let offset = vec2<i32>(
+        i32(scale.x * (selected_channel(map, x_channel) - 0.5) + 0.5),
+        i32(scale.y * (selected_channel(map, y_channel) - 0.5) + 0.5),
+    );
+    let sample_coordinate = coordinate + offset;
+    if any(sample_coordinate < vec2<i32>(0)) || any(sample_coordinate >= vec2<i32>(dimensions)) {
+        return vec4<f32>(0.0);
+    }
+    return textureLoad(input_texture, sample_coordinate, 0);
+}
+
 @compute @workgroup_size(8, 8, 1)
 fn apply(@builtin(global_invocation_id) invocation: vec3<u32>) {
     let dimensions = textureDimensions(input_texture);
@@ -195,6 +234,8 @@ fn apply(@builtin(global_invocation_id) invocation: vec3<u32>) {
         }
         case 3u: { result = blend_composite(input, input2, parameters.mode); }
         case 4u: { result = composite(input, input2, parameters.mode, parameters.vector); }
+        case 5u: { result = morphology(coordinate, dimensions, parameters.mode, parameters.vector.xy); }
+        case 6u: { result = displace(coordinate, dimensions, input2, parameters.mode, parameters.vector.xy); }
         default: { result = vec4<f32>(0.0); }
     }
     textureStore(destination_texture, coordinate, result);

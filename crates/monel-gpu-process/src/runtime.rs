@@ -377,6 +377,39 @@ impl RenderRuntime {
                             vector: *coefficients,
                         },
                     ),
+                    ImageFilterOperation::Morphology {
+                        operator,
+                        radius_x,
+                        radius_y,
+                    } => self.svg_filter.apply(
+                        &self.device,
+                        &self.queue,
+                        input,
+                        input2,
+                        size,
+                        SvgFilterSpec {
+                            kind: 5,
+                            mode: u32::from(*operator),
+                            vector: [*radius_x, *radius_y, 0.0, 0.0],
+                        },
+                    ),
+                    ImageFilterOperation::DisplacementMap {
+                        x_channel,
+                        y_channel,
+                        scale_x,
+                        scale_y,
+                    } => self.svg_filter.apply(
+                        &self.device,
+                        &self.queue,
+                        input,
+                        input2,
+                        size,
+                        SvgFilterSpec {
+                            kind: 6,
+                            mode: u32::from(*x_channel) | (u32::from(*y_channel) << 8),
+                            vector: [*scale_x, *scale_y, 0.0, 0.0],
+                        },
+                    ),
                     ImageFilterOperation::GaussianBlur {
                         sigma_x,
                         sigma_y,
@@ -1512,12 +1545,72 @@ mod tests {
     #[cfg(target_os = "macos")]
     use objc2_metal::{MTLOrigin, MTLPixelFormat, MTLRegion, MTLSize, MTLTexture};
     use vello::kurbo::{Point, Rect};
+    use vello::peniko::Color;
 
     use super::RenderRuntime;
     use crate::{
         renderer::{PageTexture, RenderSize, readback_rgba8},
         scene::{ExternalImageDraw, NativeImageFormat, PageExtent, Rgba8, Transform2d, VelloScene},
     };
+
+    #[test]
+    fn morphology_dilation_preserves_premultiplied_source_color() {
+        let mut runtime = RenderRuntime::new().expect("real Monel render runtime");
+        let size = RenderSize {
+            width: NonZeroU32::new(64).expect("nonzero width"),
+            height: NonZeroU32::new(64).expect("nonzero height"),
+        };
+        let source = PageTexture::new(&runtime.device, size, Some("Monel morphology source"));
+        let mut source_scene = vello::Scene::new();
+        source_scene.fill(
+            vello::peniko::Fill::NonZero,
+            vello::kurbo::Affine::IDENTITY,
+            Color::from_rgb8(255, 138, 91),
+            None,
+            &Rect::new(20.0, 20.0, 44.0, 44.0),
+        );
+        runtime
+            .renderer
+            .render(
+                &runtime.device,
+                &runtime.queue,
+                &source_scene,
+                &source,
+                Color::from_rgba8(0, 0, 0, 0),
+            )
+            .expect("morphology source render");
+        let filtered = runtime.svg_filter.apply(
+            &runtime.device,
+            &runtime.queue,
+            source.texture(),
+            source.texture(),
+            size,
+            super::SvgFilterSpec {
+                kind: 5,
+                mode: 2,
+                vector: [7.0, 4.0, 0.0, 0.0],
+            },
+        );
+        let filtered = PageTexture::from_imported(filtered, size);
+        let pixels = readback_rgba8(&runtime.device, &runtime.queue, &filtered);
+        for pixel in pixels.chunks_exact(4) {
+            if pixel[3] == 0 {
+                continue;
+            }
+            assert!(
+                pixel[0] >= 250,
+                "dilation changed the red channel: {pixel:?}"
+            );
+            assert!(
+                (130..=145).contains(&pixel[1]),
+                "dilation changed the green channel: {pixel:?}"
+            );
+            assert!(
+                (85..=100).contains(&pixel[2]),
+                "dilation changed the blue channel: {pixel:?}"
+            );
+        }
+    }
 
     #[test]
     fn preserves_existing_pixels_before_incremental_rendering() {
