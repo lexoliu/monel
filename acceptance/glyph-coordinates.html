@@ -1,0 +1,64 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Monel glyph coordinate acceptance</title>
+<style>
+  body {
+    color: #202124;
+    font-family: Arial, sans-serif;
+    margin: 32px;
+  }
+
+  .sample {
+    border-bottom: 1px solid #dadce0;
+    line-height: 1.4;
+    padding: 8px 0;
+  }
+
+  a {
+    color: #1a0dab;
+    text-decoration: none;
+  }
+
+  .composited {
+    transform: translateZ(0);
+  }
+
+  .scaled {
+    transform: scale(1.01);
+    transform-origin: left top;
+  }
+
+  .search-result {
+    display: block;
+    font: 14px / 22px sans-serif;
+    margin-top: 12px;
+  }
+
+  .search-result h3 {
+    display: block;
+    font: 400 16px / normal sans-serif;
+    margin: 0;
+  }
+
+  .search-result .breadcrumb {
+    display: block;
+    font: 400 12px / 26px sans-serif;
+  }
+</style>
+<body>
+  <h1>Glyph coordinate acceptance</h1>
+  <div class="sample" style="font-size: 12px"><a href="#twelve">Twelve pixel linked glyphs remain upright</a></div>
+  <div class="sample" style="font-size: 14px"><a href="#fourteen">Fourteen pixel linked glyphs remain upright</a></div>
+  <div class="sample" style="font-size: 16px"><a href="#sixteen">Sixteen pixel linked glyphs remain upright</a></div>
+  <div class="sample" style="font-size: 20px"><a href="#twenty">Twenty pixel linked glyphs remain upright</a></div>
+  <div class="sample" style="font-size: 24px"><a href="#twenty-four">Twenty four pixel linked glyphs remain upright</a></div>
+  <div class="sample composited" style="font-size: 20px"><a href="#composited">Composited linked glyphs remain upright</a></div>
+  <div class="sample scaled" style="font-size: 20px"><a href="#scaled">Transformed linked glyphs remain upright</a></div>
+  <div class="sample" style="font-size: 20px">Twenty pixel unlinked glyphs remain upright</div>
+  <a class="search-result" href="#search-result">
+    <h3>Nested search result heading remains upright</h3>
+    <span class="breadcrumb">monel.dev / renderer / glyph-coordinates</span>
+  </a>
+</body>
+</html>

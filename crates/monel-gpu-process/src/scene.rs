@@ -2743,13 +2743,8 @@ impl VelloScene {
 
         self.scene
             .push_layer(fill, composite.blend, 1.0, self.state.transform, shape);
-        self.scene.fill(
-            Fill::NonZero,
-            Affine::IDENTITY,
-            brush,
-            brush_transform.map(|transform| self.state.transform * transform),
-            &self.extent.rect(),
-        );
+        self.scene
+            .fill(fill, self.state.transform, brush, brush_transform, shape);
         self.scene.pop_layer();
     }
 
@@ -2769,13 +2764,8 @@ impl VelloScene {
 
         self.scene
             .push_layer(stroke, composite.blend, 1.0, self.state.transform, shape);
-        self.scene.fill(
-            Fill::NonZero,
-            Affine::IDENTITY,
-            brush,
-            brush_transform.map(|transform| self.state.transform * transform),
-            &self.extent.rect(),
-        );
+        self.scene
+            .stroke(stroke, self.state.transform, brush, brush_transform, shape);
         self.scene.pop_layer();
     }
 

@@ -205,7 +205,11 @@ impl RenderRuntime {
         if preserve_contents {
             let previous =
                 self.create_rgba_texture(target.size(), "Monel preserved IOSurface content");
-            self.bgra_to_rgba.convert(
+            let converter = match target_format {
+                NativeImageFormat::Bgrx8 => &self.opaque_source_to_rgba,
+                NativeImageFormat::Rgba8 | NativeImageFormat::Bgra8 => &self.bgra_to_rgba,
+            };
+            converter.convert(
                 &self.device,
                 &self.queue,
                 target.texture(),
@@ -3835,6 +3839,148 @@ mod tests {
     }
 
     #[test]
+    fn transformed_copy_fill_replaces_every_pixel_inside_the_clip() {
+        let mut runtime = RenderRuntime::new().expect("real Monel render runtime");
+        let size = RenderSize {
+            width: NonZeroU32::new(128).expect("nonzero width"),
+            height: NonZeroU32::new(128).expect("nonzero height"),
+        };
+        let target = PageTexture::new_bgra(
+            &runtime.device,
+            size,
+            Some("Monel transformed copy composite test"),
+        );
+        let extent = PageExtent::new(128.0, 128.0).expect("page extent");
+        let mut scene = VelloScene::new(extent);
+        scene.scale(2.0, 2.0);
+        scene.fill_rect_with_color(
+            Rect::new(0.0, 0.0, 64.0, 64.0),
+            Rgba8 {
+                red: 20,
+                green: 80,
+                blue: 180,
+                alpha: 255,
+            },
+        );
+        runtime
+            .render(
+                &scene.take_submission_scene().finish_submission(),
+                &target,
+                NativeImageFormat::Bgrx8,
+                false,
+            )
+            .expect("initial composite render");
+
+        scene.reset_clip();
+        let tile = Rect::new(0.0, 0.0, 64.0, 64.0);
+        scene.clip_rect(tile);
+        let damage = Rect::new(0.0, 40.0, 36.0, 56.0);
+        scene.clip_rect(damage);
+        scene.save();
+        scene.fill_rect_with_color(
+            tile,
+            Rgba8 {
+                red: 255,
+                green: 47,
+                blue: 146,
+                alpha: 255,
+            },
+        );
+        scene.save();
+        scene.translate(-64.0, 0.0);
+        scene.save();
+        scene.fill_composited_rect(
+            Rect::new(64.0, 0.0, 128.0, 64.0),
+            Rgba8 {
+                red: 255,
+                green: 255,
+                blue: 255,
+                alpha: 255,
+            },
+            1,
+            1,
+        );
+        scene.restore();
+        scene.restore();
+        scene.restore();
+        scene.reset_clip();
+        runtime
+            .render(
+                &scene.finish_submission(),
+                &target,
+                NativeImageFormat::Bgrx8,
+                true,
+            )
+            .expect("transformed copy composite render");
+
+        let pixels = readback_rgba8(&runtime.device, &runtime.queue, &target);
+        assert_eq!(&pixels[(96 * 128 + 36) * 4..][..4], &[255, 255, 255, 255]);
+        assert_eq!(&pixels[(32 * 128 + 36) * 4..][..4], &[180, 80, 20, 255]);
+    }
+
+    #[test]
+    fn retina_tiled_copy_fill_covers_a_large_opaque_backing_store() {
+        let mut runtime = RenderRuntime::new().expect("real Monel render runtime");
+        let size = RenderSize {
+            width: NonZeroU32::new(3024).expect("nonzero width"),
+            height: NonZeroU32::new(1024).expect("nonzero height"),
+        };
+        let target = PageTexture::new_bgra(
+            &runtime.device,
+            size,
+            Some("Monel retina tiled copy composite test"),
+        );
+        let extent = PageExtent::new(3024.0, 1024.0).expect("page extent");
+        let mut scene = VelloScene::new(extent);
+        scene.scale(2.0, 2.0);
+        let tile = Rect::new(0.0, 0.0, 1512.0, 512.0);
+        scene.reset_clip();
+        scene.clip_rect(tile);
+        scene.clip_rect(tile);
+        scene.save();
+        scene.fill_rect_with_color(
+            tile,
+            Rgba8 {
+                red: 255,
+                green: 47,
+                blue: 146,
+                alpha: 255,
+            },
+        );
+        scene.save();
+        scene.translate(0.0, -512.0);
+        scene.save();
+        scene.fill_composited_rect(
+            Rect::new(0.0, 512.0, 1512.0, 1024.0),
+            Rgba8 {
+                red: 255,
+                green: 255,
+                blue: 255,
+                alpha: 255,
+            },
+            1,
+            1,
+        );
+        scene.restore();
+        scene.restore();
+        scene.restore();
+        scene.reset_clip();
+        runtime
+            .render(
+                &scene.finish_submission(),
+                &target,
+                NativeImageFormat::Bgrx8,
+                false,
+            )
+            .expect("retina tiled copy composite render");
+
+        let pixels = readback_rgba8(&runtime.device, &runtime.queue, &target);
+        for pixel in pixels.chunks_exact(4) {
+            assert_eq!(pixel, &[255, 255, 255, 255]);
+        }
+    }
+
+    #[test]
     fn plus_darker_matches_core_graphics_opaque_composition() {
         let mut runtime = RenderRuntime::new().expect("real Monel render runtime");
         let size = RenderSize {
@@ -4048,6 +4194,66 @@ mod tests {
         let pixels = readback_rgba8(&runtime.device, &runtime.queue, &target);
         assert_eq!(&pixels[..4], &[62, 77, 114, 255]);
         assert_eq!(&pixels[8 * 4..8 * 4 + 4], &[60, 27, 36, 255]);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn imported_iosurface_preserves_complete_previous_submission() {
+        let mut runtime = RenderRuntime::new().expect("real Monel render runtime");
+        let width = NonZeroU32::new(16).expect("nonzero width");
+        let height = NonZeroU32::new(16).expect("nonzero height");
+        let surface = premultiplied_test_surface(width, height);
+        let target = unsafe {
+            runtime.import_iosurface(
+                CFRetained::as_ptr(&surface).as_ptr(),
+                width,
+                height,
+                NativeImageFormat::Bgra8,
+            )
+        };
+        let extent = PageExtent::new(16.0, 16.0).expect("IOSurface page extent");
+
+        let mut first = VelloScene::new(extent);
+        first.fill_rect_with_color(
+            Rect::new(0.0, 0.0, 16.0, 16.0),
+            Rgba8 {
+                red: 180,
+                green: 20,
+                blue: 30,
+                alpha: 255,
+            },
+        );
+        runtime
+            .render(
+                &first.finish_submission(),
+                &target,
+                NativeImageFormat::Bgra8,
+                false,
+            )
+            .expect("initial imported IOSurface render");
+
+        let mut second = VelloScene::new(extent);
+        second.fill_rect_with_color(
+            Rect::new(8.0, 8.0, 16.0, 16.0),
+            Rgba8 {
+                red: 10,
+                green: 80,
+                blue: 210,
+                alpha: 255,
+            },
+        );
+        runtime
+            .render(
+                &second.finish_submission(),
+                &target,
+                NativeImageFormat::Bgra8,
+                true,
+            )
+            .expect("incremental imported IOSurface render");
+
+        let pixels = readback_rgba8(&runtime.device, &runtime.queue, &target);
+        assert_eq!(&pixels[(2 * 16 + 2) * 4..][..4], &[30, 20, 180, 255]);
+        assert_eq!(&pixels[(12 * 16 + 12) * 4..][..4], &[210, 80, 10, 255]);
     }
 
     #[test]

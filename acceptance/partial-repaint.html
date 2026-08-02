@@ -1,0 +1,69 @@
+<!doctype html>
+<html lang="en" data-status="pending">
+<meta charset="utf-8">
+<title>Monel partial repaint acceptance pending</title>
+<style>
+  :root {
+    color-scheme: light;
+    font: 16px / 1.4 system-ui, sans-serif;
+  }
+
+  body {
+    background: #ffffff;
+    color: #202124;
+    margin: 24px;
+  }
+
+  .probe {
+    background: #f1f3f4;
+    border: 2px solid #5f6368;
+    border-radius: 12px;
+    margin: 16px 0;
+    padding: 20px;
+    transition: background-color 40ms linear, color 40ms linear;
+  }
+
+  .probe:hover,
+  .probe.hovered {
+    background: #174ea6;
+    color: #ffffff;
+  }
+
+  #top-result,
+  #bottom-result {
+    display: inline-block;
+    min-width: 30rem;
+  }
+
+  #spacer {
+    height: 420px;
+  }
+</style>
+<body>
+  <h1>Partial repaint acceptance</h1>
+  <section id="top-probe" class="probe" tabindex="0">
+    <span id="top-result">PENDING: top dirty region has not repainted.</span>
+  </section>
+  <div id="spacer"></div>
+  <section id="bottom-probe" class="probe" tabindex="0">
+    <span id="bottom-result">PENDING: bottom dirty region has not repainted.</span>
+  </section>
+<script>
+const topProbe = document.getElementById("top-probe");
+const bottomProbe = document.getElementById("bottom-probe");
+const topResult = document.getElementById("top-result");
+const bottomResult = document.getElementById("bottom-result");
+
+requestAnimationFrame(() => requestAnimationFrame(() => {
+    topResult.textContent = "PASS: top dirty region repainted in place.";
+    topProbe.classList.add("hovered");
+    requestAnimationFrame(() => requestAnimationFrame(() => {
+        topProbe.classList.remove("hovered");
+        bottomResult.textContent = "PASS: bottom dirty region repainted in place.";
+        document.documentElement.dataset.status = "passed";
+        document.title = "Monel partial repaint acceptance passed";
+    }));
+}));
+</script>
+</body>
+</html>

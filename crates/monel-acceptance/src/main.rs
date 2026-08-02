@@ -33,6 +33,11 @@ const CONTROLS_HTML: &str = include_str!("../../../acceptance/controls.html");
 const SVG_FILTERS_HTML: &str = include_str!("../../../acceptance/svg-filters.html");
 const ORIENTATION_HTML: &str = include_str!("../../../acceptance/orientation.html");
 const ORIENTATION_JS: &str = include_str!("../../../acceptance/orientation.js");
+const GLYPH_COORDINATES_HTML: &str = include_str!("../../../acceptance/glyph-coordinates.html");
+const PARTIAL_REPAINT_HTML: &str = include_str!("../../../acceptance/partial-repaint.html");
+const PARSER_STACK_OVERFLOW_HTML: &str = include_str!(
+    "../../../WebKit/LayoutTests/http/tests/workers/parser-stack-overflow-does-not-crash.html"
+);
 const ORIENTATION_IMAGES: [&[u8]; 8] = [
     include_bytes!("../../../WebKit/LayoutTests/fast/images/resources/exif-orientation-1-ul.jpg"),
     include_bytes!("../../../WebKit/LayoutTests/fast/images/resources/exif-orientation-2-ur.jpg"),
@@ -92,6 +97,9 @@ fn application() -> Router {
         .route("/controls", get(controls))
         .route("/svg-filters", get(svg_filters))
         .route("/orientation", get(orientation))
+        .route("/glyph-coordinates", get(glyph_coordinates))
+        .route("/partial-repaint", get(partial_repaint))
+        .route("/parser-stack-overflow", get(parser_stack_overflow))
         .route("/orientation.js", get(orientation_javascript))
         .route("/orientation/{fixture}", get(orientation_fixture))
         .route("/app.js", get(javascript))
@@ -173,6 +181,18 @@ async fn svg_filters() -> Html<&'static str> {
 
 async fn orientation() -> Html<&'static str> {
     Html(ORIENTATION_HTML)
+}
+
+async fn glyph_coordinates() -> Html<&'static str> {
+    Html(GLYPH_COORDINATES_HTML)
+}
+
+async fn partial_repaint() -> Html<&'static str> {
+    Html(PARTIAL_REPAINT_HTML)
+}
+
+async fn parser_stack_overflow() -> Html<&'static str> {
+    Html(PARSER_STACK_OVERFLOW_HTML)
 }
 
 async fn orientation_javascript() -> Response {
