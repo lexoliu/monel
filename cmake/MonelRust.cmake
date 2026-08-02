@@ -17,13 +17,19 @@ FetchContent_Declare(
     GIT_SHALLOW FALSE
 )
 FetchContent_MakeAvailable(Corrosion)
+include("${CMAKE_CURRENT_LIST_DIR}/MonelCxxBridge.cmake")
 
 corrosion_import_crate(
     MANIFEST_PATH "${MONEL_SUPERPROJECT_ROOT}/Cargo.toml"
     CRATES monel-bridge
     CRATE_TYPES staticlib
+    PROFILE profiling
 )
-corrosion_add_target_rustflags(monel_bridge "-Cpanic=abort")
+corrosion_add_target_rustflags(
+    monel_bridge
+    "-Cpanic=abort"
+    "-Cforce-frame-pointers=yes"
+)
 
 if(CMAKE_SYSTEM_NAME STREQUAL "Darwin" AND TARGET monel_bridge-static)
     get_target_property(
@@ -38,12 +44,26 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Darwin" AND TARGET monel_bridge-static)
     )
 endif()
 
-corrosion_add_cxxbridge(
+if(CMAKE_SYSTEM_NAME STREQUAL "Darwin")
+    set(MONEL_CXX_TARGET_OS macos)
+elseif(CMAKE_SYSTEM_NAME STREQUAL "Windows")
+    set(MONEL_CXX_TARGET_OS windows)
+elseif(CMAKE_SYSTEM_NAME STREQUAL "Android")
+    set(MONEL_CXX_TARGET_OS android)
+elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    set(MONEL_CXX_TARGET_OS linux)
+else()
+    message(FATAL_ERROR "Monel CXX bindings do not support ${CMAKE_SYSTEM_NAME}")
+endif()
+
+monel_add_cxxbridge(
     MonelCxxBridge
     CRATE monel_bridge
-    FILES lib.rs
+    FILE lib.rs
+    TARGET_OS "${MONEL_CXX_TARGET_OS}"
     REGEN_TARGET regenerate-monel-cxx-bridge
 )
+unset(MONEL_CXX_TARGET_OS)
 get_target_property(MONEL_CXX_BRIDGE_SOURCES MonelCxxBridge SOURCES)
 set_property(
     SOURCE ${MONEL_CXX_BRIDGE_SOURCES}

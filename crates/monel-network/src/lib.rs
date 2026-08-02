@@ -1,5 +1,6 @@
 //! Hyper and rustls production transport for the `WebKit` `NetworkProcess`.
 
+pub mod hsts;
 pub mod websocket;
 
 use std::{
@@ -29,6 +30,8 @@ use tokio::{
     sync::mpsc,
 };
 use tokio_util::sync::CancellationToken;
+
+use crate::hsts::{HstsError, HstsRequestPolicy, HstsService};
 
 /// Error type accepted by every streaming upload body.
 pub type RequestBodyError = Box<dyn StdError + Send + Sync>;
@@ -169,6 +172,9 @@ pub enum NetworkError {
     /// Hyper rejected the HTTP request structure.
     #[error("invalid HTTP request: {0}")]
     Http(#[from] hyper::http::Error),
+    /// HSTS policy could not be loaded, stored, or applied.
+    #[error("HSTS processing failed: {0}")]
+    Hsts(#[from] HstsError),
 }
 
 /// Nonzero task identity supplied by `WebKit`'s `NetworkProcess`.
@@ -198,6 +204,7 @@ pub trait DataTaskState: task_state::Sealed {}
 pub struct Created {
     session: NetworkSessionHyper,
     request: Request<RequestBody>,
+    hsts_policy: HstsRequestPolicy,
 }
 
 /// Response headers have arrived and the body is streaming.
@@ -222,16 +229,22 @@ pub struct Cancelled;
 #[derive(Debug)]
 pub struct Failed;
 
+/// HSTS consumed the HTTP request and produced an HTTPS redirect target.
+#[derive(Debug)]
+pub struct HstsUpgraded;
+
 impl task_state::Sealed for Created {}
 impl task_state::Sealed for Receiving {}
 impl task_state::Sealed for Completed {}
 impl task_state::Sealed for Cancelled {}
 impl task_state::Sealed for Failed {}
+impl task_state::Sealed for HstsUpgraded {}
 impl DataTaskState for Created {}
 impl DataTaskState for Receiving {}
 impl DataTaskState for Completed {}
 impl DataTaskState for Cancelled {}
 impl DataTaskState for Failed {}
+impl DataTaskState for HstsUpgraded {}
 
 /// A Hyper request whose legal operations are selected by `State`.
 pub struct NetworkDataTaskHyper<State: DataTaskState> {
@@ -344,6 +357,13 @@ pub enum NetworkTaskStart {
     Receiving(NetworkDataTaskHyper<Receiving>),
     /// Cancellation became terminal before headers arrived.
     Cancelled(NetworkDataTaskHyper<Cancelled>),
+    /// HSTS consumed the request before transport and supplied an HTTPS target.
+    HstsUpgrade {
+        /// Upgraded target that `WebKit` must expose as a synthetic redirect.
+        target: Uri,
+        /// Proof that the original HTTP task reached its terminal state.
+        task: NetworkDataTaskHyper<HstsUpgraded>,
+    },
 }
 
 /// Result of consuming one response-frame transition.
@@ -378,10 +398,37 @@ impl NetworkTaskFailure {
     }
 }
 
+fn cancelled_start(
+    identifier: NetworkTaskIdentifier,
+    cancellation: CancellationToken,
+) -> NetworkTaskStart {
+    NetworkTaskStart::Cancelled(NetworkDataTaskHyper {
+        identifier,
+        cancellation,
+        state: Cancelled,
+    })
+}
+
+fn failed_start(
+    identifier: NetworkTaskIdentifier,
+    cancellation: CancellationToken,
+    error: NetworkError,
+) -> NetworkTaskFailure {
+    NetworkTaskFailure {
+        error,
+        task: NetworkDataTaskHyper {
+            identifier,
+            cancellation,
+            state: Failed,
+        },
+    }
+}
+
 /// The single production HTTP and TLS session used by `NetworkProcess`.
 #[derive(Clone)]
 pub struct NetworkSessionHyper {
     client: HttpsClient,
+    hsts: HstsService,
 }
 
 impl NetworkSessionHyper {
@@ -393,6 +440,20 @@ impl NetworkSessionHyper {
     /// Returns [`NetworkError::NativeTrust`] when system trust roots cannot be
     /// loaded.
     pub fn new() -> Result<Self, NetworkError> {
+        Self::with_hsts_storage(&tokio::runtime::Handle::current(), None)
+    }
+
+    /// Constructs a session with an optional persistent HSTS directory owned
+    /// by the supplied Tokio runtime.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`NetworkError::NativeTrust`] when system trust roots cannot be
+    /// loaded.
+    pub fn with_hsts_storage(
+        runtime: &tokio::runtime::Handle,
+        storage_directory: Option<PathBuf>,
+    ) -> Result<Self, NetworkError> {
         let provider = rustls::crypto::aws_lc_rs::default_provider();
         let connector = HttpsConnectorBuilder::new()
             .with_provider_and_native_roots(provider)?
@@ -401,7 +462,10 @@ impl NetworkSessionHyper {
             .enable_http2()
             .build();
         let client = Client::builder(TokioExecutor::new()).build(connector);
-        Ok(Self { client })
+        Ok(Self {
+            client,
+            hsts: HstsService::new(runtime, storage_directory),
+        })
     }
 
     /// Creates one typed request task and its single consuming cancellation
@@ -410,6 +474,7 @@ impl NetworkSessionHyper {
         &self,
         identifier: NetworkTaskIdentifier,
         request: Request<RequestBody>,
+        hsts_policy: HstsRequestPolicy,
     ) -> (NetworkDataTaskHyper<Created>, NetworkTaskCancellation) {
         let cancellation = CancellationToken::new();
         (
@@ -419,6 +484,7 @@ impl NetworkSessionHyper {
                 state: Created {
                     session: self.clone(),
                     request,
+                    hsts_policy,
                 },
             },
             NetworkTaskCancellation {
@@ -459,6 +525,7 @@ impl NetworkSessionHyper {
         &self,
         identifier: NetworkTaskIdentifier,
         uri: Uri,
+        hsts_policy: HstsRequestPolicy,
     ) -> Result<(NetworkDataTaskHyper<Created>, NetworkTaskCancellation), NetworkError> {
         self.request_data_task(
             identifier,
@@ -466,6 +533,7 @@ impl NetworkSessionHyper {
             uri,
             HeaderMap::new(),
             empty_request_body(),
+            hsts_policy,
         )
     }
 
@@ -483,10 +551,11 @@ impl NetworkSessionHyper {
         uri: Uri,
         headers: HeaderMap,
         body: RequestBody,
+        hsts_policy: HstsRequestPolicy,
     ) -> Result<(NetworkDataTaskHyper<Created>, NetworkTaskCancellation), NetworkError> {
         let mut request = Request::builder().method(method).uri(uri).body(body)?;
         *request.headers_mut() = headers;
-        Ok(self.data_task(identifier, request))
+        Ok(self.data_task(identifier, request, hsts_policy))
     }
 
     /// Executes a streaming request and returns immediately after response
@@ -558,20 +627,52 @@ impl NetworkDataTaskHyper<Created> {
             cancellation,
             state,
         } = self;
+        let Created {
+            session,
+            request,
+            hsts_policy,
+        } = state;
+        let request_uri = request.uri().clone();
+        let upgraded = tokio::select! {
+            biased;
+            () = cancellation.cancelled() => {
+                return Ok(cancelled_start(identifier, cancellation));
+            }
+            result = session.hsts.upgraded_uri(&request_uri, hsts_policy) => result,
+        };
+        let upgraded = upgraded.map_err(|error| {
+            failed_start(identifier, cancellation.clone(), NetworkError::Hsts(error))
+        })?;
+        if let Some(target) = upgraded {
+            return Ok(NetworkTaskStart::HstsUpgrade {
+                target,
+                task: NetworkDataTaskHyper {
+                    identifier,
+                    cancellation,
+                    state: HstsUpgraded,
+                },
+            });
+        }
         let response = tokio::select! {
             biased;
             () = cancellation.cancelled() => {
-                return Ok(NetworkTaskStart::Cancelled(NetworkDataTaskHyper {
-                    identifier,
-                    cancellation,
-                    state: Cancelled,
-                }));
+                return Ok(cancelled_start(identifier, cancellation));
             }
-            response = state.session.request(state.request) => response,
+            response = session.request(request) => response,
         };
         match response {
             Ok(response) => {
                 let (parts, body) = response.into_parts();
+                let hsts_result = tokio::select! {
+                    biased;
+                    () = cancellation.cancelled() => {
+                        return Ok(cancelled_start(identifier, cancellation));
+                    }
+                    result = session.hsts.observe_secure_response(&request_uri, &parts.headers, hsts_policy) => result,
+                };
+                hsts_result.map_err(|error| {
+                    failed_start(identifier, cancellation.clone(), NetworkError::Hsts(error))
+                })?;
                 let expected_content_length = body.size_hint().exact();
                 Ok(NetworkTaskStart::Receiving(NetworkDataTaskHyper {
                     identifier,
@@ -589,14 +690,7 @@ impl NetworkDataTaskHyper<Created> {
                     },
                 }))
             }
-            Err(error) => Err(NetworkTaskFailure {
-                error,
-                task: NetworkDataTaskHyper {
-                    identifier,
-                    cancellation,
-                    state: Failed,
-                },
-            }),
+            Err(error) => Err(failed_start(identifier, cancellation, error)),
         }
     }
 }
@@ -683,9 +777,9 @@ mod tests {
     use tokio::time::{Duration, timeout};
 
     use super::{
-        NetworkPreconnectResult, NetworkResponseFrame, NetworkSessionHyper, NetworkTaskIdentifier,
-        NetworkTaskProgress, NetworkTaskStart, NetworkUploadElement, NetworkUploadFile,
-        empty_request_body, upload_request_body,
+        HstsRequestPolicy, NetworkPreconnectResult, NetworkResponseFrame, NetworkSessionHyper,
+        NetworkTaskIdentifier, NetworkTaskProgress, NetworkTaskStart, NetworkUploadElement,
+        NetworkUploadFile, empty_request_body, upload_request_body,
     };
 
     #[tokio::test]
@@ -696,7 +790,8 @@ mod tests {
         let request = Request::get("https://developer.mozilla.org/")
             .body(empty_request_body())
             .expect("request");
-        let (task, cancellation) = session.data_task(identifier, request);
+        let (task, cancellation) =
+            session.data_task(identifier, request, HstsRequestPolicy::new(true, true));
         cancellation.cancel();
         let result = task.start().await.expect("cancelled task");
         let NetworkTaskStart::Cancelled(task) = result else {
@@ -733,7 +828,8 @@ mod tests {
         let request = Request::get(format!("http://{address}/stream"))
             .body(empty_request_body())
             .expect("request");
-        let (task, _cancellation) = session.data_task(identifier, request);
+        let (task, _cancellation) =
+            session.data_task(identifier, request, HstsRequestPolicy::new(true, true));
         let NetworkTaskStart::Receiving(task) = task.start().await.expect("request start") else {
             panic!("uncancelled request did not begin receiving");
         };

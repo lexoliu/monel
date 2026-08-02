@@ -1,11 +1,14 @@
 //! GPU-only Vello page rasterization.
 
-use std::num::{NonZeroU32, NonZeroUsize};
+use std::{
+    num::{NonZeroU32, NonZeroUsize},
+    sync::Arc,
+};
 
 use vello::{
     AaConfig, AaSupport, RenderParams, Renderer, RendererOptions, Scene,
     kurbo::Affine,
-    peniko::{Color, ImageData, color::palette},
+    peniko::{Blob, Color, ImageAlphaType, ImageData, ImageFormat, color::palette},
 };
 
 /// Nonempty physical texture dimensions.
@@ -158,21 +161,51 @@ impl PageRenderer {
     /// # Errors
     ///
     /// Returns Vello's exact GPU recording or submission error.
+    ///
+    /// # Panics
+    ///
+    /// Panics if Vello already associates the unique previous-frame image
+    /// identity with a texture, or if it loses that association during the
+    /// render submission.
     pub fn render_over_texture(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         scene: &Scene,
         target: &PageTexture,
-        previous: wgpu::Texture,
+        previous_texture: wgpu::Texture,
         base_color: Color,
     ) -> Result<(), vello::Error> {
-        let previous = self.renderer.register_texture(previous);
+        let previous_image = ImageData {
+            data: Blob::new(Arc::new(Vec::<u8>::new())),
+            format: ImageFormat::Rgba8,
+            alpha_type: ImageAlphaType::AlphaPremultiplied,
+            width: previous_texture.width(),
+            height: previous_texture.height(),
+        };
+        let replaced_texture = self.renderer.override_image(
+            &previous_image,
+            Some(wgpu::TexelCopyTextureInfoBase {
+                texture: previous_texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            }),
+        );
+        assert!(
+            replaced_texture.is_none(),
+            "Vello previous-frame image identity was already registered"
+        );
         let mut composed = Scene::new();
-        composed.draw_image(&previous, Affine::IDENTITY);
+        composed.draw_image(&previous_image, Affine::IDENTITY);
         composed.append(scene, None);
         let result = self.render(device, queue, &composed, target, base_color);
-        self.renderer.unregister_texture(previous);
+        assert!(
+            self.renderer
+                .override_image(&previous_image, None)
+                .is_some(),
+            "Vello previous-frame image identity was not registered"
+        );
         result
     }
 

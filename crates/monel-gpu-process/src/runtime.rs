@@ -9,6 +9,11 @@ use thiserror::Error;
 use vello::peniko::Color;
 use wgpu::util::DeviceExt;
 
+#[cfg(target_os = "macos")]
+use objc2::{rc::Retained, runtime::ProtocolObject};
+#[cfg(target_os = "macos")]
+use objc2_metal::MTLSharedEvent;
+
 use crate::renderer::{PageRenderer, PageTexture, RenderSize};
 use crate::scene::{
     ExternalImage, FilterImageSource, FilteredImage, ImageFilterNode, ImageFilterOperation,
@@ -64,12 +69,122 @@ pub struct RenderRuntime {
     image_filter: ImageFilterKernel,
     filter_bounds: ParameterizedUnaryFilter,
     presenters: PresentationPipelines,
+    #[cfg(target_os = "macos")]
+    metal_frame_event: Retained<ProtocolObject<dyn MTLSharedEvent>>,
+    #[cfg(target_os = "macos")]
+    next_metal_frame_value: u64,
+}
+
+/// A move-only Metal event capability for one completed native frame.
+#[cfg(target_os = "macos")]
+pub struct MetalFrameCompletion {
+    event_port: u32,
+    value: u64,
+}
+
+#[cfg(target_os = "macos")]
+impl MetalFrameCompletion {
+    /// Transfers the retained Mach send right to the auxiliary-process bridge.
+    pub const fn into_bridge(self) -> (u32, u64) {
+        (self.event_port, self.value)
+    }
 }
 
 struct PresentationPipelines {
     rgba: TextureConverter,
     bgra: TextureConverter,
     bgrx: TextureConverter,
+}
+
+struct RenderResources {
+    renderer: PageRenderer,
+    bgra_to_rgba: TextureConverter,
+    opaque_source_to_rgba: TextureConverter,
+    luminance_mask: TextureConverter,
+    gaussian_blur: GaussianBlur,
+    drop_shadow: DropShadowCompositor,
+    color_matrix: ColorMatrixFilter,
+    component_transfer: ComponentTransferFilter,
+    svg_filter: SvgFilterKernel,
+    convolve_matrix: ConvolveMatrixFilter,
+    turbulence: TurbulenceKernel,
+    lighting: LightingKernel,
+    image_filter: ImageFilterKernel,
+    filter_bounds: ParameterizedUnaryFilter,
+    presenters: PresentationPipelines,
+}
+
+fn create_render_resources(device: &wgpu::Device) -> Result<RenderResources, RenderRuntimeError> {
+    Ok(RenderResources {
+        renderer: PageRenderer::new(device)?,
+        bgra_to_rgba: TextureConverter::new(
+            device,
+            "Monel BGRA to RGBA converter",
+            wgpu::TextureFormat::Rgba8Unorm,
+            include_str!("shaders/preserve_iosurface.wgsl"),
+        ),
+        opaque_source_to_rgba: TextureConverter::new(
+            device,
+            "Monel BGRX to RGBA converter",
+            wgpu::TextureFormat::Rgba8Unorm,
+            include_str!("shaders/preserve_opaque_iosurface.wgsl"),
+        ),
+        luminance_mask: TextureConverter::new(
+            device,
+            "Monel luminance mask converter",
+            wgpu::TextureFormat::Rgba8Unorm,
+            include_str!("shaders/luminance_mask.wgsl"),
+        ),
+        gaussian_blur: GaussianBlur::new(device),
+        drop_shadow: DropShadowCompositor::new(device),
+        color_matrix: ColorMatrixFilter::new(device),
+        component_transfer: ComponentTransferFilter::new(device),
+        svg_filter: SvgFilterKernel::new(device),
+        convolve_matrix: ConvolveMatrixFilter::new(device),
+        turbulence: TurbulenceKernel::new(device),
+        lighting: LightingKernel::new(device),
+        image_filter: ImageFilterKernel::new(device),
+        filter_bounds: ParameterizedUnaryFilter::new(
+            device,
+            "Monel filter bounds",
+            wgpu::BufferBindingType::Uniform,
+            wgpu::BufferUsages::UNIFORM,
+            include_str!("shaders/filter_bounds.wgsl"),
+        ),
+        presenters: PresentationPipelines {
+            rgba: TextureConverter::new(
+                device,
+                "Monel RGBA presenter",
+                wgpu::TextureFormat::Rgba8Unorm,
+                include_str!("shaders/present_rgba_iosurface.wgsl"),
+            ),
+            bgra: TextureConverter::new(
+                device,
+                "Monel BGRA presenter",
+                wgpu::TextureFormat::Bgra8Unorm,
+                include_str!("shaders/present_iosurface.wgsl"),
+            ),
+            bgrx: TextureConverter::new(
+                device,
+                "Monel opaque BGRX presenter",
+                wgpu::TextureFormat::Bgra8Unorm,
+                include_str!("shaders/present_opaque_iosurface.wgsl"),
+            ),
+        },
+    })
+}
+
+#[cfg(target_os = "macos")]
+fn create_metal_frame_event(device: &wgpu::Device) -> Retained<ProtocolObject<dyn MTLSharedEvent>> {
+    use objc2_metal::MTLDevice;
+    use wgpu_hal::api::Metal;
+
+    let hal_device = unsafe { device.as_hal::<Metal>() }
+        .expect("Monel macOS rendering requires the wgpu Metal backend");
+    hal_device
+        .raw_device()
+        .newSharedEvent()
+        .expect("Metal refused to create the Monel cross-process frame event")
 }
 
 #[cfg(target_os = "linux")]
@@ -85,6 +200,11 @@ impl RenderRuntime {
     /// # Errors
     ///
     /// Returns the exact adapter, device, or Vello initialization failure.
+    ///
+    /// # Panics
+    ///
+    /// On macOS, panics if wgpu did not select Metal or Metal refuses to
+    /// create the shared event required for cross-process frame completion.
     pub fn new() -> Result<Self, RenderRuntimeError> {
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
         let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
@@ -105,61 +225,25 @@ impl RenderRuntime {
                 required_features,
                 ..Default::default()
             }))?;
-        let renderer = PageRenderer::new(&device)?;
-        let bgra_to_rgba = TextureConverter::new(
-            &device,
-            "Monel BGRA to RGBA converter",
-            wgpu::TextureFormat::Rgba8Unorm,
-            include_str!("shaders/preserve_iosurface.wgsl"),
-        );
-        let opaque_source_to_rgba = TextureConverter::new(
-            &device,
-            "Monel BGRX to RGBA converter",
-            wgpu::TextureFormat::Rgba8Unorm,
-            include_str!("shaders/preserve_opaque_iosurface.wgsl"),
-        );
-        let luminance_mask = TextureConverter::new(
-            &device,
-            "Monel luminance mask converter",
-            wgpu::TextureFormat::Rgba8Unorm,
-            include_str!("shaders/luminance_mask.wgsl"),
-        );
-        let gaussian_blur = GaussianBlur::new(&device);
-        let drop_shadow = DropShadowCompositor::new(&device);
-        let color_matrix = ColorMatrixFilter::new(&device);
-        let component_transfer = ComponentTransferFilter::new(&device);
-        let svg_filter = SvgFilterKernel::new(&device);
-        let convolve_matrix = ConvolveMatrixFilter::new(&device);
-        let turbulence = TurbulenceKernel::new(&device);
-        let lighting = LightingKernel::new(&device);
-        let image_filter = ImageFilterKernel::new(&device);
-        let filter_bounds = ParameterizedUnaryFilter::new(
-            &device,
-            "Monel filter bounds",
-            wgpu::BufferBindingType::Uniform,
-            wgpu::BufferUsages::UNIFORM,
-            include_str!("shaders/filter_bounds.wgsl"),
-        );
-        let presenters = PresentationPipelines {
-            rgba: TextureConverter::new(
-                &device,
-                "Monel RGBA presenter",
-                wgpu::TextureFormat::Rgba8Unorm,
-                include_str!("shaders/present_rgba_iosurface.wgsl"),
-            ),
-            bgra: TextureConverter::new(
-                &device,
-                "Monel BGRA presenter",
-                wgpu::TextureFormat::Bgra8Unorm,
-                include_str!("shaders/present_iosurface.wgsl"),
-            ),
-            bgrx: TextureConverter::new(
-                &device,
-                "Monel opaque BGRX presenter",
-                wgpu::TextureFormat::Bgra8Unorm,
-                include_str!("shaders/present_opaque_iosurface.wgsl"),
-            ),
-        };
+        #[cfg(target_os = "macos")]
+        let metal_frame_event = create_metal_frame_event(&device);
+        let RenderResources {
+            renderer,
+            bgra_to_rgba,
+            opaque_source_to_rgba,
+            luminance_mask,
+            gaussian_blur,
+            drop_shadow,
+            color_matrix,
+            component_transfer,
+            svg_filter,
+            convolve_matrix,
+            turbulence,
+            lighting,
+            image_filter,
+            filter_bounds,
+            presenters,
+        } = create_render_resources(&device)?;
         Ok(Self {
             device,
             queue,
@@ -178,7 +262,53 @@ impl RenderRuntime {
             image_filter,
             filter_bounds,
             presenters,
+            #[cfg(target_os = "macos")]
+            metal_frame_event,
+            #[cfg(target_os = "macos")]
+            next_metal_frame_value: 0,
         })
+    }
+
+    /// Signals all prior wgpu writes through a shareable Metal event and
+    /// transfers one retained event-port capability to the caller.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the frame sequence overflows, Metal cannot allocate a command
+    /// buffer, or the event handle does not expose a valid Mach send right.
+    #[cfg(target_os = "macos")]
+    pub fn signal_metal_frame_completion(&mut self) -> MetalFrameCompletion {
+        use mach2::{
+            kern_return::KERN_SUCCESS, mach_port::mach_port_mod_refs, port::MACH_PORT_RIGHT_SEND,
+            traps::mach_task_self,
+        };
+        use objc2_metal::{MTLCommandBuffer, MTLCommandQueue};
+        use wgpu_hal::api::Metal;
+
+        self.next_metal_frame_value = self
+            .next_metal_frame_value
+            .checked_add(1)
+            .expect("Monel exhausted the Metal frame-event sequence");
+        let value = self.next_metal_frame_value;
+        let hal_queue = unsafe { self.queue.as_hal::<Metal>() }
+            .expect("Monel macOS rendering requires the wgpu Metal queue");
+        let command_buffer = hal_queue
+            .as_raw()
+            .commandBuffer()
+            .expect("Metal refused to create the Monel frame-signal command buffer");
+        command_buffer.encodeSignalEvent_value(self.metal_frame_event.as_ref(), value);
+        command_buffer.commit();
+
+        let handle = self.metal_frame_event.newSharedEventHandle();
+        let event_port: u32 = unsafe { objc2::msg_send![&handle, eventPort] };
+        assert_ne!(event_port, 0, "Metal returned a null shared-event port");
+        let retain_result =
+            unsafe { mach_port_mod_refs(mach_task_self(), event_port, MACH_PORT_RIGHT_SEND, 1) };
+        assert_eq!(
+            retain_result, KERN_SUCCESS,
+            "Monel could not retain the Metal frame-event send right"
+        );
+        MetalFrameCompletion { event_port, value }
     }
 
     /// Renders one complete scene into a native external texture.
@@ -3674,6 +3804,55 @@ mod tests {
     }
 
     #[test]
+    fn premultiplied_alpha_does_not_decay_across_incremental_rendering() {
+        let mut runtime = RenderRuntime::new().expect("real Monel render runtime");
+        let size = RenderSize {
+            width: NonZeroU32::new(16).expect("nonzero width"),
+            height: NonZeroU32::new(16).expect("nonzero height"),
+        };
+        let target = PageTexture::new_bgra(
+            &runtime.device,
+            size,
+            Some("Monel premultiplied alpha preservation test"),
+        );
+        let extent = PageExtent::new(16.0, 16.0).expect("page extent");
+        let mut first = VelloScene::new(extent);
+        first.fill_rect_with_color(
+            Rect::new(0.0, 0.0, 16.0, 16.0),
+            Rgba8 {
+                red: 200,
+                green: 100,
+                blue: 50,
+                alpha: 128,
+            },
+        );
+        runtime
+            .render(
+                &first.finish_submission(),
+                &target,
+                NativeImageFormat::Bgra8,
+                false,
+            )
+            .expect("initial translucent render");
+
+        let expected = [25, 50, 100, 128];
+        let first_pixels = readback_rgba8(&runtime.device, &runtime.queue, &target);
+        assert_eq!(&first_pixels[(8 * 16 + 8) * 4..][..4], &expected);
+
+        let second = VelloScene::new(extent);
+        runtime
+            .render(
+                &second.finish_submission(),
+                &target,
+                NativeImageFormat::Bgra8,
+                true,
+            )
+            .expect("incremental translucent preservation");
+        let second_pixels = readback_rgba8(&runtime.device, &runtime.queue, &target);
+        assert_eq!(&second_pixels[(8 * 16 + 8) * 4..][..4], &expected);
+    }
+
+    #[test]
     fn renders_path_shadows_through_gpu_gaussian_filtering() {
         let mut runtime = RenderRuntime::new().expect("real Monel render runtime");
         let size = RenderSize {
@@ -3919,6 +4098,130 @@ mod tests {
     }
 
     #[test]
+    fn translated_page_tile_paints_opaque_background_in_local_target() {
+        let mut runtime = RenderRuntime::new().expect("real Monel render runtime");
+        let size = RenderSize {
+            width: NonZeroU32::new(3024).expect("nonzero width"),
+            height: NonZeroU32::new(1024).expect("nonzero height"),
+        };
+        let target = PageTexture::new_bgra(
+            &runtime.device,
+            size,
+            Some("Monel translated page tile test"),
+        );
+        let extent = PageExtent::new(3024.0, 1024.0).expect("page tile extent");
+        let local_tile = Rect::new(0.0, 0.0, 1512.0, 512.0);
+        let global_tile = Rect::new(0.0, 2048.0, 1512.0, 2560.0);
+        let document = Rect::new(0.0, 0.0, 1512.0, 7066.0);
+        let white = Rgba8 {
+            red: 255,
+            green: 255,
+            blue: 255,
+            alpha: 255,
+        };
+        let mut scene = VelloScene::new(extent);
+        scene.scale(2.0, 2.0);
+        scene.reset_clip();
+        scene.clip_rect(local_tile);
+        scene.clip_rect(local_tile);
+        scene.save();
+        scene.save();
+        scene.translate(0.0, -2048.0);
+        scene.save();
+        scene.set_composite_mode(1, 1);
+        scene.fill_rect_with_color(global_tile, white);
+        scene.set_composite_mode(2, 1);
+        scene.fill_composited_rect(global_tile, white, 1, 1);
+        scene.fill_composited_rect(document, white, 2, 1);
+        for _ in 0..300 {
+            scene.save();
+            scene.clip_rect(Rect::new(72.0, 2048.0, 1512.0, 2560.0));
+            scene.restore();
+        }
+        scene.restore();
+        scene.restore();
+        scene.restore();
+        runtime
+            .render(
+                &scene.take_submission_scene().finish_submission(),
+                &target,
+                NativeImageFormat::Bgrx8,
+                false,
+            )
+            .expect("translated page tile render");
+
+        let pixels = readback_rgba8(&runtime.device, &runtime.queue, &target);
+        assert_eq!(&pixels[(8 * 3024 + 8) * 4..][..4], &[255, 255, 255, 255]);
+        assert_eq!(
+            &pixels[(512 * 3024 + 1512) * 4..][..4],
+            &[255, 255, 255, 255]
+        );
+        assert_eq!(
+            &pixels[(1016 * 3024 + 3016) * 4..][..4],
+            &[255, 255, 255, 255]
+        );
+    }
+
+    #[test]
+    fn copy_fill_preserves_pixels_outside_the_drawn_geometry() {
+        let mut runtime = RenderRuntime::new().expect("real Monel render runtime");
+        let size = RenderSize {
+            width: NonZeroU32::new(32).expect("nonzero width"),
+            height: NonZeroU32::new(32).expect("nonzero height"),
+        };
+        let target = PageTexture::new_bgra(
+            &runtime.device,
+            size,
+            Some("Monel bounded copy composite test"),
+        );
+        let extent = PageExtent::new(32.0, 32.0).expect("page extent");
+        let mut first = VelloScene::new(extent);
+        first.fill_rect_with_color(
+            Rect::new(0.0, 0.0, 32.0, 32.0),
+            Rgba8 {
+                red: 180,
+                green: 80,
+                blue: 20,
+                alpha: 255,
+            },
+        );
+        runtime
+            .render(
+                &first.finish_submission(),
+                &target,
+                NativeImageFormat::Bgra8,
+                false,
+            )
+            .expect("initial copy target render");
+
+        let mut second = VelloScene::new(extent);
+        second.fill_composited_rect(
+            Rect::new(8.0, 8.0, 24.0, 24.0),
+            Rgba8 {
+                red: 20,
+                green: 100,
+                blue: 220,
+                alpha: 255,
+            },
+            1,
+            1,
+        );
+        runtime
+            .render(
+                &second.finish_submission(),
+                &target,
+                NativeImageFormat::Bgra8,
+                true,
+            )
+            .expect("bounded copy render");
+
+        let pixels = readback_rgba8(&runtime.device, &runtime.queue, &target);
+        assert_eq!(&pixels[(4 * 32 + 4) * 4..][..4], &[20, 80, 180, 255]);
+        assert_eq!(&pixels[(16 * 32 + 16) * 4..][..4], &[220, 100, 20, 255]);
+        assert_eq!(&pixels[(28 * 32 + 28) * 4..][..4], &[20, 80, 180, 255]);
+    }
+
+    #[test]
     fn retina_tiled_copy_fill_covers_a_large_opaque_backing_store() {
         let mut runtime = RenderRuntime::new().expect("real Monel render runtime");
         let size = RenderSize {
@@ -3975,7 +4278,7 @@ mod tests {
             .expect("retina tiled copy composite render");
 
         let pixels = readback_rgba8(&runtime.device, &runtime.queue, &target);
-        for pixel in pixels.chunks_exact(4) {
+        for pixel in pixels.as_chunks::<4>().0 {
             assert_eq!(pixel, &[255, 255, 255, 255]);
         }
     }
@@ -4027,9 +4330,10 @@ mod tests {
     }
 
     #[cfg(target_os = "macos")]
-    fn premultiplied_test_surface(
+    fn test_surface_with_pixels(
         width: NonZeroU32,
         height: NonZeroU32,
+        pixel: impl Fn(u32, u32) -> [u8; 4],
     ) -> CFRetained<IOSurfaceRef> {
         let width_property = CFNumber::new_i64(i64::from(width.get()));
         let height_property = CFNumber::new_i64(i64::from(height.get()));
@@ -4064,7 +4368,14 @@ mod tests {
                 byte_length,
             )
         };
-        pixels[..4].copy_from_slice(&[32, 64, 96, 128]);
+        let first_pixel = pixel(0, 0);
+        let bytes_per_row = surface.bytes_per_row();
+        for y in 0..height.get() {
+            for x in 0..width.get() {
+                let offset = y as usize * bytes_per_row + x as usize * 4;
+                pixels[offset..offset + 4].copy_from_slice(&pixel(x, y));
+            }
+        }
         assert_eq!(
             unsafe { surface.unlock(IOSurfaceLockOptions(0), std::ptr::null_mut()) },
             0
@@ -4076,12 +4387,26 @@ mod tests {
         let retained_bytes = unsafe {
             std::slice::from_raw_parts(surface.base_address().as_ptr().cast::<u8>(), byte_length)
         };
-        assert_eq!(&retained_bytes[..4], &[32, 64, 96, 128]);
+        assert_eq!(&retained_bytes[..4], &first_pixel);
         assert_eq!(
             unsafe { surface.unlock(IOSurfaceLockOptions(0), std::ptr::null_mut()) },
             0
         );
         surface
+    }
+
+    #[cfg(target_os = "macos")]
+    fn premultiplied_test_surface(
+        width: NonZeroU32,
+        height: NonZeroU32,
+    ) -> CFRetained<IOSurfaceRef> {
+        test_surface_with_pixels(width, height, |x, y| {
+            if x == 0 && y == 0 {
+                [32, 64, 96, 128]
+            } else {
+                [0, 0, 0, 0]
+            }
+        })
     }
 
     #[cfg(target_os = "macos")]
@@ -4254,6 +4579,232 @@ mod tests {
         let pixels = readback_rgba8(&runtime.device, &runtime.queue, &target);
         assert_eq!(&pixels[(2 * 16 + 2) * 4..][..4], &[30, 20, 180, 255]);
         assert_eq!(&pixels[(12 * 16 + 12) * 4..][..4], &[210, 80, 10, 255]);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn bgra_copy_replaces_transparent_pixels_without_touching_pixels_outside_destination() {
+        let mut runtime = RenderRuntime::new().expect("real Monel render runtime");
+        let width = NonZeroU32::new(16).expect("nonzero width");
+        let height = NonZeroU32::new(16).expect("nonzero height");
+        let source_surface = test_surface_with_pixels(width, height, |x, _| {
+            if x < 8 {
+                [0, 0, 0, 0]
+            } else {
+                [20, 40, 200, 255]
+            }
+        });
+        let target_surface = premultiplied_test_surface(width, height);
+        let target = unsafe {
+            runtime.import_iosurface(
+                CFRetained::as_ptr(&target_surface).as_ptr(),
+                width,
+                height,
+                NativeImageFormat::Bgra8,
+            )
+        };
+        let extent = PageExtent::new(16.0, 16.0).expect("IOSurface page extent");
+
+        let mut stale_target = VelloScene::new(extent);
+        stale_target.fill_rect_with_color(
+            Rect::new(0.0, 0.0, 16.0, 16.0),
+            Rgba8 {
+                red: 90,
+                green: 60,
+                blue: 30,
+                alpha: 255,
+            },
+        );
+        runtime
+            .render(
+                &stale_target.finish_submission(),
+                &target,
+                NativeImageFormat::Bgra8,
+                false,
+            )
+            .expect("stale target IOSurface render");
+
+        let mut update = VelloScene::new(extent);
+        update.draw_external_image(
+            NativeImageDescriptor::from_bridge(
+                CFRetained::as_ptr(&source_surface).as_ptr() as usize,
+                width.get(),
+                height.get(),
+                2,
+                0,
+                0,
+                0,
+            ),
+            ExternalImageDraw {
+                destination: Rect::new(4.0, 4.0, 12.0, 12.0),
+                image_transform: Transform2d {
+                    a: 0.5,
+                    b: 0.0,
+                    c: 0.0,
+                    d: 0.5,
+                    e: 4.0,
+                    f: 4.0,
+                },
+                interpolation_quality: 0,
+                composite_operator: 1,
+                blend_mode: 1,
+            },
+        );
+        runtime
+            .render(
+                &update.finish_submission(),
+                &target,
+                NativeImageFormat::Bgra8,
+                true,
+            )
+            .expect("BGRA copy render");
+
+        let pixels = readback_rgba8(&runtime.device, &runtime.queue, &target);
+        assert_eq!(&pixels[(2 * 16 + 2) * 4..][..4], &[30, 60, 90, 255]);
+        assert_eq!(&pixels[(8 * 16 + 5) * 4..][..4], &[0, 0, 0, 0]);
+        assert_eq!(&pixels[(8 * 16 + 10) * 4..][..4], &[20, 40, 200, 255]);
+        assert_eq!(&pixels[(14 * 16 + 14) * 4..][..4], &[30, 60, 90, 255]);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn retina_imported_iosurface_copy_forward_covers_the_complete_backing_store() {
+        let mut runtime = RenderRuntime::new().expect("real Monel render runtime");
+        let width = NonZeroU32::new(3024).expect("nonzero width");
+        let height = NonZeroU32::new(1536).expect("nonzero height");
+        let source_surface = premultiplied_test_surface(width, height);
+        let target_surface = premultiplied_test_surface(width, height);
+        let source = unsafe {
+            runtime.import_iosurface(
+                CFRetained::as_ptr(&source_surface).as_ptr(),
+                width,
+                height,
+                NativeImageFormat::Bgrx8,
+            )
+        };
+        let target = unsafe {
+            runtime.import_iosurface(
+                CFRetained::as_ptr(&target_surface).as_ptr(),
+                width,
+                height,
+                NativeImageFormat::Bgrx8,
+            )
+        };
+        let physical_extent = PageExtent::new(3024.0, 1536.0).expect("physical page extent");
+
+        let mut source_scene = VelloScene::new(physical_extent);
+        source_scene.fill_rect_with_color(
+            Rect::new(0.0, 0.0, 3024.0, 1536.0),
+            Rgba8 {
+                red: 248,
+                green: 249,
+                blue: 250,
+                alpha: 255,
+            },
+        );
+        source_scene.fill_rect_with_color(
+            Rect::new(2000.0, 0.0, 3024.0, 1536.0),
+            Rgba8 {
+                red: 52,
+                green: 168,
+                blue: 83,
+                alpha: 255,
+            },
+        );
+        source_scene.fill_rect_with_color(
+            Rect::new(0.0, 1100.0, 3024.0, 1536.0),
+            Rgba8 {
+                red: 251,
+                green: 188,
+                blue: 4,
+                alpha: 255,
+            },
+        );
+        runtime
+            .render(
+                &source_scene.finish_submission(),
+                &source,
+                NativeImageFormat::Bgrx8,
+                false,
+            )
+            .expect("source IOSurface render");
+
+        let mut stale_target_scene = VelloScene::new(physical_extent);
+        stale_target_scene.fill_rect_with_color(
+            Rect::new(0.0, 0.0, 3024.0, 1536.0),
+            Rgba8 {
+                red: 255,
+                green: 47,
+                blue: 146,
+                alpha: 255,
+            },
+        );
+        runtime
+            .render(
+                &stale_target_scene.finish_submission(),
+                &target,
+                NativeImageFormat::Bgrx8,
+                false,
+            )
+            .expect("stale target IOSurface render");
+
+        let mut update = VelloScene::new(physical_extent);
+        update.scale(2.0, 2.0);
+        update.draw_external_image(
+            NativeImageDescriptor::from_bridge(
+                CFRetained::as_ptr(&source_surface).as_ptr() as usize,
+                width.get(),
+                height.get(),
+                1,
+                0,
+                0,
+                0,
+            ),
+            ExternalImageDraw {
+                destination: Rect::new(0.0, 0.0, 1512.0, 768.0),
+                image_transform: Transform2d {
+                    a: 0.5,
+                    b: 0.0,
+                    c: 0.0,
+                    d: 0.5,
+                    e: 0.0,
+                    f: 0.0,
+                },
+                interpolation_quality: 2,
+                composite_operator: 1,
+                blend_mode: 1,
+            },
+        );
+        update.clip_rect(Rect::new(164.0, 0.0, 816.0, 768.0));
+        update.fill_rect_with_color(
+            Rect::new(164.0, 149.0, 816.0, 363.0),
+            Rgba8 {
+                red: 66,
+                green: 133,
+                blue: 244,
+                alpha: 255,
+            },
+        );
+        runtime
+            .render(
+                &update.take_submission_scene().finish_submission(),
+                &target,
+                NativeImageFormat::Bgrx8,
+                true,
+            )
+            .expect("copy-forward IOSurface render");
+
+        let pixels = readback_rgba8(&runtime.device, &runtime.queue, &target);
+        assert_eq!(
+            &pixels[(100 * 3024 + 100) * 4..][..4],
+            &[250, 249, 248, 255]
+        );
+        assert_eq!(&pixels[(500 * 3024 + 2500) * 4..][..4], &[83, 168, 52, 255]);
+        assert_eq!(&pixels[(1300 * 3024 + 100) * 4..][..4], &[4, 188, 251, 255]);
+        assert_eq!(
+            &pixels[(500 * 3024 + 1000) * 4..][..4],
+            &[244, 133, 66, 255]
+        );
     }
 
     #[test]

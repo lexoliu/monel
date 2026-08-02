@@ -15,11 +15,18 @@ async-channel.workspace = true
 bytes.workspace = true
 cxx.workspace = true
 hyper.workspace = true
+http-range-header.workspace = true
+mime-sniffer.workspace = true
+mime_guess.workspace = true
 monel-gpu-process = { workspace = true, features = ["rendering"] }
 monel-network.workspace = true
 tokio.workspace = true
 tracing.workspace = true
+url.workspace = true
 vello.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2-io-surface.workspace = true

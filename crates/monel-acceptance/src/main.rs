@@ -19,6 +19,8 @@ use tracing::info;
 use tracing_subscriber::EnvFilter;
 
 const INDEX_HTML: &str = include_str!("../../../acceptance/index.html");
+const APPEARANCE_HTML: &str = include_str!("../../../acceptance/appearance.html");
+const APPEARANCE_JS: &str = include_str!("../../../acceptance/appearance.js");
 const MASK_HTML: &str = include_str!("../../../acceptance/mask.html");
 const FOCUS_HTML: &str = include_str!("../../../acceptance/focus.html");
 const FOCUS_JS: &str = include_str!("../../../acceptance/focus.js");
@@ -35,6 +37,9 @@ const ORIENTATION_HTML: &str = include_str!("../../../acceptance/orientation.htm
 const ORIENTATION_JS: &str = include_str!("../../../acceptance/orientation.js");
 const GLYPH_COORDINATES_HTML: &str = include_str!("../../../acceptance/glyph-coordinates.html");
 const PARTIAL_REPAINT_HTML: &str = include_str!("../../../acceptance/partial-repaint.html");
+const TILED_BACKGROUND_HTML: &str = include_str!("../../../acceptance/tiled-background.html");
+const OVERLAY_REPAINT_HTML: &str = include_str!("../../../acceptance/overlay-repaint.html");
+const OVERLAY_REPAINT_JS: &str = include_str!("../../../acceptance/overlay-repaint.js");
 const PARSER_STACK_OVERFLOW_HTML: &str = include_str!(
     "../../../WebKit/LayoutTests/http/tests/workers/parser-stack-overflow-does-not-crash.html"
 );
@@ -84,6 +89,8 @@ async fn main() {
 fn application() -> Router {
     Router::new()
         .route("/", get(index))
+        .route("/appearance", get(appearance))
+        .route("/appearance.js", get(appearance_javascript))
         .route("/mask", get(mask))
         .route("/focus", get(focus))
         .route("/focus.js", get(focus_javascript))
@@ -99,6 +106,9 @@ fn application() -> Router {
         .route("/orientation", get(orientation))
         .route("/glyph-coordinates", get(glyph_coordinates))
         .route("/partial-repaint", get(partial_repaint))
+        .route("/tiled-background", get(tiled_background))
+        .route("/overlay-repaint", get(overlay_repaint))
+        .route("/overlay-repaint.js", get(overlay_repaint_javascript))
         .route("/parser-stack-overflow", get(parser_stack_overflow))
         .route("/orientation.js", get(orientation_javascript))
         .route("/orientation/{fixture}", get(orientation_fixture))
@@ -117,6 +127,14 @@ fn application() -> Router {
 
 async fn index() -> Html<&'static str> {
     Html(INDEX_HTML)
+}
+
+async fn appearance() -> Html<&'static str> {
+    Html(APPEARANCE_HTML)
+}
+
+async fn appearance_javascript() -> Response {
+    javascript_response(APPEARANCE_JS)
 }
 
 async fn mask() -> Html<&'static str> {
@@ -189,6 +207,22 @@ async fn glyph_coordinates() -> Html<&'static str> {
 
 async fn partial_repaint() -> Html<&'static str> {
     Html(PARTIAL_REPAINT_HTML)
+}
+
+async fn tiled_background() -> Html<&'static str> {
+    Html(TILED_BACKGROUND_HTML)
+}
+
+async fn overlay_repaint() -> Html<&'static str> {
+    Html(OVERLAY_REPAINT_HTML)
+}
+
+async fn overlay_repaint_javascript() -> Response {
+    (
+        [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
+        OVERLAY_REPAINT_JS,
+    )
+        .into_response()
 }
 
 async fn parser_stack_overflow() -> Html<&'static str> {

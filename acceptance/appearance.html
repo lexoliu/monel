@@ -1,0 +1,47 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Monel appearance probe pending</title>
+<style>
+  :root {
+    font: 24px / 1.4 system-ui, sans-serif;
+  }
+
+  body {
+    background: #fce8e6;
+    color: #202124;
+    margin: 0;
+    min-height: 100vh;
+    padding: 48px;
+  }
+
+  #light {
+    display: block;
+  }
+
+  #dark {
+    display: none;
+  }
+
+  @media (prefers-color-scheme: dark) {
+    body {
+      background: #202124;
+      color: #e8eaed;
+    }
+
+    #light {
+      display: none;
+    }
+
+    #dark {
+      display: block;
+    }
+  }
+</style>
+<body>
+  <p id="light">PASS: the page selected its light color scheme.</p>
+  <p id="dark">PASS: the page selected its dark color scheme.</p>
+  <p id="user-agent"></p>
+  <script type="module" src="/appearance.js"></script>
+</body>
+</html>

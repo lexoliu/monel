@@ -1,0 +1,47 @@
+<!doctype html>
+<html lang="en" data-status="pending">
+<meta charset="utf-8">
+<title>Monel overlay repaint acceptance pending</title>
+<style>
+  :root {
+    color-scheme: light;
+    font: 16px / 1.4 system-ui, sans-serif;
+  }
+
+  body {
+    background: #ffffff;
+    color: #202124;
+    margin: 0;
+    min-height: 100vh;
+  }
+
+  #status {
+    margin: 24px;
+  }
+
+  #challenge-shell {
+    background: #ffffff;
+    border: 1px solid #202124;
+    box-shadow: 3px 0 0 #202124;
+    box-sizing: border-box;
+    height: 592px;
+    left: 120px;
+    position: fixed;
+    top: 118px;
+    width: 456px;
+  }
+
+  iframe {
+    border: 0;
+    height: 100%;
+    width: 100%;
+  }
+</style>
+<body>
+  <p id="status">PENDING: the overlay has not been removed.</p>
+  <section id="challenge-shell">
+    <iframe srcdoc="<!doctype html><meta charset='utf-8'><body style='background:#fff'>Challenge content"></iframe>
+  </section>
+  <script type="module" src="/overlay-repaint.js"></script>
+</body>
+</html>

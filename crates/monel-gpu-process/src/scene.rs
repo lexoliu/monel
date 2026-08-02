@@ -1238,10 +1238,18 @@ struct SavedState {
 
 #[derive(Clone)]
 enum LayerKind {
-    Clip { even_odd: bool, path: BezPath },
+    Clip {
+        even_odd: bool,
+        path: BezPath,
+        encoded: bool,
+    },
     ImageMask(Rc<ImageMaskLayer>),
-    Transparency { restore_composite: CompositeState },
-    FilteredTransparency { restore_composite: CompositeState },
+    Transparency {
+        restore_composite: CompositeState,
+    },
+    FilteredTransparency {
+        restore_composite: CompositeState,
+    },
 }
 
 impl PartialEq for LayerKind {
@@ -1251,10 +1259,12 @@ impl PartialEq for LayerKind {
                 Self::Clip {
                     even_odd: left_rule,
                     path: left_path,
+                    ..
                 },
                 Self::Clip {
                     even_odd: right_rule,
                     path: right_path,
+                    ..
                 },
             ) => left_rule == right_rule && left_path == right_path,
             (Self::ImageMask(left), Self::ImageMask(right)) => Rc::ptr_eq(left, right),
@@ -1681,6 +1691,7 @@ impl VelloScene {
                 destination.height() / f64::from(height.get()),
             );
         let clip = self.transformed_path(&destination);
+        self.ensure_layers_encoded();
         self.scene.push_layer(
             Fill::NonZero,
             BlendMode::default(),
@@ -1747,15 +1758,16 @@ impl VelloScene {
             "WebCore supplied an invalid Vello transparency opacity"
         );
         let restore_composite = self.state.composite;
+        self.ensure_layers_encoded();
         if let Some(style) = self.state.style.clone() {
             let parent_scene = std::mem::replace(&mut self.scene, Scene::new());
-            let reopened_layers = self
+            let mut reopened_layers = self
                 .layers
                 .iter()
                 .filter(|layer| matches!(layer, LayerKind::Clip { .. } | LayerKind::ImageMask(_)))
                 .cloned()
                 .collect::<Vec<_>>();
-            for layer in &reopened_layers {
+            for layer in &mut reopened_layers {
                 Self::reopen_layer(&mut self.scene, layer);
             }
             self.filtered_transparency_layers
@@ -2016,6 +2028,11 @@ impl VelloScene {
             "WebCore requested a Vello external image with a drop shadow"
         );
         let quality = image_quality(interpolation_quality);
+        let (clear_destination, composite_operator) =
+            external_image_composition(image.format(), self.state.alpha, composite_operator);
+        if clear_destination {
+            self.clear_shape(&destination);
+        }
         let image = Self::external_image(image);
         let brush = ImageBrush::new(image.image.clone())
             .with_quality(quality)
@@ -2027,6 +2044,7 @@ impl VelloScene {
         );
         let image_transform = self.state.transform * image_transform;
         let clip = self.transformed_path(&destination);
+        self.ensure_layers_encoded();
         self.scene.push_layer(
             Fill::NonZero,
             webcore_blend_mode(composite_operator, blend_mode),
@@ -2099,6 +2117,7 @@ impl VelloScene {
             height: page_height.get(),
         };
         let page = self.extent.rect();
+        self.ensure_layers_encoded();
         self.scene.push_layer(
             Fill::NonZero,
             self.state.composite.blend,
@@ -2245,7 +2264,7 @@ impl VelloScene {
     }
 
     fn draw_rounded_rect_shadow(&mut self, rect: Rect, corner_radius: f64) {
-        let Some(shadow) = &self.state.drop_shadow else {
+        let Some(shadow) = self.state.drop_shadow.clone() else {
             return;
         };
         assert!(
@@ -2270,6 +2289,7 @@ impl VelloScene {
         let color = shadow
             .color
             .multiply_alpha(shadow.opacity * self.state.alpha);
+        self.ensure_layers_encoded();
         self.scene.draw_blurred_rounded_rect(
             self.state.transform,
             shadow_rect,
@@ -2280,7 +2300,7 @@ impl VelloScene {
     }
 
     fn draw_shape_shadow(&mut self, fill: Fill, shape: &impl Shape) {
-        let Some(shadow) = &self.state.drop_shadow else {
+        let Some(shadow) = self.state.drop_shadow.clone() else {
             return;
         };
         assert!(
@@ -2299,6 +2319,7 @@ impl VelloScene {
         let color = shadow
             .color
             .multiply_alpha(shadow.opacity * self.state.alpha);
+        self.ensure_layers_encoded();
         if shadow.radius == 0.0 {
             self.scene.fill(fill, transform, color, None, shape);
             return;
@@ -2371,6 +2392,7 @@ impl VelloScene {
             .color
             .multiply_alpha(shadow.opacity * self.state.alpha);
         let clip = self.transformed_path(&hole);
+        self.ensure_layers_encoded();
         self.scene
             .push_clip_layer(Fill::NonZero, Affine::IDENTITY, &clip);
         if shadow.radius == 0.0 {
@@ -2556,15 +2578,27 @@ impl VelloScene {
 
     /// Clears a rectangle using Porter-Duff clear composition.
     pub fn clear_rect(&mut self, rect: Rect) {
+        self.clear_shape(&rect);
+        self.operation_count += 1;
+    }
+
+    fn clear_shape(&mut self, shape: &impl Shape) {
+        self.ensure_layers_encoded();
         self.scene.push_layer(
             Fill::NonZero,
-            BlendMode::new(Mix::Normal, Compose::Clear),
+            BlendMode::new(Mix::Normal, Compose::DestOut),
             1.0,
             self.state.transform,
-            &rect,
+            shape,
+        );
+        self.scene.fill(
+            Fill::NonZero,
+            self.state.transform,
+            Color::WHITE,
+            None,
+            shape,
         );
         self.scene.pop_layer();
-        self.operation_count += 1;
     }
 
     /// Returns the number of translated display-list operations.
@@ -2646,6 +2680,7 @@ impl VelloScene {
         shape: &impl Shape,
         composite: CompositeState,
     ) {
+        self.ensure_layers_encoded();
         let pattern_clip = paint
             .pattern
             .as_ref()
@@ -2676,6 +2711,7 @@ impl VelloScene {
         shape: &impl Shape,
         composite: CompositeState,
     ) {
+        self.ensure_layers_encoded();
         let pattern_clip = paint
             .pattern
             .as_ref()
@@ -2735,14 +2771,30 @@ impl VelloScene {
         shape: &impl Shape,
         composite: CompositeState,
     ) {
-        if composite.is_default() {
+        self.ensure_layers_encoded();
+        let brush = brush.into();
+        let mut blend = composite.blend;
+        match blend.compose {
+            Compose::Clear => {
+                self.clear_shape(shape);
+                return;
+            }
+            Compose::Copy => {
+                if !matches!(brush, Brush::Solid(color) if color.components[3] >= 1.0) {
+                    self.clear_shape(shape);
+                }
+                blend.compose = Compose::SrcOver;
+            }
+            _ => {}
+        }
+        if blend == BlendMode::default() {
             self.scene
                 .fill(fill, self.state.transform, brush, brush_transform, shape);
             return;
         }
 
         self.scene
-            .push_layer(fill, composite.blend, 1.0, self.state.transform, shape);
+            .push_layer(fill, blend, 1.0, self.state.transform, shape);
         self.scene
             .fill(fill, self.state.transform, brush, brush_transform, shape);
         self.scene.pop_layer();
@@ -2756,16 +2808,42 @@ impl VelloScene {
         shape: &impl Shape,
         composite: CompositeState,
     ) {
-        if composite.is_default() {
+        self.ensure_layers_encoded();
+        let mut blend = composite.blend;
+        match blend.compose {
+            Compose::Clear => {
+                self.clear_stroke(stroke, shape);
+                return;
+            }
+            Compose::Copy => {
+                self.clear_stroke(stroke, shape);
+                blend.compose = Compose::SrcOver;
+            }
+            _ => {}
+        }
+        if blend == BlendMode::default() {
             self.scene
                 .stroke(stroke, self.state.transform, brush, brush_transform, shape);
             return;
         }
 
         self.scene
-            .push_layer(stroke, composite.blend, 1.0, self.state.transform, shape);
+            .push_layer(stroke, blend, 1.0, self.state.transform, shape);
         self.scene
             .stroke(stroke, self.state.transform, brush, brush_transform, shape);
+        self.scene.pop_layer();
+    }
+
+    fn clear_stroke(&mut self, stroke: &Stroke, shape: &impl Shape) {
+        self.scene.push_layer(
+            stroke,
+            BlendMode::new(Mix::Normal, Compose::DestOut),
+            1.0,
+            self.state.transform,
+            shape,
+        );
+        self.scene
+            .stroke(stroke, self.state.transform, Color::WHITE, None, shape);
         self.scene.pop_layer();
     }
 
@@ -2777,13 +2855,33 @@ impl VelloScene {
     }
 
     fn push_clip(&mut self, even_odd: bool, path: BezPath) {
-        let fill = if even_odd {
-            Fill::EvenOdd
-        } else {
-            Fill::NonZero
-        };
-        self.scene.push_clip_layer(fill, Affine::IDENTITY, &path);
-        self.layers.push(LayerKind::Clip { even_odd, path });
+        self.layers.push(LayerKind::Clip {
+            even_odd,
+            path,
+            encoded: false,
+        });
+    }
+
+    fn ensure_layers_encoded(&mut self) {
+        for layer in &mut self.layers {
+            if let LayerKind::Clip {
+                even_odd,
+                path,
+                encoded,
+            } = layer
+            {
+                if *encoded {
+                    continue;
+                }
+                let fill = if *even_odd {
+                    Fill::EvenOdd
+                } else {
+                    Fill::NonZero
+                };
+                self.scene.push_clip_layer(fill, Affine::IDENTITY, path);
+                *encoded = true;
+            }
+        }
     }
 
     fn close_layers(&mut self) {
@@ -2793,6 +2891,9 @@ impl VelloScene {
     }
 
     fn close_layer(&mut self, layer: &LayerKind) {
+        if matches!(layer, LayerKind::Clip { encoded: false, .. }) {
+            return;
+        }
         if let LayerKind::ImageMask(mask) = layer {
             self.scene.push_layer(
                 Fill::NonZero,
@@ -2812,7 +2913,7 @@ impl VelloScene {
     }
 
     fn reopen_layers(&mut self) {
-        for layer in &self.layers {
+        for layer in &mut self.layers {
             assert!(
                 !matches!(
                     layer,
@@ -2824,15 +2925,20 @@ impl VelloScene {
         }
     }
 
-    fn reopen_layer(scene: &mut Scene, layer: &LayerKind) {
+    fn reopen_layer(scene: &mut Scene, layer: &mut LayerKind) {
         match layer {
-            LayerKind::Clip { even_odd, path } => {
+            LayerKind::Clip {
+                even_odd,
+                path,
+                encoded,
+            } => {
                 let fill = if *even_odd {
                     Fill::EvenOdd
                 } else {
                     Fill::NonZero
                 };
                 scene.push_clip_layer(fill, Affine::IDENTITY, path);
+                *encoded = true;
             }
             LayerKind::ImageMask(mask) => scene.push_layer(
                 Fill::NonZero,
@@ -3014,11 +3120,29 @@ fn webcore_blend_mode(composite_operator: u8, blend_mode: u8) -> BlendMode {
     BlendMode::new(mix, compose)
 }
 
+fn external_image_composition(
+    format: NativeImageFormat,
+    alpha: f32,
+    composite_operator: u8,
+) -> (bool, u8) {
+    const COPY: u8 = 1;
+    const SOURCE_OVER: u8 = 2;
+    if composite_operator != COPY {
+        return (false, composite_operator);
+    }
+
+    let source_is_opaque = matches!(format, NativeImageFormat::Bgrx8) && alpha >= 1.0;
+    (!source_is_opaque, SOURCE_OVER)
+}
+
 #[cfg(test)]
 mod tests {
     #[cfg(target_os = "linux")]
     use super::{ExternalImageHandle, NativeImageDescriptor};
-    use super::{PageExtent, PatternCell, Rgba8, Transform2d, VelloScene, pattern_domain};
+    use super::{
+        NativeImageFormat, PageExtent, PatternCell, Rgba8, Transform2d, VelloScene,
+        external_image_composition, pattern_domain,
+    };
     #[cfg(target_os = "linux")]
     use std::{
         io::{Read, Write},
@@ -3033,6 +3157,34 @@ mod tests {
         assert_eq!(scene.state.stroke_style.start_cap, Cap::Butt);
         assert_eq!(scene.state.stroke_style.end_cap, Cap::Butt);
         assert_eq!(scene.state.stroke_style.join, Join::Miter);
+    }
+
+    #[test]
+    fn opaque_external_image_copy_uses_source_over_without_a_clear() {
+        assert_eq!(
+            external_image_composition(NativeImageFormat::Bgrx8, 1.0, 1),
+            (false, 2)
+        );
+        assert_eq!(
+            external_image_composition(NativeImageFormat::Bgrx8, 1.0, 6),
+            (false, 6)
+        );
+    }
+
+    #[test]
+    fn alpha_external_image_copy_clears_then_uses_source_over() {
+        assert_eq!(
+            external_image_composition(NativeImageFormat::Rgba8, 1.0, 1),
+            (true, 2)
+        );
+        assert_eq!(
+            external_image_composition(NativeImageFormat::Bgra8, 1.0, 1),
+            (true, 2)
+        );
+        assert_eq!(
+            external_image_composition(NativeImageFormat::Bgrx8, 0.5, 1),
+            (true, 2)
+        );
     }
 
     #[cfg(target_os = "linux")]

@@ -1,13 +1,16 @@
 //! CXX boundary shared by `WebKit` C++ and Monel Rust services.
 
-use std::{num::NonZeroU64, path::PathBuf};
+mod local_file;
+
+use std::{collections::VecDeque, num::NonZeroU64, path::PathBuf};
 
 use async_channel::{Receiver, Sender, TryRecvError};
 use bytes::Bytes;
 use hyper::{
     HeaderMap, Method, Uri, Version,
-    header::{HeaderName, HeaderValue},
+    header::{CONTENT_TYPE, HeaderName, HeaderValue},
 };
+use mime_sniffer::{HttpRequest, MimeTypeSniffable, MimeTypeSniffer};
 use monel_gpu_process::{
     runtime::RenderRuntime,
     scene::{
@@ -20,6 +23,7 @@ use monel_network::{
     NetworkDataTaskHyper, NetworkPreconnectResult, NetworkPreconnectTask, NetworkResponseFrame,
     NetworkResponseMetadata, NetworkSessionHyper, NetworkTaskCancellation, NetworkTaskIdentifier,
     NetworkTaskProgress, NetworkTaskStart, NetworkUploadElement, NetworkUploadFile,
+    hsts::HstsRequestPolicy,
     upload_request_body,
     websocket::{
         self, WebSocketCommands, WebSocketEvent as TransportWebSocketEvent, WebSocketHandshake,
@@ -27,6 +31,7 @@ use monel_network::{
 };
 use tokio::{runtime::Runtime, sync::mpsc};
 use tracing::Instrument;
+use url::Url;
 
 #[cxx::bridge(namespace = "monel")]
 mod ffi {
@@ -72,6 +77,19 @@ mod ffi {
         has_length: bool,
     }
 
+    /// Complete typed input for one HTTP request.
+    #[derive(Debug)]
+    struct NetworkRequestParameters {
+        identifier: u64,
+        method: String,
+        url: String,
+        headers: Vec<NetworkHeader>,
+        upload: Vec<NetworkUploadElement>,
+        allow_hsts_upgrade: bool,
+        allow_hsts_storage: bool,
+        allow_content_sniffing: bool,
+    }
+
     /// Response metadata observed when Hyper receives headers.
     #[derive(Debug)]
     struct NetworkResponseHead {
@@ -89,6 +107,7 @@ mod ffi {
         data: Vec<u8>,
         trailers: Vec<NetworkHeader>,
         error: String,
+        redirect_url: String,
     }
 
     /// ABI event tag. Rust's internal task remains typestate-driven.
@@ -102,6 +121,7 @@ mod ffi {
         Complete = 4,
         Failed = 5,
         Cancelled = 6,
+        HstsUpgrade = 7,
     }
 
     /// ABI event tag for the WebSocket protocol driver.
@@ -275,6 +295,13 @@ mod ffi {
         output: u32,
     }
 
+    /// A retained Mach send right and monotonic Metal event value.
+    #[cfg(target_os = "macos")]
+    struct VelloMetalFrameCompletion {
+        event_port: u32,
+        value: u64,
+    }
+
     extern "Rust" {
         type NetworkSessionBridge;
         type NetworkTaskBridge;
@@ -284,15 +311,11 @@ mod ffi {
 
         fn rust_abi_version() -> u32;
         fn source_pins() -> SourcePins;
-        fn new_network_session_bridge() -> Box<NetworkSessionBridge>;
+        fn new_network_session_bridge(hsts_storage_directory: &str) -> Box<NetworkSessionBridge>;
         #[allow(clippy::unnecessary_box_returns)]
         fn start_request(
             self: &NetworkSessionBridge,
-            identifier: u64,
-            method: &str,
-            url: &str,
-            headers: Vec<NetworkHeader>,
-            upload: Vec<NetworkUploadElement>,
+            parameters: NetworkRequestParameters,
         ) -> Box<NetworkTaskBridge>;
         #[allow(clippy::unnecessary_box_returns)]
         fn start_preconnect(
@@ -435,6 +458,10 @@ mod ffi {
             image: VelloNativeImage,
             preserve_contents: bool,
         );
+        #[cfg(target_os = "macos")]
+        fn signal_metal_frame_completion(
+            self: &mut VelloRendererBridge,
+        ) -> VelloMetalFrameCompletion;
         fn convert_external_image_to_luminance_mask(
             self: &mut VelloRendererBridge,
             image: VelloNativeImage,
@@ -875,6 +902,12 @@ impl VelloRendererBridge {
             .expect("Vello failed to render the WebCore display list");
     }
 
+    #[cfg(target_os = "macos")]
+    fn signal_metal_frame_completion(&mut self) -> ffi::VelloMetalFrameCompletion {
+        let (event_port, value) = self.runtime.signal_metal_frame_completion().into_bridge();
+        ffi::VelloMetalFrameCompletion { event_port, value }
+    }
+
     fn convert_external_image_to_luminance_mask(&mut self, image: ffi::VelloNativeImage) {
         let target = unsafe {
             self.runtime
@@ -1110,9 +1143,24 @@ pub struct NetworkSessionBridge {
 /// CXX-owned handle for one asynchronously driven Hyper data task.
 pub struct NetworkTaskBridge {
     receiver: Box<Receiver<TaskEvent>>,
-    cancellation: Option<NetworkTaskCancellation>,
+    cancellation: Option<TaskCancellation>,
     upload_sender: Option<mpsc::Sender<Bytes>>,
     terminal_delivered: bool,
+}
+
+#[derive(Debug)]
+enum TaskCancellation {
+    Hyper(NetworkTaskCancellation),
+    LocalFile(local_file::LocalFileTaskCancellation),
+}
+
+impl TaskCancellation {
+    fn cancel(self) {
+        match self {
+            Self::Hyper(cancellation) => cancellation.cancel(),
+            Self::LocalFile(cancellation) => cancellation.cancel(),
+        }
+    }
 }
 
 /// CXX-owned handle for one asynchronously driven WebSocket.
@@ -1146,20 +1194,27 @@ enum TaskEvent {
     Complete,
     Failed(String),
     Cancelled,
+    HstsUpgrade(String),
 }
 
 impl TaskEvent {
     const fn is_terminal(&self) -> bool {
-        matches!(self, Self::Complete | Self::Failed(_) | Self::Cancelled)
+        matches!(
+            self,
+            Self::Complete | Self::Failed(_) | Self::Cancelled | Self::HstsUpgrade(_)
+        )
     }
 }
 
-fn new_network_session_bridge() -> Box<NetworkSessionBridge> {
+fn new_network_session_bridge(hsts_storage_directory: &str) -> Box<NetworkSessionBridge> {
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
         .expect("failed to create Monel network runtime");
-    let session = NetworkSessionHyper::new().expect("failed to create Monel Hyper session");
+    let storage_directory =
+        (!hsts_storage_directory.is_empty()).then(|| PathBuf::from(hsts_storage_directory));
+    let session = NetworkSessionHyper::with_hsts_storage(runtime.handle(), storage_directory)
+        .expect("failed to create Monel Hyper session");
     Box::new(NetworkSessionBridge { runtime, session })
 }
 
@@ -1168,15 +1223,51 @@ impl NetworkSessionBridge {
         clippy::unnecessary_box_returns,
         reason = "CXX opaque Rust types must cross the ABI in rust::Box"
     )]
-    fn start_request(
-        &self,
-        identifier: u64,
-        method: &str,
-        url: &str,
-        headers: Vec<ffi::NetworkHeader>,
-        upload: Vec<ffi::NetworkUploadElement>,
-    ) -> Box<NetworkTaskBridge> {
-        let (identifier, uri) = task_identity_and_uri(identifier, url);
+    fn start_request(&self, parameters: ffi::NetworkRequestParameters) -> Box<NetworkTaskBridge> {
+        let ffi::NetworkRequestParameters {
+            identifier,
+            method,
+            url,
+            headers,
+            upload,
+            allow_hsts_upgrade,
+            allow_hsts_storage,
+            allow_content_sniffing,
+        } = parameters;
+        let response_url = Url::parse(&url).unwrap_or_else(|error| {
+            panic!("WebKit supplied an invalid network task URL `{url}`: {error}")
+        });
+        if response_url.scheme() == "file" {
+            assert!(upload.is_empty(), "file URL request carried an upload body");
+            let method = Method::from_bytes(method.as_bytes())
+                .expect("WebKit supplied an invalid file request method");
+            let headers = request_headers(headers);
+            let identifier = NetworkTaskIdentifier::new(
+                NonZeroU64::new(identifier).expect("network task identifier must be nonzero"),
+            );
+            let (task, cancellation) = local_file::LocalFileTask::new(
+                identifier,
+                method,
+                response_url,
+                headers,
+                allow_content_sniffing,
+            );
+            let (sender, receiver) = async_channel::bounded(EVENT_CHANNEL_CAPACITY);
+            let span = tracing::info_span!("local_file_task", task = %identifier.get());
+            let _driver = self.runtime.spawn(task.drive(sender).instrument(span));
+            return Box::new(NetworkTaskBridge {
+                receiver: Box::new(receiver),
+                cancellation: Some(TaskCancellation::LocalFile(cancellation)),
+                upload_sender: None,
+                terminal_delivered: false,
+            });
+        }
+        assert!(
+            matches!(response_url.scheme(), "http" | "https"),
+            "WebKit routed unsupported `{}` URL `{url}` to the Monel resource loader",
+            response_url.scheme()
+        );
+        let (identifier, uri) = task_identity_and_uri(identifier, &url);
         let method = Method::from_bytes(method.as_bytes())
             .expect("WebKit supplied an invalid HTTP request method");
         let headers = request_headers(headers);
@@ -1184,16 +1275,23 @@ impl NetworkSessionBridge {
         let body = upload_request_body(upload);
         let (task, cancellation) = self
             .session
-            .request_data_task(identifier, method, uri, headers, body)
+            .request_data_task(
+                identifier,
+                method,
+                uri,
+                headers,
+                body,
+                HstsRequestPolicy::new(allow_hsts_upgrade, allow_hsts_storage),
+            )
             .expect("WebKit supplied an invalid Hyper request");
         let (sender, receiver) = async_channel::bounded(EVENT_CHANNEL_CAPACITY);
         let span = tracing::info_span!("network_data_task", task = %identifier.get());
-        let _driver = self
-            .runtime
-            .spawn(drive_network_task(task, sender).instrument(span));
+        let _driver = self.runtime.spawn(
+            drive_network_task(task, sender, response_url, allow_content_sniffing).instrument(span),
+        );
         Box::new(NetworkTaskBridge {
             receiver: Box::new(receiver),
-            cancellation: Some(cancellation),
+            cancellation: Some(TaskCancellation::Hyper(cancellation)),
             upload_sender,
             terminal_delivered: false,
         })
@@ -1213,7 +1311,7 @@ impl NetworkSessionBridge {
             .spawn(drive_preconnect(task, sender).instrument(span));
         Box::new(NetworkTaskBridge {
             receiver: Box::new(receiver),
-            cancellation: Some(cancellation),
+            cancellation: Some(TaskCancellation::Hyper(cancellation)),
             upload_sender: None,
             terminal_delivered: false,
         })
@@ -1345,11 +1443,17 @@ impl NetworkTaskBridge {
 async fn drive_network_task(
     task: NetworkDataTaskHyper<monel_network::Created>,
     sender: Sender<TaskEvent>,
+    response_url: Url,
+    allow_content_sniffing: bool,
 ) {
-    let mut task = match task.start().await {
+    let task = match task.start().await {
         Ok(NetworkTaskStart::Receiving(task)) => task,
         Ok(NetworkTaskStart::Cancelled(_)) => {
             send_terminal(&sender, TaskEvent::Cancelled).await;
+            return;
+        }
+        Ok(NetworkTaskStart::HstsUpgrade { target, task: _ }) => {
+            send_terminal(&sender, TaskEvent::HstsUpgrade(target.to_string())).await;
             return;
         }
         Err(failure) => {
@@ -1358,27 +1462,48 @@ async fn drive_network_task(
         }
     };
 
-    if sender
-        .send(TaskEvent::Response(response_head(task.metadata())))
-        .await
-        .is_err()
-    {
+    let (mut task, buffered_frames, completed) =
+        match prepare_network_response(task, &response_url, allow_content_sniffing).await {
+            PreparedNetworkResponse::Streaming { head, frames, task } => {
+                if sender.send(TaskEvent::Response(head)).await.is_err() {
+                    return;
+                }
+                (Some(task), frames, false)
+            }
+            PreparedNetworkResponse::Completed { head, frames } => {
+                if sender.send(TaskEvent::Response(head)).await.is_err() {
+                    return;
+                }
+                (None, frames, true)
+            }
+            PreparedNetworkResponse::Terminal(event) => {
+                send_terminal(&sender, event).await;
+                return;
+            }
+        };
+
+    for frame in buffered_frames {
+        if sender.send(task_event(frame)).await.is_err() {
+            return;
+        }
+    }
+    if completed {
+        send_terminal(&sender, TaskEvent::Complete).await;
         return;
     }
 
     loop {
-        match task.next().await {
+        match task
+            .take()
+            .expect("streaming response lost its receiving task")
+            .next()
+            .await
+        {
             Ok(NetworkTaskProgress::Frame(frame, receiving)) => {
-                let event = match frame {
-                    NetworkResponseFrame::Data(data) => TaskEvent::Data(data.to_vec()),
-                    NetworkResponseFrame::Trailers(headers) => {
-                        TaskEvent::Trailers(headers_to_ffi(&headers))
-                    }
-                };
-                if sender.send(event).await.is_err() {
+                if sender.send(task_event(frame)).await.is_err() {
                     return;
                 }
-                task = receiving;
+                task = Some(receiving);
             }
             Ok(NetworkTaskProgress::Completed(_)) => {
                 send_terminal(&sender, TaskEvent::Complete).await;
@@ -1393,6 +1518,147 @@ async fn drive_network_task(
                 return;
             }
         }
+    }
+}
+
+const MIME_SNIFF_LIMIT: usize = 512;
+
+enum PreparedNetworkResponse {
+    Streaming {
+        head: ffi::NetworkResponseHead,
+        frames: VecDeque<NetworkResponseFrame>,
+        task: NetworkDataTaskHyper<monel_network::Receiving>,
+    },
+    Completed {
+        head: ffi::NetworkResponseHead,
+        frames: VecDeque<NetworkResponseFrame>,
+    },
+    Terminal(TaskEvent),
+}
+
+async fn prepare_network_response(
+    mut task: NetworkDataTaskHyper<monel_network::Receiving>,
+    response_url: &Url,
+    allow_content_sniffing: bool,
+) -> PreparedNetworkResponse {
+    let mut head = response_head(task.metadata());
+    let content_type_hint = response_content_type_hint(task.metadata());
+    if !should_sniff_response(
+        task.metadata(),
+        response_url,
+        &content_type_hint,
+        allow_content_sniffing,
+    ) {
+        return PreparedNetworkResponse::Streaming {
+            head,
+            frames: VecDeque::new(),
+            task,
+        };
+    }
+
+    let mut prefix = Vec::with_capacity(MIME_SNIFF_LIMIT);
+    let mut frames = VecDeque::new();
+    loop {
+        match task.next().await {
+            Ok(NetworkTaskProgress::Frame(frame, receiving)) => {
+                if let NetworkResponseFrame::Data(data) = &frame {
+                    let remaining = MIME_SNIFF_LIMIT - prefix.len();
+                    prefix.extend_from_slice(&data[..data.len().min(remaining)]);
+                }
+                frames.push_back(frame);
+                task = receiving;
+                if let Some(content_type) = sniff_content_type(
+                    &prefix,
+                    response_url,
+                    &content_type_hint,
+                    prefix.len() == MIME_SNIFF_LIMIT,
+                ) {
+                    replace_response_content_type(&mut head, &content_type);
+                    return PreparedNetworkResponse::Streaming { head, frames, task };
+                }
+            }
+            Ok(NetworkTaskProgress::Completed(_)) => {
+                let content_type =
+                    sniff_content_type(&prefix, response_url, &content_type_hint, true)
+                        .expect("completed MIME sniff did not resolve a content type");
+                replace_response_content_type(&mut head, &content_type);
+                return PreparedNetworkResponse::Completed { head, frames };
+            }
+            Ok(NetworkTaskProgress::Cancelled(_)) => {
+                return PreparedNetworkResponse::Terminal(TaskEvent::Cancelled);
+            }
+            Err(failure) => {
+                return PreparedNetworkResponse::Terminal(TaskEvent::Failed(failure.to_string()));
+            }
+        }
+    }
+}
+
+fn response_content_type_hint(metadata: &NetworkResponseMetadata) -> String {
+    metadata
+        .headers()
+        .get(CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.split(';').next())
+        .map(str::trim)
+        .unwrap_or_default()
+        .to_ascii_lowercase()
+}
+
+fn should_sniff_response(
+    metadata: &NetworkResponseMetadata,
+    response_url: &Url,
+    content_type_hint: &str,
+    allow_content_sniffing: bool,
+) -> bool {
+    if !allow_content_sniffing || metadata.status() == hyper::StatusCode::NOT_MODIFIED {
+        return false;
+    }
+    if metadata
+        .headers()
+        .get("x-content-type-options")
+        .is_some_and(|value| {
+            value
+                .as_bytes()
+                .trim_ascii()
+                .eq_ignore_ascii_case(b"nosniff")
+        })
+    {
+        return false;
+    }
+    HttpRequest {
+        content: &[],
+        url: response_url,
+        type_hint: content_type_hint,
+    }
+    .should_sniff_mime_type()
+}
+
+fn sniff_content_type(
+    prefix: &[u8],
+    response_url: &Url,
+    content_type_hint: &str,
+    input_complete: bool,
+) -> Option<String> {
+    let request = HttpRequest {
+        content: &prefix,
+        url: response_url,
+        type_hint: content_type_hint,
+    };
+    let sniffed = request.sniff_mime_type();
+    match sniffed {
+        Some("") => Some("text/plain".to_owned()),
+        Some(content_type) => Some(content_type.to_owned()),
+        None if input_complete && content_type_hint.is_empty() => Some("text/plain".to_owned()),
+        None if input_complete => Some(content_type_hint.to_owned()),
+        None => None,
+    }
+}
+
+fn task_event(frame: NetworkResponseFrame) -> TaskEvent {
+    match frame {
+        NetworkResponseFrame::Data(data) => TaskEvent::Data(data.to_vec()),
+        NetworkResponseFrame::Trailers(headers) => TaskEvent::Trailers(headers_to_ffi(&headers)),
     }
 }
 
@@ -1417,9 +1683,9 @@ async fn send_terminal(sender: &Sender<TaskEvent>, event: TaskEvent) {
 fn task_identity_and_uri(identifier: u64, url: &str) -> (NetworkTaskIdentifier, Uri) {
     let identifier = NonZeroU64::new(identifier).expect("network task identifier must be nonzero");
     let identifier = NetworkTaskIdentifier::new(identifier);
-    let uri = url
-        .parse()
-        .expect("WebKit supplied an invalid network task URL");
+    let uri = url.parse().unwrap_or_else(|error| {
+        panic!("WebKit supplied an invalid network task URL `{url}`: {error}")
+    });
     (identifier, uri)
 }
 
@@ -1492,6 +1758,15 @@ fn response_head(metadata: &NetworkResponseMetadata) -> ffi::NetworkResponseHead
     }
 }
 
+fn replace_response_content_type(head: &mut ffi::NetworkResponseHead, content_type: &str) {
+    head.headers
+        .retain(|header| !header.name.eq_ignore_ascii_case("content-type"));
+    head.headers.push(ffi::NetworkHeader {
+        name: "content-type".to_owned(),
+        value: content_type.as_bytes().to_vec(),
+    });
+}
+
 fn version_code(version: Version) -> u8 {
     if version == Version::HTTP_09 {
         9
@@ -1526,6 +1801,7 @@ fn ffi_event(event: TaskEvent) -> ffi::NetworkTaskEvent {
             data: Vec::new(),
             trailers: Vec::new(),
             error: String::new(),
+            redirect_url: String::new(),
         },
         TaskEvent::Data(data) => ffi::NetworkTaskEvent {
             kind: ffi::NetworkEventKind::Data,
@@ -1533,6 +1809,7 @@ fn ffi_event(event: TaskEvent) -> ffi::NetworkTaskEvent {
             data,
             trailers: Vec::new(),
             error: String::new(),
+            redirect_url: String::new(),
         },
         TaskEvent::Trailers(trailers) => ffi::NetworkTaskEvent {
             kind: ffi::NetworkEventKind::Trailers,
@@ -1540,6 +1817,7 @@ fn ffi_event(event: TaskEvent) -> ffi::NetworkTaskEvent {
             data: Vec::new(),
             trailers,
             error: String::new(),
+            redirect_url: String::new(),
         },
         TaskEvent::Complete => empty_ffi_event(ffi::NetworkEventKind::Complete),
         TaskEvent::Failed(error) => ffi::NetworkTaskEvent {
@@ -1548,8 +1826,13 @@ fn ffi_event(event: TaskEvent) -> ffi::NetworkTaskEvent {
             data: Vec::new(),
             trailers: Vec::new(),
             error,
+            redirect_url: String::new(),
         },
         TaskEvent::Cancelled => empty_ffi_event(ffi::NetworkEventKind::Cancelled),
+        TaskEvent::HstsUpgrade(redirect_url) => ffi::NetworkTaskEvent {
+            redirect_url,
+            ..empty_ffi_event(ffi::NetworkEventKind::HstsUpgrade)
+        },
     }
 }
 
@@ -1560,6 +1843,7 @@ fn empty_ffi_event(kind: ffi::NetworkEventKind) -> ffi::NetworkTaskEvent {
         data: Vec::new(),
         trailers: Vec::new(),
         error: String::new(),
+        redirect_url: String::new(),
     }
 }
 
@@ -1641,5 +1925,31 @@ const fn empty_websocket_ffi_event(kind: ffi::WebSocketEventKind) -> ffi::WebSoc
         close_code: 0,
         close_reason: String::new(),
         error: String::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use url::Url;
+
+    use super::sniff_content_type;
+
+    #[test]
+    fn content_sniffing_recognizes_headerless_html_before_the_limit() {
+        let url = Url::parse("https://developer.mozilla.org/").expect("test URL");
+        assert_eq!(
+            sniff_content_type(b"<script>document.title='Monel'</script>", &url, "", false),
+            Some("text/html".to_owned())
+        );
+    }
+
+    #[test]
+    fn content_sniffing_waits_for_more_plain_text_until_end_of_stream() {
+        let url = Url::parse("https://developer.mozilla.org/robots.txt").expect("test URL");
+        assert_eq!(sniff_content_type(b"User-agent", &url, "", false), None);
+        assert_eq!(
+            sniff_content_type(b"User-agent", &url, "", true),
+            Some("text/plain".to_owned())
+        );
     }
 }

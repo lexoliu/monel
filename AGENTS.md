@@ -3,7 +3,7 @@
 ## Language
 
 - Repository instructions, source comments, diagnostics, and documentation must use English ASCII text.
-- The product name is Monel. Do not introduce previous candidate or previous candidate names in files, symbols, artifacts, or Git history.
+- The product name is Monel. Do not reintroduce any previous candidate name in files, symbols, artifacts, or Git history.
 
 ## Memory-Safety Process Boundary
 

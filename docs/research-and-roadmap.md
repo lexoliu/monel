@@ -445,6 +445,16 @@ WPT execution follows the
 
 ### Smoothness and Performance Gate
 
+Build Monel and the same-commit reference port with equivalent optimized,
+symbolizable configurations. Monel WebKit uses CMake `RelWithDebInfo` with
+`-O2 -g -DNDEBUG`. Monel Rust code uses the `profiling` Cargo profile, which
+inherits the release profile, uses optimization level 3 and thin LTO, retains
+full debug information, disables symbol stripping, and preserves frame
+pointers. Debug builds, `RELEASE_WITHOUT_OPTIMIZATIONS`, stripped-only builds,
+and mismatched reference-port optimization settings are invalid performance
+evidence. Store the unstripped binaries, platform symbol bundles, compiler
+versions, complete flags, and flame graphs with each result artifact.
+
 Run current pinned versions of:
 
 - [Speedometer 3.1](https://browserbench.org/Speedometer3.1/)
