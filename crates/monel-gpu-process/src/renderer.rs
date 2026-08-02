@@ -102,7 +102,7 @@ pub struct PageRenderer {
 }
 
 impl PageRenderer {
-    /// Compiles the Vello area-antialiasing pipeline for an existing shared
+    /// Compiles the Vello 16-sample antialiasing pipeline for an existing shared
     /// Monel device.
     ///
     /// # Errors
@@ -114,9 +114,9 @@ impl PageRenderer {
             RendererOptions {
                 use_cpu: false,
                 antialiasing_support: AaSupport {
-                    area: true,
+                    area: false,
                     msaa8: false,
-                    msaa16: false,
+                    msaa16: true,
                 },
                 num_init_threads: NonZeroUsize::new(1),
                 pipeline_cache: None,
@@ -148,7 +148,7 @@ impl PageRenderer {
                 base_color,
                 width: size.width.get(),
                 height: size.height.get(),
-                antialiasing_method: AaConfig::Area,
+                antialiasing_method: AaConfig::Msaa16,
             },
         )
     }
@@ -428,7 +428,7 @@ mod tests {
                 let red = pixels[(400 * 1024 + x) * 4];
                 red > 0 && red < 255
             }),
-            "Vello path edge was not area-antialiased"
+            "Vello path edge was not 16-sample antialiased"
         );
         let red = (725 * 1024 + 725) * 4;
         assert_eq!(&pixels[red..red + 4], &[255, 0, 0, 255]);

@@ -449,8 +449,10 @@ mod ffi {
         );
         fn path_close(self: &mut VelloSceneBridge);
         fn fill_path(self: &mut VelloSceneBridge, even_odd: bool);
+        fn fill_glyph_path(self: &mut VelloSceneBridge);
         fn draw_inset_shadow(self: &mut VelloSceneBridge, outer: VelloRect);
         fn stroke_path(self: &mut VelloSceneBridge);
+        fn stroke_glyph_path(self: &mut VelloSceneBridge);
         fn clip_path(self: &mut VelloSceneBridge, even_odd: bool);
         fn render_external_image(
             self: &mut VelloRendererBridge,
@@ -870,12 +872,20 @@ impl VelloSceneBridge {
         self.scene.fill_path(even_odd);
     }
 
+    fn fill_glyph_path(&mut self) {
+        self.scene.fill_glyph_path();
+    }
+
     fn draw_inset_shadow(&mut self, outer: ffi::VelloRect) {
         self.scene.draw_inset_shadow(outer.into());
     }
 
     fn stroke_path(&mut self) {
         self.scene.stroke_path();
+    }
+
+    fn stroke_glyph_path(&mut self) {
+        self.scene.stroke_glyph_path();
     }
 
     fn clip_path(&mut self, even_odd: bool) {

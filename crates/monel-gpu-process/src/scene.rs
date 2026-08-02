@@ -20,8 +20,8 @@ use thiserror::Error;
 use vello::{
     Scene,
     kurbo::{
-        Affine, BezPath, Cap, Ellipse, Join, Line, Point, Rect, RoundedRect, RoundedRectRadii,
-        Shape, Stroke,
+        Affine, BezPath, Cap, Ellipse, Join, Line, PathEl, Point, Rect, RoundedRect,
+        RoundedRectRadii, Shape, Stroke,
     },
     peniko::{
         BlendMode, Blob, Brush, BrushRef, Color, ColorStop, Compose, Extend, Fill, Gradient,
@@ -30,6 +30,8 @@ use vello::{
         color::{ColorSpaceTag, DynamicColor, Flags},
     },
 };
+
+const GLYPH_SUBPIXEL_STEPS_PER_DEVICE_PIXEL: f64 = 256.0;
 
 /// Physical page extent used for unclipped transparency layers.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -1222,6 +1224,25 @@ struct ShadowPaint {
     requires_blur: bool,
 }
 
+#[derive(Clone, Copy)]
+struct PaintGeometry {
+    shape_transform: Affine,
+    brush_correction: Affine,
+}
+
+impl PaintGeometry {
+    fn current(shape_transform: Affine) -> Self {
+        Self {
+            shape_transform,
+            brush_correction: Affine::IDENTITY,
+        }
+    }
+
+    fn corrected_brush_transform(self, brush_transform: Option<Affine>) -> Option<Affine> {
+        brush_transform.map(|transform| self.brush_correction * transform)
+    }
+}
+
 impl Default for GraphicsState {
     fn default() -> Self {
         Self {
@@ -2307,7 +2328,16 @@ impl VelloScene {
     }
 
     fn draw_shape_shadow(&mut self, fill: Fill, shape: &impl Shape) {
-        let Some(shadow) = self.shadow_paint() else {
+        self.draw_shape_shadow_with_geometry(fill, shape, self.current_paint_geometry());
+    }
+
+    fn draw_shape_shadow_with_geometry(
+        &mut self,
+        fill: Fill,
+        shape: &impl Shape,
+        geometry: PaintGeometry,
+    ) {
+        let Some(shadow) = self.shadow_paint_with_geometry(geometry) else {
             return;
         };
         self.ensure_layers_encoded();
@@ -2323,7 +2353,16 @@ impl VelloScene {
     }
 
     fn draw_stroke_shadow(&mut self, stroke: &Stroke, shape: &impl Shape) {
-        let Some(shadow) = self.shadow_paint() else {
+        self.draw_stroke_shadow_with_geometry(stroke, shape, self.current_paint_geometry());
+    }
+
+    fn draw_stroke_shadow_with_geometry(
+        &mut self,
+        stroke: &Stroke,
+        shape: &impl Shape,
+        geometry: PaintGeometry,
+    ) {
+        let Some(shadow) = self.shadow_paint_with_geometry(geometry) else {
             return;
         };
         self.ensure_layers_encoded();
@@ -2338,7 +2377,7 @@ impl VelloScene {
         self.append_blurred_shadow(source, shadow.sigma);
     }
 
-    fn shadow_paint(&self) -> Option<ShadowPaint> {
+    fn shadow_paint_with_geometry(&self, geometry: PaintGeometry) -> Option<ShadowPaint> {
         let shadow = self.state.drop_shadow.as_ref()?;
         assert!(
             self.state.composite.is_default(),
@@ -2349,7 +2388,7 @@ impl VelloScene {
         {
             return None;
         }
-        let (transform, sigma) = self.shadow_transform_and_sigma(shadow);
+        let (transform, sigma) = self.shadow_transform_and_sigma(shadow, geometry.shape_transform);
         Some(ShadowPaint {
             transform,
             sigma,
@@ -2389,20 +2428,24 @@ impl VelloScene {
         });
     }
 
-    fn shadow_transform_and_sigma(&self, shadow: &DropShadow) -> (Affine, f64) {
+    fn shadow_transform_and_sigma(
+        &self,
+        shadow: &DropShadow,
+        shape_transform: Affine,
+    ) -> (Affine, f64) {
         let offset = Affine::translate((shadow.offset.0, shadow.offset.1));
         if self.state.shadows_ignore_transforms {
-            return (offset * self.state.transform, shadow.radius / 2.0);
+            return (offset * shape_transform, shadow.radius / 2.0);
         }
 
-        let spectral_norm = self.state.transform.spectral_norm();
+        let spectral_norm = shape_transform.spectral_norm();
         let minimum_scale = if spectral_norm == 0.0 {
             0.0
         } else {
-            self.state.transform.determinant().abs() / spectral_norm
+            shape_transform.determinant().abs() / spectral_norm
         };
         (
-            self.state.transform * offset,
+            shape_transform * offset,
             shadow.radius / 2.0 * minimum_scale,
         )
     }
@@ -2433,7 +2476,8 @@ impl VelloScene {
 
         let mut source_shape: BezPath = outer.path_elements(0.1).collect();
         source_shape.extend(hole.clone());
-        let (source_transform, sigma) = self.shadow_transform_and_sigma(&shadow);
+        let (source_transform, sigma) =
+            self.shadow_transform_and_sigma(&shadow, self.state.transform);
         let color = shadow
             .color
             .multiply_alpha(shadow.opacity * self.state.alpha);
@@ -2554,6 +2598,20 @@ impl VelloScene {
         self.operation_count += 1;
     }
 
+    /// Fills a glyph outline after canonicalizing equivalent text origins.
+    ///
+    /// `WebCore` can partition the same device-space glyph position between the
+    /// graphics transform and the glyph anchor in multiple equivalent ways.
+    /// Canonicalization prevents that partition from changing Vello coverage.
+    pub fn fill_glyph_path(&mut self) {
+        let mut path = self.take_path();
+        let geometry = self.canonicalize_glyph_path(&mut path);
+        self.draw_shape_shadow_with_geometry(Fill::NonZero, &path, geometry);
+        let paint = self.state.fill.clone();
+        self.fill_paint_with_geometry(Fill::NonZero, &paint, &path, self.state.composite, geometry);
+        self.operation_count += 1;
+    }
+
     /// Strokes and consumes the active path.
     ///
     /// # Panics
@@ -2565,6 +2623,17 @@ impl VelloScene {
         self.draw_stroke_shadow(&stroke, &path);
         let paint = self.state.stroke.clone();
         self.stroke_paint(&stroke, &paint, &path, self.state.composite);
+        self.operation_count += 1;
+    }
+
+    /// Strokes a glyph outline after canonicalizing equivalent text origins.
+    pub fn stroke_glyph_path(&mut self) {
+        let mut path = self.take_path();
+        let geometry = self.canonicalize_glyph_path(&mut path);
+        let stroke = self.state.stroke_style.clone();
+        self.draw_stroke_shadow_with_geometry(&stroke, &path, geometry);
+        let paint = self.state.stroke.clone();
+        self.stroke_paint_with_geometry(&stroke, &paint, &path, self.state.composite, geometry);
         self.operation_count += 1;
     }
 
@@ -2629,17 +2698,21 @@ impl VelloScene {
     }
 
     fn clear_shape(&mut self, shape: &impl Shape) {
+        self.clear_shape_with_geometry(shape, self.current_paint_geometry());
+    }
+
+    fn clear_shape_with_geometry(&mut self, shape: &impl Shape, geometry: PaintGeometry) {
         self.ensure_layers_encoded();
         self.scene.push_layer(
             Fill::NonZero,
             BlendMode::new(Mix::Normal, Compose::DestOut),
             1.0,
-            self.state.transform,
+            geometry.shape_transform,
             shape,
         );
         self.scene.fill(
             Fill::NonZero,
-            self.state.transform,
+            geometry.shape_transform,
             Color::WHITE,
             None,
             shape,
@@ -2713,6 +2786,56 @@ impl VelloScene {
             .expect("WebCore consumed a Vello path without begin_path")
     }
 
+    fn current_paint_geometry(&self) -> PaintGeometry {
+        PaintGeometry::current(self.state.transform)
+    }
+
+    fn canonicalize_glyph_path(&self, path: &mut BezPath) -> PaintGeometry {
+        fn canonicalize_point(point: &mut Point) {
+            point.x = f64::from(
+                point
+                    .x
+                    .to_f32()
+                    .expect("WebCore glyph path exceeds Vello coordinate precision"),
+            );
+            point.y = f64::from(
+                point
+                    .y
+                    .to_f32()
+                    .expect("WebCore glyph path exceeds Vello coordinate precision"),
+            );
+        }
+
+        let bounds = path.bounding_box();
+        let origin = (bounds.x0, bounds.y0);
+        path.apply_affine(Affine::translate((-origin.0, -origin.1)));
+        for element in path.elements_mut() {
+            match element {
+                PathEl::MoveTo(point) | PathEl::LineTo(point) => canonicalize_point(point),
+                PathEl::QuadTo(control, end) => {
+                    canonicalize_point(control);
+                    canonicalize_point(end);
+                }
+                PathEl::CurveTo(control1, control2, end) => {
+                    canonicalize_point(control1);
+                    canonicalize_point(control2);
+                    canonicalize_point(end);
+                }
+                PathEl::ClosePath => {}
+            }
+        }
+
+        let mut coefficients = (self.state.transform * Affine::translate(origin)).as_coeffs();
+        for translation in &mut coefficients[4..] {
+            *translation = (*translation * GLYPH_SUBPIXEL_STEPS_PER_DEVICE_PIXEL).round()
+                / GLYPH_SUBPIXEL_STEPS_PER_DEVICE_PIXEL;
+        }
+        PaintGeometry {
+            shape_transform: Affine::new(coefficients),
+            brush_correction: Affine::translate((-origin.0, -origin.1)),
+        }
+    }
+
     fn transformed_path(&self, shape: &impl Shape) -> BezPath {
         let mut path: BezPath = shape.path_elements(0.1).collect();
         path.apply_affine(self.state.transform);
@@ -2726,21 +2849,33 @@ impl VelloScene {
         shape: &impl Shape,
         composite: CompositeState,
     ) {
+        self.fill_paint_with_geometry(fill, paint, shape, composite, self.current_paint_geometry());
+    }
+
+    fn fill_paint_with_geometry(
+        &mut self,
+        fill: Fill,
+        paint: &PaintBrush,
+        shape: &impl Shape,
+        composite: CompositeState,
+        geometry: PaintGeometry,
+    ) {
         self.ensure_layers_encoded();
         let pattern_clip = paint
             .pattern
             .as_ref()
-            .and_then(|pattern| self.pattern_clip(pattern));
+            .and_then(|pattern| self.pattern_clip(pattern, geometry));
         if let Some(clip) = &pattern_clip {
             self.scene
                 .push_clip_layer(Fill::NonZero, Affine::IDENTITY, clip);
         }
-        self.fill_shape(
+        self.fill_shape_with_geometry(
             fill,
             &paint.brush.clone().multiply_alpha(self.state.alpha),
-            paint.transform,
+            geometry.corrected_brush_transform(paint.transform),
             shape,
             composite,
+            geometry,
         );
         if pattern_clip.is_some() {
             self.scene.pop_layer();
@@ -2757,21 +2892,39 @@ impl VelloScene {
         shape: &impl Shape,
         composite: CompositeState,
     ) {
+        self.stroke_paint_with_geometry(
+            stroke,
+            paint,
+            shape,
+            composite,
+            self.current_paint_geometry(),
+        );
+    }
+
+    fn stroke_paint_with_geometry(
+        &mut self,
+        stroke: &Stroke,
+        paint: &PaintBrush,
+        shape: &impl Shape,
+        composite: CompositeState,
+        geometry: PaintGeometry,
+    ) {
         self.ensure_layers_encoded();
         let pattern_clip = paint
             .pattern
             .as_ref()
-            .and_then(|pattern| self.pattern_clip(pattern));
+            .and_then(|pattern| self.pattern_clip(pattern, geometry));
         if let Some(clip) = &pattern_clip {
             self.scene
                 .push_clip_layer(Fill::NonZero, Affine::IDENTITY, clip);
         }
-        self.stroke_shape(
+        self.stroke_shape_with_geometry(
             stroke,
             &paint.brush.clone().multiply_alpha(self.state.alpha),
-            paint.transform,
+            geometry.corrected_brush_transform(paint.transform),
             shape,
             composite,
+            geometry,
         );
         if pattern_clip.is_some() {
             self.scene.pop_layer();
@@ -2781,11 +2934,12 @@ impl VelloScene {
         }
     }
 
-    fn pattern_clip(&self, pattern: &PatternPaint) -> Option<BezPath> {
+    fn pattern_clip(&self, pattern: &PatternPaint, geometry: PaintGeometry) -> Option<BezPath> {
         if pattern.repeat_x && pattern.repeat_y {
             return None;
         }
-        let image_to_device = self.state.transform * pattern.image_to_user;
+        let image_to_device =
+            geometry.shape_transform * geometry.brush_correction * pattern.image_to_user;
         let determinant = image_to_device.determinant();
         assert!(
             determinant.is_finite(),
@@ -2817,79 +2971,124 @@ impl VelloScene {
         shape: &impl Shape,
         composite: CompositeState,
     ) {
+        self.fill_shape_with_geometry(
+            fill,
+            brush,
+            brush_transform,
+            shape,
+            composite,
+            self.current_paint_geometry(),
+        );
+    }
+
+    fn fill_shape_with_geometry<'a>(
+        &mut self,
+        fill: Fill,
+        brush: impl Into<BrushRef<'a>>,
+        brush_transform: Option<Affine>,
+        shape: &impl Shape,
+        composite: CompositeState,
+        geometry: PaintGeometry,
+    ) {
         self.ensure_layers_encoded();
         let brush = brush.into();
         let mut blend = composite.blend;
         match blend.compose {
             Compose::Clear => {
-                self.clear_shape(shape);
+                self.clear_shape_with_geometry(shape, geometry);
                 return;
             }
             Compose::Copy => {
                 if !matches!(brush, Brush::Solid(color) if color.components[3] >= 1.0) {
-                    self.clear_shape(shape);
+                    self.clear_shape_with_geometry(shape, geometry);
                 }
                 blend.compose = Compose::SrcOver;
             }
             _ => {}
         }
         if blend == BlendMode::default() {
-            self.scene
-                .fill(fill, self.state.transform, brush, brush_transform, shape);
+            self.scene.fill(
+                fill,
+                geometry.shape_transform,
+                brush,
+                brush_transform,
+                shape,
+            );
             return;
         }
 
         self.scene
-            .push_layer(fill, blend, 1.0, self.state.transform, shape);
-        self.scene
-            .fill(fill, self.state.transform, brush, brush_transform, shape);
+            .push_layer(fill, blend, 1.0, geometry.shape_transform, shape);
+        self.scene.fill(
+            fill,
+            geometry.shape_transform,
+            brush,
+            brush_transform,
+            shape,
+        );
         self.scene.pop_layer();
     }
 
-    fn stroke_shape<'a>(
+    fn stroke_shape_with_geometry<'a>(
         &mut self,
         stroke: &Stroke,
         brush: impl Into<BrushRef<'a>>,
         brush_transform: Option<Affine>,
         shape: &impl Shape,
         composite: CompositeState,
+        geometry: PaintGeometry,
     ) {
         self.ensure_layers_encoded();
         let mut blend = composite.blend;
         match blend.compose {
             Compose::Clear => {
-                self.clear_stroke(stroke, shape);
+                self.clear_stroke_with_geometry(stroke, shape, geometry);
                 return;
             }
             Compose::Copy => {
-                self.clear_stroke(stroke, shape);
+                self.clear_stroke_with_geometry(stroke, shape, geometry);
                 blend.compose = Compose::SrcOver;
             }
             _ => {}
         }
         if blend == BlendMode::default() {
-            self.scene
-                .stroke(stroke, self.state.transform, brush, brush_transform, shape);
+            self.scene.stroke(
+                stroke,
+                geometry.shape_transform,
+                brush,
+                brush_transform,
+                shape,
+            );
             return;
         }
 
         self.scene
-            .push_layer(stroke, blend, 1.0, self.state.transform, shape);
-        self.scene
-            .stroke(stroke, self.state.transform, brush, brush_transform, shape);
+            .push_layer(stroke, blend, 1.0, geometry.shape_transform, shape);
+        self.scene.stroke(
+            stroke,
+            geometry.shape_transform,
+            brush,
+            brush_transform,
+            shape,
+        );
         self.scene.pop_layer();
     }
 
-    fn clear_stroke(&mut self, stroke: &Stroke, shape: &impl Shape) {
+    fn clear_stroke_with_geometry(
+        &mut self,
+        stroke: &Stroke,
+        shape: &impl Shape,
+        geometry: PaintGeometry,
+    ) {
         self.scene.push_layer(
             stroke,
             BlendMode::new(Mix::Normal, Compose::DestOut),
             1.0,
-            self.state.transform,
+            geometry.shape_transform,
             shape,
         );
         self.scene
-            .stroke(stroke, self.state.transform, Color::WHITE, None, shape);
+            .stroke(stroke, geometry.shape_transform, Color::WHITE, None, shape);
         self.scene.pop_layer();
     }
 
@@ -3187,7 +3386,7 @@ mod tests {
         io::{Read, Write},
         os::{fd::AsRawFd, unix::net::UnixStream},
     };
-    use vello::kurbo::{Cap, Join, Point, Rect};
+    use vello::kurbo::{BezPath, Cap, Join, Point, Rect};
 
     #[test]
     fn defaults_match_webcore_stroke_geometry() {
@@ -3306,6 +3505,49 @@ mod tests {
         {
             assert!((actual - expected).abs() < f64::EPSILON);
         }
+    }
+
+    #[test]
+    fn canonical_glyph_geometry_merges_equivalent_origin_partitions() {
+        fn glyph_path(x: f64) -> BezPath {
+            let mut path = BezPath::new();
+            path.move_to((x, 4.0));
+            path.line_to((x + 122.0, 4.0));
+            path.line_to((x + 122.0, 88.0));
+            path.close_path();
+            path
+        }
+
+        let extent = PageExtent::new(800.0, 600.0).expect("page extent");
+        let mut first = VelloScene::new(extent);
+        first.set_transform(Transform2d {
+            a: 1.0,
+            b: 0.0,
+            c: 0.0,
+            d: 1.0,
+            e: 32.642_856_6,
+            f: 129.0,
+        });
+        let mut first_path = glyph_path(0.749_998_093);
+        let first_geometry = first.canonicalize_glyph_path(&mut first_path);
+
+        let mut second = VelloScene::new(extent);
+        second.set_transform(Transform2d {
+            a: 1.0,
+            b: 0.0,
+            c: 0.0,
+            d: 1.0,
+            e: 8.0,
+            f: 129.0,
+        });
+        let mut second_path = glyph_path(25.392_850_9);
+        let second_geometry = second.canonicalize_glyph_path(&mut second_path);
+
+        assert_eq!(first_path, second_path);
+        assert_eq!(
+            first_geometry.shape_transform,
+            second_geometry.shape_transform
+        );
     }
 
     #[test]
