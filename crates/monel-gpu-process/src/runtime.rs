@@ -4011,6 +4011,56 @@ mod tests {
     }
 
     #[test]
+    fn renders_zero_blur_stroke_shadows_without_filtering() {
+        let mut runtime = RenderRuntime::new().expect("real Monel render runtime");
+        let size = RenderSize {
+            width: NonZeroU32::new(96).expect("nonzero width"),
+            height: NonZeroU32::new(64).expect("nonzero height"),
+        };
+        let target = PageTexture::new_bgra(
+            &runtime.device,
+            size,
+            Some("Monel zero-blur stroke shadow test"),
+        );
+        let mut scene = VelloScene::new(PageExtent::new(96.0, 64.0).expect("page extent"));
+        scene.set_stroke_width(4.0);
+        scene.set_stroke_color(Rgba8 {
+            red: 255,
+            green: 0,
+            blue: 0,
+            alpha: 255,
+        });
+        scene.set_drop_shadow(
+            32.0,
+            0.0,
+            0.0,
+            Rgba8 {
+                red: 0,
+                green: 255,
+                blue: 0,
+                alpha: 255,
+            },
+            1.0,
+        );
+        scene.begin_path();
+        scene.path_move_to(Point::new(8.0, 16.0));
+        scene.path_line_to(Point::new(24.0, 16.0));
+        scene.stroke_path();
+        runtime
+            .render(
+                &scene.finish_submission(),
+                &target,
+                NativeImageFormat::Bgra8,
+                false,
+            )
+            .expect("stroke shadow render");
+
+        let pixels = readback_rgba8(&runtime.device, &runtime.queue, &target);
+        assert_eq!(&pixels[(16 * 96 + 16) * 4..][..4], &[0, 0, 255, 255]);
+        assert_eq!(&pixels[(16 * 96 + 48) * 4..][..4], &[0, 255, 0, 255]);
+    }
+
+    #[test]
     fn renders_inset_shadows_inside_the_hole() {
         let mut runtime = RenderRuntime::new().expect("real Monel render runtime");
         let size = RenderSize {

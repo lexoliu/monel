@@ -1215,6 +1215,13 @@ struct DropShadow {
     opacity: f32,
 }
 
+struct ShadowPaint {
+    transform: Affine,
+    sigma: f64,
+    color: Color,
+    requires_blur: bool,
+}
+
 impl Default for GraphicsState {
     fn default() -> Self {
         Self {
@@ -1969,9 +1976,9 @@ impl VelloScene {
 
     /// Strokes a rectangle using the current state.
     pub fn stroke_rect(&mut self, rect: Rect, width: f64) {
-        self.assert_no_stroke_shadow();
         let mut stroke = self.state.stroke_style.clone();
         stroke.width = width;
+        self.draw_stroke_shadow(&stroke, &rect);
         let paint = self.state.stroke.clone();
         self.stroke_paint(&stroke, &paint, &rect, self.state.composite);
         self.operation_count += 1;
@@ -1979,15 +1986,11 @@ impl VelloScene {
 
     /// Draws a line using the current stroke state.
     pub fn draw_line(&mut self, start: Point, end: Point) {
-        self.assert_no_stroke_shadow();
         let stroke = self.state.stroke_style.clone();
+        let line = Line::new(start, end);
+        self.draw_stroke_shadow(&stroke, &line);
         let paint = self.state.stroke.clone();
-        self.stroke_paint(
-            &stroke,
-            &paint,
-            &Line::new(start, end),
-            self.state.composite,
-        );
+        self.stroke_paint(&stroke, &paint, &line, self.state.composite);
         self.operation_count += 1;
     }
 
@@ -1995,34 +1998,21 @@ impl VelloScene {
     ///
     /// # Panics
     ///
-    /// Panics when a drop shadow is active because ellipse shadows are not yet
-    /// represented by the filtered-image path.
     pub fn fill_ellipse(&mut self, rect: Rect) {
-        assert!(
-            self.state.drop_shadow.is_none(),
-            "WebCore requested a Vello ellipse fill with a drop shadow"
-        );
+        let ellipse = Ellipse::from_rect(rect);
+        self.draw_shape_shadow(Fill::NonZero, &ellipse);
         let paint = self.state.fill.clone();
-        self.fill_paint(
-            Fill::NonZero,
-            &paint,
-            &Ellipse::from_rect(rect),
-            self.state.composite,
-        );
+        self.fill_paint(Fill::NonZero, &paint, &ellipse, self.state.composite);
         self.operation_count += 1;
     }
 
     /// Strokes an ellipse bounded by a rectangle.
     pub fn stroke_ellipse(&mut self, rect: Rect) {
-        self.assert_no_stroke_shadow();
         let stroke = self.state.stroke_style.clone();
+        let ellipse = Ellipse::from_rect(rect);
+        self.draw_stroke_shadow(&stroke, &ellipse);
         let paint = self.state.stroke.clone();
-        self.stroke_paint(
-            &stroke,
-            &paint,
-            &Ellipse::from_rect(rect),
-            self.state.composite,
-        );
+        self.stroke_paint(&stroke, &paint, &ellipse, self.state.composite);
         self.operation_count += 1;
     }
 
@@ -2317,30 +2307,60 @@ impl VelloScene {
     }
 
     fn draw_shape_shadow(&mut self, fill: Fill, shape: &impl Shape) {
-        let Some(shadow) = self.state.drop_shadow.clone() else {
+        let Some(shadow) = self.shadow_paint() else {
             return;
         };
-        assert!(
-            self.state.composite.is_default(),
-            "WebCore requested a Vello path shadow with non-default compositing"
-        );
-        if shadow.color.components[3] <= 0.0
-            || (shadow.radius == 0.0 && shadow.offset == (0.0, 0.0))
-        {
-            return;
-        }
-        let (transform, sigma) = self.shadow_transform_and_sigma(&shadow);
-        let color = shadow
-            .color
-            .multiply_alpha(shadow.opacity * self.state.alpha);
         self.ensure_layers_encoded();
-        if shadow.radius == 0.0 {
-            self.scene.fill(fill, transform, color, None, shape);
+        if !shadow.requires_blur {
+            self.scene
+                .fill(fill, shadow.transform, shadow.color, None, shape);
             return;
         }
 
         let mut source = Scene::new();
-        source.fill(fill, transform, color, None, shape);
+        source.fill(fill, shadow.transform, shadow.color, None, shape);
+        self.append_blurred_shadow(source, shadow.sigma);
+    }
+
+    fn draw_stroke_shadow(&mut self, stroke: &Stroke, shape: &impl Shape) {
+        let Some(shadow) = self.shadow_paint() else {
+            return;
+        };
+        self.ensure_layers_encoded();
+        if !shadow.requires_blur {
+            self.scene
+                .stroke(stroke, shadow.transform, shadow.color, None, shape);
+            return;
+        }
+
+        let mut source = Scene::new();
+        source.stroke(stroke, shadow.transform, shadow.color, None, shape);
+        self.append_blurred_shadow(source, shadow.sigma);
+    }
+
+    fn shadow_paint(&self) -> Option<ShadowPaint> {
+        let shadow = self.state.drop_shadow.as_ref()?;
+        assert!(
+            self.state.composite.is_default(),
+            "WebCore requested a Vello shadow with non-default compositing"
+        );
+        if shadow.color.components[3] <= 0.0
+            || (shadow.radius == 0.0 && shadow.offset == (0.0, 0.0))
+        {
+            return None;
+        }
+        let (transform, sigma) = self.shadow_transform_and_sigma(shadow);
+        Some(ShadowPaint {
+            transform,
+            sigma,
+            color: shadow
+                .color
+                .multiply_alpha(shadow.opacity * self.state.alpha),
+            requires_blur: shadow.radius != 0.0,
+        })
+    }
+
+    fn append_blurred_shadow(&mut self, source: Scene, sigma: f64) {
         let (width, height) = self.extent.pixel_size();
         let image = ImageData {
             data: Blob::new(Arc::new(Vec::<u8>::new())),
@@ -2541,8 +2561,8 @@ impl VelloScene {
     /// Panics when no path is active.
     pub fn stroke_path(&mut self) {
         let path = self.take_path();
-        self.assert_no_stroke_shadow();
         let stroke = self.state.stroke_style.clone();
+        self.draw_stroke_shadow(&stroke, &path);
         let paint = self.state.stroke.clone();
         self.stroke_paint(&stroke, &paint, &path, self.state.composite);
         self.operation_count += 1;
@@ -2871,13 +2891,6 @@ impl VelloScene {
         self.scene
             .stroke(stroke, self.state.transform, Color::WHITE, None, shape);
         self.scene.pop_layer();
-    }
-
-    fn assert_no_stroke_shadow(&self) {
-        assert!(
-            self.state.drop_shadow.is_none(),
-            "WebCore requested a Vello stroke with a drop shadow"
-        );
     }
 
     fn push_clip(&mut self, even_odd: bool, path: BezPath) {
