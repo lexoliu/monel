@@ -3897,6 +3897,62 @@ mod tests {
     }
 
     #[test]
+    fn renders_zero_blur_rectangle_shadows_without_filtering() {
+        const SOURCE_OVER: u8 = 2;
+        const NORMAL_BLEND: u8 = 1;
+
+        let mut runtime = RenderRuntime::new().expect("real Monel render runtime");
+        let size = RenderSize {
+            width: NonZeroU32::new(64).expect("nonzero width"),
+            height: NonZeroU32::new(64).expect("nonzero height"),
+        };
+        let target = PageTexture::new_bgra(
+            &runtime.device,
+            size,
+            Some("Monel zero-blur rectangle shadow test"),
+        );
+        let extent = PageExtent::new(64.0, 64.0).expect("page extent");
+        let mut scene = VelloScene::new(extent);
+        scene.set_drop_shadow(
+            24.0,
+            0.0,
+            0.0,
+            Rgba8 {
+                red: 255,
+                green: 0,
+                blue: 0,
+                alpha: 255,
+            },
+            1.0,
+        );
+        scene.fill_composited_rect(
+            Rect::new(8.0, 8.0, 24.0, 24.0),
+            Rgba8 {
+                red: 0,
+                green: 255,
+                blue: 0,
+                alpha: 255,
+            },
+            SOURCE_OVER,
+            NORMAL_BLEND,
+        );
+        runtime
+            .render(
+                &scene.finish_submission(),
+                &target,
+                NativeImageFormat::Bgra8,
+                false,
+            )
+            .expect("zero-blur rectangle shadow render");
+
+        let pixels = readback_rgba8(&runtime.device, &runtime.queue, &target);
+        let source = &pixels[(16 * 64 + 16) * 4..][..4];
+        assert_eq!(source, &[0, 255, 0, 255]);
+        let shadow = &pixels[(16 * 64 + 40) * 4..][..4];
+        assert_eq!(shadow, &[0, 0, 255, 255]);
+    }
+
+    #[test]
     fn renders_inset_shadows_inside_the_hole() {
         let mut runtime = RenderRuntime::new().expect("real Monel render runtime");
         let size = RenderSize {
@@ -4667,6 +4723,109 @@ mod tests {
     }
 
     #[cfg(target_os = "macos")]
+    fn render_retina_copy_forward_source(
+        runtime: &mut RenderRuntime,
+        target: &PageTexture,
+        extent: PageExtent,
+    ) {
+        let mut scene = VelloScene::new(extent);
+        for (rect, color) in [
+            (
+                Rect::new(0.0, 0.0, 3024.0, 1536.0),
+                Rgba8 {
+                    red: 248,
+                    green: 249,
+                    blue: 250,
+                    alpha: 255,
+                },
+            ),
+            (
+                Rect::new(2000.0, 0.0, 3024.0, 1536.0),
+                Rgba8 {
+                    red: 52,
+                    green: 168,
+                    blue: 83,
+                    alpha: 255,
+                },
+            ),
+            (
+                Rect::new(0.0, 1100.0, 3024.0, 1536.0),
+                Rgba8 {
+                    red: 251,
+                    green: 188,
+                    blue: 4,
+                    alpha: 255,
+                },
+            ),
+        ] {
+            scene.fill_rect_with_color(rect, color);
+        }
+        runtime
+            .render(
+                &scene.finish_submission(),
+                target,
+                NativeImageFormat::Bgrx8,
+                false,
+            )
+            .expect("source IOSurface render");
+    }
+
+    #[cfg(target_os = "macos")]
+    fn render_retina_copy_forward_update(
+        runtime: &mut RenderRuntime,
+        target: &PageTexture,
+        source_handle: usize,
+        size: RenderSize,
+        extent: PageExtent,
+    ) {
+        let mut scene = VelloScene::new(extent);
+        scene.scale(2.0, 2.0);
+        scene.draw_external_image(
+            NativeImageDescriptor::from_bridge(
+                source_handle,
+                size.width.get(),
+                size.height.get(),
+                1,
+                0,
+                0,
+                0,
+            ),
+            ExternalImageDraw {
+                destination: Rect::new(0.0, 0.0, 1512.0, 768.0),
+                image_transform: Transform2d {
+                    a: 0.5,
+                    b: 0.0,
+                    c: 0.0,
+                    d: 0.5,
+                    e: 0.0,
+                    f: 0.0,
+                },
+                interpolation_quality: 2,
+                composite_operator: 1,
+                blend_mode: 1,
+            },
+        );
+        scene.clip_rect(Rect::new(164.0, 0.0, 816.0, 768.0));
+        scene.fill_rect_with_color(
+            Rect::new(164.0, 149.0, 816.0, 363.0),
+            Rgba8 {
+                red: 66,
+                green: 133,
+                blue: 244,
+                alpha: 255,
+            },
+        );
+        runtime
+            .render(
+                &scene.take_submission_scene().finish_submission(),
+                target,
+                NativeImageFormat::Bgrx8,
+                true,
+            )
+            .expect("copy-forward IOSurface render");
+    }
+
+    #[cfg(target_os = "macos")]
     #[test]
     fn retina_imported_iosurface_copy_forward_covers_the_complete_backing_store() {
         let mut runtime = RenderRuntime::new().expect("real Monel render runtime");
@@ -4690,44 +4849,9 @@ mod tests {
                 NativeImageFormat::Bgrx8,
             )
         };
+        let size = RenderSize { width, height };
         let physical_extent = PageExtent::new(3024.0, 1536.0).expect("physical page extent");
-
-        let mut source_scene = VelloScene::new(physical_extent);
-        source_scene.fill_rect_with_color(
-            Rect::new(0.0, 0.0, 3024.0, 1536.0),
-            Rgba8 {
-                red: 248,
-                green: 249,
-                blue: 250,
-                alpha: 255,
-            },
-        );
-        source_scene.fill_rect_with_color(
-            Rect::new(2000.0, 0.0, 3024.0, 1536.0),
-            Rgba8 {
-                red: 52,
-                green: 168,
-                blue: 83,
-                alpha: 255,
-            },
-        );
-        source_scene.fill_rect_with_color(
-            Rect::new(0.0, 1100.0, 3024.0, 1536.0),
-            Rgba8 {
-                red: 251,
-                green: 188,
-                blue: 4,
-                alpha: 255,
-            },
-        );
-        runtime
-            .render(
-                &source_scene.finish_submission(),
-                &source,
-                NativeImageFormat::Bgrx8,
-                false,
-            )
-            .expect("source IOSurface render");
+        render_retina_copy_forward_source(&mut runtime, &source, physical_extent);
 
         let mut stale_target_scene = VelloScene::new(physical_extent);
         stale_target_scene.fill_rect_with_color(
@@ -4748,51 +4872,13 @@ mod tests {
             )
             .expect("stale target IOSurface render");
 
-        let mut update = VelloScene::new(physical_extent);
-        update.scale(2.0, 2.0);
-        update.draw_external_image(
-            NativeImageDescriptor::from_bridge(
-                CFRetained::as_ptr(&source_surface).as_ptr() as usize,
-                width.get(),
-                height.get(),
-                1,
-                0,
-                0,
-                0,
-            ),
-            ExternalImageDraw {
-                destination: Rect::new(0.0, 0.0, 1512.0, 768.0),
-                image_transform: Transform2d {
-                    a: 0.5,
-                    b: 0.0,
-                    c: 0.0,
-                    d: 0.5,
-                    e: 0.0,
-                    f: 0.0,
-                },
-                interpolation_quality: 2,
-                composite_operator: 1,
-                blend_mode: 1,
-            },
+        render_retina_copy_forward_update(
+            &mut runtime,
+            &target,
+            CFRetained::as_ptr(&source_surface).as_ptr() as usize,
+            size,
+            physical_extent,
         );
-        update.clip_rect(Rect::new(164.0, 0.0, 816.0, 768.0));
-        update.fill_rect_with_color(
-            Rect::new(164.0, 149.0, 816.0, 363.0),
-            Rgba8 {
-                red: 66,
-                green: 133,
-                blue: 244,
-                alpha: 255,
-            },
-        );
-        runtime
-            .render(
-                &update.take_submission_scene().finish_submission(),
-                &target,
-                NativeImageFormat::Bgrx8,
-                true,
-            )
-            .expect("copy-forward IOSurface render");
 
         let pixels = readback_rgba8(&runtime.device, &runtime.queue, &target);
         assert_eq!(

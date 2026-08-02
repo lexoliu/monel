@@ -1886,6 +1886,7 @@ impl VelloScene {
         composite_operator: u8,
         blend_mode: u8,
     ) {
+        self.draw_rounded_rect_shadow(rect, 0.0);
         self.fill_shape(
             Fill::NonZero,
             color.color().multiply_alpha(self.state.alpha),
@@ -2290,6 +2291,22 @@ impl VelloScene {
             .color
             .multiply_alpha(shadow.opacity * self.state.alpha);
         self.ensure_layers_encoded();
+        if shadow.radius == 0.0 {
+            self.scene.fill(
+                Fill::NonZero,
+                self.state.transform,
+                color,
+                None,
+                &RoundedRect::new(
+                    shadow_rect.x0,
+                    shadow_rect.y0,
+                    shadow_rect.x1,
+                    shadow_rect.y1,
+                    corner_radius,
+                ),
+            );
+            return;
+        }
         self.scene.draw_blurred_rounded_rect(
             self.state.transform,
             shadow_rect,
