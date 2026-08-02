@@ -1232,8 +1232,15 @@ impl Default for GraphicsState {
 }
 
 struct SavedState {
+    purpose: SavedStatePurpose,
     state: GraphicsState,
     layers: Vec<LayerKind>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SavedStatePurpose {
+    Explicit,
+    Transparency,
 }
 
 #[derive(Clone)]
@@ -1339,6 +1346,7 @@ impl VelloScene {
     /// Saves graphics state and the current clip-layer depth.
     pub fn save(&mut self) {
         self.saved_states.push(SavedState {
+            purpose: SavedStatePurpose::Explicit,
             state: self.state.clone(),
             layers: self.layers.clone(),
         });
@@ -1355,6 +1363,10 @@ impl VelloScene {
             .saved_states
             .pop()
             .expect("WebCore display list restored Vello state without a matching save");
+        assert!(
+            saved.purpose == SavedStatePurpose::Explicit,
+            "WebCore display list restored Vello state across a transparency layer"
+        );
         let saved_is_prefix = self.layers.len() >= saved.layers.len()
             && self.layers[..saved.layers.len()] == saved.layers;
         if saved_is_prefix {
@@ -1757,6 +1769,11 @@ impl VelloScene {
             opacity.is_finite() && (0.0..=1.0).contains(&opacity),
             "WebCore supplied an invalid Vello transparency opacity"
         );
+        self.saved_states.push(SavedState {
+            purpose: SavedStatePurpose::Transparency,
+            state: self.state.clone(),
+            layers: self.layers.clone(),
+        });
         let restore_composite = self.state.composite;
         self.ensure_layers_encoded();
         if let Some(style) = self.state.style.clone() {
@@ -1803,6 +1820,33 @@ impl VelloScene {
     ///
     /// Panics when no Vello layer is active.
     pub fn end_transparency_layer(&mut self) {
+        assert!(
+            !self.saved_states.is_empty()
+                || matches!(
+                    self.layers.last(),
+                    Some(LayerKind::Transparency { .. } | LayerKind::FilteredTransparency { .. })
+                ),
+            "WebCore ended Vello transparency while the active layer was not transparency"
+        );
+        let saved = self
+            .saved_states
+            .pop()
+            .expect("WebCore ended a Vello transparency layer without saved graphics state");
+        assert!(
+            saved.purpose == SavedStatePurpose::Transparency,
+            "WebCore ended a Vello transparency layer across an explicit save"
+        );
+        assert!(
+            self.layers.len() > saved.layers.len(),
+            "WebCore ended a Vello transparency layer after its layer state was removed"
+        );
+        while self.layers.len() > saved.layers.len() + 1 {
+            let layer = self
+                .layers
+                .pop()
+                .expect("Vello transparency layer depth was checked before restore");
+            self.close_layer(&layer);
+        }
         let restore_composite = match self.layers.last().cloned() {
             Some(LayerKind::Transparency { restore_composite }) => {
                 self.scene.pop_layer();
@@ -1849,7 +1893,8 @@ impl VelloScene {
             }
         };
         self.layers.pop();
-        self.state.composite = restore_composite;
+        self.state = saved.state;
+        assert_eq!(self.state.composite, restore_composite);
         self.operation_count += 1;
     }
 
@@ -2265,54 +2310,9 @@ impl VelloScene {
     }
 
     fn draw_rounded_rect_shadow(&mut self, rect: Rect, corner_radius: f64) {
-        let Some(shadow) = self.state.drop_shadow.clone() else {
-            return;
-        };
-        assert!(
-            self.state.composite.is_default(),
-            "WebCore requested a Vello drop shadow with non-default compositing"
-        );
-        assert!(
-            !self.state.shadows_ignore_transforms,
-            "WebCore requested a Vello shadow that ignores the current transform"
-        );
-        if shadow.color.components[3] <= 0.0
-            || (shadow.radius == 0.0 && shadow.offset == (0.0, 0.0))
-        {
-            return;
-        }
-        let shadow_rect = Rect::new(
-            rect.x0 + shadow.offset.0,
-            rect.y0 + shadow.offset.1,
-            rect.x1 + shadow.offset.0,
-            rect.y1 + shadow.offset.1,
-        );
-        let color = shadow
-            .color
-            .multiply_alpha(shadow.opacity * self.state.alpha);
-        self.ensure_layers_encoded();
-        if shadow.radius == 0.0 {
-            self.scene.fill(
-                Fill::NonZero,
-                self.state.transform,
-                color,
-                None,
-                &RoundedRect::new(
-                    shadow_rect.x0,
-                    shadow_rect.y0,
-                    shadow_rect.x1,
-                    shadow_rect.y1,
-                    corner_radius,
-                ),
-            );
-            return;
-        }
-        self.scene.draw_blurred_rounded_rect(
-            self.state.transform,
-            shadow_rect,
-            color,
-            corner_radius,
-            shadow.radius / 2.0,
+        self.draw_shape_shadow(
+            Fill::NonZero,
+            &RoundedRect::new(rect.x0, rect.y0, rect.x1, rect.y1, corner_radius),
         );
     }
 
@@ -2324,15 +2324,12 @@ impl VelloScene {
             self.state.composite.is_default(),
             "WebCore requested a Vello path shadow with non-default compositing"
         );
-        assert!(
-            !self.state.shadows_ignore_transforms,
-            "WebCore requested a Vello path shadow that ignores the current transform"
-        );
-        if shadow.color.components[3] <= 0.0 {
+        if shadow.color.components[3] <= 0.0
+            || (shadow.radius == 0.0 && shadow.offset == (0.0, 0.0))
+        {
             return;
         }
-        let transform =
-            self.state.transform * Affine::translate((shadow.offset.0, shadow.offset.1));
+        let (transform, sigma) = self.shadow_transform_and_sigma(&shadow);
         let color = shadow
             .color
             .multiply_alpha(shadow.opacity * self.state.alpha);
@@ -2359,10 +2356,10 @@ impl VelloScene {
             scene: source,
             graph: ImageFilterGraph::linear(
                 vec![ImageFilterOperation::GaussianBlur {
-                    sigma_x: (shadow.radius / 2.0)
+                    sigma_x: sigma
                         .to_f32()
                         .expect("WebCore drop-shadow radius exceeds Vello precision"),
-                    sigma_y: (shadow.radius / 2.0)
+                    sigma_y: sigma
                         .to_f32()
                         .expect("WebCore drop-shadow radius exceeds Vello precision"),
                     edge_mode: 0,
@@ -2370,6 +2367,24 @@ impl VelloScene {
                 self.extent.rect(),
             ),
         });
+    }
+
+    fn shadow_transform_and_sigma(&self, shadow: &DropShadow) -> (Affine, f64) {
+        let offset = Affine::translate((shadow.offset.0, shadow.offset.1));
+        if self.state.shadows_ignore_transforms {
+            return (offset * self.state.transform, shadow.radius / 2.0);
+        }
+
+        let spectral_norm = self.state.transform.spectral_norm();
+        let minimum_scale = if spectral_norm == 0.0 {
+            0.0
+        } else {
+            self.state.transform.determinant().abs() / spectral_norm
+        };
+        (
+            self.state.transform * offset,
+            shadow.radius / 2.0 * minimum_scale,
+        )
     }
 
     /// Draws the active drop shadow inside the active hole path.
@@ -2380,8 +2395,7 @@ impl VelloScene {
     ///
     /// # Panics
     ///
-    /// Panics when no path is active, compositing is non-default, or the
-    /// active shadow ignores transforms.
+    /// Panics when no path is active or compositing is non-default.
     pub fn draw_inset_shadow(&mut self, outer: Rect) {
         let hole = self.take_path();
         let Some(shadow) = self.state.drop_shadow.clone() else {
@@ -2392,10 +2406,6 @@ impl VelloScene {
             self.state.composite.is_default(),
             "WebCore requested a Vello inset shadow with non-default compositing"
         );
-        assert!(
-            !self.state.shadows_ignore_transforms,
-            "WebCore requested a Vello inset shadow that ignores the current transform"
-        );
         if shadow.color.components[3] <= 0.0 {
             self.operation_count += 1;
             return;
@@ -2403,8 +2413,7 @@ impl VelloScene {
 
         let mut source_shape: BezPath = outer.path_elements(0.1).collect();
         source_shape.extend(hole.clone());
-        let source_transform =
-            self.state.transform * Affine::translate((shadow.offset.0, shadow.offset.1));
+        let (source_transform, sigma) = self.shadow_transform_and_sigma(&shadow);
         let color = shadow
             .color
             .multiply_alpha(shadow.opacity * self.state.alpha);
@@ -2433,10 +2442,10 @@ impl VelloScene {
                 scene: source,
                 graph: ImageFilterGraph::linear(
                     vec![ImageFilterOperation::GaussianBlur {
-                        sigma_x: (shadow.radius / 2.0)
+                        sigma_x: sigma
                             .to_f32()
                             .expect("WebCore inset-shadow radius exceeds Vello precision"),
-                        sigma_y: (shadow.radius / 2.0)
+                        sigma_y: sigma
                             .to_f32()
                             .expect("WebCore inset-shadow radius exceeds Vello precision"),
                         edge_mode: 0,
