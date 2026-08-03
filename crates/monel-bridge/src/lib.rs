@@ -1153,6 +1153,7 @@ pub struct NetworkSessionBridge {
 /// CXX-owned handle for one asynchronously driven Hyper data task.
 pub struct NetworkTaskBridge {
     receiver: Box<Receiver<TaskEvent>>,
+    pending_event: Option<TaskEvent>,
     cancellation: Option<TaskCancellation>,
     upload_sender: Option<mpsc::Sender<Bytes>>,
     terminal_delivered: bool,
@@ -1267,6 +1268,7 @@ impl NetworkSessionBridge {
             let _driver = self.runtime.spawn(task.drive(sender).instrument(span));
             return Box::new(NetworkTaskBridge {
                 receiver: Box::new(receiver),
+                pending_event: None,
                 cancellation: Some(TaskCancellation::LocalFile(cancellation)),
                 upload_sender: None,
                 terminal_delivered: false,
@@ -1301,6 +1303,7 @@ impl NetworkSessionBridge {
         );
         Box::new(NetworkTaskBridge {
             receiver: Box::new(receiver),
+            pending_event: None,
             cancellation: Some(TaskCancellation::Hyper(cancellation)),
             upload_sender,
             terminal_delivered: false,
@@ -1321,6 +1324,7 @@ impl NetworkSessionBridge {
             .spawn(drive_preconnect(task, sender).instrument(span));
         Box::new(NetworkTaskBridge {
             receiver: Box::new(receiver),
+            pending_event: None,
             cancellation: Some(TaskCancellation::Hyper(cancellation)),
             upload_sender: None,
             terminal_delivered: false,
@@ -1393,7 +1397,7 @@ impl NetworkTaskBridge {
             !self.terminal_delivered,
             "network task was polled after its terminal event"
         );
-        match self.receiver.try_recv() {
+        match self.next_event() {
             Ok(event) => {
                 self.terminal_delivered = event.is_terminal();
                 if self.terminal_delivered {
@@ -1406,6 +1410,31 @@ impl NetworkTaskBridge {
                 panic!("network task event channel closed before a terminal event")
             }
         }
+    }
+
+    fn next_event(&mut self) -> Result<TaskEvent, TryRecvError> {
+        let event = match self.pending_event.take() {
+            Some(event) => event,
+            None => self.receiver.try_recv()?,
+        };
+        let TaskEvent::Data(mut data) = event else {
+            return Ok(event);
+        };
+
+        for _ in 1..EVENT_CHANNEL_CAPACITY {
+            match self.receiver.try_recv() {
+                Ok(TaskEvent::Data(next)) => data.extend(next),
+                Ok(event) => {
+                    self.pending_event = Some(event);
+                    break;
+                }
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Closed) => {
+                    panic!("network task event channel closed before a terminal event")
+                }
+            }
+        }
+        Ok(TaskEvent::Data(data))
     }
 
     fn cancel(&mut self) {
@@ -1940,9 +1969,40 @@ const fn empty_websocket_ffi_event(kind: ffi::WebSocketEventKind) -> ffi::WebSoc
 
 #[cfg(test)]
 mod tests {
+    use async_channel::bounded;
     use url::Url;
 
-    use super::sniff_content_type;
+    use super::{EVENT_CHANNEL_CAPACITY, NetworkTaskBridge, TaskEvent, ffi, sniff_content_type};
+
+    #[test]
+    fn network_poll_coalesces_bounded_data_without_consuming_terminal_state() {
+        let (sender, receiver) = bounded(EVENT_CHANNEL_CAPACITY);
+        sender
+            .try_send(TaskEvent::Data(vec![1, 2]))
+            .expect("first data frame");
+        sender
+            .try_send(TaskEvent::Data(vec![3, 4]))
+            .expect("second data frame");
+        sender
+            .try_send(TaskEvent::Complete)
+            .expect("terminal event");
+        let mut task = NetworkTaskBridge {
+            receiver: Box::new(receiver),
+            pending_event: None,
+            cancellation: None,
+            upload_sender: None,
+            terminal_delivered: false,
+        };
+
+        let data = task.poll();
+        assert_eq!(data.kind, ffi::NetworkEventKind::Data);
+        assert_eq!(data.data, [1, 2, 3, 4]);
+        assert!(!task.terminal_delivered);
+
+        let complete = task.poll();
+        assert_eq!(complete.kind, ffi::NetworkEventKind::Complete);
+        assert!(task.terminal_delivered);
+    }
 
     #[test]
     fn content_sniffing_recognizes_headerless_html_before_the_limit() {
