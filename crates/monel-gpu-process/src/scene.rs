@@ -2806,6 +2806,7 @@ impl VelloScene {
             );
         }
 
+        path.apply_affine(self.state.transform);
         let bounds = path.bounding_box();
         let origin = (bounds.x0, bounds.y0);
         path.apply_affine(Affine::translate((-origin.0, -origin.1)));
@@ -2825,14 +2826,15 @@ impl VelloScene {
             }
         }
 
-        let mut coefficients = (self.state.transform * Affine::translate(origin)).as_coeffs();
+        let mut coefficients = Affine::translate(origin).as_coeffs();
         for translation in &mut coefficients[4..] {
             *translation = (*translation * GLYPH_SUBPIXEL_STEPS_PER_DEVICE_PIXEL).round()
                 / GLYPH_SUBPIXEL_STEPS_PER_DEVICE_PIXEL;
         }
+        let shape_transform = Affine::new(coefficients);
         PaintGeometry {
-            shape_transform: Affine::new(coefficients),
-            brush_correction: Affine::translate((-origin.0, -origin.1)),
+            shape_transform,
+            brush_correction: shape_transform.inverse() * self.state.transform,
         }
     }
 
@@ -3547,6 +3549,14 @@ mod tests {
         assert_eq!(
             first_geometry.shape_transform,
             second_geometry.shape_transform
+        );
+        assert_eq!(
+            first_geometry.shape_transform * first_geometry.brush_correction,
+            first.state.transform
+        );
+        assert_eq!(
+            second_geometry.shape_transform * second_geometry.brush_correction,
+            second.state.transform
         );
     }
 
