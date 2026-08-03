@@ -3651,6 +3651,43 @@ mod tests {
     }
 
     #[test]
+    fn zero_octave_fractal_noise_is_uniform_half_gray() {
+        let mut runtime = RenderRuntime::new().expect("real Monel render runtime");
+        let size = RenderSize {
+            width: NonZeroU32::new(4).expect("nonzero width"),
+            height: NonZeroU32::new(4).expect("nonzero height"),
+        };
+        let filtered = runtime.turbulence.apply(
+            &runtime.device,
+            &runtime.queue,
+            size,
+            &super::TurbulenceSpec {
+                turbulence_type: 1,
+                base_frequency: [0.1, 0.1],
+                num_octaves: 0,
+                seed: 0.0,
+                stitch_tiles: false,
+                tile_size: [4.0, 4.0],
+                filter_scale: [1.0, 1.0],
+            },
+        );
+        let filtered = PageTexture::from_imported(filtered, size);
+        let pixels = readback_rgba8(&runtime.device, &runtime.queue, &filtered);
+        for pixel in pixels.as_chunks::<4>().0 {
+            assert!(
+                pixel[..3]
+                    .iter()
+                    .all(|component| (63..=64).contains(component)),
+                "zero-octave fractal noise must be uniform premultiplied half gray: {pixel:?}"
+            );
+            assert!(
+                (127..=128).contains(&pixel[3]),
+                "zero-octave fractal noise must retain half alpha: {pixel:?}"
+            );
+        }
+    }
+
+    #[test]
     fn stitched_turbulence_has_identical_opposite_edges() {
         let mut runtime = RenderRuntime::new().expect("real Monel render runtime");
         let size = RenderSize {

@@ -551,6 +551,18 @@ impl ImageFilterGraph {
             "WebCore supplied an invalid Vello image-filter graph output"
         );
     }
+
+    fn translate_spatial_origin(&mut self, origin: (f64, f64)) {
+        for node in &mut self.nodes {
+            node.bounds = Rect::new(
+                node.bounds.x0 - origin.0,
+                node.bounds.y0 - origin.1,
+                node.bounds.x1 - origin.0,
+                node.bounds.y1 - origin.1,
+            );
+            node.operation.translate_spatial_origin(origin);
+        }
+    }
 }
 
 /// One operation and its typed graph edges.
@@ -748,6 +760,84 @@ pub enum ImageFilterOperation {
 }
 
 impl ImageFilterOperation {
+    const fn requires_extended_source_capture(&self) -> bool {
+        matches!(
+            self,
+            Self::GaussianBlur { .. }
+                | Self::DropShadow { .. }
+                | Self::Offset { .. }
+                | Self::Morphology { .. }
+                | Self::DisplacementMap { .. }
+                | Self::ConvolveMatrix { .. }
+                | Self::Tile { .. }
+                | Self::Lighting { .. }
+        )
+    }
+
+    fn translate_spatial_origin(&mut self, origin: (f64, f64)) {
+        match self {
+            Self::Tile { tile_rect } => {
+                *tile_rect = Rect::new(
+                    tile_rect.x0 - origin.0,
+                    tile_rect.y0 - origin.1,
+                    tile_rect.x1 - origin.0,
+                    tile_rect.y1 - origin.1,
+                );
+            }
+            Self::Lighting { light_position, .. } => {
+                light_position[0] -= origin
+                    .0
+                    .to_f32()
+                    .expect("Vello filter origin exceeds f32 precision");
+                light_position[1] -= origin
+                    .1
+                    .to_f32()
+                    .expect("Vello filter origin exceeds f32 precision");
+            }
+            Self::Image {
+                destination_rect, ..
+            } => {
+                *destination_rect = Rect::new(
+                    destination_rect.x0 - origin.0,
+                    destination_rect.y0 - origin.1,
+                    destination_rect.x1 - origin.0,
+                    destination_rect.y1 - origin.1,
+                );
+            }
+            _ => {}
+        }
+    }
+
+    fn required_input_bounds(&self, output: Rect) -> Rect {
+        match self {
+            Self::GaussianBlur {
+                sigma_x, sigma_y, ..
+            } => output.inflate(
+                f64::from((sigma_x * 2.5).ceil()),
+                f64::from((sigma_y * 2.5).ceil()),
+            ),
+            Self::DropShadow {
+                sigma_x,
+                sigma_y,
+                offset_x,
+                offset_y,
+                ..
+            } => {
+                let radius_x = f64::from((sigma_x * 2.5).ceil());
+                let radius_y = f64::from((sigma_y * 2.5).ceil());
+                let shadow_input = Rect::new(
+                    output.x0 - f64::from(*offset_x) - radius_x,
+                    output.y0 - f64::from(*offset_y) - radius_y,
+                    output.x1 - f64::from(*offset_x) + radius_x,
+                    output.y1 - f64::from(*offset_y) + radius_y,
+                );
+                output.union(shadow_input)
+            }
+            Self::ColorMatrix { .. } | Self::ComponentTransfer { .. } => output,
+            _ => panic!("WebCore supplied a non-style filter for a Vello transparency group"),
+        }
+    }
+
     const fn input_count(&self) -> usize {
         match self {
             Self::Flood { .. } | Self::Turbulence { .. } | Self::Image { .. } => 0,
@@ -920,7 +1010,7 @@ impl ImageFilterOperation {
             Self::Turbulence {
                 turbulence_type,
                 base_frequency,
-                num_octaves,
+                num_octaves: _,
                 seed,
                 tile_size,
                 filter_scale,
@@ -934,7 +1024,6 @@ impl ImageFilterOperation {
                     base_frequency
                         .iter()
                         .all(|value| value.is_finite() && *value >= 0.0)
-                        && *num_octaves > 0
                         && seed.is_finite()
                         && tile_size
                             .iter()
@@ -1885,33 +1974,7 @@ impl VelloScene {
                     .filtered_transparency_layers
                     .pop()
                     .expect("Vello filtered transparency lost its parent scene");
-                for layer in filtered_layer.reopened_layers.iter().rev() {
-                    self.close_layer(layer);
-                }
-                let source_scene = std::mem::replace(&mut self.scene, filtered_layer.parent_scene);
-                let (page_width, page_height) = self.extent.pixel_size();
-                let filtered_image = ImageData {
-                    data: Blob::new(Arc::new(Vec::<u8>::new())),
-                    format: ImageFormat::Rgba8,
-                    alpha_type: ImageAlphaType::AlphaPremultiplied,
-                    width: page_width.get(),
-                    height: page_height.get(),
-                };
-                self.scene.push_layer(
-                    Fill::NonZero,
-                    filtered_layer.composite.blend,
-                    filtered_layer.opacity,
-                    Affine::IDENTITY,
-                    &self.extent.rect(),
-                );
-                self.scene
-                    .draw_image(&ImageBrush::new(filtered_image.clone()), Affine::IDENTITY);
-                self.scene.pop_layer();
-                self.filtered_images.push(FilteredImage {
-                    image: filtered_image,
-                    scene: source_scene,
-                    graph: ImageFilterGraph::linear(filtered_layer.operations, self.extent.rect()),
-                });
+                self.finish_filtered_transparency_layer(filtered_layer);
                 restore_composite
             }
             _ => {
@@ -1924,6 +1987,69 @@ impl VelloScene {
         self.state = saved.state;
         assert_eq!(self.state.composite, restore_composite);
         self.operation_count += 1;
+    }
+
+    fn finish_filtered_transparency_layer(&mut self, filtered_layer: FilteredTransparencyLayer) {
+        for layer in filtered_layer.reopened_layers.iter().rev() {
+            self.close_layer(layer);
+        }
+        let source_scene = std::mem::replace(&mut self.scene, filtered_layer.parent_scene);
+        let page = self.extent.rect();
+        let capture = filtered_layer
+            .operations
+            .iter()
+            .rev()
+            .fold(page, |bounds, operation| {
+                operation.required_input_bounds(bounds)
+            });
+        let capture = page.union(capture);
+        let capture = Rect::new(
+            capture.x0.floor(),
+            capture.y0.floor(),
+            capture.x1.ceil(),
+            capture.y1.ceil(),
+        );
+        let capture_extent = PageExtent::new(capture.width(), capture.height())
+            .expect("validated Vello filter capture extent");
+        let (capture_width, capture_height) = capture_extent.pixel_size();
+        let filtered_image = ImageData {
+            data: Blob::new(Arc::new(Vec::<u8>::new())),
+            format: ImageFormat::Rgba8,
+            alpha_type: ImageAlphaType::AlphaPremultiplied,
+            width: capture_width.get(),
+            height: capture_height.get(),
+        };
+        let capture_scene = if capture.x0 == 0.0 && capture.y0 == 0.0 {
+            source_scene
+        } else {
+            let mut capture_scene = Scene::new();
+            capture_scene.append(
+                &source_scene,
+                Some(Affine::translate((-capture.x0, -capture.y0))),
+            );
+            capture_scene
+        };
+        self.scene.push_layer(
+            Fill::NonZero,
+            filtered_layer.composite.blend,
+            filtered_layer.opacity,
+            Affine::IDENTITY,
+            &page,
+        );
+        self.scene.draw_image(
+            &ImageBrush::new(filtered_image.clone()),
+            if capture.x0 == 0.0 && capture.y0 == 0.0 {
+                Affine::IDENTITY
+            } else {
+                Affine::translate((capture.x0, capture.y0))
+            },
+        );
+        self.scene.pop_layer();
+        self.filtered_images.push(FilteredImage {
+            image: filtered_image,
+            scene: capture_scene,
+            graph: ImageFilterGraph::linear(filtered_layer.operations, capture_extent.rect()),
+        });
     }
 
     /// Fills a rectangle using the current state.
@@ -2132,7 +2258,7 @@ impl VelloScene {
         source_rect: Rect,
         image_transform: Transform2d,
         interpolation_quality: u8,
-        graph: ImageFilterGraph,
+        mut graph: ImageFilterGraph,
     ) {
         assert!(
             source_rect.width().is_finite()
@@ -2165,15 +2291,46 @@ impl VelloScene {
         source_scene.draw_image(&source_brush, image_transform);
         source_scene.pop_layer();
 
-        let (page_width, page_height) = self.extent.pixel_size();
+        let page = self.extent.rect();
+        let capture = if graph
+            .nodes
+            .iter()
+            .any(|node| node.operation.requires_extended_source_capture())
+        {
+            page.union(source_rect)
+        } else {
+            page
+        };
+        let capture = Rect::new(
+            capture.x0.floor(),
+            capture.y0.floor(),
+            capture.x1.ceil(),
+            capture.y1.ceil(),
+        );
+        let capture_extent = PageExtent::new(capture.width(), capture.height())
+            .expect("validated Vello external-filter capture extent");
+        let (capture_width, capture_height) = capture_extent.pixel_size();
+        if capture.x0 != 0.0 || capture.y0 != 0.0 {
+            let mut capture_scene = Scene::new();
+            capture_scene.append(
+                &source_scene,
+                Some(Affine::translate((-capture.x0, -capture.y0))),
+            );
+            source_scene = capture_scene;
+            graph.translate_spatial_origin((capture.x0, capture.y0));
+        }
         let filtered_image = ImageData {
             data: Blob::new(Arc::new(Vec::<u8>::new())),
             format: ImageFormat::Rgba8,
             alpha_type: ImageAlphaType::AlphaPremultiplied,
-            width: page_width.get(),
-            height: page_height.get(),
+            width: capture_width.get(),
+            height: capture_height.get(),
         };
-        let page = self.extent.rect();
+        let output_transform = if capture.x0 == 0.0 && capture.y0 == 0.0 {
+            self.state.transform
+        } else {
+            self.state.transform * Affine::translate((capture.x0, capture.y0))
+        };
         self.ensure_layers_encoded();
         self.scene.push_layer(
             Fill::NonZero,
@@ -2183,8 +2340,8 @@ impl VelloScene {
             &page,
         );
         self.scene.draw_image(
-            &ImageBrush::new(filtered_image.clone()),
-            self.state.transform,
+            &ImageBrush::new(filtered_image.clone()).with_quality(ImageQuality::Low),
+            output_transform,
         );
         self.scene.pop_layer();
         self.external_images.push(external);
@@ -3397,6 +3554,38 @@ mod tests {
         assert_eq!(scene.state.stroke_style.start_cap, Cap::Butt);
         assert_eq!(scene.state.stroke_style.end_cap, Cap::Butt);
         assert_eq!(scene.state.stroke_style.join, Join::Miter);
+    }
+
+    #[test]
+    fn filtered_transparency_captures_source_outside_page_for_large_shadow_offset() {
+        let extent = PageExtent::new(1600.0, 1200.0).expect("page extent");
+        let mut scene = VelloScene::new(extent);
+        scene.set_graphics_drop_shadow(
+            1600.0,
+            1600.0,
+            0.0,
+            Rgba8 {
+                red: 0,
+                green: 128,
+                blue: 0,
+                alpha: 255,
+            },
+            1.0,
+        );
+        scene.begin_transparency_layer(1.0);
+        scene.set_fill_color(Rgba8 {
+            red: 255,
+            green: 0,
+            blue: 0,
+            alpha: 255,
+        });
+        scene.fill_rect(Rect::new(-1600.0, -1600.0, -1000.0, -1000.0));
+        scene.end_transparency_layer();
+
+        let submission = scene.finish_submission();
+        assert_eq!(submission.filtered_images.len(), 1);
+        assert_eq!(submission.filtered_images[0].image.width, 3200);
+        assert_eq!(submission.filtered_images[0].image.height, 2800);
     }
 
     #[test]
