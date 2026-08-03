@@ -4929,6 +4929,7 @@ mod tests {
         source_handle: usize,
         size: RenderSize,
         extent: PageExtent,
+        preserve_contents: bool,
     ) {
         let mut scene = VelloScene::new(extent);
         scene.scale(2.0, 2.0);
@@ -4972,9 +4973,24 @@ mod tests {
                 &scene.take_submission_scene().finish_submission(),
                 target,
                 NativeImageFormat::Bgrx8,
-                true,
+                preserve_contents,
             )
             .expect("copy-forward IOSurface render");
+    }
+
+    #[cfg(target_os = "macos")]
+    fn assert_retina_copy_forward_pixels(runtime: &RenderRuntime, target: &PageTexture) {
+        let pixels = readback_rgba8(&runtime.device, &runtime.queue, target);
+        assert_eq!(
+            &pixels[(100 * 3024 + 100) * 4..][..4],
+            &[250, 249, 248, 255]
+        );
+        assert_eq!(&pixels[(500 * 3024 + 2500) * 4..][..4], &[83, 168, 52, 255]);
+        assert_eq!(&pixels[(1300 * 3024 + 100) * 4..][..4], &[4, 188, 251, 255]);
+        assert_eq!(
+            &pixels[(500 * 3024 + 1000) * 4..][..4],
+            &[244, 133, 66, 255]
+        );
     }
 
     #[cfg(target_os = "macos")]
@@ -5030,19 +5046,28 @@ mod tests {
             CFRetained::as_ptr(&source_surface).as_ptr() as usize,
             size,
             physical_extent,
+            true,
         );
+        assert_retina_copy_forward_pixels(&runtime, &target);
 
-        let pixels = readback_rgba8(&runtime.device, &runtime.queue, &target);
-        assert_eq!(
-            &pixels[(100 * 3024 + 100) * 4..][..4],
-            &[250, 249, 248, 255]
+        let cold_target_surface = premultiplied_test_surface(width, height);
+        let cold_target = unsafe {
+            runtime.import_iosurface(
+                CFRetained::as_ptr(&cold_target_surface).as_ptr(),
+                width,
+                height,
+                NativeImageFormat::Bgrx8,
+            )
+        };
+        render_retina_copy_forward_update(
+            &mut runtime,
+            &cold_target,
+            CFRetained::as_ptr(&source_surface).as_ptr() as usize,
+            size,
+            physical_extent,
+            false,
         );
-        assert_eq!(&pixels[(500 * 3024 + 2500) * 4..][..4], &[83, 168, 52, 255]);
-        assert_eq!(&pixels[(1300 * 3024 + 100) * 4..][..4], &[4, 188, 251, 255]);
-        assert_eq!(
-            &pixels[(500 * 3024 + 1000) * 4..][..4],
-            &[244, 133, 66, 255]
-        );
+        assert_retina_copy_forward_pixels(&runtime, &cold_target);
     }
 
     #[test]
