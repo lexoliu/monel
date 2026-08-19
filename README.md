@@ -36,9 +36,58 @@ cargo check --workspace --all-targets
 cargo test --workspace
 ```
 
-Configure the CMake and Corrosion build:
+Link the generated CXX bridge without building the engine. This is a fast
+gate on the Rust-to-C++ boundary, not a product build:
 
 ```text
 cmake -S . -B build -G Ninja
 cmake --build build
+```
+
+## Building the Engine
+
+The product build is the WebKit port, configured from the `WebKit`
+subproject. WebKit's own tooling locates a build by configuration name, so
+the binary directory must be `WebKit/WebKitBuild/Release` even though the
+acceptance gates require `RelWithDebInfo` optimization settings:
+
+```text
+cmake -S WebKit -B WebKit/WebKitBuild/Release -G Ninja -DPORT=Monel -DCMAKE_BUILD_TYPE=RelWithDebInfo
+ninja -C WebKit/WebKitBuild/Release
+```
+
+This produces `MiniBrowser.app`, `WebKitTestRunner`, `jsc`, and the
+WebContent, Networking, and GPU auxiliary processes.
+
+Run the browser. Launching the binary directly loads the system WebKit
+into the auxiliary processes and fails a version check, so use the script,
+which exports the `__XPC_DYLD_FRAMEWORK_PATH` the XPC services need:
+
+```text
+WebKit/Tools/Scripts/run-minibrowser --release <url>
+```
+
+## Engine Test Gates
+
+Test262 through the JSC shell. The suite must report no newly failing and
+no newly passing tests against the checked-in expectations:
+
+```text
+WebKit/Tools/Scripts/test262-runner -j WebKit/WebKitBuild/Release/jsc
+```
+
+LayoutTests through the Monel port, with pixel results. Every unmodified
+upstream test must retain its upstream result:
+
+```text
+WebKit/Tools/Scripts/run-webkit-tests --release --monel --pixel-tests
+```
+
+Browser benchmarks through the WebKit harness. The runner serves each
+benchmark from a local HTTP server, so macOS must have granted
+`MiniBrowser` local network access or every plan times out without
+loading:
+
+```text
+WebKit/Tools/Scripts/run-benchmark --plan speedometer3.1 --browser minibrowser --build-directory WebKit/WebKitBuild/Release
 ```
