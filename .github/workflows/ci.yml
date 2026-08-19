@@ -1,0 +1,69 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: -D warnings
+
+jobs:
+  rust:
+    name: Rust workspace
+    runs-on: macos-15
+    steps:
+      # WaterKit is consumed through relative path dependencies rooted at
+      # ../waterui/kit, so Monel has to sit one directory below the workspace
+      # root and WaterKit has to land beside it at the exact pinned revision.
+      - name: Check out Monel
+        uses: actions/checkout@v4
+        with:
+          path: monel
+
+      - name: Check out the HSTS preload list
+        working-directory: monel
+        run: git submodule update --init --depth 1 third_party/hstspreload
+
+      - name: Read the WaterKit pin
+        id: waterkit
+        run: echo "commit=$(sed -n 's/^commit=//p' monel/pins/WaterKit.lock)" >> "$GITHUB_OUTPUT"
+
+      - name: Check out WaterKit at the pinned revision
+        uses: actions/checkout@v4
+        with:
+          repository: water-rs/waterkit
+          ref: ${{ steps.waterkit.outputs.commit }}
+          path: waterui/kit
+
+      - name: Install the pinned Rust toolchain
+        working-directory: monel
+        run: rustup show active-toolchain || rustup toolchain install
+
+      - name: Install contract-check tools
+        run: brew install jq ripgrep sccache
+
+      - name: Check formatting
+        working-directory: monel
+        run: tools/format.sh --check
+
+      - name: Verify the architecture contract
+        working-directory: monel
+        run: tools/verify-architecture.sh
+
+      - name: Lint
+        working-directory: monel
+        run: cargo clippy --workspace --all-targets
+
+      - name: Check
+        working-directory: monel
+        run: cargo check --workspace --all-targets
+
+      - name: Test
+        working-directory: monel
+        run: cargo test --workspace
