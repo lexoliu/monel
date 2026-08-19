@@ -83,7 +83,10 @@ upstream test must retain its upstream result:
 WebKit/Tools/Scripts/run-webkit-tests --release --monel --pixel-tests
 ```
 
-Browser benchmarks through the WebKit harness. The runner serves each
+Browser benchmarks through the WebKit harness. Two host prerequisites:
+the runner imports `objc` before it can autoinstall anything, so the
+interpreter on `PATH` needs `pyobjc-core`, `pyobjc-framework-Cocoa`, and
+`pyobjc-framework-Quartz` already present; and the runner serves each
 benchmark from a local HTTP server, so macOS must have granted
 `MiniBrowser` local network access or every plan times out without
 loading:
