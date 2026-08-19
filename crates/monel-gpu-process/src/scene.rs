@@ -2206,10 +2206,17 @@ impl VelloScene {
                 && destination.height() > 0.0,
             "WebCore supplied an invalid Vello external-image rectangle"
         );
-        assert!(
-            self.state.drop_shadow.is_none(),
-            "WebCore requested a Vello external image with a drop shadow"
-        );
+        if self.state.drop_shadow.is_some() {
+            self.draw_external_image_shadowed(
+                image,
+                destination,
+                image_transform,
+                interpolation_quality,
+                composite_operator,
+                blend_mode,
+            );
+            return;
+        }
         let quality = image_quality(interpolation_quality);
         let (clear_destination, composite_operator) =
             external_image_composition(image.format(), self.state.alpha, composite_operator);
@@ -2241,6 +2248,112 @@ impl VelloScene {
         self.operation_count += 1;
     }
 
+    /// The active shadow's device-space offset and blur deviation.
+    ///
+    /// A canvas shadow offset and blur are defined to ignore the current
+    /// transform, so they are already device-space quantities. Everywhere else
+    /// the offset travels with the transform and the blur follows its smallest
+    /// scale, matching `shadow_transform_and_sigma`.
+    fn shadow_device_offset_and_sigma(&self, shadow: &DropShadow) -> ((f64, f64), f64) {
+        if self.state.shadows_ignore_transforms {
+            return (shadow.offset, shadow.radius / 2.0);
+        }
+        let coefficients = self.state.transform.as_coeffs();
+        let offset = (
+            coefficients[0] * shadow.offset.0 + coefficients[2] * shadow.offset.1,
+            coefficients[1] * shadow.offset.0 + coefficients[3] * shadow.offset.1,
+        );
+        let spectral_norm = self.state.transform.spectral_norm();
+        let minimum_scale = if spectral_norm == 0.0 {
+            0.0
+        } else {
+            self.state.transform.determinant().abs() / spectral_norm
+        };
+        (offset, shadow.radius / 2.0 * minimum_scale)
+    }
+
+    /// Draws a GPU-resident external image together with the active drop
+    /// shadow.
+    ///
+    /// The shadow is the image's own alpha, blurred, offset, and tinted, with
+    /// the image composited over it. That is the `feDropShadow` decomposition,
+    /// which the GPU filter graph already performs in one operation, so the
+    /// shadow costs no CPU readback and no second image upload.
+    ///
+    /// The source is captured in device space, because a canvas shadow offset
+    /// and blur do not follow the current transform and the filter would
+    /// otherwise scale them with it.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the shadowed path takes the same draw parameters as the plain one"
+    )]
+    fn draw_external_image_shadowed(
+        &mut self,
+        image: NativeImageDescriptor,
+        destination: Rect,
+        image_transform: Transform2d,
+        interpolation_quality: u8,
+        composite_operator: u8,
+        blend_mode: u8,
+    ) {
+        let shadow = self
+            .state
+            .drop_shadow
+            .clone()
+            .expect("shadowed external-image draw requires an active drop shadow");
+        let quality = image_quality(interpolation_quality);
+        let (clear_destination, composite_operator) =
+            external_image_composition(image.format(), self.state.alpha, composite_operator);
+        if clear_destination {
+            self.clear_shape(&destination);
+        }
+        let external = Self::external_image(image);
+        let brush = ImageBrush::new(external.image.clone())
+            .with_quality(quality)
+            .multiply_alpha(self.state.alpha);
+        let image_transform = image_transform.affine();
+        assert!(
+            image_transform.determinant().is_finite() && image_transform.determinant() != 0.0,
+            "WebCore supplied a singular Vello external-image transform"
+        );
+        let clip = self.transformed_path(&destination);
+        let mut source_scene = Scene::new();
+        source_scene.push_clip_layer(Fill::NonZero, Affine::IDENTITY, &clip);
+        source_scene.draw_image(&brush, self.state.transform * image_transform);
+        source_scene.pop_layer();
+
+        let (offset, sigma) = self.shadow_device_offset_and_sigma(&shadow);
+        let color = shadow.color.to_rgba8();
+        let graph = ImageFilterGraph::linear(
+            vec![ImageFilterOperation::DropShadow {
+                sigma_x: filter_parameter(sigma),
+                sigma_y: filter_parameter(sigma),
+                offset_x: filter_parameter(offset.0),
+                offset_y: filter_parameter(offset.1),
+                color: Rgba8 {
+                    red: color.r,
+                    green: color.g,
+                    blue: color.b,
+                    alpha: color.a,
+                },
+                opacity: shadow.opacity * self.state.alpha,
+            }],
+            self.extent.rect(),
+        );
+        let blend = webcore_blend_mode(composite_operator, blend_mode);
+        self.append_filtered_external_image(
+            external,
+            source_scene,
+            clip.bounding_box(),
+            graph,
+            FilteredImagePlacement {
+                base_transform: Affine::IDENTITY,
+                blend,
+                alpha: 1.0,
+            },
+        );
+    }
+
     /// Draws a GPU-resident external image through ordered Gaussian stages.
     ///
     /// The source scene, intermediate textures, and final composition remain
@@ -2258,7 +2371,7 @@ impl VelloScene {
         source_rect: Rect,
         image_transform: Transform2d,
         interpolation_quality: u8,
-        mut graph: ImageFilterGraph,
+        graph: ImageFilterGraph,
     ) {
         assert!(
             source_rect.width().is_finite()
@@ -2291,6 +2404,28 @@ impl VelloScene {
         source_scene.draw_image(&source_brush, image_transform);
         source_scene.pop_layer();
 
+        let placement = FilteredImagePlacement {
+            base_transform: self.state.transform,
+            blend: self.state.composite.blend,
+            alpha: self.state.alpha,
+        };
+        self.append_filtered_external_image(external, source_scene, source_rect, graph, placement);
+    }
+
+    /// Runs a filter graph over a rendered source scene and composites it.
+    ///
+    /// `source_scene` is expressed in the space that `base_transform` maps to
+    /// the page. An SVG filter renders its source in user space and lets the
+    /// graphics state place the result; a canvas shadow renders in device space
+    /// so its offset and blur stay independent of the current transform.
+    fn append_filtered_external_image(
+        &mut self,
+        external: ExternalImage,
+        mut source_scene: Scene,
+        source_rect: Rect,
+        mut graph: ImageFilterGraph,
+        placement: FilteredImagePlacement,
+    ) {
         let page = self.extent.rect();
         let capture = if graph
             .nodes
@@ -2327,16 +2462,16 @@ impl VelloScene {
             height: capture_height.get(),
         };
         let output_transform = if capture.x0 == 0.0 && capture.y0 == 0.0 {
-            self.state.transform
+            placement.base_transform
         } else {
-            self.state.transform * Affine::translate((capture.x0, capture.y0))
+            placement.base_transform * Affine::translate((capture.x0, capture.y0))
         };
         self.ensure_layers_encoded();
         self.scene.push_layer(
             Fill::NonZero,
-            self.state.composite.blend,
-            self.state.alpha,
-            self.state.transform,
+            placement.blend,
+            placement.alpha,
+            placement.base_transform,
             &page,
         );
         self.scene.draw_image(
@@ -3452,6 +3587,34 @@ fn pattern_covers_area(
         return false;
     }
     true
+}
+
+/// How a filtered external image is placed on the page.
+#[derive(Clone, Copy)]
+struct FilteredImagePlacement {
+    /// Maps the captured source space onto the page.
+    base_transform: Affine,
+    /// Blend applied when the filtered result is composited.
+    blend: BlendMode,
+    /// Layer alpha applied when the filtered result is composited.
+    alpha: f32,
+}
+
+/// Narrows a device-space filter parameter to the `f32` a GPU stage takes.
+///
+/// Blur deviations and shadow offsets are device pixel counts, so a real one is
+/// far inside `f32` range. A value that is not is a geometry error rather than
+/// a rounding one, so reject it instead of folding it to an infinity.
+#[allow(
+    clippy::cast_possible_truncation,
+    reason = "the range is asserted before narrowing"
+)]
+fn filter_parameter(value: f64) -> f32 {
+    assert!(
+        value.is_finite() && value.abs() <= f64::from(f32::MAX),
+        "Vello filter parameter {value} does not fit a GPU stage parameter"
+    );
+    value as f32
 }
 
 fn webcore_gradient(
