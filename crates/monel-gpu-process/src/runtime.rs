@@ -195,6 +195,11 @@ struct VulkanTextureUsage {
 }
 
 impl RenderRuntime {
+    /// Returns the native adapter's maximum two-dimensional texture extent.
+    pub fn max_texture_dimension_2d(&self) -> u32 {
+        self.device.limits().max_texture_dimension_2d
+    }
+
     /// Selects the high-performance native adapter and rejects software devices.
     ///
     /// # Errors

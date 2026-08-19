@@ -342,6 +342,7 @@ mod ffi {
 
         fn new_vello_scene_bridge(width: f64, height: f64) -> Box<VelloSceneBridge>;
         fn new_vello_renderer_bridge() -> Box<VelloRendererBridge>;
+        fn max_texture_dimension_2d(self: &VelloRendererBridge) -> u32;
         fn take_submission_scene(self: &mut VelloSceneBridge) -> Box<VelloSceneBridge>;
         fn operation_count(self: &VelloSceneBridge) -> usize;
         fn save(self: &mut VelloSceneBridge);
@@ -894,6 +895,10 @@ impl VelloSceneBridge {
 }
 
 impl VelloRendererBridge {
+    fn max_texture_dimension_2d(&self) -> u32 {
+        self.runtime.max_texture_dimension_2d()
+    }
+
     fn render_external_image(
         &mut self,
         scene: Box<VelloSceneBridge>,
