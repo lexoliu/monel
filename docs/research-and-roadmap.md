@@ -69,8 +69,10 @@ The entire document uses ASCII English.
 ## WaterKit Integration Boundary
 
 The authoritative WaterKit source is
-`/Users/lexoliu/Coding/waterui/kit`. The initial Monel dependency baseline is
-WaterKit commit `ec38b2d05c207ec7691e13ea89c11d4ec1b97571`.
+`/Users/lexoliu/Coding/waterui/kit`. The exact Monel dependency revision is
+recorded in `pins/WaterKit.lock` and enforced by
+`tools/verify-architecture.sh`. That lock file is the only place the revision
+is written.
 
 - Pin WaterKit as a reproducible Monel dependency. Do not copy WaterKit source
   into Monel or depend on an unversioned filesystem state.
