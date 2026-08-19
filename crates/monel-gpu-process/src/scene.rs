@@ -3468,9 +3468,15 @@ fn webcore_gradient(
             aspect_ratio,
         } => {
             assert!(
-                aspect_ratio.is_finite() && aspect_ratio > 0.0,
-                "WebCore supplied an invalid Vello radial-gradient aspect ratio"
+                aspect_ratio.is_finite() && aspect_ratio != 0.0,
+                "WebCore supplied an invalid Vello radial-gradient aspect ratio {aspect_ratio} for centers {start_center:?} and {end_center:?} with radii {start_radius} and {end_radius}"
             );
+            // WebCore reports width divided by height, so a mirrored gradient
+            // box makes the ratio negative. The ratio is applied as a scale
+            // about the gradient's own center, and a radial gradient is
+            // symmetric about that center, so mirroring an axis reproduces the
+            // same ellipse. Only the magnitude changes the shape.
+            let aspect_ratio = aspect_ratio.abs();
             if (aspect_ratio - 1.0).abs() > f32::EPSILON {
                 let aspect_transform = Affine::translate(start_center.to_vec2())
                     * Affine::scale_non_uniform(1.0, 1.0 / f64::from(aspect_ratio))
