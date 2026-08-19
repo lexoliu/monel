@@ -2377,29 +2377,10 @@ impl VelloScene {
         let height = image.height;
         let image_width = f64::from(width.get());
         let image_height = f64::from(height.get());
-        assert!(
-            destination.width().is_finite()
-                && destination.height().is_finite()
-                && destination.width() > 0.0
-                && destination.height() > 0.0
-                && tile.x0.is_finite()
-                && tile.y0.is_finite()
-                && tile.width().is_finite()
-                && tile.height().is_finite()
-                && tile.x0 >= 0.0
-                && tile.y0 >= 0.0
-                && tile.width() > 0.0
-                && tile.height() > 0.0
-                && tile.x1 <= image_width
-                && tile.y1 <= image_height
-                && phase.x.is_finite()
-                && phase.y.is_finite()
-                && spacing.0.is_finite()
-                && spacing.1.is_finite()
-                && spacing.0 >= 0.0
-                && spacing.1 >= 0.0,
-            "WebCore supplied invalid Vello pattern geometry"
-        );
+        if !pattern_covers_area(destination, tile, phase, spacing, image_width, image_height) {
+            self.operation_count += 1;
+            return;
+        }
         assert!(
             self.state.drop_shadow.is_none(),
             "WebCore requested a Vello image pattern with a drop shadow"
@@ -3408,6 +3389,69 @@ fn image_quality(interpolation_quality: u8) -> ImageQuality {
         4 => ImageQuality::High,
         _ => panic!("WebCore supplied an unknown Vello image interpolation quality"),
     }
+}
+
+/// Validates repeated-image geometry and reports whether it covers any area.
+///
+/// A degenerate pattern is not a malformed one, and CSS gives it a defined
+/// result: paint nothing. A zero-extent destination or tile covers no area. A
+/// non-finite phase means the repeat has no placement at all, which is what
+/// `background-size: 0` produces, because `WebCore` derives the phase from that
+/// specified size and divides by zero. The reference port paints nothing in the
+/// same situation.
+///
+/// # Panics
+///
+/// Panics when the geometry is malformed rather than degenerate: a non-finite
+/// or negative extent, a tile outside its image, or invalid spacing.
+fn pattern_covers_area(
+    destination: Rect,
+    tile: Rect,
+    phase: Point,
+    spacing: (f64, f64),
+    image_width: f64,
+    image_height: f64,
+) -> bool {
+    assert!(
+        destination.width().is_finite()
+            && destination.height().is_finite()
+            && destination.width() >= 0.0
+            && destination.height() >= 0.0,
+        "WebCore supplied an invalid Vello pattern destination {destination:?}"
+    );
+    assert!(
+        tile.x0.is_finite()
+            && tile.y0.is_finite()
+            && tile.width().is_finite()
+            && tile.height().is_finite()
+            && tile.x0 >= 0.0
+            && tile.y0 >= 0.0
+            && tile.width() >= 0.0
+            && tile.height() >= 0.0,
+        "WebCore supplied an invalid Vello pattern tile {tile:?}"
+    );
+    assert!(
+        tile.x1 <= image_width && tile.y1 <= image_height,
+        "WebCore supplied a Vello pattern tile {tile:?} outside its {image_width} by {image_height} image"
+    );
+    assert!(
+        spacing.0.is_finite() && spacing.1.is_finite() && spacing.0 >= 0.0 && spacing.1 >= 0.0,
+        "WebCore supplied invalid Vello pattern spacing {spacing:?}"
+    );
+    if destination.is_zero_area()
+        || tile.is_zero_area()
+        || !phase.x.is_finite()
+        || !phase.y.is_finite()
+    {
+        tracing::debug!(
+            ?destination,
+            ?tile,
+            ?phase,
+            "skipping a pattern that covers no area"
+        );
+        return false;
+    }
+    true
 }
 
 fn webcore_gradient(
