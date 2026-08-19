@@ -2206,7 +2206,7 @@ impl VelloScene {
                 && destination.height() > 0.0,
             "WebCore supplied an invalid Vello external-image rectangle"
         );
-        if self.state.drop_shadow.is_some() {
+        if self.painting_drop_shadow().is_some() {
             self.draw_external_image_shadowed(
                 image,
                 destination,
@@ -2246,6 +2246,21 @@ impl VelloScene {
         self.scene.pop_layer();
         self.external_images.push(image);
         self.operation_count += 1;
+    }
+
+    /// The drop shadow that would actually paint, if any.
+    ///
+    /// A shadow with no alpha, or with neither blur nor offset, covers nothing,
+    /// so a draw under it is an ordinary draw and must not pay for a filter
+    /// round trip that would resample the result.
+    fn painting_drop_shadow(&self) -> Option<&DropShadow> {
+        let shadow = self.state.drop_shadow.as_ref()?;
+        if shadow.color.components[3] <= 0.0
+            || (shadow.radius == 0.0 && shadow.offset == (0.0, 0.0))
+        {
+            return None;
+        }
+        Some(shadow)
     }
 
     /// The active shadow's device-space offset and blur deviation.
@@ -2297,10 +2312,9 @@ impl VelloScene {
         blend_mode: u8,
     ) {
         let shadow = self
-            .state
-            .drop_shadow
-            .clone()
-            .expect("shadowed external-image draw requires an active drop shadow");
+            .painting_drop_shadow()
+            .cloned()
+            .expect("shadowed external-image draw requires a painting drop shadow");
         let quality = image_quality(interpolation_quality);
         let (clear_destination, composite_operator) =
             external_image_composition(image.format(), self.state.alpha, composite_operator);
