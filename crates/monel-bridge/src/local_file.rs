@@ -34,8 +34,31 @@ impl LocalFileTaskCancellation {
     }
 }
 
+/// What a file URL retrieval has to produce.
+///
+/// The loader reads a file URL itself, so no origin server exists to interpret
+/// a request method. HEAD asks for metadata alone. Every other method
+/// retrieves the file, including the POST that HTML form submission produces
+/// when a form action is not an HTTP or HTTPS URL and the entity body is
+/// dropped.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum LocalFileRetrieval {
+    MetadataOnly,
+    Body,
+}
+
+impl LocalFileRetrieval {
+    fn for_method(method: &Method) -> Self {
+        if method == Method::HEAD {
+            Self::MetadataOnly
+        } else {
+            Self::Body
+        }
+    }
+}
+
 pub(super) struct LocalFileTask {
-    method: Method,
+    retrieval: LocalFileRetrieval,
     url: Url,
     headers: HeaderMap,
     allow_content_sniffing: bool,
@@ -50,14 +73,10 @@ impl LocalFileTask {
         headers: HeaderMap,
         allow_content_sniffing: bool,
     ) -> (Self, LocalFileTaskCancellation) {
-        assert!(
-            method == Method::GET || method == Method::HEAD,
-            "file URL request used unsupported method `{method}`"
-        );
         let (sender, cancellation) = oneshot::channel();
         (
             Self {
-                method,
+                retrieval: LocalFileRetrieval::for_method(&method),
                 url,
                 headers,
                 allow_content_sniffing,
@@ -113,7 +132,7 @@ impl LocalFileTask {
         let mut prefix = Vec::new();
         let content_type = if let Some(content_type) = mime_guess::from_path(&path).first_raw() {
             content_type.to_owned()
-        } else if self.method == Method::GET
+        } else if self.retrieval == LocalFileRetrieval::Body
             && self.allow_content_sniffing
             && range_start == 0
             && response_length != 0
@@ -149,7 +168,7 @@ impl LocalFileTask {
         if !self.send(sender, TaskEvent::Response(head)).await {
             return Ok(LocalFileTerminal::Cancelled);
         }
-        if self.method == Method::HEAD {
+        if self.retrieval == LocalFileRetrieval::MetadataOnly {
             return Ok(LocalFileTerminal::Completed);
         }
         if !prefix.is_empty() && !self.send(sender, TaskEvent::Data(prefix.clone())).await {
@@ -357,6 +376,26 @@ mod tests {
             }
         }
         events
+    }
+
+    #[tokio::test]
+    async fn form_submission_method_still_retrieves_the_file() {
+        let events = run_task(Method::POST, None).await;
+        let TaskEvent::Response(head) = &events[0] else {
+            panic!("first local file event was not a response");
+        };
+        assert_eq!(head.status, 200);
+        assert!(matches!(events.last(), Some(TaskEvent::Complete)));
+        let body = events
+            .iter()
+            .filter_map(|event| match event {
+                TaskEvent::Data(data) => Some(data.as_slice()),
+                _ => None,
+            })
+            .flatten()
+            .copied()
+            .collect::<Vec<_>>();
+        assert_eq!(body, b"<p>Monel local resource</p>");
     }
 
     #[tokio::test]

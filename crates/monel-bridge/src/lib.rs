@@ -1254,7 +1254,16 @@ impl NetworkSessionBridge {
             panic!("WebKit supplied an invalid network task URL `{url}`: {error}")
         });
         if response_url.scheme() == "file" {
-            assert!(upload.is_empty(), "file URL request carried an upload body");
+            // A file URL has no request body. HTML form submission to a scheme
+            // that is not HTTP(S) navigates to the action URL and drops the
+            // entity body, so record the discard and read the file.
+            if !upload.is_empty() {
+                tracing::debug!(
+                    url = %url,
+                    elements = upload.len(),
+                    "discarding the entity body of a file URL request"
+                );
+            }
             let method = Method::from_bytes(method.as_bytes())
                 .expect("WebKit supplied an invalid file request method");
             let headers = request_headers(headers);
@@ -1279,11 +1288,12 @@ impl NetworkSessionBridge {
                 terminal_delivered: false,
             });
         }
-        assert!(
-            matches!(response_url.scheme(), "http" | "https"),
-            "WebKit routed unsupported `{}` URL `{url}` to the Monel resource loader",
-            response_url.scheme()
-        );
+        if !matches!(response_url.scheme(), "http" | "https") {
+            return Box::new(NetworkTaskBridge::failed(format!(
+                "the Monel resource loader does not serve `{}` URLs: `{url}`",
+                response_url.scheme()
+            )));
+        }
         let (identifier, uri) = task_identity_and_uri(identifier, &url);
         let method = Method::from_bytes(method.as_bytes())
             .expect("WebKit supplied an invalid HTTP request method");
@@ -1397,6 +1407,24 @@ impl WebSocketTaskBridge {
 }
 
 impl NetworkTaskBridge {
+    /// A task whose only event is one terminal failure.
+    ///
+    /// A request the transport cannot serve is a property of the content, not
+    /// a violated invariant: any page may name a scheme this loader does not
+    /// implement, or attach a body to a request that cannot carry one. WebCore
+    /// already models that as a resource error, so report it as one. Aborting
+    /// the NetworkProcess instead would tear down every load in every page.
+    fn failed(failure: String) -> Self {
+        let (_sender, receiver) = async_channel::bounded(1);
+        Self {
+            receiver: Box::new(receiver),
+            pending_event: Some(TaskEvent::Failed(failure)),
+            cancellation: None,
+            upload_sender: None,
+            terminal_delivered: false,
+        }
+    }
+
     fn poll(&mut self) -> ffi::NetworkTaskEvent {
         assert!(
             !self.terminal_delivered,
@@ -1978,6 +2006,21 @@ mod tests {
     use url::Url;
 
     use super::{EVENT_CHANNEL_CAPACITY, NetworkTaskBridge, TaskEvent, ffi, sniff_content_type};
+
+    #[test]
+    fn unservable_request_reports_a_terminal_failure_instead_of_aborting() {
+        let mut task = NetworkTaskBridge::failed(
+            "the Monel resource loader does not serve `about` URLs: `about:blank`".to_owned(),
+        );
+
+        let event = task.poll();
+        assert_eq!(event.kind, ffi::NetworkEventKind::Failed);
+        assert_eq!(
+            event.error,
+            "the Monel resource loader does not serve `about` URLs: `about:blank`"
+        );
+        assert!(task.terminal_delivered);
+    }
 
     #[test]
     fn network_poll_coalesces_bounded_data_without_consuming_terminal_state() {
