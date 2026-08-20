@@ -712,10 +712,21 @@ RUST_LOG is unset, and it is unset in an XPC service unless it crosses as
 __XPC_RUST_LOG. It defaults to warnings now and both auxiliary processes
 write through to the browser's log.
 
-Its first use narrows this defect: loading an HDR image produces no Rust
-event at all before the process dies. The crash is in C++ ahead of the
-bridge, in the port's image path, not in the renderer. That is where to
-look next.
+Its first use narrows this defect to a minimal case. Neither half crashes
+alone:
+
+| Content                                   | Result             |
+| ----------------------------------------- | ------------------ |
+| HDR image, ordinary element                | loads and displays |
+| Ordinary image, `will-change: transform`   | loads and displays |
+| HDR image, `will-change: transform`        | WebContent dies    |
+
+So it takes an HDR image promoted to its own composited layer, and no Rust
+event is produced before the process dies, which puts the cause in C++
+ahead of the bridge: the path that hands a layer its image contents.
+`LayoutTests/fast/images/resources/gainmap-red-green-1920x1920.jpg` in a
+`will-change: transform` element reproduces it in the browser without the
+test harness.
 
 ### An image buffer the renderer declines has nowhere to go
 
