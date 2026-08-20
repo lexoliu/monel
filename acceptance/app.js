@@ -164,7 +164,29 @@ async function runCanvas2d() {
   context.fillRect(0, 0, 64, 64);
   const pixel = context.getImageData(32, 32, 1, 1).data;
   assert(pixel[0] === 24 && pixel[1] === 200 && pixel[2] === 120 && pixel[3] === 255, "Canvas 2D readback mismatch");
-  return "Canvas 2D rasterization and pixel readback passed.";
+
+  // One pattern painted twice records its image resource twice. A renderer
+  // that binds a texture per resource identity has to tolerate that, and the
+  // failure is a dead GPU process rather than a wrong pixel, so read back
+  // after both fills to prove the context survived them.
+  const tile = document.createElement("canvas");
+  tile.width = 16;
+  tile.height = 16;
+  const tileContext = tile.getContext("2d");
+  assert(tileContext, "Canvas 2D pattern tile context creation failed");
+  tileContext.fillStyle = "rgb(224 128 64)";
+  tileContext.fillRect(0, 0, 16, 16);
+  const pattern = context.createPattern(tile, "repeat");
+  assert(pattern, "Canvas 2D pattern creation failed");
+  context.fillStyle = pattern;
+  context.fillRect(0, 0, 32, 32);
+  context.fillRect(32, 32, 32, 32);
+  const first = context.getImageData(8, 8, 1, 1).data;
+  const second = context.getImageData(48, 48, 1, 1).data;
+  assert(first[0] === 224 && first[1] === 128 && first[2] === 64, "Canvas 2D first pattern fill mismatch");
+  assert(second[0] === 224 && second[1] === 128 && second[2] === 64, "Canvas 2D repeated pattern fill mismatch");
+
+  return "Canvas 2D rasterization, pixel readback, and a reused pattern passed.";
 }
 
 async function runWebGl2() {
