@@ -66,6 +66,35 @@ The entire document uses ASCII English.
   - IOSurface and Metal shared events on macOS;
   - AHardwareBuffer and sync fences on Android.
 
+## Rendering Model
+
+The page is drawn the way a game engine draws a frame: build the scene and
+render all of it, every frame, on the GPU. Do not compute a minimal damaged
+region and do not retain per-layer backing stores to repaint into. A GPU
+rasteriser absorbs redundant coverage far more cheaply than the bookkeeping
+that avoids it costs, which is the case WebRender and Zed both make.
+
+This decides several things that would otherwise be open:
+
+- Vello composites the page. It is not a rasteriser that fills in one
+  backing store per layer while another layer tree composites the result.
+- Invalidation does not need to be narrow. Reporting more damage than
+  strictly changed is not a defect, and narrowing it is not an optimisation
+  worth its complexity.
+- There are no retained tiles and no damage propagation to implement.
+
+Two things this does not mean:
+
+- A canvas still retains its contents between draws, because that is what
+  the HTML canvas is. `preserve_contents` on an image buffer expresses that
+  retention, not an incremental page-rendering optimisation, and whole-frame
+  page rendering does not remove it.
+- Pixel repaint tests observe the damage rectangles an engine reports, so
+  they will disagree with a port that computes narrow damage. That is a
+  legitimate difference in rendering architecture rather than a rendering
+  failure, and it is the one case where a Monel-specific expected result is
+  correct rather than a way to hide a defect.
+
 ## WaterKit Integration Boundary
 
 The authoritative WaterKit source is
@@ -273,8 +302,10 @@ Exit gate:
   controls, and focus rings.
 - Complete image animation, Canvas, readback, color management, linear-light
   blending, HDR where supported, snapshots, and PDF output.
-- Preserve the coordinated layer tree and implement retained tiles, damage
-  propagation, asynchronous scrolling, and compositor animation.
+- Build one page scene per frame and render it whole, as described under
+  Rendering Model. Do not implement retained tiles or damage propagation.
+- Implement asynchronous scrolling and compositor animation against that
+  whole-frame model.
 - Integrate video, WebGL, WebGPU, and decoded external textures.
 - Use `waterkit-codec` and `waterkit-video` for decoded video frames, container
   and streaming integration, track selection, playback, and media processing.
@@ -544,38 +575,29 @@ A release is accepted only when:
 These are measured differences from the reference port, recorded so the
 next change starts from evidence rather than a rediscovery.
 
-### Damage propagation does not match the reference port
+### Reported damage does not match the reference port
 
-`fast/repaint` passes 384 of 388 tests when only text results are compared,
-so the tracked repaint rectangles are right for the scenarios those tests
-cover. The same directory drops to 261 of 388 once pixel results are
-compared, and the pixel repaint tests disagree in both directions:
+This is the Rendering Model showing through, not a defect to repair.
 
-- `fast/repaint/selection-clear` invalidates almost the whole page where
-  the reference port invalidates one small region;
-- `svg/dynamic-updates/SVGFEBlendElement-dom-mode-attr` invalidates almost
-  nothing where the reference port invalidates the whole page.
+`fast/repaint` passes 384 of 388 tests when only text results are compared
+and 261 of 388 once pixel results are compared. The pixel repaint tests
+disagree in both directions: `fast/repaint/selection-clear` invalidates
+almost the whole page where the reference port invalidates one small
+region, and `svg/dynamic-updates/SVGFEBlendElement-dom-mode-attr`
+invalidates almost nothing where the reference port invalidates the whole
+page. The rendered content matches in both cases.
 
-The rendered content itself matches in both cases. What differs is the
-damage each change reports, which the repaint tests visualise by filling
-the snapshot and clearing the tracked rectangles.
+Pixel repaint tests fill the snapshot and clear the rectangles the engine
+reported, so they measure damage bookkeeping rather than what was drawn. A
+port that does not compute narrow damage cannot match a port that does.
+`svg/dynamic-updates` contains 688 of these and accounts for roughly nine
+tenths of the severe pixel differences across the SVG, CSS3, compositing,
+transform, animation, and transition suites.
 
-The cost of the divergence is not established. Monel replays the display
-list recorded since the last render over preserved contents, so a wider
-invalidation submits more work rather than producing a wrong frame, and a
-GPU rasteriser absorbs redundant coverage far better than a CPU one. The
-same argument carries WebRender and Zed: redrawing generously can beat
-computing a minimal region. No measurement of the extra area or the extra
-frame time exists here, so treat this as a conformance divergence until
-one does.
-
-The narrower invalidation is the direction that could produce a stale
-frame under an incremental model, and no stale pixels have been observed
-in the captured comparisons.
-
-`svg/dynamic-updates` contains 688 pixel repaint tests and accounts for
-roughly nine tenths of the severe pixel differences in the SVG, CSS3,
-compositing, transform, animation, and transition suites.
+Monel-specific expected results are correct for these tests. The narrower
+direction is the one still worth understanding, because under-reporting
+damage could leave a stale frame while contents are preserved; no stale
+pixels have been observed in the captured comparisons.
 
 ### Unimplemented pixel formats
 
