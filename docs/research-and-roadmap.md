@@ -689,13 +689,27 @@ ms frame and drops MotionMark to 3.98. Both were reverted. The stages
 inside the GPU process sum to about 4 ms of a 25 ms frame; the cost is not
 concentrated there.
 
-### Unimplemented pixel formats
+### Wide gamut is implemented; high dynamic range is not diagnosed
 
-`RGB10` and `RGBA16F` external images terminate with a typed diagnostic.
-This covers the HDR canvas and HDR image tests, and it is the likely cause
-of image-based lighting rendering dark: a three.js scene lit by a
-`PMREMGenerator` environment map needs half-float render targets, and the
-same scene renders correctly in the reference browser.
+`rgb10a2unorm` is now presented through a render pass, because WebGPU
+defines storage textures for a fixed set of formats and that is not one of
+them. No log carries an unfinished pixel format any more, and `fast/canvas`
+with `fast/images` fell from 22 crashes to 18; the four tests that stopped
+crashing render and differ in content instead.
+
+Ten HDR image tests still terminate. What is known: the format never
+reaches the sink as unfinished, so the surface format is not the cause; the
+test harness reports the GPU process terminating while the browser reports
+the WebContent process doing so, which may be a cascade or two causes.
+What is missing is any message. The processes write no diagnostic on this
+path, and the system crash reports that carried the earlier Rust panics
+were cleared while this session ran, so the channel that identified every
+other crash is not available for this one.
+
+The next step is a diagnostic channel rather than a fix: route the Rust
+subscriber at a sink a parent can always read, or catch the child under a
+debugger. Guessing without one is what produced the reverted attempts
+recorded above.
 
 ### An image buffer the renderer declines has nowhere to go
 
