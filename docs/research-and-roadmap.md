@@ -538,3 +538,47 @@ A release is accepted only when:
 - Missing required upstream functionality is implemented properly instead of
   being replaced by another renderer, another browser network backend, or a
   reduced feature.
+
+## Known Divergences
+
+These are measured differences from the reference port, recorded so the
+next change starts from evidence rather than a rediscovery.
+
+### Damage propagation does not match the reference port
+
+`fast/repaint` passes 384 of 388 tests when only text results are compared,
+so the tracked repaint rectangles are right for the scenarios those tests
+cover. The same directory drops to 261 of 388 once pixel results are
+compared, and the pixel repaint tests disagree in both directions:
+
+- `fast/repaint/selection-clear` invalidates almost the whole page where
+  the reference port invalidates one small region;
+- `svg/dynamic-updates/SVGFEBlendElement-dom-mode-attr` invalidates almost
+  nothing where the reference port invalidates the whole page.
+
+The rendered content itself matches in both cases. What differs is the
+damage each change reports, which the repaint tests visualise by filling
+the snapshot and clearing the tracked rectangles.
+
+This costs more than test results. Over-invalidation repaints the whole
+page for an ordinary selection change, so the divergence is a performance
+defect in normal browsing, not only a conformance one.
+
+`svg/dynamic-updates` contains 688 pixel repaint tests and accounts for
+roughly nine tenths of the severe pixel differences in the SVG, CSS3,
+compositing, transform, animation, and transition suites.
+
+### Unimplemented pixel formats
+
+`RGB10` and `RGBA16F` external images terminate with a typed diagnostic.
+This covers the HDR canvas and HDR image tests, and it is the likely cause
+of image-based lighting rendering dark: a three.js scene lit by a
+`PMREMGenerator` environment map needs half-float render targets, and the
+same scene renders correctly in the reference browser.
+
+### Oversized image buffers have no accelerated backing
+
+A canvas beyond the device's maximum 2D texture dimension is declined by
+the Vello backend, which the browser reports as a failed canvas. The GPU
+process has no second backend to fall through to, so the oversized-canvas
+tests still terminate it.
