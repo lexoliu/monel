@@ -697,9 +697,30 @@ of image-based lighting rendering dark: a three.js scene lit by a
 `PMREMGenerator` environment map needs half-float render targets, and the
 same scene renders correctly in the reference browser.
 
-### Oversized image buffers have no accelerated backing
+### An image buffer the renderer declines has nowhere to go
 
-A canvas beyond the device's maximum 2D texture dimension is declined by
-the Vello backend, which the browser reports as a failed canvas. The GPU
-process has no second backend to fall through to, so the oversized-canvas
-tests still terminate it.
+`RemoteRenderingBackend` gives the Monel port one case for both
+`Accelerated` and `Unaccelerated`, and that case only tries
+`ImageBufferVelloBackend`. Every other port falls through to
+`ImageBufferShareableBitmapBackend` when its accelerated backend declines.
+Monel falls through to nothing, so a declined buffer becomes a null buffer
+and the process that asked for it dies.
+
+Two kinds of buffer are declined today. A canvas beyond the device's
+maximum 2D texture dimension is declined by size; the browser reports that
+as a failed canvas and keeps running, while the test runner still
+terminates. A wide gamut buffer would have to be declined by format,
+because `rgb10a2unorm` is not a WebGPU storage format and the presenter
+writes through a storage texture; declining it was tried and reverted,
+because WebCore has no path for that null and the WebContent process
+enters a crash loop with no diagnostic, which is worse than the renderer
+aborting with the format in the message.
+
+Falling through to a bitmap backend would fix both and is what every other
+port does, but this plan forbids it: every page-painting operation routes
+through Vello and no production renderer fallback exists. The
+contract-consistent answers are to present `rgb10a2unorm` through a render
+pass rather than a storage texture, and to tile a canvas larger than the
+texture limit the way oversized native images are already tiled. Whether
+the contract should keep that position for buffers the GPU genuinely
+cannot back is a decision for the plan, not for the code.
