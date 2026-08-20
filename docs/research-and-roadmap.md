@@ -643,29 +643,29 @@ only a philosophy. One page scene submits once. The present arrangement
 submits once per backing store, so the cost grows with how the page happens
 to be divided into layers, which is not a property the page controls.
 
-Inside the submission, the cost is a wait. `RenderRuntime::render` ends by
-polling the device to completion, so the CPU stops until the GPU has
-finished the frame and nothing pipelines. That is the blocking of a GPU
-submission path this plan prohibits, and it explains why the measured cost
-tracks target area: the area is what is being waited on.
+Inside the submission the cost is not what it first appears. Two
+experiments narrowed it:
 
-Removing the wait is not the fix. The frame's readiness is published to
-other processes by a Metal shared event encoded on the same queue, which
-does order after the frame, but the readback paths inside this process do
-not consult it: `getPixelBuffer` reads the surface directly. Dropping the
-wait takes `fast/canvas` from 529 expected results to 360, with text
-failures rising from 26 to 159, which is a canvas reading pixels the GPU
-has not written yet.
+`RenderRuntime::render` ends by polling the device to completion, so the
+CPU stops until the GPU has finished and nothing pipelines. Removing that
+poll outright takes `fast/canvas` from 529 expected results to 360, with
+text failures rising from 26 to 159: the Metal shared event orders the
+frame for other processes, but `getPixelBuffer` reads the surface in this
+one without consulting it.
 
-The wait has to become precise rather than absent. A frame that nobody
-reads back should not wait at all, and a readback should wait for the frame
-it reads. That means every consumer of the surface inside the GPU process
-has to state whether it needs a finished frame, which is a change to those
-paths and not to the submission.
+Making the wait precise instead, so only the readback paths ask for a
+finished frame, keeps correctness at 527 expected results and 26 text
+failures. It does not buy the frame back. An empty Paths frame goes from
+26.29 ms to 24.86 ms and the MotionMark score falls from 8.51 to 3.98, so
+the change was reverted.
 
-This is also why Speedometer shows nothing wrong. It is bound by DOM work
-and JavaScript and presents few frames, so a fixed per-frame cost barely
-registers. Whole-frame page rendering makes this cost matter more, not less.
+That the wait is worth only 1.5 ms settles where the time is not. The
+stages measured in the GPU process sum to about 4 ms: 0.01 ms of display
+list replay, 2.5 to 4 ms of submission, 0.01 ms of frame signal. An empty
+frame costs 25 ms end to end. The remaining 20 ms is outside the path this
+probe covers, in the frame pipeline that surrounds it: recording, the
+process hop, compositing, and presentation scheduling. Instrument those
+before changing anything in the renderer again.
 
 ### Unimplemented pixel formats
 
