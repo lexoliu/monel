@@ -1,6 +1,6 @@
 //! Vello scene recording for `WebCore` display-list operations.
 
-use std::{num::NonZeroU32, rc::Rc, sync::Arc};
+use std::{collections::HashSet, num::NonZeroU32, rc::Rc, sync::Arc};
 
 #[cfg(target_os = "linux")]
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
@@ -3055,7 +3055,7 @@ impl VelloScene {
         );
         SceneSubmission {
             scene: self.scene,
-            external_images: self.external_images,
+            external_images: unique_external_images(self.external_images),
             filtered_images: self.filtered_images,
             pattern_images: self.pattern_images,
         }
@@ -3629,6 +3629,20 @@ fn filter_parameter(value: f64) -> f32 {
         "Vello filter parameter {value} does not fit a GPU stage parameter"
     );
     value as f32
+}
+
+/// Keeps one entry per image resource identity.
+///
+/// A paint records its image every time it is used, so two shapes filled with
+/// the same pattern record the same resource twice. Vello binds a texture to a
+/// resource identity and rejects binding one that already has an override, so
+/// the duplicate has to be gone before the submission reaches the renderer.
+fn unique_external_images(images: Vec<ExternalImage>) -> Vec<ExternalImage> {
+    let mut seen = HashSet::new();
+    images
+        .into_iter()
+        .filter(|image| seen.insert(image.image.data.id()))
+        .collect()
 }
 
 fn webcore_gradient(
