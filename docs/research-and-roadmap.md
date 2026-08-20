@@ -706,10 +706,16 @@ path, and the system crash reports that carried the earlier Rust panics
 were cleared while this session ran, so the channel that identified every
 other crash is not available for this one.
 
-The next step is a diagnostic channel rather than a fix: route the Rust
-subscriber at a sink a parent can always read, or catch the child under a
-debugger. Guessing without one is what produced the reverted attempts
-recorded above.
+The channel now exists. The subscriber in the bridge admitted no events,
+because an environment filter built from RUST_LOG alone admits nothing when
+RUST_LOG is unset, and it is unset in an XPC service unless it crosses as
+__XPC_RUST_LOG. It defaults to warnings now and both auxiliary processes
+write through to the browser's log.
+
+Its first use narrows this defect: loading an HDR image produces no Rust
+event at all before the process dies. The crash is in C++ ahead of the
+bridge, in the port's image path, not in the renderer. That is where to
+look next.
 
 ### An image buffer the renderer declines has nowhere to go
 
