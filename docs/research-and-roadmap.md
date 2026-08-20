@@ -743,11 +743,21 @@ process hangs on a condition variable and something kills it for being
 unresponsive; "WebContent process crashed" is how a killed process is
 reported. That is why it writes no assertion and no fault.
 
-So the defect to look for is a deadlock on the path that gives a composited
-layer an HDR image, most likely a wait for a reply that never comes. The
-remaining step is to read the stack while it is still hung, which needs the
-unresponsive-process kill suppressed first; `sample` cannot do it, because
-the task port of an XPC service is not available to it.
+Watching both processes shows the GPU process restarting several times for
+each WebContent restart, so the GPU process fails first and WebContent
+waits for a reply that never comes. It is not memory: the WebContent
+resident size peaks near 110 MB, far under any pressure kill.
+
+Instrumenting the renderer entry point rules it out as well. Loading the
+page drives fifty renders, eight of them the RGB10 surface the HDR layer
+needs, and every one of them imports its surface and completes. So the
+GPU process fails somewhere other than `render_external_image`, and the
+render pass added for `rgb10a2unorm` is not the cause.
+
+The remaining step is to read the stack while the process is still alive.
+`sample` cannot: the task port of an XPC service is not available to it. A
+debugger can attach, but it observes the `SIGKILL` after the fact, so the
+kill has to be suppressed or the process interrupted before it arrives.
 
 ### An image buffer the renderer declines has nowhere to go
 
