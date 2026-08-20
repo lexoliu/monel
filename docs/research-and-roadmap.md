@@ -618,10 +618,30 @@ Every suite that does rebuild one pays 22 to 27 ms before drawing anything,
 which caps it near 40 frames per second whatever it draws, and MotionMark
 scores that as the floor.
 
-The path to examine is what a frame costs between the display list and the
-composited surface: list replay, scene construction, GPU submission, and the
-IOSurface handoff. The measured frame times are in the recorded run; the
-distribution of that cost across those stages is not yet measured.
+Timing those stages in the GPU process locates it. Over 120 frames of a
+canvas animation, per image buffer:
+
+| Buffer    | Display list replay | Vello submit | Frame signal |
+| --------- | ------------------- | ------------ | ------------ |
+| 800x600   | 0.00 ms             | 2.48 ms      | 0.01 ms      |
+| 1024x1024 | 0.01 ms             | 4.06 ms      | 0.01 ms      |
+| 1024x586  | 0.01 ms             | 3.35 ms      | 0.01 ms      |
+
+Replaying the display list across the CXX boundary is free, and so is the
+Metal frame signal. The cost is the Vello submission, and it tracks target
+area rather than content: submitting a page-sized 3024 by 1748 scene holding
+one small rectangle measures 5.56 ms at the median in
+`a_trivial_frame_costs_less_than_the_frame_budget`.
+
+A frame renders several image buffers, one per layer backing store and one
+per canvas, and pays that submission for each. Four buffers at 3.5 ms is
+most of a 60 Hz budget before any content is drawn, which is the fixed cost
+the benchmark measures.
+
+This is the argument for the Rendering Model as an implementation and not
+only a philosophy. One page scene submits once. The present arrangement
+submits once per backing store, so the cost grows with how the page happens
+to be divided into layers, which is not a property the page controls.
 
 This is also why Speedometer shows nothing wrong. It is bound by DOM work
 and JavaScript and presents few frames, so a fixed per-frame cost barely
