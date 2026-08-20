@@ -242,6 +242,7 @@ impl NativeImageDescriptor {
             0 => NativeImageFormat::Rgba8,
             1 => NativeImageFormat::Bgrx8,
             2 => NativeImageFormat::Bgra8,
+            3 => NativeImageFormat::Rgb10a2,
             _ => panic!(
                 "WebCore supplied unfinished Vello external-image pixel format {pixel_format}"
             ),
@@ -465,6 +466,9 @@ pub enum NativeImageFormat {
     Bgrx8,
     /// Blue, green, red, alpha.
     Bgra8,
+    /// Ten bits per colour channel with two bits of alpha, for wide gamut and
+    /// high dynamic range surfaces.
+    Rgb10a2,
 }
 
 /// Geometry and compositing state for one external image draw.

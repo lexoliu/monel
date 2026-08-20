@@ -98,6 +98,46 @@ struct PresentationPipelines {
     rgba: TextureConverter,
     bgra: TextureConverter,
     bgrx: TextureConverter,
+    rgb10a2: AttachmentPresenter,
+}
+
+impl PresentationPipelines {
+    fn select(&self, format: NativeImageFormat) -> SurfacePresenter<'_> {
+        match format {
+            NativeImageFormat::Rgba8 => SurfacePresenter::Storage(&self.rgba),
+            NativeImageFormat::Bgrx8 => SurfacePresenter::Storage(&self.bgrx),
+            NativeImageFormat::Bgra8 => SurfacePresenter::Storage(&self.bgra),
+            NativeImageFormat::Rgb10a2 => SurfacePresenter::Attachment(&self.rgb10a2),
+        }
+    }
+}
+
+/// The pass that writes a rendered scene into one surface format.
+enum SurfacePresenter<'pipelines> {
+    /// A compute pass writing a storage texture.
+    Storage(&'pipelines TextureConverter),
+    /// A render pass, for a format with no storage texture form.
+    Attachment(&'pipelines AttachmentPresenter),
+}
+
+impl SurfacePresenter<'_> {
+    fn convert(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        source: &wgpu::Texture,
+        destination: &wgpu::Texture,
+        size: RenderSize,
+    ) {
+        match self {
+            Self::Storage(converter) => {
+                converter.convert(device, queue, source, destination, size);
+            }
+            Self::Attachment(presenter) => {
+                presenter.convert(device, queue, source, destination, size);
+            }
+        }
+    }
 }
 
 struct RenderResources {
@@ -173,6 +213,11 @@ fn create_render_resources(device: &wgpu::Device) -> Result<RenderResources, Ren
                 "Monel opaque BGRX presenter",
                 wgpu::TextureFormat::Bgra8Unorm,
                 include_str!("shaders/present_opaque_iosurface.wgsl"),
+            ),
+            rgb10a2: AttachmentPresenter::new(
+                device,
+                "Monel wide gamut presenter",
+                wgpu::TextureFormat::Rgb10a2Unorm,
             ),
         },
     })
@@ -363,7 +408,9 @@ impl RenderRuntime {
             };
             let converter = match target_format {
                 NativeImageFormat::Bgrx8 => &self.opaque_source_to_rgba,
-                NativeImageFormat::Rgba8 | NativeImageFormat::Bgra8 => &self.bgra_to_rgba,
+                NativeImageFormat::Rgba8
+                | NativeImageFormat::Bgra8
+                | NativeImageFormat::Rgb10a2 => &self.bgra_to_rgba,
             };
             converter.convert(
                 &self.device,
@@ -389,11 +436,7 @@ impl RenderRuntime {
                 base_color,
             )?;
         }
-        let presenter = match target_format {
-            NativeImageFormat::Rgba8 => &self.presenters.rgba,
-            NativeImageFormat::Bgrx8 => &self.presenters.bgrx,
-            NativeImageFormat::Bgra8 => &self.presenters.bgra,
-        };
+        let presenter = self.presenters.select(target_format);
         presenter.convert(
             &self.device,
             &self.queue,
@@ -434,11 +477,7 @@ impl RenderRuntime {
             &mask,
             target.size(),
         );
-        let presenter = match target_format {
-            NativeImageFormat::Rgba8 => &self.presenters.rgba,
-            NativeImageFormat::Bgrx8 => &self.presenters.bgrx,
-            NativeImageFormat::Bgra8 => &self.presenters.bgra,
-        };
+        let presenter = self.presenters.select(target_format);
         presenter.convert(
             &self.device,
             &self.queue,
@@ -964,7 +1003,9 @@ impl RenderRuntime {
             );
             let converter = match image.format {
                 NativeImageFormat::Bgrx8 => &self.opaque_source_to_rgba,
-                NativeImageFormat::Rgba8 | NativeImageFormat::Bgra8 => &self.bgra_to_rgba,
+                NativeImageFormat::Rgba8
+                | NativeImageFormat::Bgra8
+                | NativeImageFormat::Rgb10a2 => &self.bgra_to_rgba,
             };
             converter.convert(
                 &self.device,
@@ -1139,6 +1180,10 @@ impl RenderRuntime {
             NativeImageFormat::Bgrx8 | NativeImageFormat::Bgra8 => {
                 (wgpu::TextureFormat::Bgra8Unorm, MTLPixelFormat::BGRA8Unorm)
             }
+            NativeImageFormat::Rgb10a2 => (
+                wgpu::TextureFormat::Rgb10a2Unorm,
+                MTLPixelFormat::RGB10A2Unorm,
+            ),
         };
         let descriptor = wgpu::TextureDescriptor {
             label: Some("Monel Vello IOSurface"),
@@ -1151,8 +1196,13 @@ impl RenderRuntime {
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
             format: wgpu_format,
-            usage: wgpu::TextureUsages::STORAGE_BINDING
-                | wgpu::TextureUsages::TEXTURE_BINDING
+            // A wide gamut surface is written by a render pass, because
+            // rgb10a2unorm has no storage texture form; every other format is
+            // written by a compute pass through a storage binding.
+            usage: match format {
+                NativeImageFormat::Rgb10a2 => wgpu::TextureUsages::RENDER_ATTACHMENT,
+                _ => wgpu::TextureUsages::STORAGE_BINDING,
+            } | wgpu::TextureUsages::TEXTURE_BINDING
                 | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
         };
@@ -3382,6 +3432,120 @@ fn rgba_storage_texture(device: &wgpu::Device, size: RenderSize, label: &str) ->
             | wgpu::TextureUsages::COPY_SRC,
         view_formats: &[],
     })
+}
+
+/// Writes a rendered scene into a surface that cannot be a storage texture.
+///
+/// WebGPU defines storage textures for a fixed set of formats, and
+/// `rgb10a2unorm` is not one of them, so a wide gamut surface cannot be written
+/// by the compute presenters. Draw it as a render attachment instead. The
+/// fragment stage premultiplies exactly as those presenters do.
+struct AttachmentPresenter {
+    bind_group_layout: wgpu::BindGroupLayout,
+    pipeline: wgpu::RenderPipeline,
+}
+
+impl AttachmentPresenter {
+    fn new(device: &wgpu::Device, label: &str, destination_format: wgpu::TextureFormat) -> Self {
+        let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some(label),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: false,
+                },
+                count: None,
+            }],
+        });
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some(label),
+            bind_group_layouts: &[Some(&bind_group_layout)],
+            immediate_size: 0,
+        });
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some(label),
+            source: wgpu::ShaderSource::Wgsl(
+                include_str!("shaders/present_attachment.wgsl").into(),
+            ),
+        });
+        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some(label),
+            layout: Some(&pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vertex"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                buffers: &[],
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fragment"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: destination_format,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+        Self {
+            bind_group_layout,
+            pipeline,
+        }
+    }
+
+    fn convert(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        source: &wgpu::Texture,
+        destination: &wgpu::Texture,
+        _size: RenderSize,
+    ) {
+        let source_view = source.create_view(&wgpu::TextureViewDescriptor::default());
+        let destination_view = destination.create_view(&wgpu::TextureViewDescriptor::default());
+        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("Monel attachment presentation bind group"),
+            layout: &self.bind_group_layout,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::TextureView(&source_view),
+            }],
+        });
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("Monel attachment presentation encoder"),
+        });
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("Monel attachment presentation pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &destination_view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_pipeline(&self.pipeline);
+            pass.set_bind_group(0, &bind_group, &[]);
+            pass.draw(0..3, 0..1);
+        }
+        queue.submit([encoder.finish()]);
+    }
 }
 
 struct TextureConverter {
