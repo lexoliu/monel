@@ -658,8 +658,13 @@ The callback is free either way, so none of this is script or recording. A
 normal canvas holds 60 frames per second. A canvas the size of the window
 runs at 38. The slope is about 3.1 ms per megapixel.
 
-The renderer is roughly 40 percent of that. The rest is the surface handoff,
-compositing, and presentation, which scale with area as well.
+Holding the window and the DOM fixed and animating a CSS transform instead
+of redrawing the canvas gives 15.93 ms, which is the display interval: the
+page composites at full rate and the cost above is the canvas redraw alone,
+7.61 ms of it. The renderer accounts for about 5.4 ms of that at this size,
+so it holds roughly seventy percent and the surface handoff and the extra
+layer composite hold the remaining two. Page compositing is not the problem;
+producing the canvas surface is.
 
 Reusing the render target and the previous-frame copy instead of allocating
 both every frame took the renderer's share of a 3024 by 1748 trivial frame
