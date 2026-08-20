@@ -643,6 +643,26 @@ only a philosophy. One page scene submits once. The present arrangement
 submits once per backing store, so the cost grows with how the page happens
 to be divided into layers, which is not a property the page controls.
 
+Inside the submission, the cost is a wait. `RenderRuntime::render` ends by
+polling the device to completion, so the CPU stops until the GPU has
+finished the frame and nothing pipelines. That is the blocking of a GPU
+submission path this plan prohibits, and it explains why the measured cost
+tracks target area: the area is what is being waited on.
+
+Removing the wait is not the fix. The frame's readiness is published to
+other processes by a Metal shared event encoded on the same queue, which
+does order after the frame, but the readback paths inside this process do
+not consult it: `getPixelBuffer` reads the surface directly. Dropping the
+wait takes `fast/canvas` from 529 expected results to 360, with text
+failures rising from 26 to 159, which is a canvas reading pixels the GPU
+has not written yet.
+
+The wait has to become precise rather than absent. A frame that nobody
+reads back should not wait at all, and a readback should wait for the frame
+it reads. That means every consumer of the surface inside the GPU process
+has to state whether it needs a finished frame, which is a change to those
+paths and not to the submission.
+
 This is also why Speedometer shows nothing wrong. It is bound by DOM work
 and JavaScript and presents few frames, so a fixed per-frame cost barely
 registers. Whole-frame page rendering makes this cost matter more, not less.
