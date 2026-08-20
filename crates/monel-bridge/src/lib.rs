@@ -1289,6 +1289,11 @@ impl NetworkSessionBridge {
             });
         }
         if !matches!(response_url.scheme(), "http" | "https") {
+            tracing::warn!(
+                url = %url,
+                scheme = response_url.scheme(),
+                "declining a request whose scheme the loader does not serve"
+            );
             return Box::new(NetworkTaskBridge::failed(format!(
                 "the Monel resource loader does not serve `{}` URLs: `{url}`",
                 response_url.scheme()
