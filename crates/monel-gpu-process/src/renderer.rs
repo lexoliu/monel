@@ -175,7 +175,7 @@ impl PageRenderer {
         target: &PageTexture,
         previous_texture: wgpu::Texture,
         base_color: Color,
-    ) -> Result<(), vello::Error> {
+    ) -> Result<wgpu::Texture, vello::Error> {
         let previous_image = ImageData {
             data: Blob::new(Arc::new(Vec::<u8>::new())),
             format: ImageFormat::Rgba8,
@@ -200,13 +200,13 @@ impl PageRenderer {
         composed.draw_image(&previous_image, Affine::IDENTITY);
         composed.append(scene, None);
         let result = self.render(device, queue, &composed, target, base_color);
-        assert!(
-            self.renderer
-                .override_image(&previous_image, None)
-                .is_some(),
-            "Vello previous-frame image identity was not registered"
-        );
-        result
+        // Vello hands the texture back when the override is cleared. Return it
+        // so a caller can keep it instead of allocating another one next frame.
+        let released = self
+            .renderer
+            .override_image(&previous_image, None)
+            .expect("Vello previous-frame image identity was not registered");
+        result.map(|()| released.texture)
     }
 
     /// Binds a GPU texture to the image resource identity encoded in a scene.

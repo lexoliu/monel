@@ -71,6 +71,8 @@ pub struct RenderRuntime {
     presenters: PresentationPipelines,
     /// Reused destination for the Vello pass, kept across frames.
     scratch_target: Option<PageTexture>,
+    /// Reused copy of the previous frame, kept across frames.
+    preserved_source: Option<wgpu::Texture>,
     #[cfg(target_os = "macos")]
     metal_frame_event: Retained<ProtocolObject<dyn MTLSharedEvent>>,
     #[cfg(target_os = "macos")]
@@ -270,6 +272,7 @@ impl RenderRuntime {
             filter_bounds,
             presenters,
             scratch_target: None,
+            preserved_source: None,
             #[cfg(target_os = "macos")]
             metal_frame_event,
             #[cfg(target_os = "macos")]
@@ -347,8 +350,17 @@ impl RenderRuntime {
             ),
         };
         if preserve_contents {
-            let previous =
-                self.create_rgba_texture(target.size(), "Monel preserved IOSurface content");
+            // Reuse the previous-frame copy the same way. The converter fills
+            // it completely before every render, so nothing survives a frame.
+            let previous = match self.preserved_source.take() {
+                Some(existing)
+                    if existing.width() == target.size().width.get()
+                        && existing.height() == target.size().height.get() =>
+                {
+                    existing
+                }
+                _ => self.create_rgba_texture(target.size(), "Monel preserved IOSurface content"),
+            };
             let converter = match target_format {
                 NativeImageFormat::Bgrx8 => &self.opaque_source_to_rgba,
                 NativeImageFormat::Rgba8 | NativeImageFormat::Bgra8 => &self.bgra_to_rgba,
@@ -360,14 +372,14 @@ impl RenderRuntime {
                 &previous,
                 target.size(),
             );
-            self.renderer.render_over_texture(
+            self.preserved_source = Some(self.renderer.render_over_texture(
                 &self.device,
                 &self.queue,
                 &submission.scene,
                 &render_target,
                 previous,
                 base_color,
-            )?;
+            )?);
         } else {
             self.renderer.render(
                 &self.device,
@@ -3504,6 +3516,12 @@ mod tests {
 
     #[test]
     fn a_trivial_frame_costs_less_than_the_frame_budget() {
+        for preserve in [false, true] {
+            trivial_frame_cost(preserve);
+        }
+    }
+
+    fn trivial_frame_cost(preserve: bool) {
         let mut runtime = RenderRuntime::new().expect("real Monel render runtime");
         let size = RenderSize {
             width: NonZeroU32::new(3024).expect("nonzero width"),
@@ -3528,14 +3546,14 @@ mod tests {
             };
             let started = std::time::Instant::now();
             runtime
-                .render(&submission, &target, NativeImageFormat::Rgba8, false)
+                .render(&submission, &target, NativeImageFormat::Rgba8, preserve)
                 .expect("frame render");
             timings.push(started.elapsed().as_secs_f64() * 1000.0);
         }
         timings.sort_by(|a, b| a.partial_cmp(b).expect("finite timings"));
         let median = timings[timings.len() / 2];
         println!(
-            "trivial frame median {median:.2} ms over {} frames",
+            "trivial frame median {median:.2} ms over {} frames (preserve = {preserve})",
             timings.len()
         );
         println!(
