@@ -737,10 +737,17 @@ What has been ruled out, so it need not be rechecked:
 - The surface pixel format. No log carries an unfinished one since
   `rgb10a2unorm` was implemented.
 
-The process dies without writing anything, which reads as a fault rather
-than an assertion, and the system crash reports that would show the stack
-were cleared during the session that found this. A debugger attached to
-the WebContent service is the next instrument.
+It is not a crash. A debugger attached to the WebContent service catches it
+stopping on `SIGKILL`, on the main thread, inside `__psynch_cvwait`. The
+process hangs on a condition variable and something kills it for being
+unresponsive; "WebContent process crashed" is how a killed process is
+reported. That is why it writes no assertion and no fault.
+
+So the defect to look for is a deadlock on the path that gives a composited
+layer an HDR image, most likely a wait for a reply that never comes. The
+remaining step is to read the stack while it is still hung, which needs the
+unresponsive-process kill suppressed first; `sample` cannot do it, because
+the task port of an XPC service is not available to it.
 
 ### An image buffer the renderer declines has nowhere to go
 
