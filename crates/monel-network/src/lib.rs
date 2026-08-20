@@ -9,6 +9,8 @@ use std::{
     fmt::{self, Debug, Formatter},
     num::NonZeroU64,
     path::PathBuf,
+    pin::Pin,
+    task::{Context, Poll},
 };
 
 use async_stream::stream;
@@ -16,7 +18,7 @@ use bytes::Bytes;
 use http_body_util::{BodyExt, Empty, StreamBody, combinators::UnsyncBoxBody};
 use hyper::{
     HeaderMap, Method, Request, StatusCode, Uri, Version,
-    body::{Body, Frame, Incoming},
+    body::{Body, Frame, Incoming, SizeHint},
 };
 use hyper_rustls::{HttpsConnector, HttpsConnectorBuilder};
 use hyper_util::{
@@ -90,6 +92,51 @@ impl NetworkUploadFile {
     }
 }
 
+/// An upload that states the length `WebCore` already knows.
+///
+/// Hyper frames a body of unknown length with chunked transfer-encoding.
+/// HTTP/1.0 does not define chunked, so an upload that cannot state its length
+/// cannot be sent to a server that answers 1.0 at all: the request never
+/// reaches the wire. Every upload element except a producer-driven stream knows
+/// its length before the body starts, so report it and let Hyper send a
+/// content length instead.
+struct SizedUpload {
+    inner: RequestBody,
+    length: u64,
+}
+
+impl Body for SizedUpload {
+    type Data = Bytes;
+    type Error = RequestBodyError;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        context: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        Pin::new(&mut self.inner).poll_frame(context)
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.inner.is_end_stream()
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        SizeHint::with_exact(self.length)
+    }
+}
+
+/// The exact length of an upload, when every element declares one.
+fn upload_length(elements: &[NetworkUploadElement]) -> Option<u64> {
+    elements.iter().try_fold(0_u64, |total, element| {
+        let length = match element {
+            NetworkUploadElement::Data(data) => u64::try_from(data.len()).ok()?,
+            NetworkUploadElement::File(file) => file.length?,
+            NetworkUploadElement::Pending(_) => return None,
+        };
+        total.checked_add(length)
+    })
+}
+
 /// Creates a request body that preserves form-data element order while
 /// reading file ranges asynchronously with bounded memory.
 ///
@@ -98,6 +145,7 @@ impl NetworkUploadFile {
 /// Panics only if the target cannot represent a 64 KiB read size as `usize`
 /// or `u64`, which excludes every supported Monel target.
 pub fn upload_request_body(elements: Vec<NetworkUploadElement>) -> RequestBody {
+    let length = upload_length(&elements);
     let stream = stream! {
         for element in elements {
             match element {
@@ -154,7 +202,15 @@ pub fn upload_request_body(elements: Vec<NetworkUploadElement>) -> RequestBody {
             }
         }
     };
-    request_body(StreamBody::new(stream))
+    let body = request_body(StreamBody::new(stream));
+    match length {
+        Some(length) => SizedUpload {
+            inner: body,
+            length,
+        }
+        .boxed_unsync(),
+        None => body,
+    }
 }
 
 /// Errors produced while constructing or executing the production transport.
@@ -773,13 +829,14 @@ mod tests {
     use http_body_util::{BodyExt, Full, StreamBody};
     use hyper::{Request, Response, body::Frame, server::conn::http1, service::service_fn};
     use hyper_util::rt::TokioIo;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
     use tokio::time::{Duration, timeout};
 
     use super::{
         HstsRequestPolicy, NetworkPreconnectResult, NetworkResponseFrame, NetworkSessionHyper,
         NetworkTaskIdentifier, NetworkTaskProgress, NetworkTaskStart, NetworkUploadElement,
-        NetworkUploadFile, empty_request_body, upload_request_body,
+        NetworkUploadFile, empty_request_body, request_body, upload_request_body,
     };
 
     #[tokio::test]
@@ -798,6 +855,104 @@ mod tests {
             panic!("cancelled task started transport");
         };
         assert_eq!(task.identifier(), identifier);
+    }
+
+    #[tokio::test]
+    async fn an_upload_reaches_a_server_that_answers_http_1_0() {
+        let listener = TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .expect("loopback listener");
+        let address = listener.local_addr().expect("loopback address");
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.expect("loopback connection");
+            let mut received = Vec::new();
+            let mut buffer = [0_u8; 1024];
+            while !received.ends_with(b"payload") {
+                let read = stream.read(&mut buffer).await.expect("request bytes");
+                if read == 0 {
+                    break;
+                }
+                received.extend_from_slice(&buffer[..read]);
+            }
+            stream
+                .write_all(b"HTTP/1.0 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                .await
+                .expect("response bytes");
+            stream.shutdown().await.expect("response close");
+            received
+        });
+
+        let session = NetworkSessionHyper::new().expect("native trust roots");
+        let identifier =
+            NetworkTaskIdentifier::new(NonZeroU64::new(78).expect("nonzero task identifier"));
+        let request = Request::post(format!("http://{address}/report"))
+            .body(upload_request_body(vec![NetworkUploadElement::Data(
+                Bytes::from_static(b"payload"),
+            )]))
+            .expect("request");
+        let (task, _cancellation) =
+            session.data_task(identifier, request, HstsRequestPolicy::new(true, true));
+        let NetworkTaskStart::Receiving(task) = task.start().await.expect("request start") else {
+            panic!("uncancelled request did not begin receiving");
+        };
+        assert_eq!(task.metadata().status(), 200);
+
+        let received =
+            String::from_utf8(server.await.expect("loopback server task")).expect("request text");
+        assert!(
+            received.ends_with("payload"),
+            "server did not receive the upload body: {received}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_request_body_reaches_a_server_that_answers_http_1_0() {
+        let listener = TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .expect("loopback listener");
+        let address = listener.local_addr().expect("loopback address");
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.expect("loopback connection");
+            let mut received = Vec::new();
+            let mut buffer = [0_u8; 1024];
+            while !received.ends_with(b"payload") {
+                let read = stream.read(&mut buffer).await.expect("request bytes");
+                if read == 0 {
+                    break;
+                }
+                received.extend_from_slice(&buffer[..read]);
+            }
+            stream
+                .write_all(b"HTTP/1.0 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                .await
+                .expect("response bytes");
+            stream.shutdown().await.expect("response close");
+            received
+        });
+
+        let session = NetworkSessionHyper::new().expect("native trust roots");
+        let identifier =
+            NetworkTaskIdentifier::new(NonZeroU64::new(77).expect("nonzero task identifier"));
+        let request = Request::post(format!("http://{address}/report"))
+            .body(request_body(Full::new(Bytes::from_static(b"payload"))))
+            .expect("request");
+        let (task, _cancellation) =
+            session.data_task(identifier, request, HstsRequestPolicy::new(true, true));
+        let NetworkTaskStart::Receiving(task) = task.start().await.expect("request start") else {
+            panic!("uncancelled request did not begin receiving");
+        };
+        assert_eq!(task.metadata().status(), 200);
+
+        let received = server.await.expect("loopback server task");
+        let received = String::from_utf8(received).expect("request text");
+        assert!(
+            received.starts_with("POST /report "),
+            "server did not receive the POST: {received}"
+        );
+        assert!(
+            received.ends_with("payload"),
+            "server did not receive the body: {received}"
+        );
     }
 
     #[tokio::test]
