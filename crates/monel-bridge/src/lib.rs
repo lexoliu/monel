@@ -1234,10 +1234,21 @@ impl TaskEvent {
 /// Installation fails only when a subscriber is already present, which is what
 /// the second bridge in the same process finds.
 fn install_process_tracing() {
-    let _already_installed = tracing_subscriber::fmt()
-        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+    // Without RUST_LOG an environment filter admits nothing, and RUST_LOG has
+    // to cross the XPC boundary as __XPC_RUST_LOG to arrive at all, so an
+    // auxiliary process would record nothing by default and give no sign of
+    // it. Default to warnings, which is the level that reports a request the
+    // loader declined or a draw it skipped.
+    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn"));
+    let installed = tracing_subscriber::fmt()
+        .with_env_filter(filter)
         .with_writer(std::io::stderr)
-        .try_init();
+        .try_init()
+        .is_ok();
+    if installed {
+        tracing::warn!("Monel Rust tracing is installed in this process");
+    }
 }
 
 fn new_network_session_bridge(hsts_storage_directory: &str) -> Box<NetworkSessionBridge> {
