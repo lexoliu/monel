@@ -68,7 +68,7 @@ pub(super) struct LocalFileTask {
 impl LocalFileTask {
     pub(super) fn new(
         identifier: NetworkTaskIdentifier,
-        method: Method,
+        method: &Method,
         url: Url,
         headers: HeaderMap,
         allow_content_sniffing: bool,
@@ -76,7 +76,7 @@ impl LocalFileTask {
         let (sender, cancellation) = oneshot::channel();
         (
             Self {
-                retrieval: LocalFileRetrieval::for_method(&method),
+                retrieval: LocalFileRetrieval::for_method(method),
                 url,
                 headers,
                 allow_content_sniffing,
@@ -340,7 +340,7 @@ mod tests {
 
     use super::{LocalFileTask, NetworkTaskIdentifier, TaskEvent};
 
-    async fn run_task(method: Method, range: Option<&str>) -> Vec<TaskEvent> {
+    async fn run_task(method: &Method, range: Option<&str>) -> Vec<TaskEvent> {
         let directory = tempdir().expect("temporary directory");
         let path = directory.path().join("resource.html");
         fs::write(&path, b"<p>Monel local resource</p>")
@@ -380,7 +380,7 @@ mod tests {
 
     #[tokio::test]
     async fn form_submission_method_still_retrieves_the_file() {
-        let events = run_task(Method::POST, None).await;
+        let events = run_task(&Method::POST, None).await;
         let TaskEvent::Response(head) = &events[0] else {
             panic!("first local file event was not a response");
         };
@@ -400,7 +400,7 @@ mod tests {
 
     #[tokio::test]
     async fn streams_a_complete_file_with_mime_and_length() {
-        let events = run_task(Method::GET, None).await;
+        let events = run_task(&Method::GET, None).await;
         let TaskEvent::Response(head) = &events[0] else {
             panic!("first local file event was not a response");
         };
@@ -421,7 +421,7 @@ mod tests {
 
     #[tokio::test]
     async fn serves_a_valid_single_byte_range() {
-        let events = run_task(Method::GET, Some("bytes=3-7")).await;
+        let events = run_task(&Method::GET, Some("bytes=3-7")).await;
         let TaskEvent::Response(head) = &events[0] else {
             panic!("first ranged file event was not a response");
         };
@@ -441,7 +441,7 @@ mod tests {
 
     #[tokio::test]
     async fn head_sends_metadata_without_body_data() {
-        let events = run_task(Method::HEAD, None).await;
+        let events = run_task(&Method::HEAD, None).await;
         assert!(matches!(events[0], TaskEvent::Response(_)));
         assert!(
             !events

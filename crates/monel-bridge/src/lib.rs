@@ -1272,7 +1272,7 @@ impl NetworkSessionBridge {
             );
             let (task, cancellation) = local_file::LocalFileTask::new(
                 identifier,
-                method,
+                &method,
                 response_url,
                 headers,
                 allow_content_sniffing,
@@ -1416,9 +1416,9 @@ impl NetworkTaskBridge {
     ///
     /// A request the transport cannot serve is a property of the content, not
     /// a violated invariant: any page may name a scheme this loader does not
-    /// implement, or attach a body to a request that cannot carry one. WebCore
+    /// implement, or attach a body to a request that cannot carry one. `WebCore`
     /// already models that as a resource error, so report it as one. Aborting
-    /// the NetworkProcess instead would tear down every load in every page.
+    /// the `NetworkProcess` instead would tear down every load in every page.
     fn failed(failure: String) -> Self {
         let (_sender, receiver) = async_channel::bounded(1);
         Self {
