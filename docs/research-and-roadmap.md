@@ -599,6 +599,34 @@ direction is the one still worth understanding, because under-reporting
 damage could leave a stale frame while contents are preserved; no stale
 pixels have been observed in the captured comparisons.
 
+### A fixed per-frame cost caps the frame rate
+
+MotionMark 1.3.1 scores 8.51 overall. The subtest spread says why, and it is
+not rasterisation throughput:
+
+| Suite        | Frame time at complexity 2 | Score   |
+| ------------ | -------------------------- | ------- |
+| Multiply     | 16.66 ms                   | 4121.69 |
+| Suits        | 22.86 ms                   | 1.00    |
+| Paths        | 26.29 ms                   | 1.00    |
+| Canvas Lines | 26.53 ms                   | 1.00    |
+
+At complexity 2 a frame draws almost nothing, so these are the cost of
+producing a frame at all. Multiply lands exactly on the 16.67 ms budget and
+scales to complexity 6076; it composites and never rebuilds an image buffer.
+Every suite that does rebuild one pays 22 to 27 ms before drawing anything,
+which caps it near 40 frames per second whatever it draws, and MotionMark
+scores that as the floor.
+
+The path to examine is what a frame costs between the display list and the
+composited surface: list replay, scene construction, GPU submission, and the
+IOSurface handoff. The measured frame times are in the recorded run; the
+distribution of that cost across those stages is not yet measured.
+
+This is also why Speedometer shows nothing wrong. It is bound by DOM work
+and JavaScript and presents few frames, so a fixed per-frame cost barely
+registers. Whole-frame page rendering makes this cost matter more, not less.
+
 ### Unimplemented pixel formats
 
 `RGB10` and `RGBA16F` external images terminate with a typed diagnostic.
