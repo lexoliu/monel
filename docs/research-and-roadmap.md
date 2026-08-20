@@ -689,75 +689,40 @@ ms frame and drops MotionMark to 3.98. Both were reverted. The stages
 inside the GPU process sum to about 4 ms of a 25 ms frame; the cost is not
 concentrated there.
 
-### Wide gamut is implemented; high dynamic range is not diagnosed
+### High dynamic range image content is unimplemented
 
-`rgb10a2unorm` is now presented through a render pass, because WebGPU
+`rgb10a2unorm` is presented through a render pass now, because WebGPU
 defines storage textures for a fixed set of formats and that is not one of
 them. No log carries an unfinished pixel format any more, and `fast/canvas`
-with `fast/images` fell from 22 crashes to 18; the four tests that stopped
-crashing render and differ in content instead.
+with `fast/images` fell from 22 crashes to 18.
 
-Ten HDR image tests still terminate. What is known: the format never
-reaches the sink as unfinished, so the surface format is not the cause; the
-test harness reports the GPU process terminating while the browser reports
-the WebContent process doing so, which may be a cascade or two causes.
-What is missing is any message. The processes write no diagnostic on this
-path, and the system crash reports that carried the earlier Rust panics
-were cleared while this session ran, so the channel that identified every
-other crash is not available for this one.
+The ten HDR image tests are a different thing entirely, and the sink says
+so itself:
 
-The channel now exists. The subscriber in the bridge admitted no events,
-because an environment filter built from RUST_LOG alone admits nothing when
-RUST_LOG is unset, and it is unset in an XPC service unless it crosses as
-__XPC_RUST_LOG. It defaults to warnings now and both auxiliary processes
-write through to the browser's log.
+    RELEASE_ASSERT_WITH_MESSAGE(!image.hasHDRContent(),
+        "Monel Vello DrawNativeImage received unfinished HDR content");
 
-Its first use narrows this defect to a minimal case. Neither half crashes
-alone:
+A debugger attached to the GPU process stops on exactly that line, on the
+RemoteRenderingBackend work queue. Drawing HDR image content is declared
+unimplemented and fails fast, which is what this plan asks unfinished
+operations to do. Implementing it in the sink is the fix; there is no
+defect to hunt.
 
-| Content                                   | Result             |
-| ----------------------------------------- | ------------------ |
-| HDR image, ordinary element                | loads and displays |
-| Ordinary image, `will-change: transform`   | loads and displays |
-| HDR image, `will-change: transform`        | WebContent dies    |
+Two inferences made while finding this were wrong and are worth recording,
+because both looked sound:
 
-So it takes an HDR image promoted to its own composited layer.
-`LayoutTests/fast/images/resources/gainmap-red-green-1920x1920.jpg` in a
-`will-change: transform` element reproduces it in the browser without the
-test harness.
+- The assertion was ruled out because its message never appeared in any
+  log. In an optimised build the message does not reach the browser's
+  output, so absence of a message says nothing about whether an assertion
+  fired.
+- The failure was read as a deadlock, because the WebContent process was
+  caught stopping on `SIGKILL` inside `__psynch_cvwait`. That hang is the
+  consequence of the GPU process dying, not the cause; WebContent was
+  waiting for a reply from a process that had already gone.
 
-What has been ruled out, so it need not be rechecked:
-
-- The renderer. No Rust event is produced before the process dies, with the
-  subscriber recording at warning level.
-- The sink's HDR assertions. All four are
-  `RELEASE_ASSERT_WITH_MESSAGE` and none of their messages appears.
-- `MetalSharedEventFence`, the only Monel file in the WebProcess. Its five
-  assertions also carry messages and none appears.
-- The surface pixel format. No log carries an unfinished one since
-  `rgb10a2unorm` was implemented.
-
-It is not a crash. A debugger attached to the WebContent service catches it
-stopping on `SIGKILL`, on the main thread, inside `__psynch_cvwait`. The
-process hangs on a condition variable and something kills it for being
-unresponsive; "WebContent process crashed" is how a killed process is
-reported. That is why it writes no assertion and no fault.
-
-Watching both processes shows the GPU process restarting several times for
-each WebContent restart, so the GPU process fails first and WebContent
-waits for a reply that never comes. It is not memory: the WebContent
-resident size peaks near 110 MB, far under any pressure kill.
-
-Instrumenting the renderer entry point rules it out as well. Loading the
-page drives fifty renders, eight of them the RGB10 surface the HDR layer
-needs, and every one of them imports its surface and completes. So the
-GPU process fails somewhere other than `render_external_image`, and the
-render pass added for `rgb10a2unorm` is not the cause.
-
-The remaining step is to read the stack while the process is still alive.
-`sample` cannot: the task port of an XPC service is not available to it. A
-debugger can attach, but it observes the `SIGKILL` after the fact, so the
-kill has to be suppressed or the process interrupted before it arrives.
+The reliable instrument was a debugger attached to the process that fails
+first. `sample` cannot reach an XPC service's task port, and attaching to
+the process that merely waits shows only the wait.
 
 ### An image buffer the renderer declines has nowhere to go
 
