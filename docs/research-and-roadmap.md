@@ -560,9 +560,18 @@ The rendered content itself matches in both cases. What differs is the
 damage each change reports, which the repaint tests visualise by filling
 the snapshot and clearing the tracked rectangles.
 
-This costs more than test results. Over-invalidation repaints the whole
-page for an ordinary selection change, so the divergence is a performance
-defect in normal browsing, not only a conformance one.
+The cost of the divergence is not established. Monel replays the display
+list recorded since the last render over preserved contents, so a wider
+invalidation submits more work rather than producing a wrong frame, and a
+GPU rasteriser absorbs redundant coverage far better than a CPU one. The
+same argument carries WebRender and Zed: redrawing generously can beat
+computing a minimal region. No measurement of the extra area or the extra
+frame time exists here, so treat this as a conformance divergence until
+one does.
+
+The narrower invalidation is the direction that could produce a stale
+frame under an incremental model, and no stale pixels have been observed
+in the captured comparisons.
 
 `svg/dynamic-updates` contains 688 pixel repaint tests and accounts for
 roughly nine tenths of the severe pixel differences in the SVG, CSS3,
