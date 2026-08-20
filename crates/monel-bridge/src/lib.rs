@@ -505,6 +505,7 @@ fn new_vello_scene_bridge(width: f64, height: f64) -> Box<VelloSceneBridge> {
 }
 
 fn new_vello_renderer_bridge() -> Box<VelloRendererBridge> {
+    install_process_tracing();
     Box::new(VelloRendererBridge {
         runtime: RenderRuntime::new().expect("failed to initialize the Monel Vello runtime"),
     })
@@ -1222,7 +1223,25 @@ impl TaskEvent {
     }
 }
 
+/// Installs this process's tracing subscriber.
+///
+/// The bridge is linked into `WebKit`'s auxiliary processes, which have no Rust
+/// entry point of their own, so the first bridge a process builds installs the
+/// subscriber. Without one every `tracing` event in the Rust services is
+/// discarded, which is how a request the loader declines or a draw it skips can
+/// leave no record at all. `RUST_LOG` selects what is recorded.
+///
+/// Installation fails only when a subscriber is already present, which is what
+/// the second bridge in the same process finds.
+fn install_process_tracing() {
+    let _already_installed = tracing_subscriber::fmt()
+        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+        .with_writer(std::io::stderr)
+        .try_init();
+}
+
 fn new_network_session_bridge(hsts_storage_directory: &str) -> Box<NetworkSessionBridge> {
+    install_process_tracing();
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
