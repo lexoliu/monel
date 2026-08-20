@@ -643,29 +643,41 @@ only a philosophy. One page scene submits once. The present arrangement
 submits once per backing store, so the cost grows with how the page happens
 to be divided into layers, which is not a property the page controls.
 
-Inside the submission the cost is not what it first appears. Two
-experiments narrowed it:
+The cost is proportional to surface area, and it is spread across the whole
+pipeline rather than sitting in one stage.
 
-`RenderRuntime::render` ends by polling the device to completion, so the
-CPU stops until the GPU has finished and nothing pipelines. Removing that
-poll outright takes `fast/canvas` from 529 expected results to 360, with
-text failures rising from 26 to 159: the Metal shared event orders the
-frame for other processes, but `getPixelBuffer` reads the surface in this
-one without consulting it.
+Measured in the browser, with the drawing work held constant and only the
+canvas size changed:
 
-Making the wait precise instead, so only the readback paths ask for a
-finished frame, keeps correctness at 527 expected results and 26 text
-failures. It does not buy the frame back. An empty Paths frame goes from
-26.29 ms to 24.86 ms and the MotionMark score falls from 8.51 to 3.98, so
-the change was reverted.
+| Canvas    | Device pixels | rAF interval | Time inside the callback |
+| --------- | ------------- | ------------ | ------------------------ |
+| 800x600   | 1.92 Mpx      | 16.63 ms     | 0.01 ms                  |
+| 1512x820  | 4.96 Mpx      | 26.05 ms     | 0.05 ms                  |
 
-That the wait is worth only 1.5 ms settles where the time is not. The
-stages measured in the GPU process sum to about 4 ms: 0.01 ms of display
-list replay, 2.5 to 4 ms of submission, 0.01 ms of frame signal. An empty
-frame costs 25 ms end to end. The remaining 20 ms is outside the path this
-probe covers, in the frame pipeline that surrounds it: recording, the
-process hop, compositing, and presentation scheduling. Instrument those
-before changing anything in the renderer again.
+The callback is free either way, so none of this is script or recording. A
+normal canvas holds 60 frames per second. A canvas the size of the window
+runs at 38. The slope is about 3.1 ms per megapixel.
+
+The renderer is roughly 40 percent of that. Submitting a 3024 by 1748 scene
+measures 5.56 ms, or 1.2 ms per megapixel, in
+`a_trivial_frame_costs_less_than_the_frame_budget`. The rest is the surface
+handoff, compositing, and presentation, which scale with area as well.
+
+MotionMark measures exactly the case that fails: a window-sized surface
+animating continuously. That is why it scores 8.51 while Speedometer matches
+the reference browser and ordinary pages render at full rate.
+
+Two earlier attempts to find this cost in the submission were wrong and are
+recorded so they are not repeated. `RenderRuntime::render` ends by polling
+the device to completion, which does block the submission path. Removing
+that poll takes `fast/canvas` from 529 expected results to 360, with text
+failures rising from 26 to 159, because `getPixelBuffer` reads the surface
+without consulting the Metal shared event that orders the frame for other
+processes. Making the wait precise, so only readback paths ask for a
+finished frame, holds correctness at 527 and 26 but recovers 1.5 ms of a 25
+ms frame and drops MotionMark to 3.98. Both were reverted. The stages
+inside the GPU process sum to about 4 ms of a 25 ms frame; the cost is not
+concentrated there.
 
 ### Unimplemented pixel formats
 
