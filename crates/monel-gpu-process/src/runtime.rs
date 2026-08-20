@@ -69,6 +69,8 @@ pub struct RenderRuntime {
     image_filter: ImageFilterKernel,
     filter_bounds: ParameterizedUnaryFilter,
     presenters: PresentationPipelines,
+    /// Reused destination for the Vello pass, kept across frames.
+    scratch_target: Option<PageTexture>,
     #[cfg(target_os = "macos")]
     metal_frame_event: Retained<ProtocolObject<dyn MTLSharedEvent>>,
     #[cfg(target_os = "macos")]
@@ -267,6 +269,7 @@ impl RenderRuntime {
             image_filter,
             filter_bounds,
             presenters,
+            scratch_target: None,
             #[cfg(target_os = "macos")]
             metal_frame_event,
             #[cfg(target_os = "macos")]
@@ -332,11 +335,17 @@ impl RenderRuntime {
         self.bind_pattern_images(&submission.pattern_images)?;
         self.bind_filtered_images(&submission.filtered_images)?;
         let base_color = Color::from_rgba8(0, 0, 0, 0);
-        let render_target = PageTexture::new(
-            &self.device,
-            target.size(),
-            Some("Monel Vello RGBA render target"),
-        );
+        // Reuse the Vello destination across frames. It is written in full by
+        // every render, so nothing carries over, and allocating one per frame
+        // spends a texture allocation on every buffer of every frame.
+        let render_target = match self.scratch_target.take() {
+            Some(existing) if existing.size() == target.size() => existing,
+            _ => PageTexture::new(
+                &self.device,
+                target.size(),
+                Some("Monel Vello RGBA render target"),
+            ),
+        };
         if preserve_contents {
             let previous =
                 self.create_rgba_texture(target.size(), "Monel preserved IOSurface content");
@@ -381,6 +390,7 @@ impl RenderRuntime {
             target.size(),
         );
         self.device.poll(wgpu::PollType::wait_indefinitely())?;
+        self.scratch_target = Some(render_target);
         for image in &submission.external_images {
             self.renderer.clear_image_override(&image.image);
         }
