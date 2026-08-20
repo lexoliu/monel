@@ -658,10 +658,15 @@ The callback is free either way, so none of this is script or recording. A
 normal canvas holds 60 frames per second. A canvas the size of the window
 runs at 38. The slope is about 3.1 ms per megapixel.
 
-The renderer is roughly 40 percent of that. Submitting a 3024 by 1748 scene
-measures 5.56 ms, or 1.2 ms per megapixel, in
-`a_trivial_frame_costs_less_than_the_frame_budget`. The rest is the surface
-handoff, compositing, and presentation, which scale with area as well.
+The renderer is roughly 40 percent of that. The rest is the surface handoff,
+compositing, and presentation, which scale with area as well.
+
+Reusing the render target and the previous-frame copy instead of allocating
+both every frame took the renderer's share of a 3024 by 1748 trivial frame
+from 6.43 ms to 4.08 ms without preservation and from 6.95 ms to 5.43 ms
+with it, and the window-sized canvas above from 26.05 ms to 23.54 ms, which
+is 38 frames per second to 42. The allocations were around 21 MB per buffer
+per frame at that size.
 
 MotionMark measures exactly the case that fails: a window-sized surface
 animating continuously. That is why it scores 8.51 while Speedometer matches
