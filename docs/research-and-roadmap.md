@@ -721,12 +721,26 @@ alone:
 | Ordinary image, `will-change: transform`   | loads and displays |
 | HDR image, `will-change: transform`        | WebContent dies    |
 
-So it takes an HDR image promoted to its own composited layer, and no Rust
-event is produced before the process dies, which puts the cause in C++
-ahead of the bridge: the path that hands a layer its image contents.
+So it takes an HDR image promoted to its own composited layer.
 `LayoutTests/fast/images/resources/gainmap-red-green-1920x1920.jpg` in a
 `will-change: transform` element reproduces it in the browser without the
 test harness.
+
+What has been ruled out, so it need not be rechecked:
+
+- The renderer. No Rust event is produced before the process dies, with the
+  subscriber recording at warning level.
+- The sink's HDR assertions. All four are
+  `RELEASE_ASSERT_WITH_MESSAGE` and none of their messages appears.
+- `MetalSharedEventFence`, the only Monel file in the WebProcess. Its five
+  assertions also carry messages and none appears.
+- The surface pixel format. No log carries an unfinished one since
+  `rgb10a2unorm` was implemented.
+
+The process dies without writing anything, which reads as a fault rather
+than an assertion, and the system crash reports that would show the stack
+were cleared during the session that found this. A debugger attached to
+the WebContent service is the next instrument.
 
 ### An image buffer the renderer declines has nowhere to go
 
