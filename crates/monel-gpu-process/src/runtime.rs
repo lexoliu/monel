@@ -3489,8 +3489,55 @@ mod tests {
     use crate::scene::{ExternalImageDraw, NativeImageDescriptor, Transform2d};
     use crate::{
         renderer::{PageTexture, RenderSize, readback_rgba8},
-        scene::{NativeImageFormat, PageExtent, Rgba8, VelloScene},
+        scene::{NativeImageFormat, PageExtent, Rgba8, SceneSubmission, VelloScene},
     };
+
+    #[test]
+    fn a_trivial_frame_costs_less_than_the_frame_budget() {
+        let mut runtime = RenderRuntime::new().expect("real Monel render runtime");
+        let size = RenderSize {
+            width: NonZeroU32::new(3024).expect("nonzero width"),
+            height: NonZeroU32::new(1748).expect("nonzero height"),
+        };
+        let target = PageTexture::new(&runtime.device, size, Some("Monel frame cost target"));
+        let mut timings = Vec::new();
+        for _ in 0..30 {
+            let mut scene = vello::Scene::new();
+            scene.fill(
+                vello::peniko::Fill::NonZero,
+                vello::kurbo::Affine::IDENTITY,
+                Color::from_rgb8(255, 138, 91),
+                None,
+                &Rect::new(10.0, 10.0, 40.0, 40.0),
+            );
+            let submission = SceneSubmission {
+                scene,
+                external_images: Vec::new(),
+                filtered_images: Vec::new(),
+                pattern_images: Vec::new(),
+            };
+            let started = std::time::Instant::now();
+            runtime
+                .render(&submission, &target, NativeImageFormat::Rgba8, false)
+                .expect("frame render");
+            timings.push(started.elapsed().as_secs_f64() * 1000.0);
+        }
+        timings.sort_by(|a, b| a.partial_cmp(b).expect("finite timings"));
+        let median = timings[timings.len() / 2];
+        println!(
+            "trivial frame median {median:.2} ms over {} frames",
+            timings.len()
+        );
+        println!(
+            "  fastest {:.2} ms  slowest {:.2} ms",
+            timings[0],
+            timings[timings.len() - 1]
+        );
+        assert!(
+            median < 16.67,
+            "a frame drawing one small rectangle cost {median:.2} ms, which does not fit a 60 Hz budget"
+        );
+    }
 
     #[test]
     fn morphology_dilation_preserves_premultiplied_source_color() {
