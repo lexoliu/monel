@@ -2058,21 +2058,24 @@ impl VelloScene {
 
     /// Fills a rectangle using the current state.
     pub fn fill_rect(&mut self, rect: Rect) {
-        self.draw_rounded_rect_shadow(rect, 0.0);
         let paint = self.state.fill.clone();
-        self.fill_paint(Fill::NonZero, &paint, &rect, self.state.composite);
+        let composite = self.state.composite;
+        self.draw_with_shadow(
+            composite,
+            |sink| sink.draw_rounded_rect_shadow(rect, 0.0),
+            |sink, composite| sink.fill_paint(Fill::NonZero, &paint, &rect, composite),
+        );
         self.operation_count += 1;
     }
 
     /// Fills a rectangle with an explicit solid color.
     pub fn fill_rect_with_color(&mut self, rect: Rect, color: Rgba8) {
-        self.draw_rounded_rect_shadow(rect, 0.0);
-        self.fill_shape(
-            Fill::NonZero,
-            color.color().multiply_alpha(self.state.alpha),
-            None,
-            &rect,
-            self.state.composite,
+        let brush = color.color().multiply_alpha(self.state.alpha);
+        let composite = self.state.composite;
+        self.draw_with_shadow(
+            composite,
+            |sink| sink.draw_rounded_rect_shadow(rect, 0.0),
+            |sink, composite| sink.fill_shape(Fill::NonZero, brush, None, &rect, composite),
         );
         self.operation_count += 1;
     }
@@ -2089,13 +2092,11 @@ impl VelloScene {
         composite_operator: u8,
         blend_mode: u8,
     ) {
-        self.draw_rounded_rect_shadow(rect, 0.0);
-        self.fill_shape(
-            Fill::NonZero,
-            color.color().multiply_alpha(self.state.alpha),
-            None,
-            &rect,
+        let brush = color.color().multiply_alpha(self.state.alpha);
+        self.draw_with_shadow(
             CompositeState::from_webcore(composite_operator, blend_mode),
+            |sink| sink.draw_rounded_rect_shadow(rect, 0.0),
+            |sink, composite| sink.fill_shape(Fill::NonZero, brush, None, &rect, composite),
         );
         self.operation_count += 1;
     }
@@ -2111,16 +2112,22 @@ impl VelloScene {
         definition: GradientDefinition,
         gradient_space_transform: Transform2d,
     ) {
-        self.draw_rounded_rect_shadow(rect, 0.0);
         let (gradient, brush_transform) =
             webcore_gradient(definition, gradient_space_transform.affine());
         let gradient = gradient.multiply_alpha(self.state.alpha);
-        self.fill_shape(
-            Fill::NonZero,
-            &gradient,
-            Some(brush_transform),
-            &rect,
-            self.state.composite,
+        let composite = self.state.composite;
+        self.draw_with_shadow(
+            composite,
+            |sink| sink.draw_rounded_rect_shadow(rect, 0.0),
+            |sink, composite| {
+                sink.fill_shape(
+                    Fill::NonZero,
+                    &gradient,
+                    Some(brush_transform),
+                    &rect,
+                    composite,
+                );
+            },
         );
         self.operation_count += 1;
     }
@@ -2129,9 +2136,13 @@ impl VelloScene {
     pub fn stroke_rect(&mut self, rect: Rect, width: f64) {
         let mut stroke = self.state.stroke_style.clone();
         stroke.width = width;
-        self.draw_stroke_shadow(&stroke, &rect);
         let paint = self.state.stroke.clone();
-        self.stroke_paint(&stroke, &paint, &rect, self.state.composite);
+        let composite = self.state.composite;
+        self.draw_with_shadow(
+            composite,
+            |sink| sink.draw_stroke_shadow(&stroke, &rect),
+            |sink, composite| sink.stroke_paint(&stroke, &paint, &rect, composite),
+        );
         self.operation_count += 1;
     }
 
@@ -2139,9 +2150,13 @@ impl VelloScene {
     pub fn draw_line(&mut self, start: Point, end: Point) {
         let stroke = self.state.stroke_style.clone();
         let line = Line::new(start, end);
-        self.draw_stroke_shadow(&stroke, &line);
         let paint = self.state.stroke.clone();
-        self.stroke_paint(&stroke, &paint, &line, self.state.composite);
+        let composite = self.state.composite;
+        self.draw_with_shadow(
+            composite,
+            |sink| sink.draw_stroke_shadow(&stroke, &line),
+            |sink, composite| sink.stroke_paint(&stroke, &paint, &line, composite),
+        );
         self.operation_count += 1;
     }
 
@@ -2151,9 +2166,13 @@ impl VelloScene {
     ///
     pub fn fill_ellipse(&mut self, rect: Rect) {
         let ellipse = Ellipse::from_rect(rect);
-        self.draw_shape_shadow(Fill::NonZero, &ellipse);
         let paint = self.state.fill.clone();
-        self.fill_paint(Fill::NonZero, &paint, &ellipse, self.state.composite);
+        let composite = self.state.composite;
+        self.draw_with_shadow(
+            composite,
+            |sink| sink.draw_shape_shadow(Fill::NonZero, &ellipse),
+            |sink, composite| sink.fill_paint(Fill::NonZero, &paint, &ellipse, composite),
+        );
         self.operation_count += 1;
     }
 
@@ -2161,9 +2180,13 @@ impl VelloScene {
     pub fn stroke_ellipse(&mut self, rect: Rect) {
         let stroke = self.state.stroke_style.clone();
         let ellipse = Ellipse::from_rect(rect);
-        self.draw_stroke_shadow(&stroke, &ellipse);
         let paint = self.state.stroke.clone();
-        self.stroke_paint(&stroke, &paint, &ellipse, self.state.composite);
+        let composite = self.state.composite;
+        self.draw_with_shadow(
+            composite,
+            |sink| sink.draw_stroke_shadow(&stroke, &ellipse),
+            |sink, composite| sink.stroke_paint(&stroke, &paint, &ellipse, composite),
+        );
         self.operation_count += 1;
     }
 
@@ -2173,18 +2196,27 @@ impl VelloScene {
     ///
     /// Panics when an active drop shadow is combined with nonuniform radii.
     pub fn fill_rounded_rect(&mut self, rect: Rect, radii: RoundedRectRadii) {
-        if self.state.drop_shadow.is_some() {
-            let corner_radius = radii.as_single_radius().expect(
-                "WebCore requested a drop shadow for a rounded rectangle with nonuniform radii",
-            );
-            self.draw_rounded_rect_shadow(rect, corner_radius);
-        }
         let paint = self.state.fill.clone();
-        self.fill_paint(
-            Fill::NonZero,
-            &paint,
-            &RoundedRect::from_rect(rect, radii),
-            self.state.composite,
+        let composite = self.state.composite;
+        let has_shadow = self.state.drop_shadow.is_some();
+        self.draw_with_shadow(
+            composite,
+            |sink| {
+                if has_shadow {
+                    let corner_radius = radii.as_single_radius().expect(
+                        "WebCore requested a drop shadow for a rounded rectangle with nonuniform radii",
+                    );
+                    sink.draw_rounded_rect_shadow(rect, corner_radius);
+                }
+            },
+            |sink, composite| {
+                sink.fill_paint(
+                    Fill::NonZero,
+                    &paint,
+                    &RoundedRect::from_rect(rect, radii),
+                    composite,
+                );
+            },
         );
         self.operation_count += 1;
     }
@@ -2611,6 +2643,42 @@ impl VelloScene {
         }
     }
 
+    /// Draws a shape and the active drop shadow as one composited operation.
+    ///
+    /// A shape and its shadow reach the destination through a single
+    /// composite: `WebCore` treats them as one drawing operation, so a
+    /// non-default operator must see their union as its source. Drawing them
+    /// one after the other would composite the destination against the shadow
+    /// and then again against the shape, which is a different image for every
+    /// operator that is not `source-over`.
+    ///
+    /// Grouping costs a layer, so it is only paid for when there is both a
+    /// shadow to draw and an operator that can tell the difference.
+    fn draw_with_shadow(
+        &mut self,
+        composite: CompositeState,
+        shadow: impl FnOnce(&mut Self),
+        paint: impl FnOnce(&mut Self, CompositeState),
+    ) {
+        if composite.is_default() || self.painting_drop_shadow().is_none() {
+            shadow(self);
+            paint(self, composite);
+            return;
+        }
+        self.ensure_layers_encoded();
+        let bounds = self.extent.rect();
+        self.scene.push_layer(
+            Fill::NonZero,
+            composite.blend,
+            1.0,
+            Affine::IDENTITY,
+            &bounds,
+        );
+        shadow(self);
+        paint(self, CompositeState::default());
+        self.scene.pop_layer();
+    }
+
     fn draw_rounded_rect_shadow(&mut self, rect: Rect, corner_radius: f64) {
         self.draw_shape_shadow(
             Fill::NonZero,
@@ -2670,10 +2738,6 @@ impl VelloScene {
 
     fn shadow_paint_with_geometry(&self, geometry: PaintGeometry) -> Option<ShadowPaint> {
         let shadow = self.state.drop_shadow.as_ref()?;
-        assert!(
-            self.state.composite.is_default(),
-            "WebCore requested a Vello shadow with non-default compositing"
-        );
         if shadow.color.components[3] <= 0.0
             || (shadow.radius == 0.0 && shadow.offset == (0.0, 0.0))
         {
@@ -2749,17 +2813,13 @@ impl VelloScene {
     ///
     /// # Panics
     ///
-    /// Panics when no path is active or compositing is non-default.
+    /// Panics when no path is active.
     pub fn draw_inset_shadow(&mut self, outer: Rect) {
         let hole = self.take_path();
         let Some(shadow) = self.state.drop_shadow.clone() else {
             self.operation_count += 1;
             return;
         };
-        assert!(
-            self.state.composite.is_default(),
-            "WebCore requested a Vello inset shadow with non-default compositing"
-        );
         if shadow.color.components[3] <= 0.0 {
             self.operation_count += 1;
             return;
@@ -2773,9 +2833,13 @@ impl VelloScene {
             .color
             .multiply_alpha(shadow.opacity * self.state.alpha);
         let clip = self.transformed_path(&hole);
+        let composite = self.state.composite;
         self.ensure_layers_encoded();
+        // The clip is also the composite group: an inset shadow is one drawing
+        // operation, so a non-default operator sees the whole shadow as its
+        // source. A default operator makes this layer a plain clip.
         self.scene
-            .push_clip_layer(Fill::NonZero, Affine::IDENTITY, &clip);
+            .push_layer(Fill::NonZero, composite.blend, 1.0, Affine::IDENTITY, &clip);
         if shadow.radius == 0.0 {
             self.scene
                 .fill(Fill::EvenOdd, source_transform, color, None, &source_shape);
@@ -2883,9 +2947,13 @@ impl VelloScene {
         } else {
             Fill::NonZero
         };
-        self.draw_shape_shadow(fill, &path);
         let paint = self.state.fill.clone();
-        self.fill_paint(fill, &paint, &path, self.state.composite);
+        let composite = self.state.composite;
+        self.draw_with_shadow(
+            composite,
+            |sink| sink.draw_shape_shadow(fill, &path),
+            |sink, composite| sink.fill_paint(fill, &paint, &path, composite),
+        );
         self.operation_count += 1;
     }
 
@@ -2897,9 +2965,15 @@ impl VelloScene {
     pub fn fill_glyph_path(&mut self) {
         let mut path = self.take_path();
         let geometry = self.canonicalize_glyph_path(&mut path);
-        self.draw_shape_shadow_with_geometry(Fill::NonZero, &path, geometry);
         let paint = self.state.fill.clone();
-        self.fill_paint_with_geometry(Fill::NonZero, &paint, &path, self.state.composite, geometry);
+        let composite = self.state.composite;
+        self.draw_with_shadow(
+            composite,
+            |sink| sink.draw_shape_shadow_with_geometry(Fill::NonZero, &path, geometry),
+            |sink, composite| {
+                sink.fill_paint_with_geometry(Fill::NonZero, &paint, &path, composite, geometry);
+            },
+        );
         self.operation_count += 1;
     }
 
@@ -2911,9 +2985,13 @@ impl VelloScene {
     pub fn stroke_path(&mut self) {
         let path = self.take_path();
         let stroke = self.state.stroke_style.clone();
-        self.draw_stroke_shadow(&stroke, &path);
         let paint = self.state.stroke.clone();
-        self.stroke_paint(&stroke, &paint, &path, self.state.composite);
+        let composite = self.state.composite;
+        self.draw_with_shadow(
+            composite,
+            |sink| sink.draw_stroke_shadow(&stroke, &path),
+            |sink, composite| sink.stroke_paint(&stroke, &paint, &path, composite),
+        );
         self.operation_count += 1;
     }
 
@@ -2922,9 +3000,15 @@ impl VelloScene {
         let mut path = self.take_path();
         let geometry = self.canonicalize_glyph_path(&mut path);
         let stroke = self.state.stroke_style.clone();
-        self.draw_stroke_shadow_with_geometry(&stroke, &path, geometry);
         let paint = self.state.stroke.clone();
-        self.stroke_paint_with_geometry(&stroke, &paint, &path, self.state.composite, geometry);
+        let composite = self.state.composite;
+        self.draw_with_shadow(
+            composite,
+            |sink| sink.draw_stroke_shadow_with_geometry(&stroke, &path, geometry),
+            |sink, composite| {
+                sink.stroke_paint_with_geometry(&stroke, &paint, &path, composite, geometry);
+            },
+        );
         self.operation_count += 1;
     }
 
@@ -4003,6 +4087,67 @@ mod tests {
         let mut scene = VelloScene::new(extent);
         scene.clip_rect(Rect::new(0.0, 0.0, 32.0, 32.0));
         scene.end_transparency_layer();
+    }
+
+    #[test]
+    fn a_shadow_under_a_non_default_operator_composites_once() {
+        // `WebCore` composites a shape and its shadow against the destination
+        // as a single operation. Both draws therefore have to reach the scene
+        // inside one composite group, and the group has to close: an unbalanced
+        // layer would corrupt every draw that follows it in the frame.
+        let extent = PageExtent::new(64.0, 64.0).expect("page extent");
+        let mut scene = VelloScene::new(extent);
+        scene.set_drop_shadow(
+            4.0,
+            4.0,
+            2.0,
+            Rgba8 {
+                red: 0,
+                green: 0,
+                blue: 0,
+                alpha: 255,
+            },
+            1.0,
+        );
+        // `source-in`, an operator whose result differs when the destination is
+        // composited twice instead of once.
+        scene.set_composite_mode(3, 1);
+        let before = scene.operation_count();
+        scene.fill_rect(Rect::new(8.0, 8.0, 32.0, 32.0));
+        scene.stroke_rect(Rect::new(8.0, 8.0, 32.0, 32.0), 2.0);
+        scene.fill_ellipse(Rect::new(8.0, 8.0, 32.0, 32.0));
+        assert_eq!(scene.operation_count() - before, 3);
+        // The blurred shadow makes the frame depend on a filtered image, so it
+        // has to leave through the submission path; `finish` rejects it.
+        let _ = scene.take_submission_scene().finish_submission();
+    }
+
+    #[test]
+    fn an_inset_shadow_under_a_non_default_operator_composites_once() {
+        let extent = PageExtent::new(64.0, 64.0).expect("page extent");
+        let mut scene = VelloScene::new(extent);
+        scene.set_drop_shadow(
+            2.0,
+            2.0,
+            1.0,
+            Rgba8 {
+                red: 0,
+                green: 0,
+                blue: 0,
+                alpha: 255,
+            },
+            1.0,
+        );
+        scene.set_composite_mode(3, 1);
+        scene.begin_path();
+        scene.path_move_to(Point::new(8.0, 8.0));
+        scene.path_line_to(Point::new(32.0, 8.0));
+        scene.path_line_to(Point::new(32.0, 32.0));
+        scene.path_close();
+        let before = scene.operation_count();
+        scene.draw_inset_shadow(Rect::new(0.0, 0.0, 64.0, 64.0));
+        assert_eq!(scene.operation_count() - before, 1);
+        let _ = scene.take_submission_scene().finish_submission();
     }
 
     #[test]
