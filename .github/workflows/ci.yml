@@ -41,12 +41,15 @@ jobs:
           ref: ${{ steps.waterkit.outputs.commit }}
           path: waterui/kit
 
-      - name: Install the pinned Rust toolchain
-        working-directory: monel
-        run: rustup show active-toolchain || rustup toolchain install
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: monel -> target
 
       - name: Install contract-check tools
-        run: brew install jq ripgrep sccache
+ run: brew install jq ripgrep 
 
       - name: Check formatting
         working-directory: monel
