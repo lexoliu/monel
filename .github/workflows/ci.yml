@@ -41,15 +41,39 @@ jobs:
           ref: ${{ steps.waterkit.outputs.commit }}
           path: waterui/kit
 
+      # WaterKit resolves shaderloom via the waterui monorepo layout at
+      # ../utils/shaderloom.
+      - name: Check out shaderloom
+        uses: actions/checkout@v4
+        with:
+          repository: water-rs/shaderloom
+          path: waterui/utils/shaderloom
+
+      # monel-acceptance compiles WebKit LayoutTests fixtures into the binary
+      # via crates/monel-acceptance/src/../../../WebKit — a submodule pinned to
+      # lexoliu/WebKit. Only LayoutTests is needed, so the submodule is fetched
+      # blob-less and checked out sparsely.
+      - name: Check out the WebKit submodule (LayoutTests only)
+        working-directory: monel
+        run: |
+          git submodule update --init --depth 1 --filter=blob:none WebKit
+          git -C WebKit sparse-checkout init --no-cone
+          git -C WebKit sparse-checkout set LayoutTests
+          git -C WebKit checkout
+
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
+
+      # .cargo/config.toml sets rustc-wrapper = "sccache"; it must be on PATH
+      # before the first cargo invocation.
+      - uses: taiki-e/install-action@sccache
 
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: monel -> target
 
       - name: Install contract-check tools
- run: brew install jq ripgrep 
+        run: brew install jq ripgrep
 
       - name: Check formatting
         working-directory: monel
@@ -67,6 +91,12 @@ jobs:
         working-directory: monel
         run: cargo check --workspace --all-targets
 
+      - uses: taiki-e/install-action@nextest
+
       - name: Test
         working-directory: monel
-        run: cargo test --workspace
+        run: cargo nextest run --workspace
+
+      - name: Doctests
+        working-directory: monel
+        run: cargo test --workspace --doc
