@@ -2674,8 +2674,12 @@ impl VelloScene {
             Affine::IDENTITY,
             &bounds,
         );
+        // The shadow is the group's initial content, so the shape composites
+        // against it before the group reaches the page. `WebCore` resolves a
+        // shape against its own shadow first and the destination second, which
+        // is why the operator appears on both the inner draw and the group.
         shadow(self);
-        paint(self, CompositeState::default());
+        paint(self, composite);
         self.scene.pop_layer();
     }
 

@@ -462,15 +462,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "avif-serialize"
-version = "0.8.9"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e7178fe5f7d460b13895ebb9dcb28a3a6216d2df2574a0806cb51b555d297f38"
-dependencies = [
- "arrayvec",
-]
-
-[[package]]
 name = "aws-lc-rs"
 version = "1.17.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -632,25 +623,10 @@ dependencies = [
 ]
 
 [[package]]
-name = "bit-set"
-version = "0.10.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "09ec2f926cc3060f09db9ebc5b52823d85268d24bb917e472c0c4bea35780a7d"
-dependencies = [
- "bit-vec",
-]
-
-[[package]]
 name = "bit-vec"
 version = "0.9.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b71798fca2c1fe1086445a7258a4bc81e6e49dcd24c8d0dd9a1e57395b603f51"
-
-[[package]]
-name = "bit_field"
-version = "0.10.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1e4b40c7323adcfc0a41c4b88143ed58346ff65a288fc144329c5c45e05d70c6"
 
 [[package]]
 name = "bitflags"
@@ -1744,30 +1720,12 @@ dependencies = [
 
 [[package]]
 name = "executor-core"
-version = "0.6.0"
+version = "0.7.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a0146192f34ae42e189c633893127a0ce3f0af70216d8192c2eba36cbe0c79ab"
+checksum = "2de25163ce4b5cac207bec1f1ebf6a1cf3033c7e02bf331e0d31cb50d239d058"
 dependencies = [
  "async-channel",
  "async-task",
- "pin-project-lite",
-]
-
-[[package]]
-name = "exr"
-version = "1.74.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "711fe42c9964295e01ee3fba3f9fe0e1d24b98886950d68efe81b1c76e21adf3"
-dependencies = [
- "bit_field",
- "half",
- "lebe",
- "miniz_oxide",
- "num-complex",
- "pulp",
- "rayon-core",
- "smallvec",
- "zune-inflate",
 ]
 
 [[package]]
@@ -2153,9 +2111,9 @@ checksum = "e4eba85ea1d0a966a983acd07deee566e67395d2d96b6fb39e62b5a833f1eb0b"
 
 [[package]]
 name = "gloo-timers"
-version = "0.3.0"
+version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bbb143cf96099802033e0d4f4963b19fd2e0b728bcf076cd9cf7f6634f092994"
+checksum = "482ce8a491a501da4cd806bd190275363d674f2845005c6ddbd5d3e1dd54495d"
 dependencies = [
  "futures-channel",
  "futures-core",
@@ -2591,16 +2549,11 @@ dependencies = [
  "bytemuck",
  "byteorder-lite",
  "color_quant",
- "exr",
  "gif",
  "image-webp",
  "moxcms",
  "num-traits",
  "png",
- "qoi",
- "ravif",
- "rayon",
- "rgb",
  "tiff",
  "zune-core",
  "zune-jpeg",
@@ -2615,12 +2568,6 @@ dependencies = [
  "byteorder-lite",
  "quick-error",
 ]
-
-[[package]]
-name = "imgref"
-version = "1.12.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "89194689a993ab15268672e99e7b0e19da2da3268ac682e8f02d29d4d1434cd7"
 
 [[package]]
 name = "impartial-ord"
@@ -2939,12 +2886,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c83bff1d572d6b9aeef67ddfc8448e4a3737909cb28e81f97c791b9018703e52"
 
 [[package]]
-name = "lebe"
-version = "0.5.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7a79a3332a6609480d7d0c9eab957bca6b455b91bb84e66d19f5ff66294b85b8"
-
-[[package]]
 name = "libc"
 version = "0.2.189"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3098,15 +3039,6 @@ name = "log"
 version = "0.4.33"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0ceec5bc11778974d1bcb055b18002eba7f4b3518b6a0081b3af5f21666da9ad"
-
-[[package]]
-name = "loop9"
-version = "0.1.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0fae87c125b03c1d2c0150c90365d7d6bcc53fb73a9acaef207d2d065860f062"
-dependencies = [
- "imgref",
-]
 
 [[package]]
 name = "lru"
@@ -3624,7 +3556,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b2bf919621e7975acb27d881bae2fb993e0d45c8e0446e85e6272971e00dc8df"
 dependencies = [
  "arrayvec",
- "bit-set 0.9.1",
+ "bit-set",
  "bitflags 2.13.1",
  "cfg-if 1.0.4",
  "cfg_aliases 0.2.2",
@@ -3644,48 +3576,10 @@ dependencies = [
 ]
 
 [[package]]
-name = "naga"
-version = "30.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "23bf0a141a9ab6f07dbb492db53245e464bc9db42f407772d9ae03d83a2c1033"
-dependencies = [
- "arrayvec",
- "bit-set 0.10.0",
- "bitflags 2.13.1",
- "cfg-if 1.0.4",
- "cfg_aliases 0.2.2",
- "codespan-reporting",
- "half",
- "hashbrown 0.17.1",
- "indexmap",
- "libm",
- "log",
- "naga-types",
- "num-traits",
- "once_cell",
- "rustc-hash 1.1.0",
- "spirv",
- "thiserror 2.0.18",
- "unicode-ident",
-]
-
-[[package]]
-name = "naga-types"
-version = "30.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "658200ddc25c6c7b860747516d132d1b284c0fafb7a380233acee9a72fb30e11"
-dependencies = [
- "hashbrown 0.17.1",
- "indexmap",
- "rustc-hash 1.1.0",
- "thiserror 2.0.18",
-]
-
-[[package]]
 name = "nami"
-version = "0.10.1"
+version = "0.11.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5ea3c6c9cac343baaa8a7801e6af852e6fd55eb902b882fe5f598248642ab3b0"
+checksum = "b66f346970519dd65bc7c1dcf49696edcf43eb9916f3bb00f2b8841c44de6d35"
 dependencies = [
  "async-channel",
  "async-io",
@@ -3701,18 +3595,19 @@ dependencies = [
 
 [[package]]
 name = "nami-core"
-version = "0.3.2"
+version = "0.3.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0e64acaa7e5bbf879196d55455516a30bbe8a065aa9cd8f32fbaa84f8f1550ae"
+checksum = "9a70d1da3e07e48053148d4e32d49274c9249ab710ec26e9f10570e175a647ec"
 
 [[package]]
 name = "nami-derive"
-version = "0.2.3"
+version = "0.3.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1b6adda941f75a72f198303d8883ddd41a210e23f00fb368c282fa247bd862cd"
+checksum = "8b76f4c97f6726b9589ca160480b114b8ee6cf4bfbe839253f426c1b778fc5fe"
 dependencies = [
+ "proc-macro2",
  "quote",
- "syn 2.0.119",
+ "syn 3.0.3",
 ]
 
 [[package]]
@@ -3990,7 +3885,6 @@ version = "0.4.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "73f88a1307638156682bada9d7604135552957b7818057dcef22705b4d509495"
 dependencies = [
- "bytemuck",
  "num-traits",
 ]
 
@@ -4842,42 +4736,10 @@ dependencies = [
 ]
 
 [[package]]
-name = "pulp"
-version = "0.22.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "046aa45b989642ec2e4717c8e72d677b13edd831a4d3b6cf37d9a3e54912496a"
-dependencies = [
- "bytemuck",
- "cfg-if 1.0.4",
- "libm",
- "num-complex",
- "paste",
- "pulp-wasm-simd-flag",
- "raw-cpuid",
- "reborrow",
- "version_check",
-]
-
-[[package]]
-name = "pulp-wasm-simd-flag"
-version = "0.1.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1d8f70e07b9c3962945a74e59ca1c511bba65b6419468acc217c457d93f3c740"
-
-[[package]]
 name = "pxfm"
 version = "0.1.30"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d55d956fa96f5ec02be2e13af0e20391a5aa83d6a074e3ad368959d0fab299ea"
-
-[[package]]
-name = "qoi"
-version = "0.4.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7f6d64c71eb498fe9eae14ce4ec935c555749aef511cca85b5568910d6e48001"
-dependencies = [
- "bytemuck",
-]
 
 [[package]]
 name = "quick-error"
@@ -5029,22 +4891,6 @@ dependencies = [
  "simd_helpers",
  "thiserror 2.0.18",
  "v_frame",
- "wasm-bindgen",
-]
-
-[[package]]
-name = "ravif"
-version = "0.13.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e52310197d971b0f5be7fe6b57530dcd27beb35c1b013f29d66c1ad73fbbcc45"
-dependencies = [
- "avif-serialize",
- "imgref",
- "loop9",
- "quick-error",
- "rav1e",
- "rayon",
- "rgb",
 ]
 
 [[package]]
@@ -5103,12 +4949,6 @@ dependencies = [
  "bytemuck",
  "font-types",
 ]
-
-[[package]]
-name = "reborrow"
-version = "0.5.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "03251193000f4bd3b042892be858ee50e8b3719f2b08e5833ac4353724632430"
 
 [[package]]
 name = "redox_syscall"
@@ -5556,9 +5396,11 @@ dependencies = [
 
 [[package]]
 name = "shaderloom"
-version = "0.1.0"
+version = "0.1.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "abfe38a4a8d473f595240dd001b51c5778b30ee439a0c5f4960554a977bcba93"
 dependencies = [
- "naga 30.0.0",
+ "naga",
  "wgpu",
 ]
 
@@ -6671,7 +6513,7 @@ version = "0.9.0"
 dependencies = [
  "bytemuck",
  "log",
- "naga 29.0.4",
+ "naga",
  "thiserror 2.0.18",
  "vello_encoding",
 ]
@@ -6779,7 +6621,7 @@ dependencies = [
 
 [[package]]
 name = "waterkit-audio"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-channel",
  "cpal 0.18.1",
@@ -6811,7 +6653,7 @@ dependencies = [
 
 [[package]]
 name = "waterkit-build"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "jni 0.22.4",
  "ndk-context",
@@ -6821,7 +6663,7 @@ dependencies = [
 
 [[package]]
 name = "waterkit-camera"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-channel",
  "core-graphics-types",
@@ -6840,7 +6682,7 @@ dependencies = [
 
 [[package]]
 name = "waterkit-clipboard"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-channel",
  "blocking",
@@ -6860,7 +6702,7 @@ dependencies = [
 
 [[package]]
 name = "waterkit-codec"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "avif-parse",
  "cros-codecs",
@@ -6895,7 +6737,7 @@ dependencies = [
 
 [[package]]
 name = "waterkit-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "executor-core",
  "jiff",
@@ -6906,7 +6748,7 @@ dependencies = [
 
 [[package]]
 name = "waterkit-dialog"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "futures",
  "jni 0.22.4",
@@ -6921,7 +6763,7 @@ dependencies = [
 
 [[package]]
 name = "waterkit-fs"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-fs",
  "dirs",
@@ -6940,7 +6782,7 @@ dependencies = [
 
 [[package]]
 name = "waterkit-location"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-channel",
  "async-io",
@@ -6961,7 +6803,7 @@ dependencies = [
 
 [[package]]
 name = "waterkit-notification"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-channel",
  "jni 0.22.4",
@@ -6978,7 +6820,7 @@ dependencies = [
 
 [[package]]
 name = "waterkit-passkey"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -6996,7 +6838,7 @@ dependencies = [
 
 [[package]]
 name = "waterkit-permission"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-channel",
  "futures",
@@ -7015,7 +6857,7 @@ dependencies = [
 
 [[package]]
 name = "waterkit-regional"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "iana-time-zone",
  "sys-locale",
@@ -7024,7 +6866,7 @@ dependencies = [
 
 [[package]]
 name = "waterkit-screen"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-channel",
  "blocking",
@@ -7047,7 +6889,7 @@ dependencies = [
 
 [[package]]
 name = "waterkit-share"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "futures",
  "jni 0.22.4",
@@ -7062,7 +6904,7 @@ dependencies = [
 
 [[package]]
 name = "waterkit-system"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "jni 0.22.4",
  "ndk-context",
@@ -7076,7 +6918,7 @@ dependencies = [
 
 [[package]]
 name = "waterkit-video"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "waterkit-video-container",
  "waterkit-video-core",
@@ -7085,7 +6927,7 @@ dependencies = [
 
 [[package]]
 name = "waterkit-video-container"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "broadcast-common",
  "byteorder",
@@ -7099,14 +6941,14 @@ dependencies = [
 
 [[package]]
 name = "waterkit-video-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "thiserror 2.0.18",
 ]
 
 [[package]]
 name = "waterkit-video-processing"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "waterkit-video-core",
 ]
@@ -7231,7 +7073,7 @@ dependencies = [
  "hashbrown 0.16.1",
  "js-sys",
  "log",
- "naga 29.0.4",
+ "naga",
  "parking_lot",
  "portable-atomic",
  "profiling",
@@ -7253,7 +7095,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2f519832254e56965a9940c4af57dcb75f702b6f6fa4a0b172f685395843a4d7"
 dependencies = [
  "arrayvec",
- "bit-set 0.9.1",
+ "bit-set",
  "bit-vec",
  "bitflags 2.13.1",
  "bytemuck",
@@ -7262,7 +7104,7 @@ dependencies = [
  "hashbrown 0.16.1",
  "indexmap",
  "log",
- "naga 29.0.4",
+ "naga",
  "once_cell",
  "parking_lot",
  "portable-atomic",
@@ -7313,7 +7155,7 @@ dependencies = [
  "android_system_properties",
  "arrayvec",
  "ash",
- "bit-set 0.9.1",
+ "bit-set",
  "bitflags 2.13.1",
  "block2",
  "bytemuck",
@@ -7329,7 +7171,7 @@ dependencies = [
  "libc",
  "libloading",
  "log",
- "naga 29.0.4",
+ "naga",
  "ndk-sys",
  "objc2",
  "objc2-core-foundation",
@@ -7364,7 +7206,7 @@ version = "29.0.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "95226013f547544b223281cd16a4fb549aa9dcb562adbda0faae4c73ffbbc161"
 dependencies = [
- "naga 29.0.4",
+ "naga",
  "wgpu-types",
 ]
 
@@ -8224,15 +8066,6 @@ name = "zune-core"
 version = "0.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cb8a0807f7c01457d0379ba880ba6322660448ddebc890ce29bb64da71fb40f9"
-
-[[package]]
-name = "zune-inflate"
-version = "0.2.54"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "73ab332fe2f6680068f3582b16a24f90ad7096d5d39b974d1c0aff0125116f02"
-dependencies = [
- "simd-adler32",
-]
 
 [[package]]
 name = "zune-jpeg"
