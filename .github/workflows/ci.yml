@@ -16,7 +16,7 @@ env:
 jobs:
   rust:
     name: Rust workspace
-    runs-on: macos-15
+    runs-on: macos-latest
     steps:
       # WaterKit is consumed through relative path dependencies rooted at
       # ../waterui/kit, so Monel has to sit one directory below the workspace
