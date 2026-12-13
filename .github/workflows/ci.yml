@@ -43,16 +43,21 @@ jobs:
         working-directory: monel
         run: git submodule update --init --depth 1 third_party/hstspreload
 
-      # monel-acceptance embeds LayoutTests fixtures from the pinned WebKit
-      # submodule. Fetch blob-less and sparse-checkout LayoutTests only so PR
-      # CI stays fast.
-      - name: Check out the WebKit submodule (LayoutTests only)
+      # monel-acceptance embeds 9 LayoutTests fixtures from the pinned WebKit
+      # submodule. Sparse-checkout only those fixtures at the exact gitlink SHA
+      # so PR CI avoids fetching hundreds of thousands of unrelated WebKit blobs.
+      - name: Check out the WebKit submodule (acceptance fixtures only)
         working-directory: monel
         run: |
-          git submodule update --init --depth 1 --filter=blob:none WebKit
-          git -C WebKit sparse-checkout init --no-cone
-          git -C WebKit sparse-checkout set LayoutTests
-          git -C WebKit checkout
+          webkit_sha=$(git rev-parse HEAD:WebKit)
+          webkit_url=$(git config -f .gitmodules submodule.WebKit.url)
+          git init -q WebKit
+          git -C WebKit remote add origin "$webkit_url"
+          git -C WebKit sparse-checkout set --no-cone \
+            /LayoutTests/http/tests/workers/parser-stack-overflow-does-not-crash.html \
+            '/LayoutTests/fast/images/resources/exif-orientation-*.jpg'
+          git -C WebKit fetch --depth=1 --filter=blob:none origin "$webkit_sha"
+          git -C WebKit checkout -q FETCH_HEAD
 
       - name: Read sibling repository pins
         id: pins
