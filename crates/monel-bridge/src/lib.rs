@@ -14,9 +14,11 @@ use mime_sniffer::{HttpRequest, MimeTypeSniffable, MimeTypeSniffer};
 use monel_gpu_process::{
     runtime::RenderRuntime,
     scene::{
-        ExternalImageDraw, FilterImageSource, GradientDefinition, GradientGeometry, GradientStop,
-        ImageFilterOperation, NativeImageDescriptor, PageExtent, Rgba8, StrokeCap, StrokeJoin,
-        Transform2d, VelloScene,
+        CherenkovScene, ColorF32, ColorSpace, ExternalImageDraw, ExternalImagePattern,
+        ExternalPatternBrush, FilterImageSource, GradientDefinition, GradientGeometry,
+        GradientStop, ImageFilterOperation, NativeImageDescriptor, PageExtent, PixelFormat,
+        PositionedGlyph, Rgba8, RoundedRectRadii, StrokeCap, StrokeJoin, Transform2d,
+        VariationSetting,
     },
 };
 use monel_network::{
@@ -39,6 +41,7 @@ mod ffi {
     struct SourcePins {
         webkit: String,
         waterkit: String,
+        waterui: String,
     }
 
     /// HTTP header preserving raw field bytes.
@@ -149,34 +152,86 @@ mod ffi {
         error: String,
     }
 
-    /// Solid sRGB color crossing the WebCore-to-Vello boundary.
+    /// Fixed-discriminant pixel format tag shared across the CXX ABI.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    #[repr(u8)]
+    enum PixelFormat {
+        Rgba8 = 0,
+        Rgba8Unpremultiplied = 1,
+        Bgra8 = 2,
+        Bgrx8 = 3,
+        Rgb10 = 4,
+        Rgb10A8 = 5,
+        Rgba16F = 6,
+    }
+
+    /// Color space tag for float colors and HDR render targets.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    #[repr(u8)]
+    enum ColorSpace {
+        Srgb = 0,
+        LinearSrgb = 1,
+        DisplayP3 = 2,
+        LinearDisplayP3 = 3,
+        Rec2020 = 4,
+        ExtendedSrgb = 5,
+        ExtendedLinearSrgb = 6,
+    }
+
+    /// Solid sRGB 8-bit color crossing the WebCore-to-Cherenkov boundary.
     #[derive(Debug, Clone, Copy)]
-    struct VelloColor {
+    struct Color {
         red: u8,
         green: u8,
         blue: u8,
         alpha: u8,
     }
 
+    /// Wide-gamut / HDR float color crossing the WebCore-to-Cherenkov boundary.
+    #[derive(Debug, Clone, Copy)]
+    struct ColorF32 {
+        r: f32,
+        g: f32,
+        b: f32,
+        a: f32,
+        space: ColorSpace,
+    }
+
     /// One point in WebCore logical coordinates.
     #[derive(Debug, Clone, Copy)]
-    struct VelloPoint {
+    struct Point {
         x: f64,
         y: f64,
     }
 
     /// One rectangle in WebCore logical coordinates.
     #[derive(Debug, Clone, Copy)]
-    struct VelloRect {
+    struct Rect {
         x: f64,
         y: f64,
         width: f64,
         height: f64,
     }
 
+    /// Per-corner circular radii for a rounded rectangle.
+    #[derive(Debug, Clone, Copy)]
+    struct RoundedRectRadii {
+        top_left: f64,
+        top_right: f64,
+        bottom_right: f64,
+        bottom_left: f64,
+    }
+
+    /// Axis-aligned rounded rectangle in WebCore logical coordinates.
+    #[derive(Debug, Clone, Copy)]
+    struct RoundedRect {
+        rect: Rect,
+        radii: RoundedRectRadii,
+    }
+
     /// WebCore affine transform components.
     #[derive(Debug, Clone, Copy)]
-    struct VelloTransform {
+    struct Transform {
         a: f64,
         b: f64,
         c: f64,
@@ -185,9 +240,9 @@ mod ffi {
         f: f64,
     }
 
-    /// One adaptively sampled sRGB gradient stop.
+    /// One adaptively sampled gradient stop.
     #[derive(Debug, Clone, Copy)]
-    struct VelloGradientStop {
+    struct GradientStop {
         offset: f32,
         red: f32,
         green: f32,
@@ -197,26 +252,26 @@ mod ffi {
 
     /// Gradient geometry and sampled color ramp crossing from `WebCore`.
     #[derive(Debug)]
-    struct VelloGradient {
+    struct Gradient {
         kind: u8,
-        point0: VelloPoint,
-        point1: VelloPoint,
+        point0: Point,
+        point1: Point,
         start_radius: f32,
         end_radius: f32,
         aspect_ratio: f32,
         angle_radians: f32,
         spread_method: u8,
         alpha_premultiplied: bool,
-        stops: Vec<VelloGradientStop>,
+        stops: Vec<GradientStop>,
     }
 
     /// Complete platform-native image metadata.
     #[derive(Debug, Clone, Copy)]
-    struct VelloNativeImage {
+    struct NativeImage {
         native_handle: usize,
         width: u32,
         height: u32,
-        pixel_format: u8,
+        pixel_format: PixelFormat,
         dma_buf_modifier: u64,
         dma_buf_stride: u64,
         dma_buf_offset: u64,
@@ -224,10 +279,10 @@ mod ffi {
 
     /// One GPU-resident external image draw.
     #[derive(Debug, Clone, Copy)]
-    struct VelloExternalImageDraw {
-        image: VelloNativeImage,
-        destination: VelloRect,
-        image_transform: VelloTransform,
+    struct ExternalImageDraw {
+        image: NativeImage,
+        destination: Rect,
+        image_transform: Transform,
         interpolation_quality: u8,
         composite_operator: u8,
         blend_mode: u8,
@@ -235,13 +290,13 @@ mod ffi {
 
     /// One GPU-resident external image pattern draw.
     #[derive(Debug, Clone, Copy)]
-    struct VelloExternalImagePattern {
-        image: VelloNativeImage,
-        destination: VelloRect,
-        tile: VelloRect,
-        pattern_transform: VelloTransform,
-        phase: VelloPoint,
-        spacing: VelloPoint,
+    struct ExternalImagePattern {
+        image: NativeImage,
+        destination: Rect,
+        tile: Rect,
+        pattern_transform: Transform,
+        phase: Point,
+        spacing: Point,
         interpolation_quality: u8,
         composite_operator: u8,
         blend_mode: u8,
@@ -249,22 +304,37 @@ mod ffi {
 
     /// One GPU-resident external graphics-state pattern.
     #[derive(Debug, Clone, Copy)]
-    struct VelloExternalPatternBrush {
-        image: VelloNativeImage,
-        pattern_transform: VelloTransform,
+    struct ExternalPatternBrush {
+        image: NativeImage,
+        pattern_transform: Transform,
         repeat_x: bool,
         repeat_y: bool,
         interpolation_quality: u8,
     }
 
+    /// One positioned glyph in a direct glyph run.
+    #[derive(Debug, Clone, Copy)]
+    struct PositionedGlyph {
+        glyph_id: u32,
+        x: f32,
+        y: f32,
+    }
+
+    /// One variable-font axis coordinate (`tag` as OpenType 4-byte tag).
+    #[derive(Debug, Clone, Copy)]
+    struct VariationSetting {
+        tag: u32,
+        value: f32,
+    }
+
     /// One typed stage in an ordered GPU image-filter pipeline.
     #[derive(Debug, Clone, Copy)]
-    struct VelloImageFilterStage {
+    struct ImageFilterStage {
         input_offset: u32,
         input_count: u32,
         data_offset: u32,
         data_count: u32,
-        bounds: VelloRect,
+        bounds: Rect,
         kind: u8,
         sigma_x: f32,
         sigma_y: f32,
@@ -272,24 +342,24 @@ mod ffi {
         secondary_mode: u8,
         offset_x: f32,
         offset_y: f32,
-        color: VelloColor,
+        color: Color,
         opacity: f32,
         values: [f32; 20],
         integer_values: [u32; 4],
         component_transfer: [u8; 1024],
-        image: VelloNativeImage,
-        source_rect: VelloRect,
-        destination_rect: VelloRect,
+        image: NativeImage,
+        source_rect: Rect,
+        destination_rect: Rect,
     }
 
     /// A GPU-resident external image passed through ordered filter stages.
     #[derive(Debug)]
-    struct VelloExternalImageFilter {
-        image: VelloNativeImage,
-        source: VelloRect,
-        image_transform: VelloTransform,
+    struct ExternalImageFilter {
+        image: NativeImage,
+        source: Rect,
+        image_transform: Transform,
         interpolation_quality: u8,
-        stages: Vec<VelloImageFilterStage>,
+        stages: Vec<ImageFilterStage>,
         inputs: Vec<u32>,
         data: Vec<f32>,
         output: u32,
@@ -297,7 +367,7 @@ mod ffi {
 
     /// A retained Mach send right and monotonic Metal event value.
     #[cfg(target_os = "macos")]
-    struct VelloMetalFrameCompletion {
+    struct MetalFrameCompletion {
         event_port: u32,
         value: u64,
     }
@@ -306,8 +376,8 @@ mod ffi {
         type NetworkSessionBridge;
         type NetworkTaskBridge;
         type WebSocketTaskBridge;
-        type VelloSceneBridge;
-        type VelloRendererBridge;
+        type SceneBridge;
+        type RendererBridge;
 
         fn rust_abi_version() -> u32;
         fn source_pins() -> SourcePins;
@@ -340,140 +410,180 @@ mod ffi {
         fn websocket_close(self: &WebSocketTaskBridge, code: u16, reason: &str) -> bool;
         fn websocket_cancel(self: &WebSocketTaskBridge);
 
-        fn new_vello_scene_bridge(width: f64, height: f64) -> Box<VelloSceneBridge>;
-        fn new_vello_renderer_bridge() -> Box<VelloRendererBridge>;
-        fn max_texture_dimension_2d(self: &VelloRendererBridge) -> u32;
-        fn take_submission_scene(self: &mut VelloSceneBridge) -> Box<VelloSceneBridge>;
-        fn operation_count(self: &VelloSceneBridge) -> usize;
-        fn save(self: &mut VelloSceneBridge);
-        fn restore(self: &mut VelloSceneBridge);
-        fn translate(self: &mut VelloSceneBridge, x: f64, y: f64);
-        fn rotate(self: &mut VelloSceneBridge, radians: f64);
-        fn scale(self: &mut VelloSceneBridge, x: f64, y: f64);
-        fn set_transform(self: &mut VelloSceneBridge, transform: VelloTransform);
-        fn concatenate_transform(self: &mut VelloSceneBridge, transform: VelloTransform);
-        fn set_fill_color(self: &mut VelloSceneBridge, color: VelloColor);
-        fn set_stroke_color(self: &mut VelloSceneBridge, color: VelloColor);
+        fn new_scene_bridge(width: f64, height: f64) -> Box<SceneBridge>;
+        #[allow(clippy::unnecessary_box_returns)]
+        fn new_renderer_bridge() -> Box<RendererBridge>;
+        fn max_texture_dimension_2d(self: &RendererBridge) -> u32;
+        fn register_font(self: &RendererBridge, font_id: u64, data: &[u8], face_index: u32)
+        -> bool;
+        fn unregister_font(self: &RendererBridge, font_id: u64);
+        fn take_submission_scene(self: &mut SceneBridge) -> Box<SceneBridge>;
+        fn operation_count(self: &SceneBridge) -> usize;
+        fn save(self: &mut SceneBridge);
+        fn restore(self: &mut SceneBridge);
+        fn translate(self: &mut SceneBridge, x: f64, y: f64);
+        fn rotate(self: &mut SceneBridge, radians: f64);
+        fn scale(self: &mut SceneBridge, x: f64, y: f64);
+        fn set_transform(self: &mut SceneBridge, transform: Transform);
+        fn concatenate_transform(self: &mut SceneBridge, transform: Transform);
+        fn set_fill_color(self: &mut SceneBridge, color: Color);
+        fn set_stroke_color(self: &mut SceneBridge, color: Color);
+        fn set_fill_color_f32(self: &mut SceneBridge, color: ColorF32);
+        fn set_stroke_color_f32(self: &mut SceneBridge, color: ColorF32);
         fn set_fill_gradient(
-            self: &mut VelloSceneBridge,
-            gradient: VelloGradient,
-            gradient_space_transform: VelloTransform,
+            self: &mut SceneBridge,
+            gradient: Gradient,
+            gradient_space_transform: Transform,
         );
         fn set_stroke_gradient(
-            self: &mut VelloSceneBridge,
-            gradient: VelloGradient,
-            gradient_space_transform: VelloTransform,
+            self: &mut SceneBridge,
+            gradient: Gradient,
+            gradient_space_transform: Transform,
         );
-        fn set_composite_mode(self: &mut VelloSceneBridge, composite_operator: u8, blend_mode: u8);
-        fn set_alpha(self: &mut VelloSceneBridge, alpha: f32);
+        fn set_composite_mode(self: &mut SceneBridge, composite_operator: u8, blend_mode: u8);
+        fn set_alpha(self: &mut SceneBridge, alpha: f32);
         fn set_drop_shadow(
-            self: &mut VelloSceneBridge,
+            self: &mut SceneBridge,
             offset_x: f64,
             offset_y: f64,
             radius: f64,
-            color: VelloColor,
+            color: Color,
             opacity: f32,
         );
-        fn clear_drop_shadow(self: &mut VelloSceneBridge);
-        fn set_shadows_ignore_transforms(self: &mut VelloSceneBridge, ignore: bool);
+        fn clear_drop_shadow(self: &mut SceneBridge);
+        fn set_shadows_ignore_transforms(self: &mut SceneBridge, ignore: bool);
         fn set_graphics_drop_shadow(
-            self: &mut VelloSceneBridge,
+            self: &mut SceneBridge,
             offset_x: f32,
             offset_y: f32,
             radius: f32,
-            color: VelloColor,
+            color: Color,
             opacity: f32,
         );
-        fn set_graphics_gaussian_blur(self: &mut VelloSceneBridge, radius_x: f32, radius_y: f32);
-        fn set_graphics_color_matrix(self: &mut VelloSceneBridge, values: Vec<f32>);
-        fn clear_graphics_style(self: &mut VelloSceneBridge);
-        fn set_stroke_width(self: &mut VelloSceneBridge, width: f64);
-        fn set_line_cap(self: &mut VelloSceneBridge, cap: u8);
-        fn set_line_join(self: &mut VelloSceneBridge, join: u8);
-        fn set_miter_limit(self: &mut VelloSceneBridge, limit: f64);
-        fn set_line_dash(self: &mut VelloSceneBridge, pattern: Vec<f64>, offset: f64);
-        fn clip_rect(self: &mut VelloSceneBridge, rect: VelloRect);
-        fn clip_out_path(self: &mut VelloSceneBridge);
+        fn set_graphics_gaussian_blur(self: &mut SceneBridge, radius_x: f32, radius_y: f32);
+        fn set_graphics_color_matrix(self: &mut SceneBridge, values: Vec<f32>);
+        fn clear_graphics_style(self: &mut SceneBridge);
+        fn set_stroke_width(self: &mut SceneBridge, width: f64);
+        fn set_line_cap(self: &mut SceneBridge, cap: u8);
+        fn set_line_join(self: &mut SceneBridge, join: u8);
+        fn set_miter_limit(self: &mut SceneBridge, limit: f64);
+        fn set_line_dash(self: &mut SceneBridge, pattern: Vec<f64>, offset: f64);
+        fn clip_rect(self: &mut SceneBridge, rect: Rect);
+        fn clip_rounded_rect(self: &mut SceneBridge, rounded_rect: RoundedRect);
+        fn clip_out_path(self: &mut SceneBridge);
         fn clip_to_external_image_mask(
-            self: &mut VelloSceneBridge,
-            image: VelloNativeImage,
-            destination: VelloRect,
+            self: &mut SceneBridge,
+            image: NativeImage,
+            destination: Rect,
         );
-        fn reset_clip(self: &mut VelloSceneBridge);
-        fn begin_transparency_layer(self: &mut VelloSceneBridge, opacity: f32);
+        fn reset_clip(self: &mut SceneBridge);
+        fn begin_transparency_layer(self: &mut SceneBridge, opacity: f32);
         fn begin_transparency_layer_with_mode(
-            self: &mut VelloSceneBridge,
+            self: &mut SceneBridge,
             composite_operator: u8,
             blend_mode: u8,
         );
-        fn end_transparency_layer(self: &mut VelloSceneBridge);
-        fn fill_rect(self: &mut VelloSceneBridge, rect: VelloRect);
-        fn fill_rect_with_color(self: &mut VelloSceneBridge, rect: VelloRect, color: VelloColor);
+        fn end_transparency_layer(self: &mut SceneBridge);
+        fn fill_rect(self: &mut SceneBridge, rect: Rect);
+        fn fill_rect_with_color(self: &mut SceneBridge, rect: Rect, color: Color);
+        fn fill_rect_with_color_f32(self: &mut SceneBridge, rect: Rect, color: ColorF32);
         fn fill_composited_rect(
-            self: &mut VelloSceneBridge,
-            rect: VelloRect,
-            color: VelloColor,
+            self: &mut SceneBridge,
+            rect: Rect,
+            color: Color,
             composite_operator: u8,
             blend_mode: u8,
         );
         fn fill_gradient(
-            self: &mut VelloSceneBridge,
-            rect: VelloRect,
-            gradient: VelloGradient,
-            gradient_space_transform: VelloTransform,
+            self: &mut SceneBridge,
+            rect: Rect,
+            gradient: Gradient,
+            gradient_space_transform: Transform,
         );
-        fn draw_external_image(self: &mut VelloSceneBridge, draw: VelloExternalImageDraw);
-        fn draw_external_filter(self: &mut VelloSceneBridge, filter: VelloExternalImageFilter);
-        fn draw_external_pattern(self: &mut VelloSceneBridge, draw: VelloExternalImagePattern);
-        fn set_fill_external_pattern(
-            self: &mut VelloSceneBridge,
-            pattern: VelloExternalPatternBrush,
+        fn fill_rounded_rect(self: &mut SceneBridge, rounded_rect: RoundedRect);
+        fn stroke_rounded_rect(self: &mut SceneBridge, rounded_rect: RoundedRect, line_width: f64);
+        #[allow(clippy::too_many_arguments)]
+        fn draw_box_shadow(
+            self: &mut SceneBridge,
+            rounded_rect: RoundedRect,
+            offset_x: f64,
+            offset_y: f64,
+            blur_radius: f64,
+            spread: f64,
+            color: ColorF32,
+            inset: bool,
         );
-        fn set_stroke_external_pattern(
-            self: &mut VelloSceneBridge,
-            pattern: VelloExternalPatternBrush,
+        fn draw_glyph_run(
+            self: &mut SceneBridge,
+            font_id: u64,
+            font_size: f32,
+            glyphs: &[PositionedGlyph],
+            variations: &[VariationSetting],
+            synthetic_oblique_skew: f32,
+            synthetic_bold_px: f32,
         );
-        fn stroke_rect(self: &mut VelloSceneBridge, rect: VelloRect, line_width: f64);
-        fn draw_line(self: &mut VelloSceneBridge, start: VelloPoint, end: VelloPoint);
-        fn fill_ellipse(self: &mut VelloSceneBridge, rect: VelloRect);
-        fn stroke_ellipse(self: &mut VelloSceneBridge, rect: VelloRect);
-        fn clear_rect(self: &mut VelloSceneBridge, rect: VelloRect);
-        fn begin_path(self: &mut VelloSceneBridge);
-        fn path_move_to(self: &mut VelloSceneBridge, point: VelloPoint);
-        fn path_line_to(self: &mut VelloSceneBridge, point: VelloPoint);
-        fn path_quad_to(self: &mut VelloSceneBridge, control: VelloPoint, end: VelloPoint);
-        fn path_curve_to(
-            self: &mut VelloSceneBridge,
-            control1: VelloPoint,
-            control2: VelloPoint,
-            end: VelloPoint,
-        );
-        fn path_close(self: &mut VelloSceneBridge);
-        fn fill_path(self: &mut VelloSceneBridge, even_odd: bool);
-        fn fill_glyph_path(self: &mut VelloSceneBridge);
-        fn draw_inset_shadow(self: &mut VelloSceneBridge, outer: VelloRect);
-        fn stroke_path(self: &mut VelloSceneBridge);
-        fn stroke_glyph_path(self: &mut VelloSceneBridge);
-        fn clip_path(self: &mut VelloSceneBridge, even_odd: bool);
+        fn draw_external_image(self: &mut SceneBridge, draw: ExternalImageDraw);
+        fn draw_external_filter(self: &mut SceneBridge, filter: ExternalImageFilter);
+        fn draw_external_pattern(self: &mut SceneBridge, draw: ExternalImagePattern);
+        fn set_fill_external_pattern(self: &mut SceneBridge, pattern: ExternalPatternBrush);
+        fn set_stroke_external_pattern(self: &mut SceneBridge, pattern: ExternalPatternBrush);
+        fn stroke_rect(self: &mut SceneBridge, rect: Rect, line_width: f64);
+        fn draw_line(self: &mut SceneBridge, start: Point, end: Point);
+        fn fill_ellipse(self: &mut SceneBridge, rect: Rect);
+        fn stroke_ellipse(self: &mut SceneBridge, rect: Rect);
+        fn clear_rect(self: &mut SceneBridge, rect: Rect);
+        fn begin_path(self: &mut SceneBridge);
+        fn path_move_to(self: &mut SceneBridge, point: Point);
+        fn path_line_to(self: &mut SceneBridge, point: Point);
+        fn path_quad_to(self: &mut SceneBridge, control: Point, end: Point);
+        fn path_curve_to(self: &mut SceneBridge, control1: Point, control2: Point, end: Point);
+        fn path_close(self: &mut SceneBridge);
+        fn fill_path(self: &mut SceneBridge, even_odd: bool);
+        fn fill_glyph_path(self: &mut SceneBridge);
+        fn draw_inset_shadow(self: &mut SceneBridge, outer: Rect);
+        fn stroke_path(self: &mut SceneBridge);
+        fn stroke_glyph_path(self: &mut SceneBridge);
+        fn clip_path(self: &mut SceneBridge, even_odd: bool);
         fn render_external_image(
-            self: &mut VelloRendererBridge,
-            scene: Box<VelloSceneBridge>,
-            image: VelloNativeImage,
+            self: &mut RendererBridge,
+            scene: Box<SceneBridge>,
+            image: NativeImage,
             preserve_contents: bool,
         );
-        #[cfg(target_os = "macos")]
-        fn signal_metal_frame_completion(
-            self: &mut VelloRendererBridge,
-        ) -> VelloMetalFrameCompletion;
-        fn convert_external_image_to_luminance_mask(
-            self: &mut VelloRendererBridge,
-            image: VelloNativeImage,
+        fn render_external_image_with_color_space(
+            self: &mut RendererBridge,
+            scene: Box<SceneBridge>,
+            image: NativeImage,
+            output_space: ColorSpace,
+            headroom: f32,
+            preserve_contents: bool,
         );
+        #[cfg(target_os = "linux")]
+        fn allocate_external_image(
+            self: &RendererBridge,
+            width: u32,
+            height: u32,
+            pixel_format: PixelFormat,
+        ) -> NativeImage;
+        fn readback_external_image(
+            self: &RendererBridge,
+            image: NativeImage,
+            out_bytes: &mut [u8],
+        ) -> bool;
+        fn upload_external_image(
+            self: &RendererBridge,
+            image: NativeImage,
+            src_bytes: &[u8],
+        ) -> bool;
+        #[cfg(target_os = "macos")]
+        fn signal_metal_frame_completion(self: &mut RendererBridge) -> MetalFrameCompletion;
+        fn convert_external_image_to_luminance_mask(self: &mut RendererBridge, image: NativeImage);
     }
 }
 
 const WEBKIT_PIN: &str = include_str!("../../../pins/WebKit.lock");
 const WATERKIT_PIN: &str = include_str!("../../../pins/WaterKit.lock");
+const WATERUI_PIN: &str = include_str!("../../../pins/WaterUI.lock");
 const EVENT_CHANNEL_CAPACITY: usize = 8;
 
 fn rust_abi_version() -> u32 {
@@ -484,34 +594,40 @@ fn source_pins() -> ffi::SourcePins {
     ffi::SourcePins {
         webkit: WEBKIT_PIN.to_owned(),
         waterkit: WATERKIT_PIN.to_owned(),
+        waterui: WATERUI_PIN.to_owned(),
     }
 }
 
 /// Rust-owned scene recorder used by one `WebCore` image-buffer submission.
-pub struct VelloSceneBridge {
-    scene: VelloScene,
+pub struct SceneBridge {
+    scene: CherenkovScene,
 }
 
-/// GPUProcess-owned native wgpu device and Vello renderer.
-pub struct VelloRendererBridge {
+/// GPUProcess-owned native wgpu device and Cherenkov renderer.
+pub struct RendererBridge {
     runtime: RenderRuntime,
 }
 
-fn new_vello_scene_bridge(width: f64, height: f64) -> Box<VelloSceneBridge> {
-    let extent = PageExtent::new(width, height).expect("WebCore supplied an invalid Vello extent");
-    Box::new(VelloSceneBridge {
-        scene: VelloScene::new(extent),
+fn new_scene_bridge(width: f64, height: f64) -> Box<SceneBridge> {
+    let extent =
+        PageExtent::new(width, height).expect("WebCore supplied an invalid Cherenkov extent");
+    Box::new(SceneBridge {
+        scene: CherenkovScene::new(extent),
     })
 }
 
-fn new_vello_renderer_bridge() -> Box<VelloRendererBridge> {
+#[allow(
+    clippy::unnecessary_box_returns,
+    reason = "CXX opaque Rust types must cross the ABI in rust::Box"
+)]
+fn new_renderer_bridge() -> Box<RendererBridge> {
     install_process_tracing();
-    Box::new(VelloRendererBridge {
-        runtime: RenderRuntime::new().expect("failed to initialize the Monel Vello runtime"),
+    Box::new(RendererBridge {
+        runtime: RenderRuntime::new().expect("failed to initialize the Monel Cherenkov runtime"),
     })
 }
 
-impl VelloSceneBridge {
+impl SceneBridge {
     fn take_submission_scene(&mut self) -> Box<Self> {
         Box::new(Self {
             scene: self.scene.take_submission_scene(),
@@ -542,26 +658,34 @@ impl VelloSceneBridge {
         self.scene.scale(x, y);
     }
 
-    fn set_transform(&mut self, transform: ffi::VelloTransform) {
+    fn set_transform(&mut self, transform: ffi::Transform) {
         self.scene.set_transform(transform2d(transform));
     }
 
-    fn concatenate_transform(&mut self, transform: ffi::VelloTransform) {
+    fn concatenate_transform(&mut self, transform: ffi::Transform) {
         self.scene.concatenate_transform(transform2d(transform));
     }
 
-    fn set_fill_color(&mut self, color: ffi::VelloColor) {
+    fn set_fill_color(&mut self, color: ffi::Color) {
         self.scene.set_fill_color(rgba8(color));
     }
 
-    fn set_stroke_color(&mut self, color: ffi::VelloColor) {
+    fn set_stroke_color(&mut self, color: ffi::Color) {
         self.scene.set_stroke_color(rgba8(color));
+    }
+
+    fn set_fill_color_f32(&mut self, color: ffi::ColorF32) {
+        self.scene.set_fill_color_f32(color_f32(color));
+    }
+
+    fn set_stroke_color_f32(&mut self, color: ffi::ColorF32) {
+        self.scene.set_stroke_color_f32(color_f32(color));
     }
 
     fn set_fill_gradient(
         &mut self,
-        gradient: ffi::VelloGradient,
-        gradient_space_transform: ffi::VelloTransform,
+        gradient: ffi::Gradient,
+        gradient_space_transform: ffi::Transform,
     ) {
         self.scene
             .set_fill_gradient(gradient.into(), transform2d(gradient_space_transform));
@@ -569,8 +693,8 @@ impl VelloSceneBridge {
 
     fn set_stroke_gradient(
         &mut self,
-        gradient: ffi::VelloGradient,
-        gradient_space_transform: ffi::VelloTransform,
+        gradient: ffi::Gradient,
+        gradient_space_transform: ffi::Transform,
     ) {
         self.scene
             .set_stroke_gradient(gradient.into(), transform2d(gradient_space_transform));
@@ -590,7 +714,7 @@ impl VelloSceneBridge {
         offset_x: f64,
         offset_y: f64,
         radius: f64,
-        color: ffi::VelloColor,
+        color: ffi::Color,
         opacity: f32,
     ) {
         self.scene
@@ -610,7 +734,7 @@ impl VelloSceneBridge {
         offset_x: f32,
         offset_y: f32,
         radius: f32,
-        color: ffi::VelloColor,
+        color: ffi::Color,
         opacity: f32,
     ) {
         self.scene
@@ -625,7 +749,7 @@ impl VelloSceneBridge {
         self.scene.set_graphics_color_matrix(
             values
                 .try_into()
-                .expect("WebCore supplied a Vello color matrix without exactly 20 values"),
+                .expect("WebCore supplied a Cherenkov color matrix without exactly 20 values"),
         );
     }
 
@@ -642,7 +766,7 @@ impl VelloSceneBridge {
             0 => StrokeCap::Butt,
             1 => StrokeCap::Round,
             2 => StrokeCap::Square,
-            _ => panic!("WebCore supplied an unknown Vello line cap"),
+            _ => panic!("WebCore supplied an unknown Cherenkov line cap"),
         };
         self.scene.set_line_cap(cap);
     }
@@ -652,7 +776,7 @@ impl VelloSceneBridge {
             0 => StrokeJoin::Miter,
             1 => StrokeJoin::Round,
             2 => StrokeJoin::Bevel,
-            _ => panic!("WebCore supplied an unknown Vello line join"),
+            _ => panic!("WebCore supplied an unknown Cherenkov line join"),
         };
         self.scene.set_line_join(join);
     }
@@ -665,19 +789,20 @@ impl VelloSceneBridge {
         self.scene.set_line_dash(pattern, offset);
     }
 
-    fn clip_rect(&mut self, rect: ffi::VelloRect) {
+    fn clip_rect(&mut self, rect: ffi::Rect) {
         self.scene.clip_rect(rect.into());
+    }
+
+    fn clip_rounded_rect(&mut self, rounded_rect: ffi::RoundedRect) {
+        self.scene
+            .clip_rounded_rect(rounded_rect.rect.into(), rounded_radii(rounded_rect.radii));
     }
 
     fn clip_out_path(&mut self) {
         self.scene.clip_out_path();
     }
 
-    fn clip_to_external_image_mask(
-        &mut self,
-        image: ffi::VelloNativeImage,
-        destination: ffi::VelloRect,
-    ) {
+    fn clip_to_external_image_mask(&mut self, image: ffi::NativeImage, destination: ffi::Rect) {
         self.scene
             .clip_to_external_image(native_image(image), destination.into());
     }
@@ -699,18 +824,23 @@ impl VelloSceneBridge {
         self.scene.end_transparency_layer();
     }
 
-    fn fill_rect(&mut self, rect: ffi::VelloRect) {
+    fn fill_rect(&mut self, rect: ffi::Rect) {
         self.scene.fill_rect(rect.into());
     }
 
-    fn fill_rect_with_color(&mut self, rect: ffi::VelloRect, color: ffi::VelloColor) {
+    fn fill_rect_with_color(&mut self, rect: ffi::Rect, color: ffi::Color) {
         self.scene.fill_rect_with_color(rect.into(), rgba8(color));
+    }
+
+    fn fill_rect_with_color_f32(&mut self, rect: ffi::Rect, color: ffi::ColorF32) {
+        self.scene
+            .fill_rect_with_color_f32(rect.into(), color_f32(color));
     }
 
     fn fill_composited_rect(
         &mut self,
-        rect: ffi::VelloRect,
-        color: ffi::VelloColor,
+        rect: ffi::Rect,
+        color: ffi::Color,
         composite_operator: u8,
         blend_mode: u8,
     ) {
@@ -720,9 +850,9 @@ impl VelloSceneBridge {
 
     fn fill_gradient(
         &mut self,
-        rect: ffi::VelloRect,
-        gradient: ffi::VelloGradient,
-        gradient_space_transform: ffi::VelloTransform,
+        rect: ffi::Rect,
+        gradient: ffi::Gradient,
+        gradient_space_transform: ffi::Transform,
     ) {
         self.scene.fill_gradient(
             rect.into(),
@@ -731,7 +861,80 @@ impl VelloSceneBridge {
         );
     }
 
-    fn draw_external_image(&mut self, draw: ffi::VelloExternalImageDraw) {
+    fn fill_rounded_rect(&mut self, rounded_rect: ffi::RoundedRect) {
+        self.scene
+            .fill_rounded_rect(rounded_rect.rect.into(), rounded_radii(rounded_rect.radii));
+    }
+
+    fn stroke_rounded_rect(&mut self, rounded_rect: ffi::RoundedRect, line_width: f64) {
+        self.scene.stroke_rounded_rect(
+            rounded_rect.rect.into(),
+            rounded_radii(rounded_rect.radii),
+            line_width,
+        );
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "CXX FFI signature mirrors WebKit's flat box-shadow parameters"
+    )]
+    fn draw_box_shadow(
+        &mut self,
+        rounded_rect: ffi::RoundedRect,
+        offset_x: f64,
+        offset_y: f64,
+        blur_radius: f64,
+        spread: f64,
+        color: ffi::ColorF32,
+        inset: bool,
+    ) {
+        self.scene.draw_box_shadow(
+            rounded_rect.rect.into(),
+            rounded_radii(rounded_rect.radii),
+            offset_x,
+            offset_y,
+            blur_radius,
+            spread,
+            color_f32(color),
+            inset,
+        );
+    }
+
+    fn draw_glyph_run(
+        &mut self,
+        font_id: u64,
+        font_size: f32,
+        glyphs: &[ffi::PositionedGlyph],
+        variations: &[ffi::VariationSetting],
+        synthetic_oblique_skew: f32,
+        synthetic_bold_px: f32,
+    ) {
+        let positioned: Vec<PositionedGlyph> = glyphs
+            .iter()
+            .map(|glyph| PositionedGlyph {
+                glyph_id: glyph.glyph_id,
+                x: glyph.x,
+                y: glyph.y,
+            })
+            .collect();
+        let axes: Vec<VariationSetting> = variations
+            .iter()
+            .map(|axis| VariationSetting {
+                tag: axis.tag,
+                value: axis.value,
+            })
+            .collect();
+        self.scene.draw_glyph_run(
+            font_id,
+            font_size,
+            &positioned,
+            &axes,
+            synthetic_oblique_skew,
+            synthetic_bold_px,
+        );
+    }
+
+    fn draw_external_image(&mut self, draw: ffi::ExternalImageDraw) {
         self.scene.draw_external_image(
             native_image(draw.image),
             ExternalImageDraw {
@@ -744,11 +947,11 @@ impl VelloSceneBridge {
         );
     }
 
-    fn draw_external_filter(&mut self, filter: ffi::VelloExternalImageFilter) {
+    fn draw_external_filter(&mut self, filter: ffi::ExternalImageFilter) {
         let inputs = filter
             .inputs
             .into_iter()
-            .map(|input| usize::try_from(input).expect("Vello filter input exceeds usize"))
+            .map(|input| usize::try_from(input).expect("Cherenkov filter input exceeds usize"))
             .collect::<Vec<_>>();
         let data = filter.data;
         let nodes = filter
@@ -756,15 +959,15 @@ impl VelloSceneBridge {
             .into_iter()
             .map(|stage| {
                 let input_offset = usize::try_from(stage.input_offset)
-                    .expect("Vello filter input offset exceeds usize");
+                    .expect("Cherenkov filter input offset exceeds usize");
                 let input_count = usize::try_from(stage.input_count)
-                    .expect("Vello filter input count exceeds usize");
+                    .expect("Cherenkov filter input count exceeds usize");
                 let input_end = input_offset
                     .checked_add(input_count)
-                    .expect("Vello filter input range overflowed");
+                    .expect("Cherenkov filter input range overflowed");
                 let node_inputs = inputs
                     .get(input_offset..input_end)
-                    .expect("Vello filter input range is out of bounds")
+                    .expect("Cherenkov filter input range is out of bounds")
                     .to_vec();
                 let operation = decode_image_filter_operation(&stage, &data);
                 monel_gpu_process::scene::ImageFilterNode {
@@ -781,62 +984,69 @@ impl VelloSceneBridge {
             filter.interpolation_quality,
             monel_gpu_process::scene::ImageFilterGraph {
                 nodes,
-                output: usize::try_from(filter.output).expect("Vello filter output exceeds usize"),
+                output: usize::try_from(filter.output)
+                    .expect("Cherenkov filter output exceeds usize"),
             },
         );
     }
 
-    fn draw_external_pattern(&mut self, draw: ffi::VelloExternalImagePattern) {
+    fn draw_external_pattern(&mut self, draw: ffi::ExternalImagePattern) {
         self.scene.draw_external_image_pattern(
             native_image(draw.image),
-            draw.destination.into(),
-            draw.tile.into(),
-            transform2d(draw.pattern_transform),
-            draw.phase.into(),
-            (draw.spacing.x, draw.spacing.y),
-            draw.interpolation_quality,
-            draw.composite_operator,
-            draw.blend_mode,
+            ExternalImagePattern {
+                destination: draw.destination.into(),
+                tile: draw.tile.into(),
+                pattern_transform: transform2d(draw.pattern_transform),
+                phase: draw.phase.into(),
+                spacing: (draw.spacing.x, draw.spacing.y),
+                interpolation_quality: draw.interpolation_quality,
+                composite_operator: draw.composite_operator,
+                blend_mode: draw.blend_mode,
+            },
         );
     }
 
-    fn set_fill_external_pattern(&mut self, pattern: ffi::VelloExternalPatternBrush) {
+    fn set_fill_external_pattern(&mut self, pattern: ffi::ExternalPatternBrush) {
         self.scene.set_fill_external_pattern(
             native_image(pattern.image),
-            transform2d(pattern.pattern_transform),
-            pattern.repeat_x,
-            pattern.repeat_y,
-            pattern.interpolation_quality,
+            ExternalPatternBrush {
+                pattern_transform: transform2d(pattern.pattern_transform),
+                repeat_x: pattern.repeat_x,
+                repeat_y: pattern.repeat_y,
+                interpolation_quality: pattern.interpolation_quality,
+            },
         );
     }
 
-    fn set_stroke_external_pattern(&mut self, pattern: ffi::VelloExternalPatternBrush) {
+    fn set_stroke_external_pattern(&mut self, pattern: ffi::ExternalPatternBrush) {
         self.scene.set_stroke_external_pattern(
             native_image(pattern.image),
-            transform2d(pattern.pattern_transform),
-            pattern.repeat_x,
-            pattern.repeat_y,
-            pattern.interpolation_quality,
+            ExternalPatternBrush {
+                pattern_transform: transform2d(pattern.pattern_transform),
+                repeat_x: pattern.repeat_x,
+                repeat_y: pattern.repeat_y,
+                interpolation_quality: pattern.interpolation_quality,
+            },
         );
     }
 
-    fn stroke_rect(&mut self, rect: ffi::VelloRect, line_width: f64) {
+    fn stroke_rect(&mut self, rect: ffi::Rect, line_width: f64) {
         self.scene.stroke_rect(rect.into(), line_width);
     }
 
-    fn draw_line(&mut self, start: ffi::VelloPoint, end: ffi::VelloPoint) {
+    fn draw_line(&mut self, start: ffi::Point, end: ffi::Point) {
         self.scene.draw_line(start.into(), end.into());
     }
 
-    fn fill_ellipse(&mut self, rect: ffi::VelloRect) {
+    fn fill_ellipse(&mut self, rect: ffi::Rect) {
         self.scene.fill_ellipse(rect.into());
     }
 
-    fn stroke_ellipse(&mut self, rect: ffi::VelloRect) {
+    fn stroke_ellipse(&mut self, rect: ffi::Rect) {
         self.scene.stroke_ellipse(rect.into());
     }
 
-    fn clear_rect(&mut self, rect: ffi::VelloRect) {
+    fn clear_rect(&mut self, rect: ffi::Rect) {
         self.scene.clear_rect(rect.into());
     }
 
@@ -844,24 +1054,19 @@ impl VelloSceneBridge {
         self.scene.begin_path();
     }
 
-    fn path_move_to(&mut self, point: ffi::VelloPoint) {
+    fn path_move_to(&mut self, point: ffi::Point) {
         self.scene.path_move_to(point.into());
     }
 
-    fn path_line_to(&mut self, point: ffi::VelloPoint) {
+    fn path_line_to(&mut self, point: ffi::Point) {
         self.scene.path_line_to(point.into());
     }
 
-    fn path_quad_to(&mut self, control: ffi::VelloPoint, end: ffi::VelloPoint) {
+    fn path_quad_to(&mut self, control: ffi::Point, end: ffi::Point) {
         self.scene.path_quad_to(control.into(), end.into());
     }
 
-    fn path_curve_to(
-        &mut self,
-        control1: ffi::VelloPoint,
-        control2: ffi::VelloPoint,
-        end: ffi::VelloPoint,
-    ) {
+    fn path_curve_to(&mut self, control1: ffi::Point, control2: ffi::Point, end: ffi::Point) {
         self.scene
             .path_curve_to(control1.into(), control2.into(), end.into());
     }
@@ -878,7 +1083,7 @@ impl VelloSceneBridge {
         self.scene.fill_glyph_path();
     }
 
-    fn draw_inset_shadow(&mut self, outer: ffi::VelloRect) {
+    fn draw_inset_shadow(&mut self, outer: ffi::Rect) {
         self.scene.draw_inset_shadow(outer.into());
     }
 
@@ -895,15 +1100,29 @@ impl VelloSceneBridge {
     }
 }
 
-impl VelloRendererBridge {
+impl RendererBridge {
     fn max_texture_dimension_2d(&self) -> u32 {
         self.runtime.max_texture_dimension_2d()
     }
 
+    fn register_font(&self, font_id: u64, data: &[u8], face_index: u32) -> bool {
+        match self.runtime.register_font(font_id, data, face_index) {
+            Ok(()) => true,
+            Err(error) => {
+                tracing::error!(font_id, face_index, %error, "failed to register font");
+                false
+            }
+        }
+    }
+
+    fn unregister_font(&self, font_id: u64) {
+        self.runtime.unregister_font(font_id);
+    }
+
     fn render_external_image(
         &mut self,
-        scene: Box<VelloSceneBridge>,
-        image: ffi::VelloNativeImage,
+        scene: Box<SceneBridge>,
+        image: ffi::NativeImage,
         preserve_contents: bool,
     ) {
         let target = unsafe {
@@ -911,20 +1130,125 @@ impl VelloRendererBridge {
                 .import_native_render_target(native_image(image))
         };
         let (target, format) = target;
-        let VelloSceneBridge { scene } = *scene;
+        let SceneBridge { scene } = *scene;
         let scene = scene.finish_submission();
         self.runtime
             .render(&scene, &target, format, preserve_contents)
-            .expect("Vello failed to render the WebCore display list");
+            .expect("Cherenkov failed to render the WebCore display list");
+    }
+
+    fn render_external_image_with_color_space(
+        &mut self,
+        scene: Box<SceneBridge>,
+        image: ffi::NativeImage,
+        output_space: ffi::ColorSpace,
+        headroom: f32,
+        preserve_contents: bool,
+    ) {
+        let target = unsafe {
+            self.runtime
+                .import_native_render_target(native_image(image))
+        };
+        let (target, format) = target;
+        let SceneBridge { scene } = *scene;
+        let scene = scene.finish_submission();
+        self.runtime
+            .render_with_color_space(
+                &scene,
+                &target,
+                format,
+                color_space(output_space),
+                headroom,
+                preserve_contents,
+            )
+            .expect("Cherenkov failed to render the WebCore HDR display list");
+    }
+
+    #[cfg(target_os = "linux")]
+    fn allocate_external_image(
+        &self,
+        width: u32,
+        height: u32,
+        pixel_format: ffi::PixelFormat,
+    ) -> ffi::NativeImage {
+        use std::os::fd::IntoRawFd;
+
+        let format = self::pixel_format(pixel_format);
+        match self.runtime.allocate_external_image(width, height, format) {
+            Ok(allocated) => {
+                let raw_fd = allocated.fd.into_raw_fd();
+                ffi::NativeImage {
+                    native_handle: usize::try_from(raw_fd)
+                        .expect("allocated DMA-BUF file descriptor must be non-negative"),
+                    width: allocated.width.get(),
+                    height: allocated.height.get(),
+                    pixel_format: ffi_pixel_format(allocated.format),
+                    dma_buf_modifier: allocated.modifier,
+                    dma_buf_stride: allocated.stride,
+                    dma_buf_offset: allocated.offset,
+                }
+            }
+            Err(error) => {
+                tracing::error!(
+                    width,
+                    height,
+                    ?format,
+                    %error,
+                    "failed to allocate external DMA-BUF image"
+                );
+                ffi::NativeImage {
+                    native_handle: 0,
+                    width: 0,
+                    height: 0,
+                    pixel_format,
+                    dma_buf_modifier: 0,
+                    dma_buf_stride: 0,
+                    dma_buf_offset: 0,
+                }
+            }
+        }
+    }
+
+    fn readback_external_image(&self, image: ffi::NativeImage, out_bytes: &mut [u8]) -> bool {
+        let descriptor = native_image(image);
+        match unsafe { self.runtime.readback_external_image(descriptor) } {
+            Ok(bytes) => {
+                if bytes.len() != out_bytes.len() {
+                    tracing::error!(
+                        expected = out_bytes.len(),
+                        actual = bytes.len(),
+                        "external image readback byte length mismatch"
+                    );
+                    return false;
+                }
+                out_bytes.copy_from_slice(&bytes);
+                true
+            }
+            Err(error) => {
+                tracing::error!(%error, "failed to read back external image");
+                false
+            }
+        }
+    }
+
+    fn upload_external_image(&self, image: ffi::NativeImage, src_bytes: &[u8]) -> bool {
+        let descriptor = native_image(image);
+        match unsafe { self.runtime.upload_external_image(descriptor, src_bytes) } {
+            Ok(()) => true,
+            Err(error) => {
+                tracing::error!(%error, "failed to upload external image bytes");
+                false
+            }
+        }
     }
 
     #[cfg(target_os = "macos")]
-    fn signal_metal_frame_completion(&mut self) -> ffi::VelloMetalFrameCompletion {
+    fn signal_metal_frame_completion(&mut self) -> ffi::MetalFrameCompletion {
         let (event_port, value) = self.runtime.signal_metal_frame_completion().into_bridge();
-        ffi::VelloMetalFrameCompletion { event_port, value }
+        ffi::MetalFrameCompletion { event_port, value }
     }
 
-    fn convert_external_image_to_luminance_mask(&mut self, image: ffi::VelloNativeImage) {
+    fn convert_external_image_to_luminance_mask(&mut self, image: ffi::NativeImage) {
         let target = unsafe {
             self.runtime
                 .import_native_render_target(native_image(image))
@@ -932,25 +1256,25 @@ impl VelloRendererBridge {
         let (target, format) = target;
         self.runtime
             .convert_to_luminance_mask(&target, format)
-            .expect("Vello failed to convert the WebCore luminance mask");
+            .expect("Cherenkov failed to convert the WebCore luminance mask");
     }
 }
 
-impl From<ffi::VelloPoint> for vello::kurbo::Point {
-    fn from(point: ffi::VelloPoint) -> Self {
+impl From<ffi::Point> for kurbo::Point {
+    fn from(point: ffi::Point) -> Self {
         Self::new(point.x, point.y)
     }
 }
 
-impl From<ffi::VelloRect> for vello::kurbo::Rect {
-    fn from(rect: ffi::VelloRect) -> Self {
+impl From<ffi::Rect> for kurbo::Rect {
+    fn from(rect: ffi::Rect) -> Self {
         Self::new(rect.x, rect.y, rect.x + rect.width, rect.y + rect.height)
     }
 }
 
-impl From<ffi::VelloGradient> for GradientDefinition {
-    fn from(gradient: ffi::VelloGradient) -> Self {
-        let ffi::VelloGradient {
+impl From<ffi::Gradient> for GradientDefinition {
+    fn from(gradient: ffi::Gradient) -> Self {
+        let ffi::Gradient {
             kind,
             point0,
             point1,
@@ -978,7 +1302,7 @@ impl From<ffi::VelloGradient> for GradientDefinition {
                 center: point0.into(),
                 angle_radians,
             },
-            _ => panic!("WebCore supplied an unknown Vello gradient kind"),
+            _ => panic!("WebCore supplied an unknown Cherenkov gradient kind"),
         };
         Self {
             geometry,
@@ -995,7 +1319,16 @@ impl From<ffi::VelloGradient> for GradientDefinition {
     }
 }
 
-const fn transform2d(transform: ffi::VelloTransform) -> Transform2d {
+const fn rounded_radii(radii: ffi::RoundedRectRadii) -> RoundedRectRadii {
+    RoundedRectRadii {
+        top_left: radii.top_left,
+        top_right: radii.top_right,
+        bottom_right: radii.bottom_right,
+        bottom_left: radii.bottom_left,
+    }
+}
+
+const fn transform2d(transform: ffi::Transform) -> Transform2d {
     Transform2d {
         a: transform.a,
         b: transform.b,
@@ -1006,7 +1339,7 @@ const fn transform2d(transform: ffi::VelloTransform) -> Transform2d {
     }
 }
 
-const fn rgba8(color: ffi::VelloColor) -> Rgba8 {
+const fn rgba8(color: ffi::Color) -> Rgba8 {
     Rgba8 {
         red: color.red,
         green: color.green,
@@ -1015,12 +1348,61 @@ const fn rgba8(color: ffi::VelloColor) -> Rgba8 {
     }
 }
 
-fn native_image(image: ffi::VelloNativeImage) -> NativeImageDescriptor {
+fn color_space(space: ffi::ColorSpace) -> ColorSpace {
+    match space {
+        ffi::ColorSpace::Srgb => ColorSpace::Srgb,
+        ffi::ColorSpace::LinearSrgb => ColorSpace::LinearSrgb,
+        ffi::ColorSpace::DisplayP3 => ColorSpace::DisplayP3,
+        ffi::ColorSpace::LinearDisplayP3 => ColorSpace::LinearDisplayP3,
+        ffi::ColorSpace::Rec2020 => ColorSpace::Rec2020,
+        ffi::ColorSpace::ExtendedSrgb => ColorSpace::ExtendedSrgb,
+        ffi::ColorSpace::ExtendedLinearSrgb => ColorSpace::ExtendedLinearSrgb,
+        _ => panic!("WebCore supplied an unknown Cherenkov color space"),
+    }
+}
+
+fn color_f32(color: ffi::ColorF32) -> ColorF32 {
+    ColorF32 {
+        r: color.r,
+        g: color.g,
+        b: color.b,
+        a: color.a,
+        space: color_space(color.space),
+    }
+}
+
+fn pixel_format(format: ffi::PixelFormat) -> PixelFormat {
+    match format {
+        ffi::PixelFormat::Rgba8 => PixelFormat::Rgba8,
+        ffi::PixelFormat::Rgba8Unpremultiplied => PixelFormat::Rgba8Unpremultiplied,
+        ffi::PixelFormat::Bgra8 => PixelFormat::Bgra8,
+        ffi::PixelFormat::Bgrx8 => PixelFormat::Bgrx8,
+        ffi::PixelFormat::Rgb10 => PixelFormat::Rgb10,
+        ffi::PixelFormat::Rgb10A8 => PixelFormat::Rgb10A8,
+        ffi::PixelFormat::Rgba16F => PixelFormat::Rgba16F,
+        _ => panic!("WebCore supplied an unknown Cherenkov pixel format"),
+    }
+}
+
+#[cfg(target_os = "linux")]
+const fn ffi_pixel_format(format: PixelFormat) -> ffi::PixelFormat {
+    match format {
+        PixelFormat::Rgba8 => ffi::PixelFormat::Rgba8,
+        PixelFormat::Rgba8Unpremultiplied => ffi::PixelFormat::Rgba8Unpremultiplied,
+        PixelFormat::Bgra8 => ffi::PixelFormat::Bgra8,
+        PixelFormat::Bgrx8 => ffi::PixelFormat::Bgrx8,
+        PixelFormat::Rgb10 => ffi::PixelFormat::Rgb10,
+        PixelFormat::Rgb10A8 => ffi::PixelFormat::Rgb10A8,
+        PixelFormat::Rgba16F => ffi::PixelFormat::Rgba16F,
+    }
+}
+
+fn native_image(image: ffi::NativeImage) -> NativeImageDescriptor {
     NativeImageDescriptor::from_bridge(
         image.native_handle,
         image.width,
         image.height,
-        image.pixel_format,
+        pixel_format(image.pixel_format),
         image.dma_buf_modifier,
         image.dma_buf_stride,
         image.dma_buf_offset,
@@ -1028,7 +1410,7 @@ fn native_image(image: ffi::VelloNativeImage) -> NativeImageDescriptor {
 }
 
 fn decode_image_filter_operation(
-    stage: &ffi::VelloImageFilterStage,
+    stage: &ffi::ImageFilterStage,
     data: &[f32],
 ) -> ImageFilterOperation {
     match stage.kind {
@@ -1067,7 +1449,7 @@ fn decode_image_filter_operation(
             operator: stage.edge_mode,
             coefficients: stage.values[..4]
                 .try_into()
-                .expect("Vello composite coefficients"),
+                .expect("Cherenkov composite coefficients"),
         },
         9 => ImageFilterOperation::Morphology {
             operator: stage.edge_mode,
@@ -1085,23 +1467,23 @@ fn decode_image_filter_operation(
 }
 
 fn decode_extended_image_filter_operation(
-    stage: &ffi::VelloImageFilterStage,
+    stage: &ffi::ImageFilterStage,
     data: &[f32],
 ) -> ImageFilterOperation {
     match stage.kind {
         11 => {
-            let data_offset =
-                usize::try_from(stage.data_offset).expect("Vello filter data offset exceeds usize");
-            let data_count =
-                usize::try_from(stage.data_count).expect("Vello filter data count exceeds usize");
+            let data_offset = usize::try_from(stage.data_offset)
+                .expect("Cherenkov filter data offset exceeds usize");
+            let data_count = usize::try_from(stage.data_count)
+                .expect("Cherenkov filter data count exceeds usize");
             let data_end = data_offset
                 .checked_add(data_count)
-                .expect("Vello filter data range overflowed");
+                .expect("Cherenkov filter data range overflowed");
             ImageFilterOperation::ConvolveMatrix {
                 kernel_size: [stage.integer_values[0], stage.integer_values[1]],
                 kernel: data
                     .get(data_offset..data_end)
-                    .expect("Vello filter data range is out of bounds")
+                    .expect("Cherenkov filter data range is out of bounds")
                     .to_vec(),
                 divisor: stage.values[2],
                 bias: stage.values[3],
@@ -1112,7 +1494,7 @@ fn decode_extended_image_filter_operation(
             }
         }
         12 => ImageFilterOperation::Tile {
-            tile_rect: vello::kurbo::Rect::new(
+            tile_rect: kurbo::Rect::new(
                 f64::from(stage.values[0]),
                 f64::from(stage.values[1]),
                 f64::from(stage.values[0] + stage.values[2]),
@@ -1145,7 +1527,7 @@ fn decode_extended_image_filter_operation(
             source_rect: stage.source_rect.into(),
             destination_rect: stage.destination_rect.into(),
         },
-        kind => panic!("WebCore supplied unfinished Vello image-filter kind {kind}"),
+        kind => panic!("WebCore supplied unfinished Cherenkov image-filter kind {kind}"),
     }
 }
 
@@ -1696,8 +2078,7 @@ fn response_content_type_hint(metadata: &NetworkResponseMetadata) -> String {
         .get(CONTENT_TYPE)
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.split(';').next())
-        .map(str::trim)
-        .unwrap_or_default()
+        .map_or_default(str::trim)
         .to_ascii_lowercase()
 }
 

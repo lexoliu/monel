@@ -133,4 +133,12 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Darwin")
             "${MONEL_QUARTZ_CORE_FRAMEWORK}"
             "${MONEL_SECURITY_FRAMEWORK}"
     )
+elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    target_link_libraries(
+        MonelRustRuntime
+        PRIVATE
+            dl
+            pthread
+            m
+    )
 endif()
