@@ -1,0 +1,171 @@
+name: Nightly Standards
+
+on:
+  schedule:
+    - cron: "17 7 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: nightly-standards
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  CC: clang
+  CXX: clang++
+  CMAKE_C_COMPILER: clang
+  CMAKE_CXX_COMPILER: clang++
+  CCACHE_DIR: ${{ github.workspace }}/.ccache
+  CCACHE_MAXSIZE: 4G
+
+jobs:
+  standards:
+    name: Nightly WPT and Test262 (Linux Clang+LLD)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    steps:
+      - name: Check out Monel
+        uses: actions/checkout@v4
+        with:
+          path: monel
+
+      - name: Check out Monel submodules
+        working-directory: monel
+        run: git submodule update --init --depth 1 third_party/hstspreload WebKit
+
+      - name: Read sibling repository pins
+        id: pins
+        run: |
+          echo "waterkit=$(sed -n 's/^commit=//p' monel/pins/WaterKit.lock)" >> "$GITHUB_OUTPUT"
+          echo "waterui=$(sed -n 's/^commit=//p' monel/pins/WaterUI.lock)" >> "$GITHUB_OUTPUT"
+
+      - name: Check out WaterKit at pinned revision
+        uses: actions/checkout@v4
+        with:
+          repository: water-rs/waterkit
+          ref: ${{ steps.pins.outputs.waterkit }}
+          path: waterkit
+
+      - name: Check out WaterUI at pinned revision
+        uses: actions/checkout@v4
+        with:
+          repository: water-rs/waterui
+          ref: ${{ steps.pins.outputs.waterui }}
+          path: waterui
+
+      - name: Install the pinned stable Rust toolchain
+        working-directory: monel
+        run: rustup show active-toolchain || rustup toolchain install
+
+      - name: Set up stow
+        uses: water-rs/stow@main
+        with:
+          workspaces: monel
+
+      - name: Cache ccache
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.CCACHE_DIR }}
+          key: nightly-ccache-${{ runner.os }}-${{ hashFiles('monel/WebKit/CMakeLists.txt') }}
+          restore-keys: |
+            nightly-ccache-${{ runner.os }}-
+
+      - name: Install Clang, LLD, ccache, Perl, and WebKit Linux dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang \
+            lld \
+            ccache \
+            cmake \
+            ninja-build \
+            pkg-config \
+            jq \
+            ripgrep \
+            gperf \
+            bison \
+            flex \
+            ruby \
+            python3 \
+            libyaml-perl \
+            libparallel-forkmanager-perl \
+            libicu-dev \
+            libxml2-dev \
+            libxslt1-dev \
+            libsqlite3-dev \
+            libssl-dev \
+            libwebp-dev \
+            libjpeg-dev \
+            libpng-dev \
+            zlib1g-dev \
+            libfontconfig1-dev \
+            libfreetype-dev \
+            libharfbuzz-dev \
+            libgcrypt20-dev \
+            libtasn1-6-dev \
+            libxkbcommon-dev \
+            libegl-dev \
+            libgl-dev \
+            libvulkan-dev \
+            mesa-vulkan-drivers \
+            libwayland-dev \
+            libx11-dev \
+            libxcb1-dev \
+            libasound2-dev \
+            libudev-dev \
+            libdbus-1-dev \
+            libpipewire-0.3-dev \
+            libgbm-dev \
+            libva-dev
+          clang++ --version
+          ld.lld --version
+          ccache -z
+
+      - name: Configure and build jsc and MonelLinuxRunner
+        working-directory: monel
+        run: |
+          cmake -S WebKit -B build-webkit-linux -G Ninja \
+            -DPORT=Monel \
+            -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            -DCMAKE_C_COMPILER=clang \
+            -DCMAKE_CXX_COMPILER=clang++ \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
+            -DUSE_LD_LLD=ON \
+            -DDEVELOPER_MODE=ON
+          ninja -C build-webkit-linux jsc MonelLinuxRunner
+          ccache -s
+
+      - name: Run ECMAScript Test262 suite
+        working-directory: monel
+        run: |
+          python3 tools/suites/run_test262.py \
+            --jsc build-webkit-linux/bin/jsc \
+            --json-out test-results/test262-report.json \
+            --md-out test-results/test262-report.md
+
+      - name: Run W3C Web Platform Tests (WPT)
+        working-directory: monel
+        run: |
+          python3 tools/suites/run_wpt.py \
+            --monel-runner build-webkit-linux/bin/MonelLinuxRunner \
+            --categories dom,html,css,svg,2dcontext,fetch,url,encoding,websockets,WebCryptoAPI,cookies \
+            --workers 4 \
+            --timeout-ms 15000 \
+            --json-out test-results/wpt-report.json \
+            --md-out test-results/wpt-report.md
+
+      - name: Upload standards coverage scorecards
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: nightly-standards-scorecards
+          path: |
+            monel/test-results/test262-report.json
+            monel/test-results/test262-report.md
+            monel/test-results/wpt-report.json
+            monel/test-results/wpt-report.md
+          if-no-files-found: warn

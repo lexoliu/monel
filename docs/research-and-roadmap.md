@@ -2,8 +2,8 @@
 
 ## Summary
 
-Monel is a production WebView built from WebCore, JavaScriptCore, Hyper,
-rustls, Vello, wgpu, and WaterKit.
+Monel is a production WebView built from WebCore, JavaScriptCore, Zenwave
+(Hyper, rustls, HTTP/3, WebTransport), Skyzen, Cherenkov, wgpu, and WaterKit.
 
 The implementation:
 
@@ -23,11 +23,14 @@ The entire document uses ASCII English.
 ## Architecture and Public Interfaces
 
 - Add a new WebKit port using `PORT=Monel`, `PLATFORM(MONEL)`,
-  `USE(HYPER)`, and `USE(VELLO)`.
+  `USE(HYPER)`, and `USE(CHERENKOV)`.
 - Retain the WebKit UIProcess, WebContent, NetworkProcess, and GPUProcess
   architecture.
-- Use Hyper and rustls as the only production HTTP and TLS stack.
-- Use Vello and wgpu as the only production page renderer.
+- Use Zenwave (Hyper, rustls, HTTP/3, WebTransport) and Skyzen as the only
+  production HTTP, TLS, and WebTransport stack (never native-tls or
+  curl-backend).
+- Use Cherenkov (`cherenkov`, `cherenkov-record`, `cherenkov-gpu`, `filtrate`)
+  and wgpu as the only production page renderer.
 - Use WaterKit as the only production implementation of reusable audio, video,
   codec, capture, permission, clipboard, filesystem, dialog, regional, system,
   screen, location, notification, sharing, and passkey capabilities.
@@ -68,40 +71,62 @@ The entire document uses ASCII English.
 
 ## Rendering Model
 
-The page is drawn the way a game engine draws a frame: build the scene and
-render all of it, every frame, on the GPU. Do not compute a minimal damaged
-region and do not retain per-layer backing stores to repaint into. A GPU
-rasteriser absorbs redundant coverage far more cheaply than the bookkeeping
-that avoids it costs, which is the case WebRender and Zed both make.
+Monel uses Cherenkov (`cherenkov`, `cherenkov-record`, `cherenkov-gpu`, and
+`filtrate`) on a single shared `wgpu::Device` (`cherenkov_gpu::interop::SharedDevice`)
+with dual support for WebKit's per-`ImageBuffer` draws and retained composited
+page layers:
 
-This decides several things that would otherwise be open:
+- Per-`ImageBuffer` `SceneBridge` rendering (Phase A): WebKit's imperative
+  `DisplayList` and `GraphicsContext` operations (`ImageBuffer`, 2D Canvas,
+  mask buffers, SVG filter surfaces, and `preserve_contents` incremental
+  buffers) record into a structured `SceneProgram` and lower to a Cherenkov
+  `Surface<Gpu>` layer tree (`cherenkov-record` `Picture::record` for vector
+  runs plus child `Layer`s for zero-copy external GPU images, masks, SVG
+  filter graphs, and `PlusDarker` composition).
+- Semantic primitives across the Rust/CXX bridge (Phase B): direct
+  `RoundedRect` shapes, analytic `Shadow` (`Draw::shadow`), direct `GlyphRun`
+  with engine-scoped font registration (`register_font` / `unregister_font`),
+  wide-gamut float `Color` + `ColorSpace`, and an explicit fixed-discriminant
+  `PixelFormat` enum replace lossy path/8-bit lowering.
+- Native linear-light HDR pipeline (Phase B): SDR 8-bit `ImageBuffer` targets
+  blend in `BlendSpace::SrgbEncoded` for CSS/2D Canvas SDR parity, while
+  wide-gamut and HDR targets (`Rgb10`, `Rgb10A8`, `Rgba16F`,
+  `ExtendedLinearSrgb`) composite in Cherenkov's native linear-light
+  `Rgba16Float` / `Rgb10a2Unorm` pipeline (`BlendSpace::Linear`) with
+  `Presenter::texture_in` gamut and tone mapping.
+- `filtrate` integration: standard isotropic Gaussian blur
+  (`filtrate::GaussianBlur`), drop shadows (`Draw::shadow`), and CSS backdrop
+  filters run inline through `filtrate` and Cherenkov, while full SVG filter
+  DAGs execute on the shared `wgpu::Device` under
+  `crates/monel-gpu-process/src/filters/` (and optionally via
+  `filtrate::Effect`).
+- Retained `PageCompositor` (Phase B): separated from per-`ImageBuffer`
+  `SceneBridge` draws, `PageCompositor` manages one persistent `Surface<Gpu>`
+  and persistent `Layer` tree per WebView for WebKit composited layers
+  (`GraphicsLayer` / `RemoteLayerTree`), supporting damage-aware partial
+  repaint, transform/scroll/opacity/filter/backdrop updates without
+  re-rasterization, and zero-copy `ExternalFrame::yuv` / native video planes.
 
-- Vello composites the page. It is not a rasteriser that fills in one
-  backing store per layer while another layer tree composites the result.
-- Invalidation does not need to be narrow. Reporting more damage than
-  strictly changed is not a defect, and narrowing it is not an optimisation
-  worth its complexity.
-- There are no retained tiles and no damage propagation to implement.
-
-Two things this does not mean:
+Two invariants remain fixed across both models:
 
 - A canvas still retains its contents between draws, because that is what
   the HTML canvas is. `preserve_contents` on an image buffer expresses that
-  retention, not an incremental page-rendering optimisation, and whole-frame
-  page rendering does not remove it.
-- Pixel repaint tests observe the damage rectangles an engine reports, so
-  they will disagree with a port that computes narrow damage. That is a
-  legitimate difference in rendering architecture rather than a rendering
-  failure, and it is the one case where a Monel-specific expected result is
-  correct rather than a way to hide a defect.
+  retention via GPU-to-GPU snapshot preservation without premultiplied-alpha
+  decay across incremental submissions.
+- Pixel repaint tests observe the damage rectangles an engine reports. Under
+  Phase A per-`ImageBuffer` / whole-frame submission, reported damage will
+  disagree with a port that computes narrow damage; that is a legitimate
+  difference in rendering architecture until retained `PageCompositor` layer
+  updates are wired into the WebKit C++ port.
 
-## WaterKit Integration Boundary
+## WaterKit and WaterUI Integration Boundary
 
-The authoritative WaterKit source is
-`/Users/lexoliu/Coding/waterui/kit`. The exact Monel dependency revision is
-recorded in `pins/WaterKit.lock` and enforced by
-`tools/verify-architecture.sh`. That lock file is the only place the revision
-is written.
+The authoritative WaterKit source is `../waterkit`, recorded in
+`pins/WaterKit.lock`. The authoritative WaterUI source for `cherenkov`,
+`cherenkov-record`, `cherenkov-gpu`, and `filtrate` is `../waterui`, recorded
+in `pins/WaterUI.lock`. Both lock files are enforced by
+`tools/verify-architecture.sh` and are the only places those revisions are
+written.
 
 - Pin WaterKit as a reproducible Monel dependency. Do not copy WaterKit source
   into Monel or depend on an unversioned filesystem state.
@@ -138,18 +163,18 @@ is written.
 - Record the selected WaterKit codec backend in structured tracing and media
   metrics. Never switch backends silently.
 - Use one pinned wgpu version and one compatible native device contract across
-  Monel, Vello, and WaterKit. Do not bridge two wgpu major versions through
-  type erasure or texture copies.
+  Monel, Cherenkov, Filtrate, and WaterKit. Do not bridge two wgpu major
+  versions through type erasure or texture copies.
 - Do not allow WaterKit media components to create an independent browser
   network stack. WebKit and `NetworkDataTaskHyper` fetch manifests, segments,
   keys, and media bytes. WaterKit receives bounded byte streams or uses an
   injected Monel transport implemented by the same Hyper and rustls session.
-- Disable WaterKit native-TLS or private HTTP client features in Monel. If a
-  required WaterKit streaming API cannot accept an injected transport, add the
-  typed transport interface to WaterKit before integrating it.
-- Do not activate a WaterKit feature that transitively links Zenwave native TLS
-  into a Monel process. Keep that feature outside the selected Monel feature
-  set until WaterKit accepts the injected Hyper and rustls transport.
+- Disable `native-tls` and `curl-backend` features across Monel and WaterKit;
+  use Zenwave (`hyper-backend`, `rustls`, `http2`, `http3`, `webtransport`,
+  `ws`) and Skyzen strictly on pure-Rust `rustls`. If a required WaterKit
+  streaming API cannot accept an injected transport, keep media fetches in
+  `monel-network` and deliver bounded byte streams to WaterKit without
+  bypassing WebKit cookie, cache, credential, proxy, or origin policy.
 - Extend WaterKit first when a reusable platform or media capability is
   missing. Do not add a second private implementation inside Monel.
 - Keep WebKit-specific process launch, run-loop integration, window surfaces,
@@ -175,13 +200,15 @@ Process placement is fixed:
 ### Phase 0: Four-Platform Foundation
 
 - Create the Monel superproject and pinned WebKit fork.
-- Pin the Rust toolchain, WaterKit commit, and all Rust and CMake dependencies.
+- Pin the Rust toolchain, WaterKit commit (`pins/WaterKit.lock`), WaterUI commit
+  (`pins/WaterUI.lock`), Clang (with LLD on Linux; never GCC) for all C and
+  C++ compilation, and all Rust and CMake dependencies.
 - Create shared, Linux, Windows, macOS, and Android crates.
 - Add the focused WaterKit dependencies directly to the Monel UIProcess and
   GPUProcess Rust services with exact process-specific feature sets.
 - Integrate Cargo through Corrosion and generate the CXX bridge.
-- Unify the wgpu dependency used by Vello, Monel, and WaterKit before creating
-  any GPU-facing API.
+- Unify the wgpu dependency used by Cherenkov, Filtrate, Monel, and WaterKit
+  before creating any GPU-facing API.
 - Build JavaScriptCore, WebCore, WebKit, and all auxiliary processes on every
   target.
 - Build the selected WaterKit crates on all four target platforms.
@@ -217,10 +244,10 @@ Exit gate:
 - Make recognized but unfinished operations terminate tests with precise
   diagnostics.
 - Render text, paths, images, clipping, transparency, and basic blending
-  through Vello.
+  through Cherenkov.
 - Create real Vulkan, D3D12, and Metal wgpu devices.
 - Prove that `waterkit-codec` can produce a GPU frame consumable by the same
-  wgpu device contract used by Monel and Vello.
+  wgpu device contract used by Monel and Cherenkov.
 - Complete native cross-process frame transfer and release synchronization on
   all platforms.
 - Present the result in both headless and native-surface modes.
@@ -229,7 +256,7 @@ Exit gate:
 
 - One common page loads HTML, CSS, JavaScript, fonts, and images on all four
   platforms.
-- The page executes through JSC and renders through Vello without CPU image
+- The page executes through JSC and renders through Cherenkov without CPU image
   transport.
 - A WaterKit-decoded media frame reaches the Monel compositor without a CPU
   readback or a second GPU device. Hardware frames remain zero-copy; software
@@ -280,8 +307,8 @@ Exit gate:
   streams from `NetworkDataTaskHyper` to WaterKit through bounded typed
   channels. WaterKit must not bypass WebKit cookie, cache, credential, proxy,
   or origin policy.
-- Implement HTTP/3, QUIC, and WebTransport. Add missing upstream Rust
-  capabilities directly when required.
+- Implement HTTP/3, QUIC, and WebTransport through Zenwave (and Skyzen for
+  server/acceptance harnesses) on `rustls`.
 - Represent request transitions with typed states and prohibit callbacks after
   terminal completion.
 
@@ -302,10 +329,12 @@ Exit gate:
   controls, and focus rings.
 - Complete image animation, Canvas, readback, color management, linear-light
   blending, HDR where supported, snapshots, and PDF output.
-- Build one page scene per frame and render it whole, as described under
-  Rendering Model. Do not implement retained tiles or damage propagation.
-- Implement asynchronous scrolling and compositor animation against that
-  whole-frame model.
+- Render per-`ImageBuffer` scenes through `SceneBridge` (Phase A) and migrate
+  composited `GraphicsLayer` / `RemoteLayerTree` presentation to the retained
+  `PageCompositor` (`Surface<Gpu>` + persistent `Layer` tree) with
+  damage-aware partial repaint (Phase B).
+- Implement asynchronous scrolling and compositor animation against the retained
+  `PageCompositor` layer tree.
 - Integrate video, WebGL, WebGPU, and decoded external textures.
 - Use `waterkit-codec` and `waterkit-video` for decoded video frames, container
   and streaming integration, track selection, playback, and media processing.
@@ -320,7 +349,7 @@ Exit gate:
 
 Exit gate:
 
-- Every page-painting operation routes through Vello.
+- Every page-painting operation routes through Cherenkov.
 - No production renderer fallback exists.
 - Reftests, pixel tests, resource-lifetime tests, GPU-reset tests, and
   destruction-order tests pass.
@@ -380,8 +409,8 @@ Exit gate:
 
 - All final product, conformance, performance, stability, and packaging
   criteria below pass on all four platforms.
-- The release records the exact WaterKit commit, feature set, wgpu version, and
-  WaterKit test results.
+- The release records the exact WaterKit and WaterUI commits, feature set,
+  wgpu version, and WaterKit test results.
 
 ## Final Product Acceptance
 
@@ -479,8 +508,8 @@ WPT execution follows the
 ### Smoothness and Performance Gate
 
 Build Monel and the same-commit reference port with equivalent optimized,
-symbolizable configurations. Monel WebKit uses CMake `RelWithDebInfo` with
-`-O2 -g -DNDEBUG`. Monel Rust code uses the `profiling` Cargo profile, which
+symbolizable configurations. Monel WebKit uses Clang (with LLD on Linux, never
+GCC) and CMake `RelWithDebInfo` with `-O2 -g -DNDEBUG`. Monel Rust code uses the `profiling` Cargo profile, which
 inherits the release profile, uses optimization level 3 and thin LTO, retains
 full debug information, disables symbol stripping, and preserves frame
 pointers. Debug builds, `RELEASE_WITHOUT_OPTIMIZATIONS`, stripped-only builds,
@@ -538,8 +567,8 @@ A release is accepted only when:
 - packages contain every auxiliary process, resource, sandbox policy, Inspector
   asset, debug artifact, source obligation, and license notice;
 - an upstream WebKit update can be integrated and passed through the same gate.
-- the pinned WaterKit revision can be rebuilt and passed through its complete
-  Monel integration gate.
+- the pinned WaterKit and WaterUI revisions can be rebuilt and passed through
+  their complete Monel integration gate.
 
 ## Document Requirements and Assumptions
 
@@ -555,8 +584,10 @@ A release is accepted only when:
   projections.
 - One expert LLM implements the phases sequentially.
 - Linux, Windows, macOS, and Android are day-one targets.
-- WaterKit from `/Users/lexoliu/Coding/waterui/kit` is the mandatory source for
-  audio, video, capture, and reusable platform capabilities.
+- WaterKit from `../waterkit` (`pins/WaterKit.lock`) is the mandatory source for
+  audio, video, capture, and reusable platform capabilities, and WaterUI from
+  `../waterui` (`pins/WaterUI.lock`) is the mandatory source for Cherenkov and
+  Filtrate.
 - Missing reusable capabilities are implemented in WaterKit first and then
   consumed directly by the owning Monel Rust process service.
 - Monel desktop production builds enable the WaterKit codec
@@ -577,7 +608,8 @@ next change starts from evidence rather than a rediscovery.
 
 ### Reported damage does not match the reference port
 
-This is the Rendering Model showing through, not a defect to repair.
+This reflects the Phase A per-`ImageBuffer` / whole-frame submission model
+rather than a pixel correctness defect.
 
 `fast/repaint` passes 384 of 388 tests when only text results are compared
 and 261 of 388 once pixel results are compared. The pixel repaint tests
@@ -588,28 +620,40 @@ invalidates almost nothing where the reference port invalidates the whole
 page. The rendered content matches in both cases.
 
 Pixel repaint tests fill the snapshot and clear the rectangles the engine
-reported, so they measure damage bookkeeping rather than what was drawn. A
-port that does not compute narrow damage cannot match a port that does.
-`svg/dynamic-updates` contains 688 of these and accounts for roughly nine
-tenths of the severe pixel differences across the SVG, CSS3, compositing,
-transform, animation, and transition suites.
+reported, so they measure damage bookkeeping rather than what was drawn. Under
+Phase A whole-frame / per-`ImageBuffer` submission, narrow damage bookkeeping
+is not computed. Phase B introduces the retained `PageCompositor`
+(`Surface<Gpu>` + persistent `Layer` tree) with damage-aware partial repaint
+once wired into the WebKit C++ port. `svg/dynamic-updates` contains 688 of
+these tests and accounts for roughly nine tenths of the severe pixel
+differences across the SVG, CSS3, compositing, transform, animation, and
+transition suites.
 
-Monel-specific expected results are correct for these tests. The narrower
-direction is the one still worth understanding, because under-reporting
-damage could leave a stale frame while contents are preserved; no stale
-pixels have been observed in the captured comparisons.
+Monel-specific expected results are correct for Phase A submissions. The
+narrower direction is the one still worth understanding, because
+under-reporting damage could leave a stale frame while contents are preserved;
+no stale pixels have been observed in the captured comparisons.
 
 ### Unimplemented pixel formats
 
-`RGB10` and `RGBA16F` external images terminate with a typed diagnostic.
-This covers the HDR canvas and HDR image tests, and it is the likely cause
-of image-based lighting rendering dark: a three.js scene lit by a
-`PMREMGenerator` environment map needs half-float render targets, and the
-same scene renders correctly in the reference browser.
+Under the previous Vello backend, `RGB10` and `RGBA16F` external images
+terminated with a typed diagnostic. This covered the HDR canvas and HDR image
+tests and caused image-based lighting to render dark: a three.js scene lit by a
+`PMREMGenerator` environment map requires half-float render targets, whereas
+the same scene rendered correctly in the reference browser.
+
+`RGB10` (`Rgb10a2Unorm`) and `RGBA16F` (`Rgba16Float`) pixel formats are
+addressed by Cherenkov's native linear-light HDR pipeline (`BlendSpace::Linear`
+and `Presenter::texture_in` gamut/tone mapping) and native external target
+import in Phase B, paired with explicit fixed-discriminant `PixelFormat`
+wiring across the Rust/CXX boundary and the WebKit C++ port
+(`Source/WebCore/platform/graphics/cherenkov/` and `PlatformMonel.cmake`).
+Until the WebKit C++ port completes that Phase B `PixelFormat` and HDR
+surface wiring, `RGB10` and `RGBA16F` targets depend on that C++ port hookup.
 
 ### Oversized image buffers have no accelerated backing
 
 A canvas beyond the device's maximum 2D texture dimension is declined by
-the Vello backend, which the browser reports as a failed canvas. The GPU
-process has no second backend to fall through to, so the oversized-canvas
-tests still terminate it.
+the Cherenkov and wgpu backend, which the browser reports as a failed canvas.
+The GPU process has no second backend to fall through to, so the
+oversized-canvas tests still terminate it.

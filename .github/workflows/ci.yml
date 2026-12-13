@@ -12,15 +12,28 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   RUSTFLAGS: -D warnings
+  CC: clang
+  CXX: clang++
+  CMAKE_C_COMPILER: clang
+  CMAKE_CXX_COMPILER: clang++
 
 jobs:
   rust:
-    name: Rust workspace
-    runs-on: macos-15
+    name: Rust workspace (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+            platform: macos
+          - os: ubuntu-24.04
+            platform: linux
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
     steps:
-      # WaterKit is consumed through relative path dependencies rooted at
-      # ../waterui/kit, so Monel has to sit one directory below the workspace
-      # root and WaterKit has to land beside it at the exact pinned revision.
+      # WaterKit and WaterUI (Cherenkov + Filtrate) are consumed through relative
+      # path dependencies rooted at ../waterkit and ../waterui, so Monel sits
+      # one directory below the workspace root beside both pinned checkouts.
       - name: Check out Monel
         uses: actions/checkout@v4
         with:
@@ -30,40 +43,108 @@ jobs:
         working-directory: monel
         run: git submodule update --init --depth 1 third_party/hstspreload
 
-      - name: Read the WaterKit pin
-        id: waterkit
-        run: echo "commit=$(sed -n 's/^commit=//p' monel/pins/WaterKit.lock)" >> "$GITHUB_OUTPUT"
+      # monel-acceptance embeds LayoutTests fixtures from the pinned WebKit
+      # submodule. Fetch blob-less and sparse-checkout LayoutTests only so PR
+      # CI stays fast.
+      - name: Check out the WebKit submodule (LayoutTests only)
+        working-directory: monel
+        run: |
+          git submodule update --init --depth 1 --filter=blob:none WebKit
+          git -C WebKit sparse-checkout init --no-cone
+          git -C WebKit sparse-checkout set LayoutTests
+          git -C WebKit checkout
 
-      - name: Check out WaterKit at the pinned revision
+      - name: Read sibling repository pins
+        id: pins
+        run: |
+          echo "waterkit=$(sed -n 's/^commit=//p' monel/pins/WaterKit.lock)" >> "$GITHUB_OUTPUT"
+          echo "waterui=$(sed -n 's/^commit=//p' monel/pins/WaterUI.lock)" >> "$GITHUB_OUTPUT"
+
+      - name: Check out WaterKit at pinned revision
         uses: actions/checkout@v4
         with:
           repository: water-rs/waterkit
-          ref: ${{ steps.waterkit.outputs.commit }}
-          path: waterui/kit
+          ref: ${{ steps.pins.outputs.waterkit }}
+          path: waterkit
 
-      - name: Install the pinned Rust toolchain
+      - name: Check out WaterUI at pinned revision
+        uses: actions/checkout@v4
+        with:
+          repository: water-rs/waterui
+          ref: ${{ steps.pins.outputs.waterui }}
+          path: waterui
+
+      - name: Install the pinned stable Rust toolchain
         working-directory: monel
         run: rustup show active-toolchain || rustup toolchain install
 
-      - name: Install contract-check tools
-        run: brew install jq ripgrep sccache
+      - name: Set up stow
+        uses: water-rs/stow@main
+        with:
+          workspaces: monel
+
+      - name: Install macOS contract-check tools
+        if: matrix.platform == 'macos'
+        run: brew install jq ripgrep
+
+      - name: Install Linux contract-check and system dependencies
+        if: matrix.platform == 'linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang \
+            lld \
+            nasm \
+            libclang-dev \
+            jq \
+            ripgrep \
+            pkg-config \
+            libegl-dev \
+            libgl-dev \
+            libx11-dev \
+            libxcb1-dev \
+            libwayland-dev \
+            libxkbcommon-dev \
+            libasound2-dev \
+            libudev-dev \
+            libdbus-1-dev \
+            libpipewire-0.3-dev \
+            libgbm-dev \
+            libva-dev
+          clang++ --version
+          ld.lld --version
 
       - name: Check formatting
         working-directory: monel
         run: tools/format.sh --check
 
-      - name: Verify the architecture contract
+      - name: Verify the architecture contract and embedder binary audit
         working-directory: monel
         run: tools/verify-architecture.sh
 
       - name: Lint
         working-directory: monel
-        run: cargo clippy --workspace --all-targets
+        run: cargo clippy --workspace --all-targets -- -D warnings
 
       - name: Check
         working-directory: monel
         run: cargo check --workspace --all-targets
 
-      - name: Test
+      - name: Test (macOS full workspace)
+        if: matrix.platform == 'macos'
         working-directory: monel
         run: cargo test --workspace
+
+      - name: Test (Linux non-GPU crates)
+        if: matrix.platform == 'linux'
+        working-directory: monel
+        run: |
+          cargo test \
+            -p monel \
+            -p monel-network \
+            -p monel-platform \
+            -p monel-process \
+            -p monel-frame \
+            -p monel-ui-process \
+            -p monel-linux \
+            -p monel-acceptance

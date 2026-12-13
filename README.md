@@ -1,7 +1,8 @@
 # Monel
 
 Monel is a four-platform WebView port built from WebCore, JavaScriptCore,
-Hyper, rustls, Vello, wgpu, and WaterKit.
+Zenwave (Hyper, rustls, HTTP/3, WebTransport), Skyzen, Cherenkov, wgpu, and
+WaterKit.
 
 Supported product targets are Linux, Windows, macOS, and Android. iOS is not a
 Monel target.
@@ -13,9 +14,13 @@ The implementation contract and acceptance gates are defined in
 
 Exact source revisions are recorded in `pins/`.
 
-WaterKit is consumed directly from `../waterui/kit`. The architecture check
+WaterKit is consumed directly from `../waterkit`. The architecture check
 requires that checkout to match `pins/WaterKit.lock`. Monel does not contain a
 WaterKit wrapper crate.
+
+Cherenkov and Filtrate are consumed directly from `../waterui`
+(`graphics/cherenkov` and `graphics/filtrate`). The architecture check
+requires that checkout to match `pins/WaterUI.lock`.
 
 H.264 and H.265 decoding is hardware-only. This is a deliberate licensing
 boundary. The WaterKit desktop software codec feature is used for AV1 only.

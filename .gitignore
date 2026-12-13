@@ -9,3 +9,6 @@ third_party/**/.cargo-ok
 third_party/**/.cargo_vcs_info.json
 third_party/**/.github/
 third_party/**/.gitignore
+
+__pycache__/
+*.pyc
