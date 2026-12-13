@@ -121,13 +121,12 @@ Two invariants remain fixed across both models:
 
 ## WaterKit and WaterUI Integration Boundary
 
-The authoritative WaterKit source is the pinned Cargo git revision of
-`https://github.com/water-rs/waterkit.git` recorded in `pins/WaterKit.lock`.
-The authoritative WaterUI source for `cherenkov`, `cherenkov-record`,
-`cherenkov-gpu`, and `filtrate` is the pinned Cargo git revision of
-`https://github.com/water-rs/waterui.git` recorded in `pins/WaterUI.lock`.
-Both lock files are enforced by `tools/verify-architecture.sh` and are the only
-places those revisions are written.
+The authoritative WaterKit source is the pinned crates.io release set
+recorded in `pins/WaterKit.lock`. The authoritative WaterUI source for
+`cherenkov`, `cherenkov-record`, `cherenkov-gpu`, `filtrate`, and
+`filtrate-core` is the pinned crates.io release set recorded in
+`pins/WaterUI.lock`. Both lock files are enforced by
+`tools/verify-architecture.sh`.
 
 - Pin WaterKit as a reproducible Monel dependency. Do not copy WaterKit source
   into Monel or depend on an unversioned filesystem state.
@@ -201,9 +200,9 @@ Process placement is fixed:
 ### Phase 0: Four-Platform Foundation
 
 - Create the Monel superproject and pinned WebKit fork.
-- Pin the Rust toolchain, WaterKit commit (`pins/WaterKit.lock`), WaterUI commit
-  (`pins/WaterUI.lock`), Clang (with LLD on Linux; never GCC) for all C and
-  C++ compilation, and all Rust and CMake dependencies.
+- Pin the Rust toolchain, WaterKit crates.io release (`pins/WaterKit.lock`),
+  WaterUI crates.io release (`pins/WaterUI.lock`), Clang (with LLD on Linux;
+  never GCC) for all C and C++ compilation, and all Rust and CMake dependencies.
 - Create shared, Linux, Windows, macOS, and Android crates.
 - Add the focused WaterKit dependencies directly to the Monel UIProcess and
   GPUProcess Rust services with exact process-specific feature sets.
