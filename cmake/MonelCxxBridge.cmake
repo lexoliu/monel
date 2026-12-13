@@ -17,7 +17,25 @@ function(monel_add_cxxbridge target_name)
 
     _corrosion_check_cxx_version("${manifest_directory}" cxxbridge_version)
     if(NOT cxxbridge_version)
-        message(FATAL_ERROR "Monel requires an exact cxxbridge version for ${argument_CRATE}")
+        execute_process(
+            COMMAND
+                "${CMAKE_COMMAND}" -E env
+                "CARGO_BUILD_RUSTC=${RUSTC_EXECUTABLE}"
+                "${CARGO_EXECUTABLE}" tree -i cxx --all-features --target all --depth=0
+            WORKING_DIRECTORY "${manifest_directory}"
+            RESULT_VARIABLE monel_cxx_probe_result
+            OUTPUT_VARIABLE monel_cxx_probe_stdout
+            ERROR_VARIABLE monel_cxx_probe_stderr
+        )
+        message(
+            FATAL_ERROR
+            "Monel requires an exact cxxbridge version for ${argument_CRATE}.\n"
+            "  Rust_TOOLCHAIN: ${Rust_TOOLCHAIN} (rustc ${Rust_VERSION})\n"
+            "  CARGO_EXECUTABLE: ${CARGO_EXECUTABLE}\n"
+            "  cargo tree exit code: ${monel_cxx_probe_result}\n"
+            "  cargo tree stdout: ${monel_cxx_probe_stdout}\n"
+            "  cargo tree stderr: ${monel_cxx_probe_stderr}"
+        )
     endif()
 
     set(cxxbridge_root "${CMAKE_BINARY_DIR}/corrosion/cxxbridge_v${cxxbridge_version}")
