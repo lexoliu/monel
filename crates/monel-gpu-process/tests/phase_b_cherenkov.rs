@@ -34,7 +34,17 @@ use monel_gpu_process::scene::{
     CherenkovScene, ColorF32, ColorSpace, PageExtent, PixelFormat, PositionedGlyph, Rgba8,
 };
 
-const DEJAVU_SANS_PATH: &str = "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf";
+const SYSTEM_TTF_CANDIDATES: &[&str] = &[
+    "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+    "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+    "/usr/share/fonts/TTF/DejaVuSans.ttf",
+    "/System/Library/Fonts/Supplemental/Arial.ttf",
+    "/System/Library/Fonts/Supplemental/Verdana.ttf",
+    "/System/Library/Fonts/Geneva.ttf",
+    "/System/Library/Fonts/Monaco.ttf",
+    "/System/Library/Fonts/SFNS.ttf",
+    "C:\\Windows\\Fonts\\arial.ttf",
+];
 
 /// Serializes Cherenkov `Engine<Gpu>` instances sharing one `SharedDevice`
 /// across test threads so concurrent raw Vulkan queue submissions never violate
@@ -1209,16 +1219,29 @@ fn phase_b_analytic_inset_box_shadow() {
 }
 
 fn load_dejavu_sans_with_hi_glyphs() -> (Vec<u8>, u32, u32) {
-    let font_path = Path::new(DEJAVU_SANS_PATH);
-    assert!(
-        font_path.exists(),
-        "expected system TrueType test font at {DEJAVU_SANS_PATH}"
-    );
-    let font_bytes = std::fs::read(font_path).expect("read DejaVuSans.ttf");
+    let font_path = SYSTEM_TTF_CANDIDATES
+        .iter()
+        .map(Path::new)
+        .find(|path| path.exists())
+        .unwrap_or_else(|| {
+            panic!("expected a system TrueType test font in one of {SYSTEM_TTF_CANDIDATES:?}")
+        });
+    let font_bytes = std::fs::read(font_path)
+        .unwrap_or_else(|error| panic!("read {}: {error}", font_path.display()));
     let glyph_h = lookup_ttf_glyph_id(&font_bytes, 'H');
     let glyph_i = lookup_ttf_glyph_id(&font_bytes, 'I');
-    assert_ne!(glyph_h, 0, "DejaVuSans must map 'H' to a non-zero glyph id");
-    assert_ne!(glyph_i, 0, "DejaVuSans must map 'I' to a non-zero glyph id");
+    assert_ne!(
+        glyph_h,
+        0,
+        "{} must map 'H' to a non-zero glyph id",
+        font_path.display()
+    );
+    assert_ne!(
+        glyph_i,
+        0,
+        "{} must map 'I' to a non-zero glyph id",
+        font_path.display()
+    );
     (font_bytes, glyph_h, glyph_i)
 }
 
