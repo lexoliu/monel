@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [dev, main]
   pull_request:
 
 concurrency:
@@ -74,9 +74,10 @@ jobs:
           ref: ${{ steps.pins.outputs.waterui }}
           path: waterui
 
-      - name: Install the pinned stable Rust toolchain
-        working-directory: monel
-        run: rustup show active-toolchain || rustup toolchain install
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
 
       - name: Set up stow
         uses: water-rs/stow@main
