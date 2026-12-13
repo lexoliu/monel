@@ -99,3 +99,12 @@ loading:
 ```text
 WebKit/Tools/Scripts/run-benchmark --plan speedometer3.1 --browser minibrowser --build-directory WebKit/WebKitBuild/Release
 ```
+
+## License
+
+Monel is dual-licensed under either of
+
+- [MIT License](LICENSE-MIT)
+- [Apache License, Version 2.0](LICENSE-APACHE)
+
+at your option.
