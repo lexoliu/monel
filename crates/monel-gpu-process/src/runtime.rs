@@ -1,12 +1,31 @@
-//! GPUProcess-scoped Vello device and native render-target ownership.
+//! GPUProcess-scoped Cherenkov device, render thread, and native render-target
+//! ownership.
 
-use std::num::{NonZeroU32, NonZeroUsize};
+use std::{
+    collections::HashMap,
+    num::{NonZeroU32, NonZeroUsize},
+    sync::{Arc, Mutex, mpsc},
+    thread::JoinHandle,
+};
 
 use bytemuck::{Pod, Zeroable};
+use cherenkov::{
+    BlendMode, BlendSpace, Draw as _, Engine, EvenOdd, FillRule, Filter, FilterId, Font,
+    FontSource, FrameTime, Glyph, GlyphRun, GlyphStyle, GpuProducer, Group, Layer, Paint, Picture,
+    StaticRecorder, Surface, WorkingColor,
+};
+use cherenkov_gpu::{
+    Gpu, GpuConfig,
+    interop::{
+        GpuContent, GpuContentBox, OutputAlpha, OutputColor, Presenter, SharedDevice,
+        TextureOutput, TextureTarget, shader_delivery, shader_module, wgpu as interop_wgpu,
+    },
+};
+use filtrate::{OperatingSpace, filters::GaussianBlur as FiltrateGaussianBlur};
+use kurbo::{Affine, Rect};
 use lru::LruCache;
 use num_traits::ToPrimitive;
 use thiserror::Error;
-use vello::peniko::Color;
 use wgpu::util::DeviceExt;
 
 #[cfg(target_os = "macos")]
@@ -14,13 +33,16 @@ use objc2::{rc::Retained, runtime::ProtocolObject};
 #[cfg(target_os = "macos")]
 use objc2_metal::MTLSharedEvent;
 
-use crate::renderer::{PageRenderer, PageTexture, RenderSize};
-use crate::scene::{
-    ExternalImage, FilterImageSource, FilteredImage, ImageFilterNode, ImageFilterOperation,
-    NativeImageDescriptor, NativeImageFormat, PatternImage, Rgba8, SceneSubmission,
+use crate::{
+    renderer::{PageTexture, RenderSize},
+    scene::{
+        ColorSpace, ExternalImage, FilterImageSource, FilteredImage, ImageFilterNode,
+        ImageFilterOperation, NativeImageDescriptor, PixelFormat, PositionedGlyph, Rgba8,
+        SceneBlend, SceneOp, SceneProgram, SceneShape, SceneSubmission, VariationSetting,
+    },
 };
 
-/// Failure to initialize or execute the production GPU renderer.
+/// Failure to initialize or execute the production Cherenkov GPU renderer.
 #[derive(Debug, Error)]
 pub enum RenderRuntimeError {
     /// No adapter was available for the selected native graphics API.
@@ -35,44 +57,124 @@ pub enum RenderRuntimeError {
     /// Device creation failed.
     #[error("failed to create the Monel wgpu device: {0}")]
     Device(#[from] wgpu::RequestDeviceError),
-    /// The native adapter cannot expose a BGRA storage texture required by
-    /// the platform's native page surface.
-    #[error("native wgpu adapter '{name}' does not support BGRA8 storage textures")]
-    MissingBgraStorage {
-        /// Adapter name reported by wgpu.
-        name: String,
-    },
-    /// Vello pipeline creation or submission failed.
-    #[error("Vello rendering failed: {0}")]
-    Vello(#[from] vello::Error),
-    /// The native device failed while completing an `IOSurface` presentation.
-    #[error("Monel failed to complete IOSurface presentation: {0}")]
+    /// Cherenkov engine initialization failed.
+    #[error("Cherenkov engine initialization failed: {0}")]
+    Engine(#[from] cherenkov::EngineError),
+    /// Cherenkov surface creation or resize failed.
+    #[error("Cherenkov surface operation failed: {0}")]
+    Surface(#[from] cherenkov::SurfaceError),
+    /// Cherenkov frame rendering failed.
+    #[error("Cherenkov rendering failed: {0}")]
+    Render(#[from] cherenkov::RenderError),
+    /// Cherenkov resource registration failed.
+    #[error("Cherenkov resource registration failed: {0}")]
+    Resource(#[from] cherenkov::ResourceError),
+    /// The native device failed while waiting for GPU completion.
+    #[error("Monel failed to complete GPU presentation: {0}")]
     DevicePoll(#[from] wgpu::PollError),
+    /// The dedicated `monel-gpu-render` thread exited unexpectedly.
+    #[error("Monel Cherenkov render thread stopped unexpectedly")]
+    RenderThreadStopped,
+    /// A glyph run referenced a font identifier that is not registered.
+    #[error("Cherenkov glyph run referenced unregistered font id {0}")]
+    InvalidFont(u64),
+    /// An unsupported pixel format was requested for an operation.
+    #[error("unsupported pixel format {0:?}")]
+    UnsupportedFormat(PixelFormat),
+    /// An external native image allocation, upload, or readback failed.
+    #[error("Monel external image operation failed: {0}")]
+    ExternalImage(String),
 }
 
-/// A real native wgpu device and Vello renderer owned by one `GPUProcess`.
-pub struct RenderRuntime {
-    device: wgpu::Device,
-    queue: wgpu::Queue,
-    renderer: PageRenderer,
-    bgra_to_rgba: TextureConverter,
-    opaque_source_to_rgba: TextureConverter,
-    luminance_mask: TextureConverter,
-    gaussian_blur: GaussianBlur,
-    drop_shadow: DropShadowCompositor,
-    color_matrix: ColorMatrixFilter,
-    component_transfer: ComponentTransferFilter,
-    svg_filter: SvgFilterKernel,
-    convolve_matrix: ConvolveMatrixFilter,
-    turbulence: TurbulenceKernel,
-    lighting: LightingKernel,
-    image_filter: ImageFilterKernel,
-    filter_bounds: ParameterizedUnaryFilter,
-    presenters: PresentationPipelines,
-    #[cfg(target_os = "macos")]
-    metal_frame_event: Retained<ProtocolObject<dyn MTLSharedEvent>>,
-    #[cfg(target_os = "macos")]
-    next_metal_frame_value: u64,
+/// Owned Linux Vulkan DMA-BUF allocation with its driver-reported plane layout.
+#[cfg(target_os = "linux")]
+#[derive(Debug)]
+pub struct AllocatedDmaBuf {
+    /// Exported DMA-BUF file descriptor owned by the caller.
+    pub fd: std::os::fd::OwnedFd,
+    /// Image width in pixels.
+    pub width: NonZeroU32,
+    /// Image height in pixels.
+    pub height: NonZeroU32,
+    /// Pixel format of the single-plane allocation.
+    pub format: PixelFormat,
+    /// Explicit DRM format modifier (`DRM_FORMAT_MOD_LINEAR = 0`).
+    pub modifier: u64,
+    /// Plane row pitch in bytes reported by Vulkan.
+    pub stride: u64,
+    /// Plane byte offset reported by Vulkan.
+    pub offset: u64,
+}
+
+/// Creates a single shared `wgpu` device configured for Cherenkov and
+/// `WaterKit`.
+///
+/// On Linux and Android Vulkan this opens the device via
+/// [`cherenkov_gpu::interop::open_vulkan_device`] so dynamic-rendering local
+/// read, rasterization-order attachment access, external memory, and YCbCr
+/// extensions are active from `vkCreateDevice`.
+///
+/// # Errors
+///
+/// Returns [`RenderRuntimeError`] when no hardware adapter is available or
+/// device creation fails.
+pub fn create_shared_device() -> Result<SharedDevice, RenderRuntimeError> {
+    let backends = cherenkov_gpu::backends_from_env().unwrap_or_else(|| {
+        cherenkov_gpu::REQUIRED_BACKEND
+            .map_or(wgpu::Backends::PRIMARY, |required| required.backends)
+    });
+    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+        backends,
+        ..wgpu::InstanceDescriptor::new_without_display_handle()
+    });
+    let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+        power_preference: wgpu::PowerPreference::HighPerformance,
+        force_fallback_adapter: false,
+        compatible_surface: None,
+        apply_limit_buckets: false,
+    }))?;
+    let info = adapter.get_info();
+    if info.device_type == wgpu::DeviceType::Cpu {
+        return Err(RenderRuntimeError::CpuAdapter { name: info.name });
+    }
+
+    let adapter_features = adapter.features();
+    let mut required_features = wgpu::Features::PASSTHROUGH_SHADERS;
+    for optional in [
+        wgpu::Features::SHADER_F16,
+        wgpu::Features::BGRA8UNORM_STORAGE,
+        wgpu::Features::FLOAT32_FILTERABLE,
+        wgpu::Features::FLOAT32_BLENDABLE,
+    ] {
+        if adapter_features.contains(optional) {
+            required_features |= optional;
+        }
+    }
+    required_features |= shaderloom::required_features(adapter_features);
+
+    let descriptor = wgpu::DeviceDescriptor {
+        label: Some("monel-shared-gpu-device"),
+        required_features,
+        required_limits: adapter.limits(),
+        memory_hints: cherenkov_gpu::interop::memory_hints(info.backend),
+        ..Default::default()
+    };
+
+    #[cfg(all(unix, not(target_vendor = "apple"), not(target_arch = "wasm32")))]
+    let (device, queue) = if info.backend == wgpu::Backend::Vulkan {
+        cherenkov_gpu::interop::open_vulkan_device(&adapter, &descriptor)?
+    } else {
+        pollster::block_on(adapter.request_device(&descriptor))?
+    };
+    #[cfg(not(all(unix, not(target_vendor = "apple"), not(target_arch = "wasm32"))))]
+    let (device, queue) = pollster::block_on(adapter.request_device(&descriptor))?;
+
+    Ok(SharedDevice {
+        instance,
+        adapter,
+        device,
+        queue,
+    })
 }
 
 /// A move-only Metal event capability for one completed native frame.
@@ -85,93 +187,115 @@ pub struct MetalFrameCompletion {
 #[cfg(target_os = "macos")]
 impl MetalFrameCompletion {
     /// Transfers the retained Mach send right to the auxiliary-process bridge.
+    #[must_use]
     pub const fn into_bridge(self) -> (u32, u64) {
         (self.event_port, self.value)
     }
 }
 
-struct PresentationPipelines {
-    rgba: TextureConverter,
-    bgra: TextureConverter,
-    bgrx: TextureConverter,
+enum RenderCommand {
+    RegisterFont {
+        font_id: u64,
+        data: Vec<u8>,
+        face_index: u32,
+        reply: mpsc::Sender<Result<(), RenderRuntimeError>>,
+    },
+    UnregisterFont {
+        font_id: u64,
+        reply: mpsc::Sender<()>,
+    },
+    Render {
+        submission: SceneSubmission,
+        target_texture: wgpu::Texture,
+        target_size: RenderSize,
+        target_format: PixelFormat,
+        output_space: ColorSpace,
+        headroom: f32,
+        preserve_contents: bool,
+        reply: mpsc::Sender<Result<(), RenderRuntimeError>>,
+    },
+    ConvertToLuminanceMask {
+        target_texture: wgpu::Texture,
+        target_size: RenderSize,
+        target_format: PixelFormat,
+        reply: mpsc::Sender<Result<(), RenderRuntimeError>>,
+    },
+    Shutdown,
 }
 
-struct RenderResources {
-    renderer: PageRenderer,
-    bgra_to_rgba: TextureConverter,
-    opaque_source_to_rgba: TextureConverter,
-    luminance_mask: TextureConverter,
-    gaussian_blur: GaussianBlur,
-    drop_shadow: DropShadowCompositor,
-    color_matrix: ColorMatrixFilter,
-    component_transfer: ComponentTransferFilter,
-    svg_filter: SvgFilterKernel,
-    convolve_matrix: ConvolveMatrixFilter,
-    turbulence: TurbulenceKernel,
-    lighting: LightingKernel,
-    image_filter: ImageFilterKernel,
-    filter_bounds: ParameterizedUnaryFilter,
-    presenters: PresentationPipelines,
+/// Thread-safe handle to a real native wgpu device and Cherenkov renderer
+/// pinned to a dedicated `monel-gpu-render` thread.
+pub struct RenderRuntime {
+    shared: SharedDevice,
+    sender: Mutex<Option<mpsc::Sender<RenderCommand>>>,
+    worker_thread: Mutex<Option<JoinHandle<()>>>,
+    #[cfg(target_os = "macos")]
+    metal_frame_event: Retained<ProtocolObject<dyn MTLSharedEvent>>,
+    #[cfg(target_os = "macos")]
+    next_metal_frame_value: u64,
+    // Keep last so `Drop::drop` joins the worker thread and drops `shared`
+    // (`vkDestroyDevice`) before releasing the concurrent test device slot.
+    #[cfg(test)]
+    _test_gpu_permit: TestGpuPermit,
 }
 
-fn create_render_resources(device: &wgpu::Device) -> Result<RenderResources, RenderRuntimeError> {
-    Ok(RenderResources {
-        renderer: PageRenderer::new(device)?,
-        bgra_to_rgba: TextureConverter::new(
-            device,
-            "Monel BGRA to RGBA converter",
-            wgpu::TextureFormat::Rgba8Unorm,
-            include_str!("shaders/preserve_iosurface.wgsl"),
-        ),
-        opaque_source_to_rgba: TextureConverter::new(
-            device,
-            "Monel BGRX to RGBA converter",
-            wgpu::TextureFormat::Rgba8Unorm,
-            include_str!("shaders/preserve_opaque_iosurface.wgsl"),
-        ),
-        luminance_mask: TextureConverter::new(
-            device,
-            "Monel luminance mask converter",
-            wgpu::TextureFormat::Rgba8Unorm,
-            include_str!("shaders/luminance_mask.wgsl"),
-        ),
-        gaussian_blur: GaussianBlur::new(device),
-        drop_shadow: DropShadowCompositor::new(device),
-        color_matrix: ColorMatrixFilter::new(device),
-        component_transfer: ComponentTransferFilter::new(device),
-        svg_filter: SvgFilterKernel::new(device),
-        convolve_matrix: ConvolveMatrixFilter::new(device),
-        turbulence: TurbulenceKernel::new(device),
-        lighting: LightingKernel::new(device),
-        image_filter: ImageFilterKernel::new(device),
-        filter_bounds: ParameterizedUnaryFilter::new(
-            device,
-            "Monel filter bounds",
-            wgpu::BufferBindingType::Uniform,
-            wgpu::BufferUsages::UNIFORM,
-            include_str!("shaders/filter_bounds.wgsl"),
-        ),
-        presenters: PresentationPipelines {
-            rgba: TextureConverter::new(
-                device,
-                "Monel RGBA presenter",
-                wgpu::TextureFormat::Rgba8Unorm,
-                include_str!("shaders/present_rgba_iosurface.wgsl"),
-            ),
-            bgra: TextureConverter::new(
-                device,
-                "Monel BGRA presenter",
-                wgpu::TextureFormat::Bgra8Unorm,
-                include_str!("shaders/present_iosurface.wgsl"),
-            ),
-            bgrx: TextureConverter::new(
-                device,
-                "Monel opaque BGRX presenter",
-                wgpu::TextureFormat::Bgra8Unorm,
-                include_str!("shaders/present_opaque_iosurface.wgsl"),
-            ),
-        },
-    })
+// SAFETY: `SharedDevice` (`Instance`, `Adapter`, `Device`, `Queue`), `Mutex`,
+// and `MTLSharedEvent` are thread-safe handles; all `!Send` Cherenkov engine
+// state lives exclusively on the dedicated `monel-gpu-render` OS thread.
+unsafe impl Send for RenderRuntime {}
+unsafe impl Sync for RenderRuntime {}
+
+impl Drop for RenderRuntime {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.sender.lock()
+            && let Some(tx) = guard.take()
+        {
+            let _ = tx.send(RenderCommand::Shutdown);
+        }
+        if let Ok(mut guard) = self.worker_thread.lock()
+            && let Some(handle) = guard.take()
+        {
+            let _ = handle.join();
+        }
+    }
+}
+
+#[cfg(test)]
+struct TestGpuPermit;
+
+#[cfg(test)]
+impl TestGpuPermit {
+    fn gate() -> &'static (Mutex<usize>, std::sync::Condvar) {
+        use std::sync::{Condvar, OnceLock};
+
+        static GATE: OnceLock<(Mutex<usize>, Condvar)> = OnceLock::new();
+        GATE.get_or_init(|| (Mutex::new(0), Condvar::new()))
+    }
+
+    fn acquire() -> Self {
+        use std::sync::PoisonError;
+
+        const MAX_CONCURRENT_TEST_GPU_DEVICES: usize = 4;
+        let (lock, cvar) = Self::gate();
+        let mut active = lock.lock().unwrap_or_else(PoisonError::into_inner);
+        while *active >= MAX_CONCURRENT_TEST_GPU_DEVICES {
+            active = cvar.wait(active).unwrap_or_else(PoisonError::into_inner);
+        }
+        *active += 1;
+        Self
+    }
+}
+
+#[cfg(test)]
+impl Drop for TestGpuPermit {
+    fn drop(&mut self) {
+        use std::sync::PoisonError;
+
+        let (lock, cvar) = Self::gate();
+        let mut active = lock.lock().unwrap_or_else(PoisonError::into_inner);
+        *active = active.saturating_sub(1);
+        cvar.notify_one();
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -196,82 +320,164 @@ struct VulkanTextureUsage {
 
 impl RenderRuntime {
     /// Returns the native adapter's maximum two-dimensional texture extent.
+    #[must_use]
     pub fn max_texture_dimension_2d(&self) -> u32 {
-        self.device.limits().max_texture_dimension_2d
+        self.shared.device.limits().max_texture_dimension_2d
     }
 
-    /// Selects the high-performance native adapter and rejects software devices.
+    /// Returns a cloned handle to the shared GPU device (`Instance`, `Adapter`,
+    /// `Device`, `Queue`) for sharing with `PageCompositor` or `WaterKit`.
+    #[must_use]
+    pub fn shared_device(&self) -> SharedDevice {
+        self.shared.clone()
+    }
+
+    /// Returns the shared `wgpu::Device`.
+    #[must_use]
+    pub const fn device(&self) -> &wgpu::Device {
+        &self.shared.device
+    }
+
+    /// Returns the shared `wgpu::Queue`.
+    #[must_use]
+    pub const fn queue(&self) -> &wgpu::Queue {
+        &self.shared.queue
+    }
+
+    /// Selects the high-performance native adapter, rejects software devices,
+    /// and initializes the Cherenkov GPU engine on a dedicated render thread.
     ///
     /// # Errors
     ///
-    /// Returns the exact adapter, device, or Vello initialization failure.
+    /// Returns the exact adapter, device, or Cherenkov initialization failure.
+    pub fn new() -> Result<Self, RenderRuntimeError> {
+        #[cfg(test)]
+        let permit = TestGpuPermit::acquire();
+        let shared = create_shared_device()?;
+        #[cfg(test)]
+        {
+            Self::with_shared_device_inner(shared, permit)
+        }
+        #[cfg(not(test))]
+        {
+            Self::with_shared_device(shared)
+        }
+    }
+
+    /// Initializes the Cherenkov GPU engine on a dedicated render thread using
+    /// an existing [`SharedDevice`].
+    ///
+    /// # Errors
+    ///
+    /// Returns the exact Cherenkov initialization failure.
     ///
     /// # Panics
     ///
-    /// On macOS, panics if wgpu did not select Metal or Metal refuses to
-    /// create the shared event required for cross-process frame completion.
-    pub fn new() -> Result<Self, RenderRuntimeError> {
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
-        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-            power_preference: wgpu::PowerPreference::HighPerformance,
-            force_fallback_adapter: false,
-            compatible_surface: None,
-        }))?;
-        let info = adapter.get_info();
-        if info.device_type == wgpu::DeviceType::Cpu {
-            return Err(RenderRuntimeError::CpuAdapter { name: info.name });
-        }
-        let required_features = wgpu::Features::BGRA8UNORM_STORAGE;
-        if !adapter.features().contains(required_features) {
-            return Err(RenderRuntimeError::MissingBgraStorage { name: info.name });
-        }
-        let (device, queue) =
-            pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-                required_features,
-                ..Default::default()
-            }))?;
+    /// Panics if the operating system fails to spawn the dedicated
+    /// `monel-gpu-render` thread.
+    pub fn with_shared_device(shared: SharedDevice) -> Result<Self, RenderRuntimeError> {
+        #[cfg(test)]
+        let permit = TestGpuPermit::acquire();
+        Self::with_shared_device_inner(
+            shared,
+            #[cfg(test)]
+            permit,
+        )
+    }
+
+    fn with_shared_device_inner(
+        shared: SharedDevice,
+        #[cfg(test)] test_gpu_permit: TestGpuPermit,
+    ) -> Result<Self, RenderRuntimeError> {
+        let (tx, rx) = mpsc::channel::<RenderCommand>();
+        let (init_tx, init_rx) = mpsc::channel::<Result<(), RenderRuntimeError>>();
+        let worker_shared = shared.clone();
+        let thread = std::thread::Builder::new()
+            .name("monel-gpu-render".to_owned())
+            .spawn(move || {
+                let mut worker = match RenderWorker::new(worker_shared) {
+                    Ok(worker) => {
+                        let _ = init_tx.send(Ok(()));
+                        worker
+                    }
+                    Err(error) => {
+                        let _ = init_tx.send(Err(error));
+                        return;
+                    }
+                };
+                worker.run(&rx);
+                worker.shutdown();
+            })
+            .expect("Monel failed to spawn the monel-gpu-render thread");
+
+        init_rx
+            .recv()
+            .map_err(|_| RenderRuntimeError::RenderThreadStopped)??;
+
         #[cfg(target_os = "macos")]
-        let metal_frame_event = create_metal_frame_event(&device);
-        let RenderResources {
-            renderer,
-            bgra_to_rgba,
-            opaque_source_to_rgba,
-            luminance_mask,
-            gaussian_blur,
-            drop_shadow,
-            color_matrix,
-            component_transfer,
-            svg_filter,
-            convolve_matrix,
-            turbulence,
-            lighting,
-            image_filter,
-            filter_bounds,
-            presenters,
-        } = create_render_resources(&device)?;
+        let metal_frame_event = create_metal_frame_event(&shared.device);
+
         Ok(Self {
-            device,
-            queue,
-            renderer,
-            bgra_to_rgba,
-            opaque_source_to_rgba,
-            luminance_mask,
-            gaussian_blur,
-            drop_shadow,
-            color_matrix,
-            component_transfer,
-            svg_filter,
-            convolve_matrix,
-            turbulence,
-            lighting,
-            image_filter,
-            filter_bounds,
-            presenters,
+            shared,
+            sender: Mutex::new(Some(tx)),
+            worker_thread: Mutex::new(Some(thread)),
             #[cfg(target_os = "macos")]
             metal_frame_event,
             #[cfg(target_os = "macos")]
             next_metal_frame_value: 0,
+            #[cfg(test)]
+            _test_gpu_permit: test_gpu_permit,
         })
+    }
+
+    fn send_command(&self, command: RenderCommand) -> Result<(), RenderRuntimeError> {
+        let guard = self
+            .sender
+            .lock()
+            .map_err(|_| RenderRuntimeError::RenderThreadStopped)?;
+        let tx = guard
+            .as_ref()
+            .ok_or(RenderRuntimeError::RenderThreadStopped)?;
+        tx.send(command)
+            .map_err(|_| RenderRuntimeError::RenderThreadStopped)
+    }
+
+    /// Registers a font face with Cherenkov for direct Phase B glyph runs.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RenderRuntimeError::Resource`] if the font bytes or face
+    /// index are invalid.
+    pub fn register_font(
+        &self,
+        font_id: u64,
+        data: &[u8],
+        face_index: u32,
+    ) -> Result<(), RenderRuntimeError> {
+        let (reply_tx, reply_rx) = mpsc::channel();
+        self.send_command(RenderCommand::RegisterFont {
+            font_id,
+            data: data.to_vec(),
+            face_index,
+            reply: reply_tx,
+        })?;
+        reply_rx
+            .recv()
+            .map_err(|_| RenderRuntimeError::RenderThreadStopped)?
+    }
+
+    /// Unregisters a previously registered font face.
+    pub fn unregister_font(&self, font_id: u64) {
+        let (reply_tx, reply_rx) = mpsc::channel();
+        if self
+            .send_command(RenderCommand::UnregisterFont {
+                font_id,
+                reply: reply_tx,
+            })
+            .is_ok()
+        {
+            let _ = reply_rx.recv();
+        }
     }
 
     /// Signals all prior wgpu writes through a shareable Metal event and
@@ -295,7 +501,7 @@ impl RenderRuntime {
             .checked_add(1)
             .expect("Monel exhausted the Metal frame-event sequence");
         let value = self.next_metal_frame_value;
-        let hal_queue = unsafe { self.queue.as_hal::<Metal>() }
+        let hal_queue = unsafe { self.shared.queue.as_hal::<Metal>() }
             .expect("Monel macOS rendering requires the wgpu Metal queue");
         let command_buffer = hal_queue
             .as_raw()
@@ -316,81 +522,69 @@ impl RenderRuntime {
         MetalFrameCompletion { event_port, value }
     }
 
-    /// Renders one complete scene into a native external texture.
+    /// Renders one complete Cherenkov scene into a native external texture.
+    ///
+    /// SDR 8-bit formats default to `ColorSpace::Srgb` (`headroom = 1.0`),
+    /// 10-bit formats default to `ColorSpace::DisplayP3`, and `Rgba16F`
+    /// defaults to `ColorSpace::LinearDisplayP3` with unbounded HDR headroom.
     ///
     /// # Errors
     ///
-    /// Returns Vello's exact command recording or submission failure.
+    /// Returns Cherenkov's exact recording, rendering, or completion failure.
     pub fn render(
         &mut self,
         submission: &SceneSubmission,
         target: &PageTexture,
-        target_format: NativeImageFormat,
+        target_format: PixelFormat,
         preserve_contents: bool,
     ) -> Result<(), RenderRuntimeError> {
-        self.bind_external_images(&submission.external_images);
-        self.bind_pattern_images(&submission.pattern_images)?;
-        self.bind_filtered_images(&submission.filtered_images)?;
-        let base_color = Color::from_rgba8(0, 0, 0, 0);
-        let render_target = PageTexture::new(
-            &self.device,
-            target.size(),
-            Some("Monel Vello RGBA render target"),
-        );
-        if preserve_contents {
-            let previous =
-                self.create_rgba_texture(target.size(), "Monel preserved IOSurface content");
-            let converter = match target_format {
-                NativeImageFormat::Bgrx8 => &self.opaque_source_to_rgba,
-                NativeImageFormat::Rgba8 | NativeImageFormat::Bgra8 => &self.bgra_to_rgba,
-            };
-            converter.convert(
-                &self.device,
-                &self.queue,
-                target.texture(),
-                &previous,
-                target.size(),
-            );
-            self.renderer.render_over_texture(
-                &self.device,
-                &self.queue,
-                &submission.scene,
-                &render_target,
-                previous,
-                base_color,
-            )?;
-        } else {
-            self.renderer.render(
-                &self.device,
-                &self.queue,
-                &submission.scene,
-                &render_target,
-                base_color,
-            )?;
-        }
-        let presenter = match target_format {
-            NativeImageFormat::Rgba8 => &self.presenters.rgba,
-            NativeImageFormat::Bgrx8 => &self.presenters.bgrx,
-            NativeImageFormat::Bgra8 => &self.presenters.bgra,
+        let (output_space, headroom) = match target_format {
+            PixelFormat::Rgba8
+            | PixelFormat::Rgba8Unpremultiplied
+            | PixelFormat::Bgra8
+            | PixelFormat::Bgrx8 => (ColorSpace::Srgb, 1.0),
+            PixelFormat::Rgb10 | PixelFormat::Rgb10A8 => (ColorSpace::DisplayP3, 1.0),
+            PixelFormat::Rgba16F => (ColorSpace::LinearDisplayP3, 1024.0),
         };
-        presenter.convert(
-            &self.device,
-            &self.queue,
-            render_target.texture(),
-            target.texture(),
-            target.size(),
-        );
-        self.device.poll(wgpu::PollType::wait_indefinitely())?;
-        for image in &submission.external_images {
-            self.renderer.clear_image_override(&image.image);
-        }
-        for image in &submission.filtered_images {
-            self.renderer.clear_image_override(&image.image);
-        }
-        for image in &submission.pattern_images {
-            self.renderer.clear_image_override(&image.image);
-        }
-        Ok(())
+        self.render_with_color_space(
+            submission,
+            target,
+            target_format,
+            output_space,
+            headroom,
+            preserve_contents,
+        )
+    }
+
+    /// Renders one complete Cherenkov scene into a native external texture with
+    /// an explicit output [`ColorSpace`] and HDR tone-map `headroom`.
+    ///
+    /// # Errors
+    ///
+    /// Returns Cherenkov's exact recording, rendering, or completion failure.
+    pub fn render_with_color_space(
+        &mut self,
+        submission: &SceneSubmission,
+        target: &PageTexture,
+        target_format: PixelFormat,
+        output_space: ColorSpace,
+        headroom: f32,
+        preserve_contents: bool,
+    ) -> Result<(), RenderRuntimeError> {
+        let (reply_tx, reply_rx) = mpsc::channel();
+        self.send_command(RenderCommand::Render {
+            submission: submission.clone(),
+            target_texture: target.texture().clone(),
+            target_size: target.size(),
+            target_format,
+            output_space,
+            headroom,
+            preserve_contents,
+            reply: reply_tx,
+        })?;
+        reply_rx
+            .recv()
+            .map_err(|_| RenderRuntimeError::RenderThreadStopped)?
     }
 
     /// Converts a native texture to a luminance alpha mask without a CPU
@@ -402,73 +596,774 @@ impl RenderRuntime {
     pub fn convert_to_luminance_mask(
         &mut self,
         target: &PageTexture,
-        target_format: NativeImageFormat,
+        target_format: PixelFormat,
     ) -> Result<(), RenderRuntimeError> {
-        let mask = self.create_rgba_texture(target.size(), "Monel luminance mask");
-        self.luminance_mask.convert(
-            &self.device,
-            &self.queue,
-            target.texture(),
-            &mask,
-            target.size(),
-        );
-        let presenter = match target_format {
-            NativeImageFormat::Rgba8 => &self.presenters.rgba,
-            NativeImageFormat::Bgrx8 => &self.presenters.bgrx,
-            NativeImageFormat::Bgra8 => &self.presenters.bgra,
+        let (reply_tx, reply_rx) = mpsc::channel();
+        self.send_command(RenderCommand::ConvertToLuminanceMask {
+            target_texture: target.texture().clone(),
+            target_size: target.size(),
+            target_format,
+            reply: reply_tx,
+        })?;
+        reply_rx
+            .recv()
+            .map_err(|_| RenderRuntimeError::RenderThreadStopped)?
+    }
+
+    /// Imports a platform-native page target with writable GPU usage.
+    ///
+    /// # Safety
+    ///
+    /// The descriptor must name an image created for shader/render-target
+    /// access by a graphics adapter compatible with this runtime.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the handle cannot be represented on the selected platform
+    /// or the native graphics API rejects the target.
+    #[must_use]
+    pub unsafe fn import_native_render_target(
+        &self,
+        image: NativeImageDescriptor,
+    ) -> (PageTexture, PixelFormat) {
+        let format = image.format();
+        #[cfg(target_os = "macos")]
+        let target = unsafe {
+            self.import_iosurface(
+                image.raw_handle() as *mut objc2_io_surface::IOSurfaceRef,
+                image.width(),
+                image.height(),
+                format,
+            )
         };
-        presenter.convert(
-            &self.device,
-            &self.queue,
-            &mask,
-            target.texture(),
-            target.size(),
-        );
-        self.device.poll(wgpu::PollType::wait_indefinitely())?;
-        Ok(())
+        #[cfg(target_os = "linux")]
+        let target = {
+            use std::os::fd::{BorrowedFd, RawFd};
+
+            let raw = RawFd::try_from(image.raw_handle())
+                .expect("WebCore supplied a DMA-BUF descriptor outside the fd range");
+            assert!(raw >= 0, "WebCore supplied a negative DMA-BUF descriptor");
+            let descriptor = unsafe { BorrowedFd::borrow_raw(raw) };
+            let api = wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::COPY_SRC
+                | wgpu::TextureUsages::COPY_DST;
+            let hal = wgpu::TextureUses::RESOURCE
+                | wgpu::TextureUses::COPY_SRC
+                | wgpu::TextureUses::COPY_DST;
+            unsafe {
+                import_dma_buf_with_usage(
+                    &self.shared.device,
+                    descriptor,
+                    image.dma_buf_layout(),
+                    image.width(),
+                    image.height(),
+                    format,
+                    VulkanTextureUsage { api, hal },
+                )
+            }
+        };
+        #[cfg(target_os = "windows")]
+        let target = {
+            use std::os::windows::io::{BorrowedHandle, RawHandle};
+            use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+
+            let raw = image.raw_handle() as RawHandle;
+            assert!(
+                !raw.is_null(),
+                "WebCore supplied a null D3D12 target handle"
+            );
+            let handle = unsafe { BorrowedHandle::borrow_raw(raw) };
+            unsafe {
+                import_d3d12_shared_texture_with_usage(
+                    &self.shared.device,
+                    handle,
+                    image.width(),
+                    image.height(),
+                    format,
+                    wgpu::TextureUsages::RENDER_ATTACHMENT
+                        | wgpu::TextureUsages::TEXTURE_BINDING
+                        | wgpu::TextureUsages::COPY_SRC
+                        | wgpu::TextureUsages::COPY_DST,
+                    D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+                )
+            }
+        };
+        #[cfg(target_os = "android")]
+        let target = {
+            use std::ptr::NonNull;
+
+            let pointer = NonNull::new(image.raw_handle() as *mut _)
+                .expect("WebCore supplied a null target AHardwareBuffer");
+            let borrowed = unsafe { ndk::hardware_buffer::HardwareBuffer::from_ptr(pointer) };
+            unsafe {
+                android_hardware_buffer::import_render_target(
+                    &self.shared.device,
+                    &borrowed,
+                    image.width(),
+                    image.height(),
+                    format,
+                )
+            }
+        };
+        (target, format)
     }
 
-    fn bind_pattern_images(&mut self, images: &[PatternImage]) -> Result<(), RenderRuntimeError> {
-        for image in images {
-            let size = RenderSize {
-                width: NonZeroU32::new(image.image.width)
-                    .expect("pattern Vello image has zero width"),
-                height: NonZeroU32::new(image.image.height)
-                    .expect("pattern Vello image has zero height"),
-            };
-            let texture = PageTexture::new(&self.device, size, Some("Monel Vello pattern cell"));
-            self.renderer.render(
-                &self.device,
-                &self.queue,
-                &image.scene,
-                &texture,
-                Color::from_rgba8(0, 0, 0, 0),
-            )?;
-            self.renderer
-                .override_image(&image.image, texture.into_texture());
+    /// Imports an `IOSurface` as a Metal texture in this runtime's wgpu device.
+    ///
+    /// # Safety
+    ///
+    /// `surface` must remain a valid `IOSurface` for the lifetime of the
+    /// returned texture.
+    #[cfg(target_os = "macos")]
+    #[must_use]
+    pub unsafe fn import_iosurface(
+        &self,
+        surface: *mut objc2_io_surface::IOSurfaceRef,
+        width: NonZeroU32,
+        height: NonZeroU32,
+        format: PixelFormat,
+    ) -> PageTexture {
+        unsafe { import_iosurface(&self.shared.device, surface, width, height, format) }
+    }
+
+    /// Opens a `D3D12` shared resource and imports it into this runtime's wgpu
+    /// device without copying it through system memory.
+    ///
+    /// # Safety
+    ///
+    /// `handle` must name a shared `ID3D12Resource` created on an adapter
+    /// compatible with this runtime.
+    #[cfg(target_os = "windows")]
+    #[must_use]
+    pub unsafe fn import_d3d12_shared_texture(
+        &self,
+        handle: std::os::windows::io::BorrowedHandle<'_>,
+        width: NonZeroU32,
+        height: NonZeroU32,
+        format: PixelFormat,
+    ) -> PageTexture {
+        unsafe {
+            import_d3d12_shared_texture_with_usage(
+                &self.shared.device,
+                handle,
+                width,
+                height,
+                format,
+                wgpu::TextureUsages::TEXTURE_BINDING,
+                windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_FLAG_NONE,
+            )
         }
+    }
+
+    /// Imports a single-plane DMA-BUF as a sampled Vulkan texture without a
+    /// CPU copy.
+    ///
+    /// # Safety
+    ///
+    /// The descriptor and explicit plane layout must identify the same
+    /// allocation produced by the compatible Vulkan adapter.
+    #[cfg(target_os = "linux")]
+    #[must_use]
+    pub unsafe fn import_dma_buf(
+        &self,
+        dma_buf: std::os::fd::BorrowedFd<'_>,
+        layout: crate::scene::DmaBufLayout,
+        width: NonZeroU32,
+        height: NonZeroU32,
+        format: PixelFormat,
+    ) -> PageTexture {
+        unsafe {
+            import_dma_buf_with_usage(
+                &self.shared.device,
+                dma_buf,
+                layout,
+                width,
+                height,
+                format,
+                VulkanTextureUsage {
+                    api: wgpu::TextureUsages::TEXTURE_BINDING,
+                    hal: wgpu::TextureUses::RESOURCE,
+                },
+            )
+        }
+    }
+
+    /// Allocates an exportable linear single-plane Linux Vulkan DMA-BUF image
+    /// compatible with [`Self::import_native_render_target`] and
+    /// [`Self::import_dma_buf`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RenderRuntimeError::ExternalImage`] when the dimensions are
+    /// zero, Vulkan lacks DMA-BUF export extensions, or allocation fails.
+    #[cfg(target_os = "linux")]
+    pub fn allocate_external_image(
+        &self,
+        width: u32,
+        height: u32,
+        format: PixelFormat,
+    ) -> Result<AllocatedDmaBuf, RenderRuntimeError> {
+        let width = NonZeroU32::new(width).ok_or_else(|| {
+            RenderRuntimeError::ExternalImage("external image width must be non-zero".to_owned())
+        })?;
+        let height = NonZeroU32::new(height).ok_or_else(|| {
+            RenderRuntimeError::ExternalImage("external image height must be non-zero".to_owned())
+        })?;
+        allocate_linux_dma_buf(&self.shared.device, width, height, format)
+    }
+
+    /// Reads tightly packed pixel bytes (`width * height * bytes_per_pixel`)
+    /// from an imported native external image through the GPU queue.
+    ///
+    /// # Safety
+    ///
+    /// `image` must describe a live native image compatible with this runtime's
+    /// graphics adapter.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RenderRuntimeError`] if GPU readback or buffer mapping fails.
+    pub unsafe fn readback_external_image(
+        &self,
+        image: NativeImageDescriptor,
+    ) -> Result<Vec<u8>, RenderRuntimeError> {
+        let (target, format) = unsafe { self.import_native_render_target(image) };
+        let bpp = format.bytes_per_pixel();
+        let width = u64::from(target.size().width.get());
+        let height = u64::from(target.size().height.get());
+        let unpadded_bytes_per_row = width
+            .checked_mul(bpp)
+            .and_then(|value| u32::try_from(value).ok())
+            .ok_or_else(|| {
+                RenderRuntimeError::ExternalImage("readback row stride overflows u32".to_owned())
+            })?;
+        let alignment = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+        let padded_bytes_per_row = unpadded_bytes_per_row.div_ceil(alignment) * alignment;
+        let buffer_size = u64::from(padded_bytes_per_row)
+            .checked_mul(height)
+            .ok_or_else(|| {
+                RenderRuntimeError::ExternalImage("readback buffer size overflows u64".to_owned())
+            })?;
+        let staging = self.shared.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("Monel external image readback buffer"),
+            size: buffer_size,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut encoder =
+            self.shared
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("Monel external image readback encoder"),
+                });
+        encoder.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture: target.texture(),
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &staging,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(padded_bytes_per_row),
+                    rows_per_image: Some(target.size().height.get()),
+                },
+            },
+            wgpu::Extent3d {
+                width: target.size().width.get(),
+                height: target.size().height.get(),
+                depth_or_array_layers: 1,
+            },
+        );
+        self.shared.queue.submit([encoder.finish()]);
+
+        let slice = staging.slice(..);
+        let (tx, rx) = mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |result| {
+            let _ = tx.send(result);
+        });
+        self.shared
+            .device
+            .poll(wgpu::PollType::wait_indefinitely())?;
+        rx.recv()
+            .map_err(|_| {
+                RenderRuntimeError::ExternalImage("readback map callback dropped".to_owned())
+            })?
+            .map_err(|err| {
+                RenderRuntimeError::ExternalImage(format!("buffer map failed: {err}"))
+            })?;
+
+        let mapped = slice.get_mapped_range().map_err(|err| {
+            RenderRuntimeError::ExternalImage(format!("mapped range unavailable: {err}"))
+        })?;
+        let unpadded = usize::try_from(unpadded_bytes_per_row).map_err(|_| {
+            RenderRuntimeError::ExternalImage("row byte count exceeds usize".to_owned())
+        })?;
+        let padded = usize::try_from(padded_bytes_per_row).map_err(|_| {
+            RenderRuntimeError::ExternalImage("padded row byte count exceeds usize".to_owned())
+        })?;
+        let rows = usize::try_from(target.size().height.get())
+            .map_err(|_| RenderRuntimeError::ExternalImage("row count exceeds usize".to_owned()))?;
+        let mut pixels = Vec::with_capacity(unpadded * rows);
+        for row in 0..rows {
+            let start = row * padded;
+            pixels.extend_from_slice(&mapped[start..start + unpadded]);
+        }
+        drop(mapped);
+        staging.unmap();
+        Ok(pixels)
+    }
+
+    /// Uploads tightly packed pixel bytes (`width * height * bytes_per_pixel`)
+    /// into an imported native external image through the GPU queue.
+    ///
+    /// # Safety
+    ///
+    /// `image` must describe a live writable native image compatible with this
+    /// runtime's graphics adapter.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RenderRuntimeError`] when `bytes.len()` does not match the
+    /// descriptor's tightly packed size or GPU submission fails.
+    pub unsafe fn upload_external_image(
+        &self,
+        image: NativeImageDescriptor,
+        bytes: &[u8],
+    ) -> Result<(), RenderRuntimeError> {
+        let (target, format) = unsafe { self.import_native_render_target(image) };
+        let bpp = format.bytes_per_pixel();
+        let width = u64::from(target.size().width.get());
+        let height = u64::from(target.size().height.get());
+        let row_bytes = width
+            .checked_mul(bpp)
+            .and_then(|value| u32::try_from(value).ok())
+            .ok_or_else(|| {
+                RenderRuntimeError::ExternalImage("upload row stride overflows u32".to_owned())
+            })?;
+        let expected_len = usize::try_from(u64::from(row_bytes) * height).map_err(|_| {
+            RenderRuntimeError::ExternalImage("upload byte length overflows usize".to_owned())
+        })?;
+        if bytes.len() != expected_len {
+            return Err(RenderRuntimeError::ExternalImage(format!(
+                "expected {expected_len} tightly packed pixel bytes for {}x{} {format:?}, got {}",
+                target.size().width.get(),
+                target.size().height.get(),
+                bytes.len(),
+            )));
+        }
+        self.shared.queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: target.texture(),
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            bytes,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(row_bytes),
+                rows_per_image: Some(target.size().height.get()),
+            },
+            wgpu::Extent3d {
+                width: target.size().width.get(),
+                height: target.size().height.get(),
+                depth_or_array_layers: 1,
+            },
+        );
+        self.shared
+            .device
+            .poll(wgpu::PollType::wait_indefinitely())?;
         Ok(())
     }
 
-    fn bind_filtered_images(&mut self, images: &[FilteredImage]) -> Result<(), RenderRuntimeError> {
+    /// Imports one strong `AHardwareBuffer` reference as a sampled Vulkan
+    /// texture without a CPU copy.
+    ///
+    /// # Safety
+    ///
+    /// `buffer` must have been produced by an adapter compatible with this
+    /// runtime.
+    #[cfg(target_os = "android")]
+    #[must_use]
+    pub unsafe fn import_android_hardware_buffer(
+        &self,
+        buffer: &ndk::hardware_buffer::HardwareBuffer,
+        width: NonZeroU32,
+        height: NonZeroU32,
+        format: PixelFormat,
+    ) -> PageTexture {
+        unsafe {
+            android_hardware_buffer::import(&self.shared.device, buffer, width, height, format)
+        }
+    }
+}
+
+struct CachedSurface {
+    surface: Surface<Gpu>,
+    textures: mpsc::Receiver<wgpu::Texture>,
+    wake_rx: mpsc::Receiver<()>,
+    current: Option<wgpu::Texture>,
+    size: (u32, u32),
+    live_root_children: Vec<Layer>,
+    live_layers: Vec<Layer>,
+    live_producers: Vec<GpuProducer<Gpu>>,
+}
+
+struct RenderWorker {
+    shared: SharedDevice,
+    engine: Engine<Gpu>,
+    presenter: Presenter,
+    fonts: HashMap<u64, Font>,
+    blur_filters: HashMap<u32, Filter>,
+    primary_surfaces: HashMap<BlendSpace, CachedSurface>,
+    scratch_surfaces: HashMap<BlendSpace, CachedSurface>,
+    external_sampler: Arc<ExternalSamplePipeline>,
+    plus_darker: PlusDarkerPass,
+    luminance_mask: TextureConverter,
+    gaussian_blur: GaussianBlur,
+    drop_shadow: DropShadowCompositor,
+    color_matrix: ColorMatrixFilter,
+    component_transfer: ComponentTransferFilter,
+    svg_filter: SvgFilterKernel,
+    convolve_matrix: ConvolveMatrixFilter,
+    turbulence: TurbulenceKernel,
+    lighting: LightingKernel,
+    image_filter: ImageFilterKernel,
+    filter_bounds: ParameterizedUnaryFilter,
+    presenters: PresentationPipelines,
+}
+
+struct PresentationPipelines {
+    rgba: TextureConverter,
+    bgra: TextureConverter,
+    bgrx: TextureConverter,
+}
+
+impl RenderWorker {
+    fn new(shared: SharedDevice) -> Result<Self, RenderRuntimeError> {
+        let engine = Engine::<Gpu>::new(GpuConfig {
+            device: Some(shared.clone()),
+            ..Default::default()
+        })?;
+        let delivery = shader_delivery(shared.adapter.get_info().backend, &shared.device)?;
+        let presenter = Presenter::new(&shared.device, delivery);
+        let device = &shared.device;
+        let external_sampler = Arc::new(ExternalSamplePipeline::new(device));
+        let plus_darker = PlusDarkerPass::new(device);
+        let luminance_mask = TextureConverter::new(
+            device,
+            "Monel luminance mask converter",
+            wgpu::TextureFormat::Rgba8Unorm,
+            include_str!("shaders/luminance_mask.wgsl"),
+        );
+        let presenters = PresentationPipelines {
+            rgba: TextureConverter::new(
+                device,
+                "Monel RGBA presenter",
+                wgpu::TextureFormat::Rgba8Unorm,
+                include_str!("shaders/present_rgba_iosurface.wgsl"),
+            ),
+            bgra: TextureConverter::new(
+                device,
+                "Monel BGRA presenter",
+                wgpu::TextureFormat::Bgra8Unorm,
+                include_str!("shaders/present_iosurface.wgsl"),
+            ),
+            bgrx: TextureConverter::new(
+                device,
+                "Monel opaque BGRX presenter",
+                wgpu::TextureFormat::Bgra8Unorm,
+                include_str!("shaders/present_opaque_iosurface.wgsl"),
+            ),
+        };
+        Ok(Self {
+            gaussian_blur: GaussianBlur::new(device),
+            drop_shadow: DropShadowCompositor::new(device),
+            color_matrix: ColorMatrixFilter::new(device),
+            component_transfer: ComponentTransferFilter::new(device),
+            svg_filter: SvgFilterKernel::new(device),
+            convolve_matrix: ConvolveMatrixFilter::new(device),
+            turbulence: TurbulenceKernel::new(device),
+            lighting: LightingKernel::new(device),
+            image_filter: ImageFilterKernel::new(device),
+            filter_bounds: ParameterizedUnaryFilter::new(
+                device,
+                "Monel filter bounds",
+                wgpu::BufferBindingType::Uniform,
+                wgpu::BufferUsages::UNIFORM,
+                include_str!("shaders/filter_bounds.wgsl"),
+            ),
+            shared,
+            engine,
+            presenter,
+            fonts: HashMap::new(),
+            blur_filters: HashMap::new(),
+            primary_surfaces: HashMap::new(),
+            scratch_surfaces: HashMap::new(),
+            external_sampler,
+            plus_darker,
+            luminance_mask,
+            presenters,
+        })
+    }
+
+    fn run(&mut self, rx: &mpsc::Receiver<RenderCommand>) {
+        while let Ok(command) = rx.recv() {
+            match command {
+                RenderCommand::RegisterFont {
+                    font_id,
+                    data,
+                    face_index,
+                    reply,
+                } => {
+                    let result = self
+                        .engine
+                        .font(FontSource::bytes(data).with_index(face_index))
+                        .map(|font| {
+                            self.fonts.insert(font_id, font);
+                        })
+                        .map_err(RenderRuntimeError::from);
+                    let _ = reply.send(result);
+                }
+                RenderCommand::UnregisterFont { font_id, reply } => {
+                    self.fonts.remove(&font_id);
+                    let _ = reply.send(());
+                }
+                RenderCommand::Render {
+                    submission,
+                    target_texture,
+                    target_size,
+                    target_format,
+                    output_space,
+                    headroom,
+                    preserve_contents,
+                    reply,
+                } => {
+                    let result = self.render_submission(
+                        &submission,
+                        &target_texture,
+                        target_size,
+                        target_format,
+                        output_space,
+                        headroom,
+                        preserve_contents,
+                    );
+                    let _ = reply.send(result);
+                }
+                RenderCommand::ConvertToLuminanceMask {
+                    target_texture,
+                    target_size,
+                    target_format,
+                    reply,
+                } => {
+                    let result =
+                        self.convert_to_luminance_mask(&target_texture, target_size, target_format);
+                    let _ = reply.send(result);
+                }
+                RenderCommand::Shutdown => break,
+            }
+        }
+    }
+
+    fn shutdown(mut self) {
+        self.primary_surfaces.clear();
+        self.scratch_surfaces.clear();
+        self.fonts.clear();
+        self.blur_filters.clear();
+        self.engine.shutdown_and_join();
+    }
+
+    fn ensure_blur_filter(&mut self, sigma: f32, space: BlendSpace) -> FilterId {
+        let operating = match space {
+            BlendSpace::Linear => OperatingSpace::Working,
+            BlendSpace::SrgbEncoded => OperatingSpace::Srgb,
+        };
+        let key = sigma.to_bits() ^ u32::from(space == BlendSpace::SrgbEncoded);
+        self.blur_filters
+            .entry(key)
+            .or_insert_with(|| {
+                self.engine
+                    .filter(FiltrateGaussianBlur::new(sigma).in_space(operating))
+            })
+            .id()
+    }
+
+    fn acquire_surface<'a>(
+        engine: &Engine<Gpu>,
+        map: &'a mut HashMap<BlendSpace, CachedSurface>,
+        size: (u32, u32),
+        storage_space: BlendSpace,
+    ) -> Result<&'a mut CachedSurface, RenderRuntimeError> {
+        if let std::collections::hash_map::Entry::Vacant(entry) = map.entry(storage_space) {
+            let (target, textures) = TextureTarget::new(size);
+            let (wake_tx, wake_rx) = mpsc::channel();
+            let surface = engine.surface(target, move || {
+                let _ = wake_tx.send(());
+            })?;
+            surface.storage_space(storage_space);
+            surface.clear_color(WorkingColor::TRANSPARENT);
+            entry.insert(CachedSurface {
+                surface,
+                textures,
+                wake_rx,
+                current: None,
+                size,
+                live_root_children: Vec::new(),
+                live_layers: Vec::new(),
+                live_producers: Vec::new(),
+            });
+        }
+        let cached = map
+            .get_mut(&storage_space)
+            .expect("inserted cached surface");
+        if cached.size != size {
+            cached.surface.resize(size)?;
+            cached.size = size;
+        }
+        Ok(cached)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_submission(
+        &mut self,
+        submission: &SceneSubmission,
+        target: &wgpu::Texture,
+        target_size: RenderSize,
+        target_format: PixelFormat,
+        output_space: ColorSpace,
+        headroom: f32,
+        preserve_contents: bool,
+    ) -> Result<(), RenderRuntimeError> {
+        let storage_space =
+            if target_format.is_hdr_or_wide() || !matches!(output_space, ColorSpace::Srgb) {
+                BlendSpace::Linear
+            } else {
+                BlendSpace::SrgbEncoded
+            };
+
+        let filtered_textures = self.evaluate_filtered_images(&submission.filtered_images)?;
+
+        let backdrop = if preserve_contents {
+            let snapshot = self.snapshot_texture(target, target_size, target.format());
+            let source_kind = source_kind_for_preserved(target_format, output_space);
+            Some(BackdropSource {
+                texture: snapshot,
+                source_kind,
+            })
+        } else {
+            None
+        };
+
+        let rendered = self.render_program_to_surface(
+            &submission.program,
+            target_size,
+            storage_space,
+            backdrop,
+            &filtered_textures,
+            false,
+        )?;
+
+        self.present_to_target(
+            &rendered,
+            storage_space,
+            target,
+            target_size,
+            target_format,
+            output_space,
+            headroom,
+        );
+        self.shared
+            .device
+            .poll(wgpu::PollType::wait_indefinitely())?;
+        Ok(())
+    }
+
+    fn snapshot_texture(
+        &self,
+        source: &wgpu::Texture,
+        size: RenderSize,
+        format: wgpu::TextureFormat,
+    ) -> wgpu::Texture {
+        let snapshot = self.shared.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("Monel preserved snapshot"),
+            size: wgpu::Extent3d {
+                width: size.width.get(),
+                height: size.height.get(),
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        });
+        let mut encoder =
+            self.shared
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("Monel preserve snapshot encoder"),
+                });
+        encoder.copy_texture_to_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: source,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyTextureInfo {
+                texture: &snapshot,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::Extent3d {
+                width: size.width.get(),
+                height: size.height.get(),
+                depth_or_array_layers: 1,
+            },
+        );
+        self.shared.queue.submit([encoder.finish()]);
+        snapshot
+    }
+
+    fn evaluate_filtered_images(
+        &mut self,
+        images: &[FilteredImage],
+    ) -> Result<Vec<wgpu::Texture>, RenderRuntimeError> {
+        let mut results = Vec::with_capacity(images.len());
         for image in images {
             let size = RenderSize {
-                width: NonZeroU32::new(image.image.width)
-                    .expect("filtered Vello image has zero width"),
-                height: NonZeroU32::new(image.image.height)
-                    .expect("filtered Vello image has zero height"),
+                width: image.width,
+                height: image.height,
             };
-            let source = PageTexture::new(&self.device, size, Some("Monel Vello filtered source"));
-            self.renderer.render(
-                &self.device,
-                &self.queue,
-                &image.scene,
-                &source,
-                Color::from_rgba8(0, 0, 0, 0),
+            let rendered = self.render_program_to_surface(
+                &image.program,
+                size,
+                BlendSpace::SrgbEncoded,
+                None,
+                &[],
+                true,
             )?;
+            let source_rgba =
+                PageTexture::new(&self.shared.device, size, Some("Monel filter graph source"));
+            self.present_to_target(
+                &rendered,
+                BlendSpace::SrgbEncoded,
+                source_rgba.texture(),
+                size,
+                PixelFormat::Rgba8,
+                ColorSpace::Srgb,
+                1.0,
+            );
             image.graph.validate();
-            let mut textures = Vec::with_capacity(image.graph.nodes.len() + 1);
-            textures.push(Some(source.into_texture()));
+            let mut textures: Vec<Option<wgpu::Texture>> =
+                Vec::with_capacity(image.graph.nodes.len() + 1);
+            textures.push(Some(source_rgba.texture().clone()));
             for node in &image.graph.nodes {
                 let filtered = self.execute_filter_node(node, &textures, size);
                 let full_page = node.bounds.x0 <= 0.0
@@ -482,30 +1377,449 @@ impl RenderRuntime {
                         node.bounds
                             .x0
                             .to_f32()
-                            .expect("Vello filter bound exceeds f32"),
+                            .expect("Cherenkov filter bound exceeds f32"),
                         node.bounds
                             .y0
                             .to_f32()
-                            .expect("Vello filter bound exceeds f32"),
+                            .expect("Cherenkov filter bound exceeds f32"),
                         node.bounds
                             .x1
                             .to_f32()
-                            .expect("Vello filter bound exceeds f32"),
+                            .expect("Cherenkov filter bound exceeds f32"),
                         node.bounds
                             .y1
                             .to_f32()
-                            .expect("Vello filter bound exceeds f32"),
+                            .expect("Cherenkov filter bound exceeds f32"),
                     ];
-                    self.filter_bounds
-                        .apply(&self.device, &self.queue, &filtered, size, &bounds)
+                    self.filter_bounds.apply(
+                        &self.shared.device,
+                        &self.shared.queue,
+                        &filtered,
+                        size,
+                        &bounds,
+                    )
                 };
                 textures.push(Some(filtered));
             }
-            let filtered = textures[image.graph.output]
+            let output = textures[image.graph.output]
                 .take()
-                .expect("Vello filter graph output was already consumed");
-            self.renderer.override_image(&image.image, filtered);
+                .expect("Cherenkov filter graph output was already consumed");
+            results.push(output);
         }
+        Ok(results)
+    }
+
+    fn render_program_to_surface(
+        &mut self,
+        program: &SceneProgram,
+        size: RenderSize,
+        storage_space: BlendSpace,
+        backdrop: Option<BackdropSource>,
+        filtered_textures: &[wgpu::Texture],
+        use_scratch_surface: bool,
+    ) -> Result<wgpu::Texture, RenderRuntimeError> {
+        if !program_contains_plus_darker(&program.ops) {
+            return self.render_ops_single_pass(
+                &program.ops,
+                size,
+                storage_space,
+                backdrop,
+                filtered_textures,
+                use_scratch_surface,
+            );
+        }
+
+        // Split top-level ops around PlusDarker nodes so each PlusDarker draw
+        // composites cleanly over the accumulated backdrop via `PlusDarkerPass`.
+        let mut current_backdrop = backdrop;
+        let mut pending: Vec<SceneOp> = Vec::new();
+        let flattened = flatten_plus_darker(&program.ops, &[]);
+        for item in flattened {
+            match item {
+                PlusDarkerChunk::Normal(op) => pending.push(*op),
+                PlusDarkerChunk::PlusDarker { clips, children } => {
+                    let dst_tex = self.render_ops_single_pass(
+                        &pending,
+                        size,
+                        storage_space,
+                        current_backdrop.take(),
+                        filtered_textures,
+                        use_scratch_surface,
+                    )?;
+                    pending.clear();
+                    let dst_copy =
+                        self.snapshot_texture(&dst_tex, size, wgpu::TextureFormat::Rgba16Float);
+
+                    let wrapped_src = wrap_in_clips(&clips, children);
+                    let src_tex = self.render_ops_single_pass(
+                        &wrapped_src,
+                        size,
+                        storage_space,
+                        None,
+                        filtered_textures,
+                        !use_scratch_surface,
+                    )?;
+                    let combined = self.plus_darker.apply(
+                        &self.shared.device,
+                        &self.shared.queue,
+                        &dst_copy,
+                        &src_tex,
+                        size,
+                    );
+                    current_backdrop = Some(BackdropSource {
+                        texture: combined,
+                        source_kind: match storage_space {
+                            BlendSpace::SrgbEncoded => SOURCE_KIND_PREMUL_SRGB,
+                            BlendSpace::Linear => SOURCE_KIND_PREMUL_LINEAR_P3,
+                        },
+                    });
+                }
+            }
+        }
+        self.render_ops_single_pass(
+            &pending,
+            size,
+            storage_space,
+            current_backdrop,
+            filtered_textures,
+            use_scratch_surface,
+        )
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn render_ops_single_pass(
+        &mut self,
+        ops: &[SceneOp],
+        size: RenderSize,
+        storage_space: BlendSpace,
+        backdrop: Option<BackdropSource>,
+        filtered_textures: &[wgpu::Texture],
+        use_scratch_surface: bool,
+    ) -> Result<wgpu::Texture, RenderRuntimeError> {
+        // Pre-register any blur filters needed by this pass so we don't borrow
+        // `self` mutably during the surface update transaction.
+        let mut blur_sigmas = Vec::new();
+        collect_blur_sigmas(ops, &mut blur_sigmas);
+        let mut blur_map = HashMap::new();
+        for sigma in blur_sigmas {
+            let id = self.ensure_blur_filter(sigma, storage_space);
+            blur_map.insert(sigma.to_bits(), id);
+        }
+
+        // Validate all glyph run font ids up front so lowering is infallible.
+        validate_fonts(ops, &self.fonts)?;
+
+        let dims = (size.width.get(), size.height.get());
+        let surface_map = if use_scratch_surface {
+            &mut self.scratch_surfaces
+        } else {
+            &mut self.primary_surfaces
+        };
+        let cached = Self::acquire_surface(&self.engine, surface_map, dims, storage_space)?;
+        cached.surface.clear_color(WorkingColor::TRANSPARENT);
+
+        let old_children = std::mem::take(&mut cached.live_root_children);
+        let _old_layers = std::mem::take(&mut cached.live_layers);
+        let _old_producers = std::mem::take(&mut cached.live_producers);
+
+        let mut new_root_children = Vec::new();
+        let mut new_layers = Vec::new();
+        let mut new_producers = Vec::new();
+
+        let shared_device = &self.shared.device;
+        let engine = &self.engine;
+        let fonts = &self.fonts;
+        let external_sampler = &self.external_sampler;
+
+        let mut ctx = LoweringContext {
+            device: shared_device,
+            engine,
+            fonts,
+            blur_map: &blur_map,
+            external_sampler,
+            filtered_textures,
+            size: dims,
+            layers: &mut new_layers,
+            producers: &mut new_producers,
+        };
+
+        cached.surface.update(|tx| {
+            let root = cached.surface.root();
+            for old in &old_children {
+                tx[root].remove(old);
+            }
+            tx[root].clear_content();
+
+            if let Some(bg) = backdrop {
+                let bg_layer = cached.surface.layer();
+                let producer = make_fullscreen_sample_producer(
+                    ctx.engine,
+                    ctx.external_sampler,
+                    bg.texture,
+                    bg.source_kind,
+                    Affine::IDENTITY,
+                    Rect::new(0.0, 0.0, f64::from(dims.0), f64::from(dims.1)),
+                    (f64::from(dims.0), f64::from(dims.1)),
+                    false,
+                    false,
+                    false,
+                    1.0,
+                );
+                tx[&bg_layer].content(producer.at(dims));
+                tx[root].push(&bg_layer);
+                ctx.producers.push(producer);
+                new_root_children.push(bg_layer);
+            }
+
+            if ops.is_empty() {
+                if new_root_children.is_empty() {
+                    // Record an empty picture so the surface always produces a
+                    // fresh transparent frame when cleared.
+                    tx[root].content(Picture::record(|_| {}));
+                }
+            } else if is_pure_vector_slice(ops) && new_root_children.is_empty() {
+                let picture = record_vector_ops(ops, ctx.fonts, ctx.blur_map);
+                tx[root].content(picture);
+            } else {
+                lower_ops_into_layer(
+                    &cached.surface,
+                    tx,
+                    root,
+                    ops,
+                    &mut ctx,
+                    &mut new_root_children,
+                );
+            }
+        });
+
+        cached.live_root_children = new_root_children;
+        cached.live_layers = new_layers;
+        cached.live_producers = new_producers;
+
+        while cached.wake_rx.try_recv().is_ok() {}
+        let mut next = self.engine.render(FrameTime::now())?;
+        while self.engine.stats().filters_pending > 0 {
+            if matches!(next, cherenkov::Next::Idle) {
+                let _ = cached
+                    .wake_rx
+                    .recv_timeout(std::time::Duration::from_secs(30));
+            }
+            while cached.wake_rx.try_recv().is_ok() {}
+            next = self.engine.render(FrameTime::now())?;
+        }
+        while let Ok(texture) = cached.textures.try_recv() {
+            cached.current = Some(texture);
+        }
+        let texture = cached
+            .current
+            .as_ref()
+            .expect("Cherenkov TextureTarget delivered no rendered texture")
+            .clone();
+        Ok(texture)
+    }
+
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    fn present_to_target(
+        &mut self,
+        rendered: &wgpu::Texture,
+        storage_space: BlendSpace,
+        target: &wgpu::Texture,
+        target_size: RenderSize,
+        target_format: PixelFormat,
+        output_space: ColorSpace,
+        headroom: f32,
+    ) {
+        let src_view = rendered.create_view(&wgpu::TextureViewDescriptor::default());
+        let output_color = output_color_for(target_format, output_space);
+        let output_alpha = match target_format {
+            PixelFormat::Bgrx8 => OutputAlpha::Opaque,
+            PixelFormat::Rgba8Unpremultiplied => OutputAlpha::Straight,
+            PixelFormat::Rgba8
+            | PixelFormat::Bgra8
+            | PixelFormat::Rgb10
+            | PixelFormat::Rgb10A8
+            | PixelFormat::Rgba16F => OutputAlpha::Premultiplied,
+        };
+
+        let safe_headroom = headroom.clamp(0.0, 1024.0);
+        if target
+            .usage()
+            .contains(wgpu::TextureUsages::RENDER_ATTACHMENT)
+        {
+            self.presenter.texture_in(
+                &self.shared.device,
+                &self.shared.queue,
+                (&src_view, storage_space),
+                TextureOutput {
+                    texture: target,
+                    color: output_color,
+                    alpha: output_alpha,
+                    headroom: safe_headroom,
+                },
+            );
+            return;
+        }
+
+        // Fallback for imported textures without RENDER_ATTACHMENT: present
+        // into a matching staging render target and copy on-GPU.
+        let staging = self.shared.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("Monel present staging"),
+            size: wgpu::Extent3d {
+                width: target_size.width.get(),
+                height: target_size.height.get(),
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: target.format(),
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                | wgpu::TextureUsages::COPY_SRC
+                | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        });
+        self.presenter.texture_in(
+            &self.shared.device,
+            &self.shared.queue,
+            (&src_view, storage_space),
+            TextureOutput {
+                texture: &staging,
+                color: output_color,
+                alpha: output_alpha,
+                headroom: safe_headroom,
+            },
+        );
+        if target.usage().contains(wgpu::TextureUsages::COPY_DST) {
+            let mut encoder =
+                self.shared
+                    .device
+                    .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                        label: Some("Monel present copy encoder"),
+                    });
+            encoder.copy_texture_to_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &staging,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                wgpu::TexelCopyTextureInfo {
+                    texture: target,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                wgpu::Extent3d {
+                    width: target_size.width.get(),
+                    height: target_size.height.get(),
+                    depth_or_array_layers: 1,
+                },
+            );
+            self.shared.queue.submit([encoder.finish()]);
+        } else {
+            let presenter = match target_format {
+                PixelFormat::Rgba8 | PixelFormat::Rgba8Unpremultiplied => &self.presenters.rgba,
+                PixelFormat::Bgrx8 => &self.presenters.bgrx,
+                PixelFormat::Bgra8 => &self.presenters.bgra,
+                _ => panic!(
+                    "target texture for {target_format:?} requires RENDER_ATTACHMENT or COPY_DST"
+                ),
+            };
+            presenter.convert(
+                &self.shared.device,
+                &self.shared.queue,
+                &staging,
+                target,
+                target_size,
+            );
+        }
+    }
+
+    fn convert_to_luminance_mask(
+        &self,
+        target: &wgpu::Texture,
+        target_size: RenderSize,
+        target_format: PixelFormat,
+    ) -> Result<(), RenderRuntimeError> {
+        let mask = rgba_storage_texture(&self.shared.device, target_size, "Monel luminance mask");
+        self.luminance_mask.convert(
+            &self.shared.device,
+            &self.shared.queue,
+            target,
+            &mask,
+            target_size,
+        );
+        let presenter = match target_format {
+            PixelFormat::Rgba8 | PixelFormat::Rgba8Unpremultiplied => &self.presenters.rgba,
+            PixelFormat::Bgrx8 => &self.presenters.bgrx,
+            PixelFormat::Bgra8 => &self.presenters.bgra,
+            other => return Err(RenderRuntimeError::UnsupportedFormat(other)),
+        };
+        if target
+            .usage()
+            .contains(wgpu::TextureUsages::STORAGE_BINDING)
+        {
+            presenter.convert(
+                &self.shared.device,
+                &self.shared.queue,
+                &mask,
+                target,
+                target_size,
+            );
+        } else {
+            let staging = self.shared.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("Monel luminance mask staging"),
+                size: wgpu::Extent3d {
+                    width: target_size.width.get(),
+                    height: target_size.height.get(),
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: target.format(),
+                usage: wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::COPY_SRC,
+                view_formats: &[],
+                texture_binding_view_dimension: None,
+            });
+            presenter.convert(
+                &self.shared.device,
+                &self.shared.queue,
+                &mask,
+                &staging,
+                target_size,
+            );
+            let mut encoder =
+                self.shared
+                    .device
+                    .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                        label: Some("Monel luminance mask copy encoder"),
+                    });
+            encoder.copy_texture_to_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &staging,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                wgpu::TexelCopyTextureInfo {
+                    texture: target,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                wgpu::Extent3d {
+                    width: target_size.width.get(),
+                    height: target_size.height.get(),
+                    depth_or_array_layers: 1,
+                },
+            );
+            self.shared.queue.submit([encoder.finish()]);
+        }
+        self.shared
+            .device
+            .poll(wgpu::PollType::wait_indefinitely())?;
         Ok(())
     }
 
@@ -517,10 +1831,10 @@ impl RenderRuntime {
     ) -> wgpu::Texture {
         let input = textures[*node.inputs.first().unwrap_or(&0)]
             .as_ref()
-            .expect("Vello filter graph input was already consumed");
+            .expect("Cherenkov filter graph input was already consumed");
         let backdrop = textures[*node.inputs.get(1).unwrap_or(&0)]
             .as_ref()
-            .expect("Vello filter graph second input was already consumed");
+            .expect("Cherenkov filter graph second input was already consumed");
         match &node.operation {
             ImageFilterOperation::SourceAlpha => {
                 self.apply_svg_filter(input, backdrop, size, 0, 0, [0.0; 4])
@@ -587,16 +1901,16 @@ impl RenderRuntime {
                 7,
                 0,
                 [
-                    tile_rect.x0.to_f32().expect("Vello tile x exceeds f32"),
-                    tile_rect.y0.to_f32().expect("Vello tile y exceeds f32"),
+                    tile_rect.x0.to_f32().expect("Cherenkov tile x exceeds f32"),
+                    tile_rect.y0.to_f32().expect("Cherenkov tile y exceeds f32"),
                     tile_rect
                         .width()
                         .to_f32()
-                        .expect("Vello tile width exceeds f32"),
+                        .expect("Cherenkov tile width exceeds f32"),
                     tile_rect
                         .height()
                         .to_f32()
-                        .expect("Vello tile height exceeds f32"),
+                        .expect("Cherenkov tile height exceeds f32"),
                 ],
             ),
             operation @ (ImageFilterOperation::ConvolveMatrix { .. }
@@ -622,8 +1936,8 @@ impl RenderRuntime {
         vector: [f32; 4],
     ) -> wgpu::Texture {
         self.svg_filter.apply(
-            &self.device,
-            &self.queue,
+            &self.shared.device,
+            &self.shared.queue,
             input,
             backdrop,
             size,
@@ -631,12 +1945,13 @@ impl RenderRuntime {
         )
     }
 
+    #[allow(clippy::too_many_lines)]
     fn execute_special_filter(
         &mut self,
         operation: &ImageFilterOperation,
         input: &wgpu::Texture,
         size: RenderSize,
-        bounds: vello::kurbo::Rect,
+        bounds: Rect,
     ) -> wgpu::Texture {
         match operation {
             ImageFilterOperation::ConvolveMatrix {
@@ -649,8 +1964,8 @@ impl RenderRuntime {
                 unit_length,
                 preserve_alpha,
             } => self.convolve_matrix.apply(
-                &self.device,
-                &self.queue,
+                &self.shared.device,
+                &self.shared.queue,
                 input,
                 size,
                 ConvolveMatrixSpec {
@@ -673,8 +1988,8 @@ impl RenderRuntime {
                 tile_size,
                 filter_scale,
             } => self.turbulence.apply(
-                &self.device,
-                &self.queue,
+                &self.shared.device,
+                &self.shared.queue,
                 size,
                 &TurbulenceSpec {
                     turbulence_type: *turbulence_type,
@@ -699,8 +2014,8 @@ impl RenderRuntime {
                 sigma_y,
                 edge_mode,
             } => self.gaussian_blur.blur(
-                &self.device,
-                &self.queue,
+                &self.shared.device,
+                &self.shared.queue,
                 input,
                 size,
                 GaussianBlurSpec {
@@ -728,15 +2043,21 @@ impl RenderRuntime {
                     f32::from(color.alpha) / 255.0 * *opacity,
                 ],
             ),
-            ImageFilterOperation::ColorMatrix { values } => {
-                self.color_matrix
-                    .apply(&self.device, &self.queue, input, size, *values)
-            }
-            ImageFilterOperation::ComponentTransfer { values } => {
-                self.component_transfer
-                    .apply(&self.device, &self.queue, input, size, values)
-            }
-            _ => unreachable!("typed Vello special-filter dispatch invariant was violated"),
+            ImageFilterOperation::ColorMatrix { values } => self.color_matrix.apply(
+                &self.shared.device,
+                &self.shared.queue,
+                input,
+                size,
+                *values,
+            ),
+            ImageFilterOperation::ComponentTransfer { values } => self.component_transfer.apply(
+                &self.shared.device,
+                &self.shared.queue,
+                input,
+                size,
+                values,
+            ),
+            _ => unreachable!("typed Cherenkov special-filter dispatch invariant was violated"),
         }
     }
 
@@ -745,7 +2066,7 @@ impl RenderRuntime {
         operation: &ImageFilterOperation,
         input: &wgpu::Texture,
         size: RenderSize,
-        bounds: vello::kurbo::Rect,
+        bounds: Rect,
     ) -> wgpu::Texture {
         let ImageFilterOperation::Lighting {
             specular,
@@ -760,11 +2081,11 @@ impl RenderRuntime {
             limiting_cone_angle,
         } = operation
         else {
-            unreachable!("typed Vello lighting dispatch invariant was violated");
+            unreachable!("typed Cherenkov lighting dispatch invariant was violated");
         };
         self.lighting.apply(
-            &self.device,
-            &self.queue,
+            &self.shared.device,
+            &self.shared.queue,
             input,
             size,
             &LightingSpec {
@@ -793,8 +2114,8 @@ impl RenderRuntime {
     ) -> wgpu::Texture {
         let blurred = (sigma[0] > 0.0 || sigma[1] > 0.0).then(|| {
             self.gaussian_blur.blur(
-                &self.device,
-                &self.queue,
+                &self.shared.device,
+                &self.shared.queue,
                 input,
                 size,
                 GaussianBlurSpec {
@@ -805,8 +2126,8 @@ impl RenderRuntime {
             )
         });
         self.drop_shadow.compose(
-            &self.device,
-            &self.queue,
+            &self.shared.device,
+            &self.shared.queue,
             input,
             blurred.as_ref().unwrap_or(input),
             size,
@@ -818,159 +2139,1268 @@ impl RenderRuntime {
     fn execute_filter_image(
         &self,
         source: &FilterImageSource,
-        source_rect: vello::kurbo::Rect,
-        destination_rect: vello::kurbo::Rect,
+        source_rect: Rect,
+        destination_rect: Rect,
         size: RenderSize,
     ) -> wgpu::Texture {
-        #[cfg(any(
-            target_os = "android",
-            target_os = "linux",
-            target_os = "macos",
-            target_os = "windows"
-        ))]
-        {
-            let (width, height) = source.size();
-            #[cfg(target_os = "android")]
-            let imported = unsafe {
-                self.import_android_hardware_buffer(
-                    source.native_handle().hardware_buffer(),
-                    width,
-                    height,
-                    source.format(),
-                )
-            };
-            #[cfg(target_os = "macos")]
-            let imported = unsafe {
-                self.import_iosurface(
-                    source.native_handle().surface().as_ptr(),
-                    width,
-                    height,
-                    source.format(),
-                )
-            };
-            #[cfg(target_os = "linux")]
-            let imported = unsafe {
-                self.import_dma_buf(
-                    source.native_handle().descriptor(),
-                    source.native_handle().dma_buf_layout(),
-                    width,
-                    height,
-                    source.format(),
-                )
-            };
-            #[cfg(target_os = "windows")]
-            let imported = unsafe {
-                self.import_d3d12_shared_texture(
-                    source.native_handle().shared_handle(),
-                    width,
-                    height,
-                    source.format(),
-                )
-            };
-            self.image_filter.apply(
-                &self.device,
-                &self.queue,
-                imported.texture(),
-                size,
-                source_rect,
-                destination_rect,
-            )
-        }
-        #[cfg(not(any(
-            target_os = "android",
-            target_os = "linux",
-            target_os = "macos",
-            target_os = "windows"
-        )))]
-        {
-            let _ = (source, source_rect, destination_rect, size);
-            panic!("FEImage import is not implemented for this Monel platform adapter");
-        }
-    }
-
-    #[cfg(any(
-        target_os = "android",
-        target_os = "linux",
-        target_os = "macos",
-        target_os = "windows"
-    ))]
-    fn bind_external_images(&mut self, images: &[ExternalImage]) {
-        for image in images {
-            #[cfg(target_os = "android")]
-            let source = unsafe {
-                self.import_android_hardware_buffer(
-                    image.native_handle.hardware_buffer(),
-                    image.width,
-                    image.height,
-                    image.format,
-                )
-            };
-            #[cfg(target_os = "macos")]
-            let source = unsafe {
-                self.import_iosurface(
-                    image.native_handle.surface().as_ptr(),
-                    image.width,
-                    image.height,
-                    image.format,
-                )
-            };
-            #[cfg(target_os = "linux")]
-            let source = unsafe {
-                self.import_dma_buf(
-                    image.native_handle.descriptor(),
-                    image.native_handle.dma_buf_layout(),
-                    image.width,
-                    image.height,
-                    image.format,
-                )
-            };
-            #[cfg(target_os = "windows")]
-            let source = unsafe {
-                self.import_d3d12_shared_texture(
-                    image.native_handle.shared_handle(),
-                    image.width,
-                    image.height,
-                    image.format,
-                )
-            };
-            let texture = self.create_rgba_texture(
-                RenderSize {
-                    width: image.width,
-                    height: image.height,
-                },
-                "Monel Vello external image",
-            );
-            let converter = match image.format {
-                NativeImageFormat::Bgrx8 => &self.opaque_source_to_rgba,
-                NativeImageFormat::Rgba8 | NativeImageFormat::Bgra8 => &self.bgra_to_rgba,
-            };
-            converter.convert(
-                &self.device,
-                &self.queue,
-                source.texture(),
-                &texture,
-                source.size(),
-            );
-            self.renderer.override_image(&image.image, texture);
-        }
-    }
-
-    #[cfg(not(any(
-        target_os = "android",
-        target_os = "linux",
-        target_os = "macos",
-        target_os = "windows"
-    )))]
-    fn bind_external_images(&mut self, images: &[ExternalImage]) {
-        assert!(
-            images.is_empty(),
-            "external image import is not implemented for this Monel platform adapter"
+        let (width, height) = source.size();
+        let imported = import_external_handle(
+            &self.shared.device,
+            source.native_handle(),
+            width,
+            height,
+            source.format(),
         );
+        self.image_filter.apply(
+            &self.shared.device,
+            &self.shared.queue,
+            imported.texture(),
+            size,
+            source_rect,
+            destination_rect,
+        )
+    }
+}
+
+struct BackdropSource {
+    texture: wgpu::Texture,
+    source_kind: u32,
+}
+
+const SOURCE_KIND_PREMUL_SRGB: u32 = 0;
+const SOURCE_KIND_OPAQUE_SRGB: u32 = 1;
+const SOURCE_KIND_STRAIGHT_SRGB: u32 = 2;
+const SOURCE_KIND_PREMUL_LINEAR_P3: u32 = 3;
+const SOURCE_KIND_PREMUL_ENCODED_P3: u32 = 4;
+const SOURCE_KIND_PREMUL_LINEAR_SRGB: u32 = 5;
+
+const fn source_kind_for_preserved(format: PixelFormat, space: ColorSpace) -> u32 {
+    match format {
+        PixelFormat::Bgrx8 => SOURCE_KIND_OPAQUE_SRGB,
+        PixelFormat::Rgba8Unpremultiplied => SOURCE_KIND_STRAIGHT_SRGB,
+        PixelFormat::Rgba16F => match space {
+            ColorSpace::LinearSrgb | ColorSpace::ExtendedLinearSrgb => {
+                SOURCE_KIND_PREMUL_LINEAR_SRGB
+            }
+            _ => SOURCE_KIND_PREMUL_LINEAR_P3,
+        },
+        PixelFormat::Rgb10 | PixelFormat::Rgb10A8 | PixelFormat::Rgba8 | PixelFormat::Bgra8 => {
+            match space {
+                ColorSpace::DisplayP3 => SOURCE_KIND_PREMUL_ENCODED_P3,
+                _ => SOURCE_KIND_PREMUL_SRGB,
+            }
+        }
+    }
+}
+
+const fn source_kind_for_external(format: PixelFormat) -> u32 {
+    match format {
+        PixelFormat::Bgrx8 => SOURCE_KIND_OPAQUE_SRGB,
+        PixelFormat::Rgba8Unpremultiplied => SOURCE_KIND_STRAIGHT_SRGB,
+        PixelFormat::Rgba16F => SOURCE_KIND_PREMUL_LINEAR_P3,
+        PixelFormat::Rgb10 | PixelFormat::Rgb10A8 => SOURCE_KIND_PREMUL_ENCODED_P3,
+        PixelFormat::Rgba8 | PixelFormat::Bgra8 => SOURCE_KIND_PREMUL_SRGB,
+    }
+}
+
+const fn output_color_for(format: PixelFormat, space: ColorSpace) -> OutputColor {
+    match (format, space) {
+        (PixelFormat::Rgba16F, ColorSpace::LinearSrgb | ColorSpace::ExtendedLinearSrgb) => {
+            OutputColor::ExtendedSrgbLinear
+        }
+        (PixelFormat::Rgba16F, ColorSpace::ExtendedSrgb) => OutputColor::ExtendedSrgb,
+        (PixelFormat::Rgba16F, ColorSpace::DisplayP3) => OutputColor::ExtendedDisplayP3,
+        (PixelFormat::Rgba16F, _) => OutputColor::LinearDisplayP3,
+        (_, ColorSpace::DisplayP3 | ColorSpace::LinearDisplayP3) => OutputColor::DisplayP3,
+        (_, ColorSpace::Rec2020) => OutputColor::Bt2100Pq,
+        (_, ColorSpace::ExtendedSrgb) => OutputColor::ExtendedSrgb,
+        (_, ColorSpace::LinearSrgb | ColorSpace::ExtendedLinearSrgb) => {
+            OutputColor::ExtendedSrgbLinear
+        }
+        (_, ColorSpace::Srgb) => OutputColor::Srgb,
+    }
+}
+
+fn program_contains_plus_darker(ops: &[SceneOp]) -> bool {
+    ops.iter().any(|op| match op {
+        SceneOp::Group {
+            blend: SceneBlend::PlusDarker,
+            ..
+        }
+        | SceneOp::ExternalImage {
+            blend: SceneBlend::PlusDarker,
+            ..
+        }
+        | SceneOp::ExternalPatternStroke {
+            blend: SceneBlend::PlusDarker,
+            ..
+        }
+        | SceneOp::FilteredImage {
+            blend: SceneBlend::PlusDarker,
+            ..
+        } => true,
+        SceneOp::Clip { children, .. }
+        | SceneOp::Transform { children, .. }
+        | SceneOp::Group { children, .. }
+        | SceneOp::ImageMask { children, .. } => program_contains_plus_darker(children),
+        _ => false,
+    })
+}
+
+enum PlusDarkerChunk {
+    Normal(Box<SceneOp>),
+    PlusDarker {
+        clips: Vec<SceneShape>,
+        children: Vec<SceneOp>,
+    },
+}
+
+fn flatten_plus_darker(ops: &[SceneOp], active_clips: &[SceneShape]) -> Vec<PlusDarkerChunk> {
+    let mut chunks = Vec::new();
+    for op in ops {
+        match op {
+            SceneOp::Group {
+                blend: SceneBlend::PlusDarker,
+                children,
+                ..
+            } => {
+                chunks.push(PlusDarkerChunk::PlusDarker {
+                    clips: active_clips.to_vec(),
+                    children: children.clone(),
+                });
+            }
+            SceneOp::Clip { shape, children } if program_contains_plus_darker(children) => {
+                let mut next_clips = active_clips.to_vec();
+                next_clips.push(shape.clone());
+                chunks.extend(flatten_plus_darker(children, &next_clips));
+            }
+            other => {
+                let wrapped = if active_clips.is_empty() {
+                    other.clone()
+                } else {
+                    wrap_single_in_clips(active_clips, other.clone())
+                };
+                chunks.push(PlusDarkerChunk::Normal(Box::new(wrapped)));
+            }
+        }
+    }
+    chunks
+}
+
+fn wrap_in_clips(clips: &[SceneShape], children: Vec<SceneOp>) -> Vec<SceneOp> {
+    let mut current = children;
+    for clip in clips.iter().rev() {
+        current = vec![SceneOp::Clip {
+            shape: clip.clone(),
+            children: current,
+        }];
+    }
+    current
+}
+
+fn wrap_single_in_clips(clips: &[SceneShape], op: SceneOp) -> SceneOp {
+    let mut current = op;
+    for clip in clips.iter().rev() {
+        current = SceneOp::Clip {
+            shape: clip.clone(),
+            children: vec![current],
+        };
+    }
+    current
+}
+
+fn collect_blur_sigmas(ops: &[SceneOp], out: &mut Vec<f32>) {
+    for op in ops {
+        match op {
+            SceneOp::Group {
+                blur_sigma,
+                children,
+                ..
+            } => {
+                if let Some(sigma) = blur_sigma {
+                    out.push(*sigma);
+                }
+                collect_blur_sigmas(children, out);
+            }
+            SceneOp::Clip { children, .. }
+            | SceneOp::Transform { children, .. }
+            | SceneOp::ImageMask { children, .. } => collect_blur_sigmas(children, out),
+            _ => {}
+        }
+    }
+}
+
+fn validate_fonts(ops: &[SceneOp], fonts: &HashMap<u64, Font>) -> Result<(), RenderRuntimeError> {
+    for op in ops {
+        match op {
+            SceneOp::GlyphRun { font_id, .. } => {
+                if !fonts.contains_key(font_id) {
+                    return Err(RenderRuntimeError::InvalidFont(*font_id));
+                }
+            }
+            SceneOp::Clip { children, .. }
+            | SceneOp::Transform { children, .. }
+            | SceneOp::Group { children, .. }
+            | SceneOp::ImageMask { children, .. } => validate_fonts(children, fonts)?,
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+fn is_pure_vector_op(op: &SceneOp) -> bool {
+    match op {
+        SceneOp::Shadow { .. } => true,
+        SceneOp::Fill { blend, .. }
+        | SceneOp::Stroke { blend, .. }
+        | SceneOp::GlyphRun { blend, .. } => *blend == BlendMode::Normal,
+        SceneOp::Clip { children, .. } | SceneOp::Transform { children, .. } => {
+            is_pure_vector_slice(children)
+        }
+        SceneOp::Group {
+            blend: SceneBlend::Native(BlendMode::Normal),
+            children,
+            ..
+        } => is_pure_vector_slice(children),
+        SceneOp::Clear { .. }
+        | SceneOp::ClearStroke { .. }
+        | SceneOp::Group { .. }
+        | SceneOp::ImageMask { .. }
+        | SceneOp::ExternalImage { .. }
+        | SceneOp::ExternalPatternStroke { .. }
+        | SceneOp::FilteredImage { .. } => false,
+    }
+}
+
+fn is_pure_vector_slice(ops: &[SceneOp]) -> bool {
+    ops.iter().all(is_pure_vector_op)
+}
+
+fn record_vector_ops(
+    ops: &[SceneOp],
+    fonts: &HashMap<u64, Font>,
+    blur_map: &HashMap<u32, FilterId>,
+) -> Picture {
+    Picture::record(|r| {
+        for op in ops {
+            record_vector_op(r, op, fonts, blur_map);
+        }
+    })
+}
+
+fn record_shape_fill(r: &mut StaticRecorder, shape: &SceneShape, paint: Paint) {
+    match shape {
+        SceneShape::Rect(rect) => r.fill(*rect, paint),
+        SceneShape::RoundedRect(rr) => r.fill(*rr, paint),
+        SceneShape::Ellipse(ellipse) => r.fill(*ellipse, paint),
+        SceneShape::Line(line) => r.fill(*line, paint),
+        SceneShape::Path { path, fill_rule } => match fill_rule {
+            FillRule::NonZero => r.fill(path.clone(), paint),
+            FillRule::EvenOdd => r.fill(EvenOdd(path.clone()), paint),
+        },
+    }
+}
+
+fn record_shape_stroke(
+    r: &mut StaticRecorder,
+    shape: &SceneShape,
+    stroke: kurbo::Stroke,
+    paint: Paint,
+) {
+    match shape {
+        SceneShape::Rect(rect) => r.stroke(*rect, stroke, paint),
+        SceneShape::RoundedRect(rr) => r.stroke(*rr, stroke, paint),
+        SceneShape::Ellipse(ellipse) => r.stroke(*ellipse, stroke, paint),
+        SceneShape::Line(line) => r.stroke(*line, stroke, paint),
+        SceneShape::Path { path, .. } => r.stroke(path.clone(), stroke, paint),
+    }
+}
+
+fn record_shape_shadow(r: &mut StaticRecorder, shape: &SceneShape, shadow: cherenkov::Shadow) {
+    match shape {
+        SceneShape::Rect(rect) => r.shadow(*rect, shadow),
+        SceneShape::RoundedRect(rr) => r.shadow(*rr, shadow),
+        SceneShape::Ellipse(ellipse) => r.shadow(*ellipse, shadow),
+        SceneShape::Line(line) => r.shadow(*line, shadow),
+        SceneShape::Path { path, fill_rule } => match fill_rule {
+            FillRule::NonZero => r.shadow(path.clone(), shadow),
+            FillRule::EvenOdd => r.shadow(EvenOdd(path.clone()), shadow),
+        },
+    }
+}
+
+fn record_shape_clip(
+    r: &mut StaticRecorder,
+    shape: &SceneShape,
+    body: impl FnOnce(&mut StaticRecorder),
+) {
+    match shape {
+        SceneShape::Rect(rect) => r.clip(*rect, body),
+        SceneShape::RoundedRect(rr) => r.clip(*rr, body),
+        SceneShape::Ellipse(ellipse) => r.clip(*ellipse, body),
+        SceneShape::Line(line) => r.clip(*line, body),
+        SceneShape::Path { path, fill_rule } => match fill_rule {
+            FillRule::NonZero => r.clip(path.clone(), body),
+            FillRule::EvenOdd => r.clip(EvenOdd(path.clone()), body),
+        },
+    }
+}
+
+fn apply_layer_clip(edit: &mut cherenkov::LayerEdit<Gpu>, shape: &SceneShape) {
+    match shape {
+        SceneShape::Rect(rect) => {
+            edit.clip(*rect);
+        }
+        SceneShape::RoundedRect(rr) => {
+            edit.clip(*rr);
+        }
+        SceneShape::Ellipse(ellipse) => {
+            edit.clip(*ellipse);
+        }
+        SceneShape::Line(line) => {
+            edit.clip(*line);
+        }
+        SceneShape::Path { path, fill_rule } => match fill_rule {
+            FillRule::NonZero => {
+                edit.clip(path.clone());
+            }
+            FillRule::EvenOdd => {
+                edit.clip(EvenOdd(path.clone()));
+            }
+        },
+    }
+}
+
+#[allow(
+    clippy::cast_possible_truncation,
+    reason = "normalized variation coordinates are clamped to -1.0..=1.0 before F2Dot14 scaling"
+)]
+fn build_glyph_run(
+    font_id: cherenkov::FontId,
+    size: f32,
+    glyphs: &[PositionedGlyph],
+    variations: &[VariationSetting],
+    oblique_skew: f32,
+    style: GlyphStyle,
+) -> GlyphRun {
+    let glyph_transform =
+        (oblique_skew.abs() > f32::EPSILON).then(|| Affine::skew(f64::from(oblique_skew), 0.0));
+    let packed_glyphs: Arc<[Glyph]> = glyphs
+        .iter()
+        .map(|g| Glyph {
+            id: g.glyph_id,
+            x: g.x,
+            y: g.y,
+            transform: glyph_transform,
+        })
+        .collect::<Vec<_>>()
+        .into();
+    let coords: Arc<[i16]> = variations
+        .iter()
+        .map(|v| (v.value.clamp(-1.0, 1.0) * 16_384.0).round() as i16)
+        .collect::<Vec<_>>()
+        .into();
+    GlyphRun {
+        font: font_id,
+        size,
+        coords,
+        glyphs: packed_glyphs,
+        style,
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+fn record_vector_op(
+    r: &mut StaticRecorder,
+    op: &SceneOp,
+    fonts: &HashMap<u64, Font>,
+    blur_map: &HashMap<u32, FilterId>,
+) {
+    match op {
+        SceneOp::Fill {
+            shape,
+            transform,
+            paint,
+            blend,
+        } => {
+            let draw = |r: &mut StaticRecorder| {
+                if *transform == Affine::IDENTITY {
+                    record_shape_fill(r, shape, paint.clone());
+                } else {
+                    r.transform(*transform, |r| record_shape_fill(r, shape, paint.clone()));
+                }
+            };
+            if *blend == BlendMode::Normal {
+                draw(r);
+            } else if blend.is_destructive() {
+                let device_shape = shape.transformed(*transform);
+                record_shape_clip(r, &device_shape, |r| {
+                    r.group(Group::new().blend(*blend), draw);
+                });
+            } else {
+                r.group(Group::new().blend(*blend), draw);
+            }
+        }
+        SceneOp::Stroke {
+            shape,
+            transform,
+            stroke,
+            paint,
+            blend,
+        } => {
+            let draw = |r: &mut StaticRecorder| {
+                if *transform == Affine::IDENTITY {
+                    record_shape_stroke(r, shape, stroke.clone(), paint.clone());
+                } else {
+                    r.transform(*transform, |r| {
+                        record_shape_stroke(r, shape, stroke.clone(), paint.clone());
+                    });
+                }
+            };
+            if *blend == BlendMode::Normal {
+                draw(r);
+            } else {
+                r.group(Group::new().blend(*blend), draw);
+            }
+        }
+        SceneOp::Shadow {
+            shape,
+            transform,
+            shadow,
+        } => {
+            if *transform == Affine::IDENTITY {
+                record_shape_shadow(r, shape, *shadow);
+            } else {
+                r.transform(*transform, |r| record_shape_shadow(r, shape, *shadow));
+            }
+        }
+        SceneOp::GlyphRun {
+            font_id,
+            size,
+            glyphs,
+            variations,
+            oblique_skew,
+            bold_px,
+            transform,
+            paint,
+            blend,
+        } => {
+            let font = fonts
+                .get(font_id)
+                .expect("font_id was validated before recording");
+            let draw = |r: &mut StaticRecorder| {
+                let emit_glyphs = |r: &mut StaticRecorder| {
+                    let run = build_glyph_run(
+                        font.id(),
+                        *size,
+                        glyphs,
+                        variations,
+                        *oblique_skew,
+                        GlyphStyle::Fill,
+                    );
+                    r.glyphs(run, paint.clone());
+                    if *bold_px > 0.0 {
+                        let bold_run = build_glyph_run(
+                            font.id(),
+                            *size,
+                            glyphs,
+                            variations,
+                            *oblique_skew,
+                            GlyphStyle::Stroke(kurbo::Stroke::new(f64::from(*bold_px))),
+                        );
+                        r.glyphs(bold_run, paint.clone());
+                    }
+                };
+                if *transform == Affine::IDENTITY {
+                    emit_glyphs(r);
+                } else {
+                    r.transform(*transform, emit_glyphs);
+                }
+            };
+            if *blend == BlendMode::Normal {
+                draw(r);
+            } else {
+                r.group(Group::new().blend(*blend), draw);
+            }
+        }
+        SceneOp::Clear { shape, transform } => {
+            r.group(Group::new().blend(BlendMode::DestOut), |r| {
+                if *transform == Affine::IDENTITY {
+                    record_shape_fill(r, shape, Paint::Solid(WorkingColor::WHITE));
+                } else {
+                    r.transform(*transform, |r| {
+                        record_shape_fill(r, shape, Paint::Solid(WorkingColor::WHITE));
+                    });
+                }
+            });
+        }
+        SceneOp::ClearStroke {
+            shape,
+            stroke,
+            transform,
+        } => {
+            r.group(Group::new().blend(BlendMode::DestOut), |r| {
+                if *transform == Affine::IDENTITY {
+                    record_shape_stroke(
+                        r,
+                        shape,
+                        stroke.clone(),
+                        Paint::Solid(WorkingColor::WHITE),
+                    );
+                } else {
+                    r.transform(*transform, |r| {
+                        record_shape_stroke(
+                            r,
+                            shape,
+                            stroke.clone(),
+                            Paint::Solid(WorkingColor::WHITE),
+                        );
+                    });
+                }
+            });
+        }
+        SceneOp::Transform {
+            transform,
+            children,
+        } => {
+            r.transform(*transform, |r| {
+                for child in children {
+                    record_vector_op(r, child, fonts, blur_map);
+                }
+            });
+        }
+        SceneOp::Clip { shape, children } => {
+            record_shape_clip(r, shape, |r| {
+                for child in children {
+                    record_vector_op(r, child, fonts, blur_map);
+                }
+            });
+        }
+        SceneOp::Group {
+            opacity,
+            blend: SceneBlend::Native(blend),
+            blur_sigma,
+            children,
+        } => {
+            let mut group = Group::new().opacity(*opacity).blend(*blend);
+            if let Some(sigma) = blur_sigma
+                && let Some(&filter_id) = blur_map.get(&sigma.to_bits())
+            {
+                group = group.filter(filter_id);
+            }
+            r.group(group, |r| {
+                for child in children {
+                    record_vector_op(r, child, fonts, blur_map);
+                }
+            });
+        }
+        _ => unreachable!("non-vector SceneOp reached record_vector_op"),
+    }
+}
+
+struct LoweringContext<'a> {
+    device: &'a wgpu::Device,
+    engine: &'a Engine<Gpu>,
+    fonts: &'a HashMap<u64, Font>,
+    blur_map: &'a HashMap<u32, FilterId>,
+    external_sampler: &'a Arc<ExternalSamplePipeline>,
+    filtered_textures: &'a [wgpu::Texture],
+    size: (u32, u32),
+    layers: &'a mut Vec<Layer>,
+    producers: &'a mut Vec<GpuProducer<Gpu>>,
+}
+
+#[allow(clippy::too_many_lines)]
+fn lower_ops_into_layer(
+    surface: &Surface<Gpu>,
+    tx: &mut cherenkov::Transaction<'_, Gpu>,
+    parent: &Layer,
+    ops: &[SceneOp],
+    ctx: &mut LoweringContext<'_>,
+    parent_children: &mut Vec<Layer>,
+) {
+    let mut index = 0;
+    while index < ops.len() {
+        if is_pure_vector_op(&ops[index]) {
+            let start = index;
+            while index < ops.len() && is_pure_vector_op(&ops[index]) {
+                index += 1;
+            }
+            let picture = record_vector_ops(&ops[start..index], ctx.fonts, ctx.blur_map);
+            let child = surface.layer();
+            tx[&child].content(picture);
+            tx[parent].push(&child);
+            parent_children.push(child);
+            continue;
+        }
+
+        match &ops[index] {
+            SceneOp::Fill {
+                shape,
+                transform,
+                paint,
+                blend,
+            } => {
+                let picture = Picture::record(|r| {
+                    if *transform == Affine::IDENTITY {
+                        record_shape_fill(r, shape, paint.clone());
+                    } else {
+                        r.transform(*transform, |r| {
+                            record_shape_fill(r, shape, paint.clone());
+                        });
+                    }
+                });
+                let child = surface.layer();
+                if blend.is_destructive() {
+                    apply_layer_clip(&mut tx[&child], &shape.transformed(*transform));
+                }
+                tx[&child].blend(*blend).content(picture);
+                tx[parent].push(&child);
+                parent_children.push(child);
+            }
+            SceneOp::Stroke {
+                shape,
+                transform,
+                stroke,
+                paint,
+                blend,
+            } => {
+                let picture = Picture::record(|r| {
+                    if *transform == Affine::IDENTITY {
+                        record_shape_stroke(r, shape, stroke.clone(), paint.clone());
+                    } else {
+                        r.transform(*transform, |r| {
+                            record_shape_stroke(r, shape, stroke.clone(), paint.clone());
+                        });
+                    }
+                });
+                let child = surface.layer();
+                tx[&child].blend(*blend).content(picture);
+                tx[parent].push(&child);
+                parent_children.push(child);
+            }
+            SceneOp::GlyphRun {
+                font_id,
+                size,
+                glyphs,
+                variations,
+                oblique_skew,
+                bold_px,
+                transform,
+                paint,
+                blend,
+            } => {
+                let font = ctx
+                    .fonts
+                    .get(font_id)
+                    .expect("font_id was validated before lowering");
+                let picture = Picture::record(|r| {
+                    let emit_glyphs = |r: &mut StaticRecorder| {
+                        let run = build_glyph_run(
+                            font.id(),
+                            *size,
+                            glyphs,
+                            variations,
+                            *oblique_skew,
+                            GlyphStyle::Fill,
+                        );
+                        r.glyphs(run, paint.clone());
+                        if *bold_px > 0.0 {
+                            let bold_run = build_glyph_run(
+                                font.id(),
+                                *size,
+                                glyphs,
+                                variations,
+                                *oblique_skew,
+                                GlyphStyle::Stroke(kurbo::Stroke::new(f64::from(*bold_px))),
+                            );
+                            r.glyphs(bold_run, paint.clone());
+                        }
+                    };
+                    if *transform == Affine::IDENTITY {
+                        emit_glyphs(r);
+                    } else {
+                        r.transform(*transform, emit_glyphs);
+                    }
+                });
+                let child = surface.layer();
+                tx[&child].blend(*blend).content(picture);
+                tx[parent].push(&child);
+                parent_children.push(child);
+            }
+            SceneOp::Clear { shape, transform } => {
+                let picture = Picture::record(|r| {
+                    if *transform == Affine::IDENTITY {
+                        record_shape_fill(r, shape, Paint::Solid(WorkingColor::WHITE));
+                    } else {
+                        r.transform(*transform, |r| {
+                            record_shape_fill(r, shape, Paint::Solid(WorkingColor::WHITE));
+                        });
+                    }
+                });
+                let child = surface.layer();
+                tx[&child].blend(BlendMode::DestOut).content(picture);
+                tx[parent].push(&child);
+                parent_children.push(child);
+            }
+            SceneOp::ClearStroke {
+                shape,
+                stroke,
+                transform,
+            } => {
+                let picture = Picture::record(|r| {
+                    if *transform == Affine::IDENTITY {
+                        record_shape_stroke(
+                            r,
+                            shape,
+                            stroke.clone(),
+                            Paint::Solid(WorkingColor::WHITE),
+                        );
+                    } else {
+                        r.transform(*transform, |r| {
+                            record_shape_stroke(
+                                r,
+                                shape,
+                                stroke.clone(),
+                                Paint::Solid(WorkingColor::WHITE),
+                            );
+                        });
+                    }
+                });
+                let child = surface.layer();
+                tx[&child].blend(BlendMode::DestOut).content(picture);
+                tx[parent].push(&child);
+                parent_children.push(child);
+            }
+            SceneOp::Clip { shape, children } => {
+                let child = surface.layer();
+                apply_layer_clip(&mut tx[&child], shape);
+                let mut nested = Vec::new();
+                lower_ops_into_layer(surface, tx, &child, children, ctx, &mut nested);
+                ctx.layers.extend(nested);
+                tx[parent].push(&child);
+                parent_children.push(child);
+            }
+            SceneOp::Transform {
+                transform,
+                children,
+            } => {
+                let child = surface.layer();
+                tx[&child].transform(*transform);
+                let mut nested = Vec::new();
+                lower_ops_into_layer(surface, tx, &child, children, ctx, &mut nested);
+                ctx.layers.extend(nested);
+                tx[parent].push(&child);
+                parent_children.push(child);
+            }
+            SceneOp::Group {
+                opacity,
+                blend: SceneBlend::Native(blend),
+                blur_sigma,
+                children,
+            } => {
+                let child = surface.layer();
+                tx[&child].opacity(*opacity).blend(*blend);
+                if let Some(sigma) = blur_sigma
+                    && let Some(&filter_id) = ctx.blur_map.get(&sigma.to_bits())
+                {
+                    tx[&child].filter(filter_id);
+                }
+                let mut nested = Vec::new();
+                lower_ops_into_layer(surface, tx, &child, children, ctx, &mut nested);
+                ctx.layers.extend(nested);
+                tx[parent].push(&child);
+                parent_children.push(child);
+            }
+            SceneOp::ImageMask {
+                image,
+                image_transform,
+                clip,
+                children,
+            } => {
+                let group = surface.layer();
+                apply_layer_clip(&mut tx[&group], clip);
+                let mut nested = Vec::new();
+                lower_ops_into_layer(surface, tx, &group, children, ctx, &mut nested);
+
+                let imported = import_external_image(ctx.device, image);
+                let src_rect = Rect::new(
+                    0.0,
+                    0.0,
+                    f64::from(image.width.get()),
+                    f64::from(image.height.get()),
+                );
+                let producer = make_fullscreen_sample_producer(
+                    ctx.engine,
+                    ctx.external_sampler,
+                    imported.texture().clone(),
+                    source_kind_for_external(image.format),
+                    *image_transform,
+                    src_rect,
+                    (src_rect.width(), src_rect.height()),
+                    false,
+                    false,
+                    true,
+                    1.0,
+                );
+                let mask_layer = surface.layer();
+                tx[&mask_layer]
+                    .blend(BlendMode::DestIn)
+                    .content(producer.at(ctx.size));
+                tx[&group].push(&mask_layer);
+                ctx.producers.push(producer);
+                ctx.layers.extend(nested);
+                ctx.layers.push(mask_layer);
+                tx[parent].push(&group);
+                parent_children.push(group);
+            }
+            SceneOp::ExternalImage {
+                image,
+                clip,
+                image_to_device,
+                src_rect,
+                cell_size,
+                repeat_x,
+                repeat_y,
+                interpolation_quality,
+                alpha,
+                blend: SceneBlend::Native(blend),
+            } => {
+                let imported = import_external_image(ctx.device, image);
+                let bilinear = *interpolation_quality != 1 && *interpolation_quality != 3;
+                let producer = make_fullscreen_sample_producer(
+                    ctx.engine,
+                    ctx.external_sampler,
+                    imported.texture().clone(),
+                    source_kind_for_external(image.format),
+                    *image_to_device,
+                    *src_rect,
+                    *cell_size,
+                    *repeat_x,
+                    *repeat_y,
+                    bilinear,
+                    *alpha,
+                );
+                let child = surface.layer();
+                apply_layer_clip(&mut tx[&child], clip);
+                tx[&child].blend(*blend).content(producer.at(ctx.size));
+                tx[parent].push(&child);
+                ctx.producers.push(producer);
+                parent_children.push(child);
+            }
+            SceneOp::ExternalPatternStroke {
+                image,
+                image_to_device,
+                repeat_x,
+                repeat_y,
+                interpolation_quality,
+                shape,
+                stroke,
+                transform,
+                alpha,
+                blend: SceneBlend::Native(blend),
+            } => {
+                let imported = import_external_image(ctx.device, image);
+                let bilinear = *interpolation_quality != 1 && *interpolation_quality != 3;
+                let src_rect = Rect::new(
+                    0.0,
+                    0.0,
+                    f64::from(image.width.get()),
+                    f64::from(image.height.get()),
+                );
+                let producer = make_fullscreen_sample_producer(
+                    ctx.engine,
+                    ctx.external_sampler,
+                    imported.texture().clone(),
+                    source_kind_for_external(image.format),
+                    *image_to_device,
+                    src_rect,
+                    (src_rect.width(), src_rect.height()),
+                    *repeat_x,
+                    *repeat_y,
+                    bilinear,
+                    *alpha,
+                );
+                let container = surface.layer();
+                tx[&container].blend(*blend);
+                let pattern_layer = surface.layer();
+                tx[&pattern_layer].content(producer.at(ctx.size));
+                let stroke_mask = surface.layer();
+                let mask_pic = Picture::record(|r| {
+                    if *transform == Affine::IDENTITY {
+                        record_shape_stroke(
+                            r,
+                            shape,
+                            stroke.clone(),
+                            Paint::Solid(WorkingColor::WHITE),
+                        );
+                    } else {
+                        r.transform(*transform, |r| {
+                            record_shape_stroke(
+                                r,
+                                shape,
+                                stroke.clone(),
+                                Paint::Solid(WorkingColor::WHITE),
+                            );
+                        });
+                    }
+                });
+                tx[&stroke_mask].blend(BlendMode::DestIn).content(mask_pic);
+                tx[&container].push(&pattern_layer).push(&stroke_mask);
+                tx[parent].push(&container);
+                ctx.producers.push(producer);
+                ctx.layers.push(pattern_layer);
+                ctx.layers.push(stroke_mask);
+                parent_children.push(container);
+            }
+            SceneOp::FilteredImage {
+                index: filter_index,
+                clip,
+                output_transform,
+                alpha,
+                blend: SceneBlend::Native(blend),
+            } => {
+                let texture = ctx.filtered_textures[*filter_index].clone();
+                let src_rect = Rect::new(
+                    0.0,
+                    0.0,
+                    f64::from(texture.width()),
+                    f64::from(texture.height()),
+                );
+                let producer = make_fullscreen_sample_producer(
+                    ctx.engine,
+                    ctx.external_sampler,
+                    texture,
+                    SOURCE_KIND_PREMUL_SRGB,
+                    *output_transform,
+                    src_rect,
+                    (src_rect.width(), src_rect.height()),
+                    false,
+                    false,
+                    false,
+                    *alpha,
+                );
+                let child = surface.layer();
+                if let Some(clip_shape) = clip {
+                    apply_layer_clip(&mut tx[&child], clip_shape);
+                }
+                tx[&child].blend(*blend).content(producer.at(ctx.size));
+                tx[parent].push(&child);
+                ctx.producers.push(producer);
+                parent_children.push(child);
+            }
+            _ => unreachable!("PlusDarker should be split before single-pass lowering"),
+        }
+        index += 1;
+    }
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    clippy::cast_possible_truncation,
+    reason = "uniform parameters are packed directly from validated scene geometry"
+)]
+fn make_fullscreen_sample_producer(
+    engine: &Engine<Gpu>,
+    pipeline: &Arc<ExternalSamplePipeline>,
+    source_texture: wgpu::Texture,
+    source_kind: u32,
+    image_to_device: Affine,
+    src_rect: Rect,
+    cell_size: (f64, f64),
+    repeat_x: bool,
+    repeat_y: bool,
+    bilinear: bool,
+    alpha: f32,
+) -> GpuProducer<Gpu> {
+    let inv = image_to_device.inverse().as_coeffs();
+    let params = ExternalSampleParams {
+        inv_row0: [inv[0] as f32, inv[2] as f32, inv[4] as f32, 0.0],
+        inv_row1: [inv[1] as f32, inv[3] as f32, inv[5] as f32, 0.0],
+        src_rect: [
+            src_rect.x0 as f32,
+            src_rect.y0 as f32,
+            src_rect.width() as f32,
+            src_rect.height() as f32,
+        ],
+        tile_size: [
+            cell_size.0 as f32,
+            cell_size.1 as f32,
+            source_texture
+                .width()
+                .to_f32()
+                .expect("external texture width fits f32"),
+            source_texture
+                .height()
+                .to_f32()
+                .expect("external texture height fits f32"),
+        ],
+        flags: [
+            u32::from(repeat_x),
+            u32::from(repeat_y),
+            source_kind,
+            u32::from(bilinear),
+        ],
+        extra: [alpha, 0.0, 0.0, 0.0],
+    };
+    engine.gpu_producer(GpuContentBox::new(ExternalSampleProducer {
+        pipeline: Arc::clone(pipeline),
+        source_texture,
+        params,
+    }))
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct ExternalSampleParams {
+    inv_row0: [f32; 4],
+    inv_row1: [f32; 4],
+    src_rect: [f32; 4],
+    tile_size: [f32; 4],
+    flags: [u32; 4],
+    extra: [f32; 4],
+}
+
+struct ExternalSamplePipeline {
+    bind_group_layout: wgpu::BindGroupLayout,
+    pipeline: wgpu::RenderPipeline,
+    linear_sampler: wgpu::Sampler,
+}
+
+impl ExternalSamplePipeline {
+    fn new(device: &wgpu::Device) -> Self {
+        let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("Monel external sample layout"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+            ],
+        });
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("Monel external sample pipeline layout"),
+            bind_group_layouts: &[Some(&bind_group_layout)],
+            immediate_size: 0,
+        });
+        let module = shader_module(
+            device,
+            "Monel external sample shader",
+            include_str!("shaders/external_sample.wgsl"),
+        );
+        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("Monel external sample pipeline"),
+            layout: Some(&pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &module,
+                entry_point: Some("vs_main"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                buffers: &[],
+            },
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &module,
+                entry_point: Some("fs_main"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: wgpu::TextureFormat::Rgba16Float,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+        let linear_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("Monel external sample linear sampler"),
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
+        Self {
+            bind_group_layout,
+            pipeline,
+            linear_sampler,
+        }
+    }
+}
+
+struct ExternalSampleProducer {
+    pipeline: Arc<ExternalSamplePipeline>,
+    source_texture: wgpu::Texture,
+    params: ExternalSampleParams,
+}
+
+impl GpuContent for ExternalSampleProducer {
+    async fn setup(&mut self, _context: &interop_wgpu::Context<'_>) {}
+
+    fn render(&mut self, frame: &mut interop_wgpu::Frame<'_>) {
+        let uniform = frame
+            .device
+            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("Monel external sample params"),
+                contents: bytemuck::bytes_of(&self.params),
+                usage: wgpu::BufferUsages::UNIFORM,
+            });
+        let source_view = self
+            .source_texture
+            .create_view(&wgpu::TextureViewDescriptor::default());
+        let bind_group = frame.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("Monel external sample bind group"),
+            layout: &self.pipeline.bind_group_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&source_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(&self.pipeline.linear_sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: uniform.as_entire_binding(),
+                },
+            ],
+        });
+        let mut encoder = frame
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("Monel external sample encoder"),
+            });
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("Monel external sample pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: frame.view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_pipeline(&self.pipeline.pipeline);
+            pass.set_bind_group(0, &bind_group, &[]);
+            pass.draw(0..3, 0..1);
+        }
+        frame.queue.submit([encoder.finish()]);
+    }
+}
+
+struct PlusDarkerPass {
+    bind_group_layout: wgpu::BindGroupLayout,
+    pipeline: wgpu::RenderPipeline,
+}
+
+impl PlusDarkerPass {
+    fn new(device: &wgpu::Device) -> Self {
+        let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("Monel PlusDarker layout"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+            ],
+        });
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("Monel PlusDarker pipeline layout"),
+            bind_group_layouts: &[Some(&bind_group_layout)],
+            immediate_size: 0,
+        });
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("Monel PlusDarker shader"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("shaders/plus_darker.wgsl").into()),
+        });
+        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("Monel PlusDarker pipeline"),
+            layout: Some(&pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &module,
+                entry_point: Some("vs_main"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                buffers: &[],
+            },
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &module,
+                entry_point: Some("fs_main"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: wgpu::TextureFormat::Rgba16Float,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+        Self {
+            bind_group_layout,
+            pipeline,
+        }
     }
 
-    fn create_rgba_texture(&self, size: RenderSize, label: &str) -> wgpu::Texture {
-        self.device.create_texture(&wgpu::TextureDescriptor {
-            label: Some(label),
+    fn apply(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        dst: &wgpu::Texture,
+        src: &wgpu::Texture,
+        size: RenderSize,
+    ) -> wgpu::Texture {
+        let output = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("Monel PlusDarker output"),
             size: wgpu::Extent3d {
                 width: size.width.get(),
                 height: size.height.get(),
@@ -979,376 +3409,93 @@ impl RenderRuntime {
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba8Unorm,
-            usage: wgpu::TextureUsages::COPY_SRC
-                | wgpu::TextureUsages::TEXTURE_BINDING
-                | wgpu::TextureUsages::STORAGE_BINDING,
-            view_formats: &[],
-        })
-    }
-
-    /// Imports a platform-native page target with writable GPU usage.
-    ///
-    /// # Safety
-    ///
-    /// The descriptor must name an image created for shader-write access by a
-    /// graphics adapter compatible with this runtime.
-    ///
-    /// # Panics
-    ///
-    /// Panics when the handle cannot be represented on the selected platform
-    /// or the native graphics API rejects the target.
-    pub unsafe fn import_native_render_target(
-        &self,
-        image: NativeImageDescriptor,
-    ) -> (PageTexture, NativeImageFormat) {
-        let format = image.format();
-        #[cfg(target_os = "macos")]
-        let target = unsafe {
-            self.import_iosurface(
-                image.raw_handle() as *mut objc2_io_surface::IOSurfaceRef,
-                image.width(),
-                image.height(),
-                format,
-            )
-        };
-        #[cfg(target_os = "linux")]
-        let target = {
-            use std::os::fd::{BorrowedFd, RawFd};
-
-            let raw = RawFd::try_from(image.raw_handle())
-                .expect("WebCore supplied a DMA-BUF descriptor outside the fd range");
-            assert!(raw >= 0, "WebCore supplied a negative DMA-BUF descriptor");
-            let descriptor = unsafe { BorrowedFd::borrow_raw(raw) };
-            unsafe {
-                self.import_dma_buf_with_usage(
-                    descriptor,
-                    image.dma_buf_layout(),
-                    image.width(),
-                    image.height(),
-                    format,
-                    VulkanTextureUsage {
-                        api: wgpu::TextureUsages::STORAGE_BINDING
-                            | wgpu::TextureUsages::TEXTURE_BINDING
-                            | wgpu::TextureUsages::COPY_SRC,
-                        hal: wgpu::TextureUses::STORAGE_WRITE_ONLY
-                            | wgpu::TextureUses::RESOURCE
-                            | wgpu::TextureUses::COPY_SRC,
-                    },
-                )
-            }
-        };
-        #[cfg(target_os = "windows")]
-        let target = {
-            use std::os::windows::io::{BorrowedHandle, RawHandle};
-
-            let raw = image.raw_handle() as RawHandle;
-            assert!(
-                !raw.is_null(),
-                "WebCore supplied a null D3D12 target handle"
-            );
-            let handle = unsafe { BorrowedHandle::borrow_raw(raw) };
-            unsafe {
-                self.import_d3d12_shared_texture_with_usage(
-                    handle,
-                    image.width(),
-                    image.height(),
-                    format,
-                    wgpu::TextureUsages::STORAGE_BINDING
-                        | wgpu::TextureUsages::TEXTURE_BINDING
-                        | wgpu::TextureUsages::COPY_SRC,
-                    windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
-                )
-            }
-        };
-        #[cfg(target_os = "android")]
-        let target = {
-            use std::ptr::NonNull;
-
-            let pointer = NonNull::new(image.raw_handle() as *mut _)
-                .expect("WebCore supplied a null target AHardwareBuffer");
-            let borrowed = unsafe { ndk::hardware_buffer::HardwareBuffer::from_ptr(pointer) };
-            unsafe {
-                android_hardware_buffer::import_render_target(
-                    &self.device,
-                    &borrowed,
-                    image.width(),
-                    image.height(),
-                    format,
-                )
-            }
-        };
-        (target, format)
-    }
-
-    /// Imports an `IOSurface` as a Metal texture in this runtime's wgpu device.
-    ///
-    /// # Safety
-    ///
-    /// `surface` must remain a valid `IOSurface` for the lifetime of the returned
-    /// texture. The caller owns that lifetime through `WebCore`'s `IOSurface`.
-    ///
-    /// # Panics
-    ///
-    /// Panics when the pointer is null, the device is not Metal, or Metal
-    /// rejects the surface descriptor.
-    #[cfg(target_os = "macos")]
-    pub unsafe fn import_iosurface(
-        &self,
-        surface: *mut objc2_io_surface::IOSurfaceRef,
-        width: NonZeroU32,
-        height: NonZeroU32,
-        format: NativeImageFormat,
-    ) -> PageTexture {
-        use objc2::rc::Retained;
-        use objc2_metal::{
-            MTLDevice, MTLPixelFormat, MTLStorageMode, MTLTextureDescriptor, MTLTextureType,
-            MTLTextureUsage,
-        };
-        use wgpu_hal::api::Metal;
-
-        let surface = std::ptr::NonNull::new(surface)
-            .expect("WebCore supplied a null IOSurface to the Monel renderer");
-        let size = RenderSize { width, height };
-        let (wgpu_format, metal_format) = match format {
-            NativeImageFormat::Rgba8 => {
-                (wgpu::TextureFormat::Rgba8Unorm, MTLPixelFormat::RGBA8Unorm)
-            }
-            NativeImageFormat::Bgrx8 | NativeImageFormat::Bgra8 => {
-                (wgpu::TextureFormat::Bgra8Unorm, MTLPixelFormat::BGRA8Unorm)
-            }
-        };
-        let descriptor = wgpu::TextureDescriptor {
-            label: Some("Monel Vello IOSurface"),
-            size: wgpu::Extent3d {
-                width: width.get(),
-                height: height.get(),
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu_format,
-            usage: wgpu::TextureUsages::STORAGE_BINDING
+            format: wgpu::TextureFormat::Rgba16Float,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT
                 | wgpu::TextureUsages::TEXTURE_BINDING
                 | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
-        };
-        let metal_descriptor = MTLTextureDescriptor::new();
-        unsafe {
-            metal_descriptor.setWidth(width.get() as usize);
-            metal_descriptor.setHeight(height.get() as usize);
-            metal_descriptor.setArrayLength(1);
-            metal_descriptor.setMipmapLevelCount(1);
-            metal_descriptor.setSampleCount(1);
-            metal_descriptor.setTextureType(MTLTextureType::Type2D);
-            metal_descriptor.setPixelFormat(metal_format);
-            metal_descriptor.setUsage(
-                MTLTextureUsage::ShaderRead
-                    | MTLTextureUsage::ShaderWrite
-                    | MTLTextureUsage::RenderTarget,
-            );
-            metal_descriptor.setStorageMode(MTLStorageMode::Shared);
-        }
-
-        let texture = {
-            let hal_device = unsafe { self.device.as_hal::<Metal>() }
-                .expect("Monel IOSurface rendering requires the wgpu Metal backend");
-            let raw = hal_device
-                .raw_device()
-                .newTextureWithDescriptor_iosurface_plane(
-                    &metal_descriptor,
-                    unsafe { surface.as_ref() },
-                    0,
-                )
-                .expect("Metal rejected the Monel IOSurface render target");
-            unsafe {
-                <Metal as wgpu_hal::Api>::Device::texture_from_raw(
-                    Retained::cast_unchecked(raw),
-                    descriptor.format,
-                    MTLTextureType::Type2D,
-                    1,
-                    1,
-                    wgpu_hal::CopyExtent {
-                        width: width.get(),
-                        height: height.get(),
-                        depth: 1,
+            texture_binding_view_dimension: None,
+        });
+        let dst_view = dst.create_view(&wgpu::TextureViewDescriptor::default());
+        let src_view = src.create_view(&wgpu::TextureViewDescriptor::default());
+        let out_view = output.create_view(&wgpu::TextureViewDescriptor::default());
+        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("Monel PlusDarker bind group"),
+            layout: &self.bind_group_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&dst_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&src_view),
+                },
+            ],
+        });
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("Monel PlusDarker encoder"),
+        });
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("Monel PlusDarker pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &out_view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                        store: wgpu::StoreOp::Store,
                     },
-                )
-            }
-        };
-        let texture = unsafe {
-            self.device
-                .create_texture_from_hal::<Metal>(texture, &descriptor)
-        };
-        PageTexture::from_imported(texture, size)
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_pipeline(&self.pipeline);
+            pass.set_bind_group(0, &bind_group, &[]);
+            pass.draw(0..3, 0..1);
+        }
+        queue.submit([encoder.finish()]);
+        output
     }
+}
 
-    /// Opens a `D3D12` shared resource and imports it into this runtime's wgpu
-    /// device without copying it through system memory.
-    ///
-    /// # Safety
-    ///
-    /// `handle` must name a shared `ID3D12Resource` created on an adapter
-    /// compatible with this runtime. Its dimensions and format must match the
-    /// typed arguments.
-    ///
-    /// # Panics
-    ///
-    /// Panics when the device is not `D3D12`, the handle cannot be opened, or
-    /// the resource description does not match the `WebCore` image metadata.
-    #[cfg(target_os = "windows")]
-    pub unsafe fn import_d3d12_shared_texture(
-        &self,
-        handle: std::os::windows::io::BorrowedHandle<'_>,
-        width: NonZeroU32,
-        height: NonZeroU32,
-        format: NativeImageFormat,
-    ) -> PageTexture {
+fn import_external_image(device: &wgpu::Device, image: &ExternalImage) -> PageTexture {
+    import_external_handle(
+        device,
+        &image.native_handle,
+        image.width,
+        image.height,
+        image.format,
+    )
+}
+
+fn import_external_handle(
+    device: &wgpu::Device,
+    handle: &crate::scene::ExternalImageHandle,
+    width: NonZeroU32,
+    height: NonZeroU32,
+    format: PixelFormat,
+) -> PageTexture {
+    #[cfg(target_os = "android")]
+    {
         unsafe {
-            self.import_d3d12_shared_texture_with_usage(
-                handle,
-                width,
-                height,
-                format,
-                wgpu::TextureUsages::TEXTURE_BINDING,
-                windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_FLAG_NONE,
-            )
+            android_hardware_buffer::import(device, handle.hardware_buffer(), width, height, format)
         }
     }
-
-    #[cfg(target_os = "windows")]
-    unsafe fn import_d3d12_shared_texture_with_usage(
-        &self,
-        handle: std::os::windows::io::BorrowedHandle<'_>,
-        width: NonZeroU32,
-        height: NonZeroU32,
-        format: NativeImageFormat,
-        usage: wgpu::TextureUsages,
-        required_flags: windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_FLAGS,
-    ) -> PageTexture {
-        use std::os::windows::io::AsRawHandle;
-        use wgpu_hal::api::Dx12;
-        use windows::Win32::{
-            Foundation::HANDLE,
-            Graphics::{
-                Direct3D12::{D3D12_RESOURCE_DIMENSION_TEXTURE2D, ID3D12Resource},
-                Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM},
-            },
-        };
-
-        let size = RenderSize { width, height };
-        let (wgpu_format, native_format) = match format {
-            NativeImageFormat::Rgba8 => {
-                (wgpu::TextureFormat::Rgba8Unorm, DXGI_FORMAT_R8G8B8A8_UNORM)
-            }
-            NativeImageFormat::Bgrx8 | NativeImageFormat::Bgra8 => {
-                (wgpu::TextureFormat::Bgra8Unorm, DXGI_FORMAT_B8G8R8A8_UNORM)
-            }
-        };
-        let descriptor = wgpu::TextureDescriptor {
-            label: Some("Monel Vello D3D12 shared texture"),
-            size: wgpu::Extent3d {
-                width: width.get(),
-                height: height.get(),
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu_format,
-            usage,
-            view_formats: &[],
-        };
-        let texture = {
-            let hal_device = unsafe { self.device.as_hal::<Dx12>() }
-                .expect("Monel D3D12 shared textures require the wgpu D3D12 backend");
-            let mut resource = None;
-            unsafe {
-                hal_device
-                    .raw_device()
-                    .OpenSharedHandle::<ID3D12Resource>(
-                        HANDLE(handle.as_raw_handle()),
-                        &raw mut resource,
-                    )
-                    .expect("D3D12 rejected the Monel shared texture handle");
-            }
-            let resource = resource.expect("D3D12 returned a null shared texture resource");
-            let native_descriptor = unsafe { resource.GetDesc() };
-            assert_eq!(
-                native_descriptor.Dimension, D3D12_RESOURCE_DIMENSION_TEXTURE2D,
-                "Monel received a shared D3D12 resource that is not a 2D texture"
-            );
-            assert_eq!(
-                native_descriptor.Width,
-                u64::from(width.get()),
-                "Monel received a shared D3D12 texture with the wrong width"
-            );
-            assert_eq!(
-                native_descriptor.Height,
-                height.get(),
-                "Monel received a shared D3D12 texture with the wrong height"
-            );
-            assert_eq!(
-                native_descriptor.Format, native_format,
-                "Monel received a shared D3D12 texture with the wrong pixel format"
-            );
-            assert_eq!(
-                native_descriptor.MipLevels, 1,
-                "Monel shared D3D12 page textures must have one mip level"
-            );
-            assert_eq!(
-                native_descriptor.SampleDesc.Count, 1,
-                "Monel shared D3D12 page textures must not be multisampled"
-            );
-            assert!(
-                native_descriptor.Flags.contains(required_flags),
-                "Monel shared D3D12 texture lacks its required resource flags"
-            );
-            unsafe {
-                wgpu_hal::dx12::Device::texture_from_raw(
-                    resource,
-                    wgpu_format,
-                    wgpu::TextureDimension::D2,
-                    descriptor.size,
-                    descriptor.mip_level_count,
-                    descriptor.sample_count,
-                )
-            }
-        };
-        let texture = unsafe {
-            self.device
-                .create_texture_from_hal::<Dx12>(texture, &descriptor)
-        };
-        PageTexture::from_imported(texture, size)
+    #[cfg(target_os = "macos")]
+    {
+        unsafe { import_iosurface(device, handle.surface().as_ptr(), width, height, format) }
     }
-
-    /// Imports a single-plane DMA-BUF as a sampled Vulkan texture without a
-    /// CPU copy.
-    ///
-    /// # Safety
-    ///
-    /// The descriptor and explicit plane layout must identify the same
-    /// allocation produced by the compatible Vulkan adapter. The caller must
-    /// wait for the acquire sync file before reading the returned texture.
-    ///
-    /// # Panics
-    ///
-    /// Panics when the runtime is not using Vulkan, the required external
-    /// memory extensions are unavailable, or Vulkan rejects the metadata.
     #[cfg(target_os = "linux")]
-    pub unsafe fn import_dma_buf(
-        &self,
-        dma_buf: std::os::fd::BorrowedFd<'_>,
-        layout: crate::scene::DmaBufLayout,
-        width: NonZeroU32,
-        height: NonZeroU32,
-        format: NativeImageFormat,
-    ) -> PageTexture {
+    {
         unsafe {
-            self.import_dma_buf_with_usage(
-                dma_buf,
-                layout,
+            import_dma_buf_with_usage(
+                device,
+                handle.descriptor(),
+                handle.dma_buf_layout(),
                 width,
                 height,
                 format,
@@ -1359,95 +3506,653 @@ impl RenderRuntime {
             )
         }
     }
+    #[cfg(target_os = "windows")]
+    {
+        unsafe {
+            import_d3d12_shared_texture_with_usage(
+                device,
+                handle.shared_handle(),
+                width,
+                height,
+                format,
+                wgpu::TextureUsages::TEXTURE_BINDING,
+                windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_FLAG_NONE,
+            )
+        }
+    }
+}
 
-    #[cfg(target_os = "linux")]
-    unsafe fn import_dma_buf_with_usage(
-        &self,
-        dma_buf: std::os::fd::BorrowedFd<'_>,
-        layout: crate::scene::DmaBufLayout,
-        width: NonZeroU32,
-        height: NonZeroU32,
-        format: NativeImageFormat,
-        usage: VulkanTextureUsage,
-    ) -> PageTexture {
-        use wgpu_hal::api::Vulkan;
+#[cfg(target_os = "macos")]
+#[allow(clippy::too_many_lines)]
+pub(crate) unsafe fn import_macos_iosurface(
+    device: &wgpu::Device,
+    surface: &objc2_io_surface::IOSurfaceRef,
+    width: NonZeroU32,
+    height: NonZeroU32,
+    format: PixelFormat,
+    usage: wgpu::TextureUsages,
+    label: &'static str,
+) -> Result<wgpu::Texture, RenderRuntimeError> {
+    use objc2::rc::Retained;
+    use objc2_io_surface::{IOSurfaceGetHeight, IOSurfaceGetPixelFormat, IOSurfaceGetWidth};
+    use objc2_metal::{
+        MTLDevice, MTLPixelFormat, MTLStorageMode, MTLTextureDescriptor, MTLTextureType,
+        MTLTextureUsage,
+    };
+    use wgpu_hal::api::Metal;
 
-        let wgpu_format = match format {
-            NativeImageFormat::Rgba8 => wgpu::TextureFormat::Rgba8Unorm,
-            NativeImageFormat::Bgrx8 | NativeImageFormat::Bgra8 => wgpu::TextureFormat::Bgra8Unorm,
-        };
-        let descriptor = wgpu::TextureDescriptor {
-            label: Some("Monel Vello DMA-BUF"),
-            size: wgpu::Extent3d {
-                width: width.get(),
-                height: height.get(),
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu_format,
-            usage: usage.api,
-            view_formats: &[],
-        };
-        let texture = {
-            let hal_device = unsafe { self.device.as_hal::<Vulkan>() }
-                .expect("Monel DMA-BUF import requires the wgpu Vulkan backend");
-            let owned_descriptor = dma_buf
-                .try_clone_to_owned()
-                .expect("Monel failed to transfer DMA-BUF ownership to Vulkan");
-            let hal_descriptor = wgpu_hal::TextureDescriptor {
-                label: descriptor.label,
-                size: descriptor.size,
-                mip_level_count: descriptor.mip_level_count,
-                sample_count: descriptor.sample_count,
-                dimension: descriptor.dimension,
-                format: descriptor.format,
-                usage: usage.hal,
-                memory_flags: wgpu_hal::MemoryFlags::empty(),
-                view_formats: Vec::new(),
-            };
-            unsafe {
-                hal_device.texture_from_dmabuf_fd(
-                    owned_descriptor,
-                    &hal_descriptor,
-                    layout.modifier(),
-                    layout.stride(),
-                    layout.offset(),
-                )
-            }
-            .expect("Vulkan rejected the Monel DMA-BUF image")
-        };
-        let texture = unsafe {
-            self.device
-                .create_texture_from_hal::<Vulkan>(texture, &descriptor)
-        };
-        PageTexture::from_imported(texture, RenderSize { width, height })
+    let max_dim = device.limits().max_texture_dimension_2d;
+    if width.get() > max_dim || height.get() > max_dim {
+        return Err(RenderRuntimeError::ExternalImage(format!(
+            "IOSurface dimensions {}x{} exceed GPU max_texture_dimension_2d ({max_dim})",
+            width.get(),
+            height.get(),
+        )));
+    }
+    let actual_width = IOSurfaceGetWidth(surface);
+    let actual_height = IOSurfaceGetHeight(surface);
+    if actual_width != width.get() as usize || actual_height != height.get() as usize {
+        return Err(RenderRuntimeError::ExternalImage(format!(
+            "IOSurface dimensions {actual_width}x{actual_height} did not match requested {}x{}",
+            width.get(),
+            height.get(),
+        )));
+    }
+    let actual_pixel_format = IOSurfaceGetPixelFormat(surface);
+    let format_matches = match format {
+        PixelFormat::Rgba8 | PixelFormat::Rgba8Unpremultiplied => {
+            actual_pixel_format == u32::from_be_bytes(*b"RGBA")
+        }
+        PixelFormat::Bgrx8 | PixelFormat::Bgra8 => {
+            actual_pixel_format == u32::from_be_bytes(*b"BGRA")
+        }
+        PixelFormat::Rgb10 | PixelFormat::Rgb10A8 => matches!(
+            actual_pixel_format.to_be_bytes(),
+            *b"l10r" | *b"w30r" | *b"R10k" | *b"b3a8"
+        ),
+        PixelFormat::Rgba16F => actual_pixel_format == u32::from_be_bytes(*b"RGhA"),
+    };
+    if !format_matches {
+        return Err(RenderRuntimeError::ExternalImage(format!(
+            "IOSurface pixel format 0x{actual_pixel_format:08x} did not match requested {format:?}"
+        )));
     }
 
-    /// Imports one strong `AHardwareBuffer` reference as a sampled Vulkan
-    /// texture without a CPU copy.
-    ///
-    /// # Safety
-    ///
-    /// `buffer` must have been produced by an adapter compatible with this
-    /// runtime. The caller must complete the associated sync-fence wait before
-    /// submitting commands that read the returned texture.
-    ///
-    /// # Panics
-    ///
-    /// Panics when the runtime is not using Vulkan, the required Android
-    /// external-memory extension is unavailable, or the buffer metadata does
-    /// not match the typed image description.
-    #[cfg(target_os = "android")]
-    pub unsafe fn import_android_hardware_buffer(
-        &self,
-        buffer: &ndk::hardware_buffer::HardwareBuffer,
-        width: NonZeroU32,
-        height: NonZeroU32,
-        format: NativeImageFormat,
-    ) -> PageTexture {
-        unsafe { android_hardware_buffer::import(&self.device, buffer, width, height, format) }
+    let wgpu_format = format.wgpu_format();
+    let metal_format = match format {
+        PixelFormat::Rgba8 | PixelFormat::Rgba8Unpremultiplied => MTLPixelFormat::RGBA8Unorm,
+        PixelFormat::Bgrx8 | PixelFormat::Bgra8 => MTLPixelFormat::BGRA8Unorm,
+        PixelFormat::Rgb10 | PixelFormat::Rgb10A8 => MTLPixelFormat::RGB10A2Unorm,
+        PixelFormat::Rgba16F => MTLPixelFormat::RGBA16Float,
+    };
+    let mut metal_usage = MTLTextureUsage::ShaderRead;
+    if usage.contains(wgpu::TextureUsages::STORAGE_BINDING) {
+        metal_usage |= MTLTextureUsage::ShaderWrite;
+    }
+    if usage.contains(wgpu::TextureUsages::RENDER_ATTACHMENT) {
+        metal_usage |= MTLTextureUsage::RenderTarget;
+    }
+    let descriptor = wgpu::TextureDescriptor {
+        label: Some(label),
+        size: wgpu::Extent3d {
+            width: width.get(),
+            height: height.get(),
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu_format,
+        usage,
+        view_formats: &[],
+        texture_binding_view_dimension: None,
+    };
+    let metal_descriptor = MTLTextureDescriptor::new();
+    unsafe {
+        metal_descriptor.setWidth(width.get() as usize);
+        metal_descriptor.setHeight(height.get() as usize);
+        metal_descriptor.setArrayLength(1);
+        metal_descriptor.setMipmapLevelCount(1);
+        metal_descriptor.setSampleCount(1);
+        metal_descriptor.setTextureType(MTLTextureType::Type2D);
+        metal_descriptor.setPixelFormat(metal_format);
+        metal_descriptor.setUsage(metal_usage);
+        metal_descriptor.setStorageMode(MTLStorageMode::Shared);
+    }
+
+    let texture = {
+        let hal_device = unsafe { device.as_hal::<Metal>() }.ok_or_else(|| {
+            RenderRuntimeError::ExternalImage(
+                "Monel IOSurface import requires the wgpu Metal backend".to_owned(),
+            )
+        })?;
+        let raw = hal_device
+            .raw_device()
+            .newTextureWithDescriptor_iosurface_plane(&metal_descriptor, surface, 0)
+            .ok_or_else(|| {
+                RenderRuntimeError::ExternalImage(
+                    "Metal rejected the Monel IOSurface texture import".to_owned(),
+                )
+            })?;
+        unsafe {
+            <Metal as wgpu_hal::Api>::Device::texture_from_raw(
+                Retained::cast_unchecked(raw),
+                descriptor.format,
+                MTLTextureType::Type2D,
+                1,
+                1,
+                wgpu_hal::CopyExtent {
+                    width: width.get(),
+                    height: height.get(),
+                    depth: 1,
+                },
+                None,
+            )
+        }
+    };
+    let texture = unsafe {
+        device.create_texture_from_hal::<Metal>(
+            texture,
+            &descriptor,
+            wgpu::TextureUses::RESOURCE,
+            true,
+        )
+    };
+    Ok(texture)
+}
+
+#[cfg(target_os = "macos")]
+unsafe fn import_iosurface(
+    device: &wgpu::Device,
+    surface: *mut objc2_io_surface::IOSurfaceRef,
+    width: NonZeroU32,
+    height: NonZeroU32,
+    format: PixelFormat,
+) -> PageTexture {
+    let surface = std::ptr::NonNull::new(surface)
+        .expect("WebCore supplied a null IOSurface to the Monel renderer");
+    let mut usage = wgpu::TextureUsages::RENDER_ATTACHMENT
+        | wgpu::TextureUsages::TEXTURE_BINDING
+        | wgpu::TextureUsages::COPY_SRC
+        | wgpu::TextureUsages::COPY_DST;
+    if !matches!(format, PixelFormat::Rgb10 | PixelFormat::Rgb10A8) {
+        usage |= wgpu::TextureUsages::STORAGE_BINDING;
+    }
+    let texture = unsafe {
+        import_macos_iosurface(
+            device,
+            surface.as_ref(),
+            width,
+            height,
+            format,
+            usage,
+            "Monel Cherenkov IOSurface",
+        )
+    }
+    .expect("Metal rejected the Monel IOSurface render target");
+    PageTexture::from_imported(texture, RenderSize { width, height })
+}
+
+#[cfg(target_os = "windows")]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+pub(crate) unsafe fn import_windows_dxgi(
+    device: &wgpu::Device,
+    handle: std::os::windows::io::BorrowedHandle<'_>,
+    width: NonZeroU32,
+    height: NonZeroU32,
+    format: PixelFormat,
+    usage: wgpu::TextureUsages,
+    required_flags: windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_FLAGS,
+    label: &'static str,
+) -> Result<wgpu::Texture, RenderRuntimeError> {
+    use std::os::windows::io::AsRawHandle;
+    use wgpu_hal::api::Dx12;
+    use windows::Win32::{
+        Foundation::HANDLE,
+        Graphics::{
+            Direct3D12::{D3D12_RESOURCE_DIMENSION_TEXTURE2D, ID3D12Resource},
+            Dxgi::Common::{
+                DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM,
+                DXGI_FORMAT_R10G10B10A2_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT,
+            },
+        },
+    };
+
+    let max_dim = device.limits().max_texture_dimension_2d;
+    if width.get() > max_dim || height.get() > max_dim {
+        return Err(RenderRuntimeError::ExternalImage(format!(
+            "D3D12 shared texture dimensions {}x{} exceed GPU max_texture_dimension_2d ({max_dim})",
+            width.get(),
+            height.get(),
+        )));
+    }
+    let wgpu_format = format.wgpu_format();
+    let native_format = match format {
+        PixelFormat::Rgba8 | PixelFormat::Rgba8Unpremultiplied => DXGI_FORMAT_R8G8B8A8_UNORM,
+        PixelFormat::Bgrx8 | PixelFormat::Bgra8 => DXGI_FORMAT_B8G8R8A8_UNORM,
+        PixelFormat::Rgb10 | PixelFormat::Rgb10A8 => DXGI_FORMAT_R10G10B10A2_UNORM,
+        PixelFormat::Rgba16F => DXGI_FORMAT_R16G16B16A16_FLOAT,
+    };
+    let descriptor = wgpu::TextureDescriptor {
+        label: Some(label),
+        size: wgpu::Extent3d {
+            width: width.get(),
+            height: height.get(),
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu_format,
+        usage,
+        view_formats: &[],
+        texture_binding_view_dimension: None,
+    };
+    let texture = {
+        let hal_device = unsafe { device.as_hal::<Dx12>() }.ok_or_else(|| {
+            RenderRuntimeError::ExternalImage(
+                "Monel D3D12 shared texture import requires the wgpu D3D12 backend".to_owned(),
+            )
+        })?;
+        let mut resource = None;
+        unsafe {
+            hal_device
+                .raw_device()
+                .OpenSharedHandle::<ID3D12Resource>(
+                    HANDLE(handle.as_raw_handle()),
+                    &raw mut resource,
+                )
+                .map_err(|err| {
+                    RenderRuntimeError::ExternalImage(format!(
+                        "D3D12 OpenSharedHandle failed: {err}"
+                    ))
+                })?;
+        }
+        let resource = resource.ok_or_else(|| {
+            RenderRuntimeError::ExternalImage(
+                "D3D12 returned a null shared texture resource".to_owned(),
+            )
+        })?;
+        let native_descriptor = unsafe { resource.GetDesc() };
+        if native_descriptor.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D
+            || native_descriptor.Width != u64::from(width.get())
+            || native_descriptor.Height != height.get()
+            || native_descriptor.DepthOrArraySize != 1
+            || native_descriptor.Format != native_format
+            || native_descriptor.MipLevels != 1
+            || native_descriptor.SampleDesc.Count != 1
+            || !native_descriptor.Flags.contains(required_flags)
+        {
+            return Err(RenderRuntimeError::ExternalImage(format!(
+                "D3D12 shared resource metadata ({:?}, {}x{}x{}, {:?}, mips={}, samples={}) did not match requested {}x{} {format:?}",
+                native_descriptor.Dimension,
+                native_descriptor.Width,
+                native_descriptor.Height,
+                native_descriptor.DepthOrArraySize,
+                native_descriptor.Format,
+                native_descriptor.MipLevels,
+                native_descriptor.SampleDesc.Count,
+                width.get(),
+                height.get(),
+            )));
+        }
+        unsafe {
+            wgpu_hal::dx12::Device::texture_from_raw(
+                resource,
+                wgpu_format,
+                wgpu::TextureDimension::D2,
+                descriptor.size,
+                descriptor.mip_level_count,
+                descriptor.sample_count,
+                None,
+            )
+        }
+    };
+    let texture = unsafe {
+        device.create_texture_from_hal::<Dx12>(
+            texture,
+            &descriptor,
+            wgpu::TextureUses::RESOURCE,
+            true,
+        )
+    };
+    Ok(texture)
+}
+
+#[cfg(target_os = "windows")]
+unsafe fn import_d3d12_shared_texture_with_usage(
+    device: &wgpu::Device,
+    handle: std::os::windows::io::BorrowedHandle<'_>,
+    width: NonZeroU32,
+    height: NonZeroU32,
+    format: PixelFormat,
+    usage: wgpu::TextureUsages,
+    required_flags: windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_FLAGS,
+) -> PageTexture {
+    let texture = unsafe {
+        import_windows_dxgi(
+            device,
+            handle,
+            width,
+            height,
+            format,
+            usage,
+            required_flags,
+            "Monel Cherenkov D3D12 shared texture",
+        )
+    }
+    .expect("D3D12 rejected the Monel shared texture handle");
+    PageTexture::from_imported(texture, RenderSize { width, height })
+}
+
+#[cfg(target_os = "linux")]
+#[allow(clippy::too_many_arguments)]
+pub(crate) unsafe fn import_linux_dma_buf_texture(
+    device: &wgpu::Device,
+    dma_buf: std::os::fd::BorrowedFd<'_>,
+    modifier: u64,
+    stride: u64,
+    offset: u64,
+    width: NonZeroU32,
+    height: NonZeroU32,
+    format: PixelFormat,
+    api_usage: wgpu::TextureUsages,
+    hal_usage: wgpu::TextureUses,
+    label: &'static str,
+) -> Result<wgpu::Texture, RenderRuntimeError> {
+    use wgpu_hal::api::Vulkan;
+
+    let max_dim = device.limits().max_texture_dimension_2d;
+    if width.get() > max_dim || height.get() > max_dim {
+        return Err(RenderRuntimeError::ExternalImage(format!(
+            "DMA-BUF dimensions {}x{} exceed GPU max_texture_dimension_2d ({max_dim})",
+            width.get(),
+            height.get(),
+        )));
+    }
+    let min_stride = u64::from(width.get())
+        .checked_mul(format.bytes_per_pixel())
+        .ok_or_else(|| {
+            RenderRuntimeError::ExternalImage("DMA-BUF row stride overflowed u64".to_owned())
+        })?;
+    if stride < min_stride {
+        return Err(RenderRuntimeError::ExternalImage(format!(
+            "DMA-BUF stride {stride} is smaller than minimum row size {min_stride}"
+        )));
+    }
+
+    let wgpu_format = format.wgpu_format();
+    let descriptor = wgpu::TextureDescriptor {
+        label: Some(label),
+        size: wgpu::Extent3d {
+            width: width.get(),
+            height: height.get(),
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu_format,
+        usage: api_usage,
+        view_formats: &[],
+        texture_binding_view_dimension: None,
+    };
+    let texture = {
+        let hal_device = unsafe { device.as_hal::<Vulkan>() }.ok_or_else(|| {
+            RenderRuntimeError::ExternalImage(
+                "Monel DMA-BUF import requires the wgpu Vulkan backend".to_owned(),
+            )
+        })?;
+        let owned_descriptor = dma_buf.try_clone_to_owned().map_err(|err| {
+            RenderRuntimeError::ExternalImage(format!(
+                "Monel failed to duplicate DMA-BUF descriptor for Vulkan import: {err}"
+            ))
+        })?;
+        let hal_descriptor = wgpu_hal::TextureDescriptor {
+            label: descriptor.label,
+            size: descriptor.size,
+            mip_level_count: descriptor.mip_level_count,
+            sample_count: descriptor.sample_count,
+            dimension: descriptor.dimension,
+            format: descriptor.format,
+            usage: hal_usage,
+            memory_flags: wgpu_hal::MemoryFlags::empty(),
+            view_formats: Vec::new(),
+            texture_binding_view_dimension: None,
+        };
+        unsafe {
+            hal_device.texture_from_dmabuf_fd(
+                owned_descriptor,
+                &hal_descriptor,
+                modifier,
+                stride,
+                offset,
+            )
+        }
+        .map_err(|err| {
+            RenderRuntimeError::ExternalImage(format!(
+                "Vulkan rejected the Monel DMA-BUF image: {err:?}"
+            ))
+        })?
+    };
+    let texture = unsafe {
+        device.create_texture_from_hal::<Vulkan>(
+            texture,
+            &descriptor,
+            wgpu::TextureUses::RESOURCE,
+            true,
+        )
+    };
+    Ok(texture)
+}
+
+#[cfg(target_os = "linux")]
+unsafe fn import_dma_buf_with_usage(
+    device: &wgpu::Device,
+    dma_buf: std::os::fd::BorrowedFd<'_>,
+    layout: crate::scene::DmaBufLayout,
+    width: NonZeroU32,
+    height: NonZeroU32,
+    format: PixelFormat,
+    usage: VulkanTextureUsage,
+) -> PageTexture {
+    let texture = unsafe {
+        import_linux_dma_buf_texture(
+            device,
+            dma_buf,
+            layout.modifier(),
+            layout.stride(),
+            layout.offset(),
+            width,
+            height,
+            format,
+            usage.api,
+            usage.hal,
+            "Monel Cherenkov DMA-BUF",
+        )
+    }
+    .expect("Vulkan rejected the Monel DMA-BUF image");
+    PageTexture::from_imported(texture, RenderSize { width, height })
+}
+
+#[cfg(target_os = "linux")]
+#[allow(clippy::too_many_lines)]
+fn allocate_linux_dma_buf(
+    device: &wgpu::Device,
+    width: NonZeroU32,
+    height: NonZeroU32,
+    format: PixelFormat,
+) -> Result<AllocatedDmaBuf, RenderRuntimeError> {
+    use std::os::fd::FromRawFd;
+
+    use ash::vk;
+    use wgpu_hal::api::Vulkan;
+
+    const DRM_FORMAT_MOD_LINEAR: u64 = 0;
+
+    let max_dim = device.limits().max_texture_dimension_2d;
+    if width.get() > max_dim || height.get() > max_dim {
+        return Err(RenderRuntimeError::ExternalImage(format!(
+            "external image dimensions {}x{} exceed GPU max_texture_dimension_2d ({max_dim})",
+            width.get(),
+            height.get(),
+        )));
+    }
+
+    let vk_format = match format {
+        PixelFormat::Rgba8 | PixelFormat::Rgba8Unpremultiplied => vk::Format::R8G8B8A8_UNORM,
+        PixelFormat::Bgra8 | PixelFormat::Bgrx8 => vk::Format::B8G8R8A8_UNORM,
+        PixelFormat::Rgb10 | PixelFormat::Rgb10A8 => vk::Format::A2B10G10R10_UNORM_PACK32,
+        PixelFormat::Rgba16F => vk::Format::R16G16B16A16_SFLOAT,
+    };
+
+    let hal_device = unsafe { device.as_hal::<Vulkan>() }.ok_or_else(|| {
+        RenderRuntimeError::ExternalImage(
+            "Linux DMA-BUF allocation requires the wgpu Vulkan backend".to_owned(),
+        )
+    })?;
+    let enabled = hal_device.enabled_device_extensions();
+    if !enabled.contains(&ash::khr::external_memory_fd::NAME)
+        || !enabled.contains(&ash::ext::external_memory_dma_buf::NAME)
+    {
+        return Err(RenderRuntimeError::ExternalImage(
+            "Vulkan device lacks VK_KHR_external_memory_fd or VK_EXT_external_memory_dma_buf"
+                .to_owned(),
+        ));
+    }
+    let has_modifier_ext = enabled.contains(&ash::ext::image_drm_format_modifier::NAME);
+    let raw_device = hal_device.raw_device();
+    let raw_instance = hal_device.shared_instance().raw_instance();
+    let physical = hal_device.raw_physical_device();
+
+    let mut external = vk::ExternalMemoryImageCreateInfo::default()
+        .handle_types(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT);
+    let modifiers = [DRM_FORMAT_MOD_LINEAR];
+    let mut modifier_list =
+        vk::ImageDrmFormatModifierListCreateInfoEXT::default().drm_format_modifiers(&modifiers);
+    let mut image_info = vk::ImageCreateInfo::default()
+        .image_type(vk::ImageType::TYPE_2D)
+        .format(vk_format)
+        .extent(vk::Extent3D {
+            width: width.get(),
+            height: height.get(),
+            depth: 1,
+        })
+        .mip_levels(1)
+        .array_layers(1)
+        .samples(vk::SampleCountFlags::TYPE_1)
+        .tiling(if has_modifier_ext {
+            vk::ImageTiling::DRM_FORMAT_MODIFIER_EXT
+        } else {
+            vk::ImageTiling::LINEAR
+        })
+        .usage(
+            vk::ImageUsageFlags::SAMPLED
+                | vk::ImageUsageFlags::TRANSFER_SRC
+                | vk::ImageUsageFlags::TRANSFER_DST,
+        )
+        .sharing_mode(vk::SharingMode::EXCLUSIVE)
+        .initial_layout(vk::ImageLayout::UNDEFINED)
+        .push_next(&mut external);
+    if has_modifier_ext {
+        image_info = image_info.push_next(&mut modifier_list);
+    }
+
+    let image = unsafe { raw_device.create_image(&image_info, None) }.map_err(|err| {
+        RenderRuntimeError::ExternalImage(format!("vkCreateImage for DMA-BUF failed: {err}"))
+    })?;
+    let requirements = unsafe { raw_device.get_image_memory_requirements(image) };
+    let mem_props = unsafe { raw_instance.get_physical_device_memory_properties(physical) };
+    let memory_type_index = (0..mem_props.memory_type_count)
+        .find(|index| {
+            (requirements.memory_type_bits & (1 << index)) != 0
+                && mem_props.memory_types[*index as usize]
+                    .property_flags
+                    .contains(vk::MemoryPropertyFlags::DEVICE_LOCAL)
+        })
+        .or_else(|| {
+            (0..mem_props.memory_type_count)
+                .find(|index| (requirements.memory_type_bits & (1 << index)) != 0)
+        })
+        .ok_or_else(|| {
+            unsafe { raw_device.destroy_image(image, None) };
+            RenderRuntimeError::ExternalImage(
+                "no compatible Vulkan memory type for exportable DMA-BUF image".to_owned(),
+            )
+        })?;
+
+    let mut export_alloc = vk::ExportMemoryAllocateInfo::default()
+        .handle_types(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT);
+    let mut dedicated = vk::MemoryDedicatedAllocateInfo::default().image(image);
+    let alloc_info = vk::MemoryAllocateInfo::default()
+        .allocation_size(requirements.size)
+        .memory_type_index(memory_type_index)
+        .push_next(&mut export_alloc)
+        .push_next(&mut dedicated);
+    let memory = unsafe { raw_device.allocate_memory(&alloc_info, None) }.map_err(|err| {
+        unsafe { raw_device.destroy_image(image, None) };
+        RenderRuntimeError::ExternalImage(format!("vkAllocateMemory for DMA-BUF failed: {err}"))
+    })?;
+    if let Err(err) = unsafe { raw_device.bind_image_memory(image, memory, 0) } {
+        unsafe {
+            raw_device.free_memory(memory, None);
+            raw_device.destroy_image(image, None);
+        }
+        return Err(RenderRuntimeError::ExternalImage(format!(
+            "vkBindImageMemory for DMA-BUF failed: {err}"
+        )));
+    }
+
+    let aspect = if has_modifier_ext {
+        vk::ImageAspectFlags::MEMORY_PLANE_0_EXT
+    } else {
+        vk::ImageAspectFlags::COLOR
+    };
+    let layout = unsafe {
+        raw_device.get_image_subresource_layout(
+            image,
+            vk::ImageSubresource::default()
+                .aspect_mask(aspect)
+                .mip_level(0)
+                .array_layer(0),
+        )
+    };
+    let ext_fd = ash::khr::external_memory_fd::Device::new(raw_instance, raw_device);
+    let fd_info = vk::MemoryGetFdInfoKHR::default()
+        .memory(memory)
+        .handle_type(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT);
+    let raw_fd = unsafe { ext_fd.get_memory_fd(&fd_info) };
+    unsafe {
+        raw_device.destroy_image(image, None);
+        raw_device.free_memory(memory, None);
+    }
+    let raw_fd = raw_fd.map_err(|err| {
+        RenderRuntimeError::ExternalImage(format!("vkGetMemoryFdKHR for DMA-BUF failed: {err}"))
+    })?;
+    let fd = unsafe { std::os::fd::OwnedFd::from_raw_fd(raw_fd) };
+    Ok(AllocatedDmaBuf {
+        fd,
+        width,
+        height,
+        format,
+        modifier: DRM_FORMAT_MOD_LINEAR,
+        stride: layout.row_pitch,
+        offset: layout.offset,
+    })
+}
+
+#[cfg(target_os = "android")]
+pub(crate) unsafe fn import_android_hardware_buffer(
+    device: &wgpu::Device,
+    buffer: &ndk::hardware_buffer::HardwareBuffer,
+    width: NonZeroU32,
+    height: NonZeroU32,
+    format: PixelFormat,
+    usage: wgpu::TextureUsages,
+    label: &'static str,
+) -> Result<wgpu::Texture, RenderRuntimeError> {
+    unsafe {
+        android_hardware_buffer::import_texture(device, buffer, width, height, format, usage, label)
     }
 }
 
@@ -1462,9 +4167,10 @@ mod android_hardware_buffer {
     };
     use wgpu_hal::api::Vulkan;
 
+    use super::RenderRuntimeError;
     use crate::{
         renderer::{PageTexture, RenderSize},
-        scene::NativeImageFormat,
+        scene::PixelFormat,
     };
 
     struct BufferProperties {
@@ -1478,6 +4184,83 @@ mod android_hardware_buffer {
         native: HardwareBufferUsage,
         api: wgpu::TextureUsages,
         hal: wgpu::TextureUses,
+        vk_usage: vk::ImageUsageFlags,
+    }
+
+    fn map_usage(usage: wgpu::TextureUsages) -> ImportUsage {
+        let mut native = HardwareBufferUsage::GPU_SAMPLED_IMAGE;
+        let mut hal = wgpu::TextureUses::RESOURCE;
+        let mut vk_usage = vk::ImageUsageFlags::SAMPLED;
+        if usage.contains(wgpu::TextureUsages::RENDER_ATTACHMENT) {
+            native |= HardwareBufferUsage::GPU_FRAMEBUFFER;
+            hal |= wgpu::TextureUses::COLOR_TARGET;
+            vk_usage |= vk::ImageUsageFlags::COLOR_ATTACHMENT;
+        }
+        if usage.contains(wgpu::TextureUsages::COPY_SRC) {
+            hal |= wgpu::TextureUses::COPY_SRC;
+            vk_usage |= vk::ImageUsageFlags::TRANSFER_SRC;
+        }
+        if usage.contains(wgpu::TextureUsages::COPY_DST) {
+            hal |= wgpu::TextureUses::COPY_DST;
+            vk_usage |= vk::ImageUsageFlags::TRANSFER_DST;
+        }
+        ImportUsage {
+            native,
+            api: usage | wgpu::TextureUsages::TEXTURE_BINDING,
+            hal,
+            vk_usage,
+        }
+    }
+
+    pub(super) unsafe fn import_texture(
+        device: &wgpu::Device,
+        buffer: &HardwareBuffer,
+        width: NonZeroU32,
+        height: NonZeroU32,
+        format: PixelFormat,
+        usage: wgpu::TextureUsages,
+        label: &'static str,
+    ) -> Result<wgpu::Texture, RenderRuntimeError> {
+        let max_dim = device.limits().max_texture_dimension_2d;
+        if width.get() > max_dim || height.get() > max_dim {
+            return Err(RenderRuntimeError::ExternalImage(format!(
+                "AHardwareBuffer dimensions {}x{} exceed GPU max_texture_dimension_2d ({max_dim})",
+                width.get(),
+                height.get(),
+            )));
+        }
+        let mapped = map_usage(usage);
+        validate_description(buffer, width, height, format, mapped.native)?;
+        let descriptor = texture_descriptor(label, width, height, format.wgpu_format(), mapped.api);
+        let hal_texture = {
+            let hal_device = unsafe { device.as_hal::<Vulkan>() }.ok_or_else(|| {
+                RenderRuntimeError::ExternalImage(
+                    "Monel AHardwareBuffer import requires the wgpu Vulkan backend".to_owned(),
+                )
+            })?;
+            validate_extension(&hal_device)?;
+            let properties = unsafe { query_properties(&hal_device, buffer, format)? };
+            let image = unsafe {
+                create_external_image(&hal_device, &descriptor, properties.format, mapped.vk_usage)?
+            };
+            let memory = match unsafe { import_memory(&hal_device, buffer, image, &properties) } {
+                Ok(memory) => memory,
+                Err(err) => {
+                    unsafe { hal_device.raw_device().destroy_image(image, None) };
+                    return Err(err);
+                }
+            };
+            unsafe { wrap_texture(&hal_device, image, memory, &descriptor, mapped.hal) }
+        };
+        let texture = unsafe {
+            device.create_texture_from_hal::<Vulkan>(
+                hal_texture,
+                &descriptor,
+                wgpu::TextureUses::RESOURCE,
+                true,
+            )
+        };
+        Ok(texture)
     }
 
     pub(super) unsafe fn import(
@@ -1485,22 +4268,21 @@ mod android_hardware_buffer {
         buffer: &HardwareBuffer,
         width: NonZeroU32,
         height: NonZeroU32,
-        format: NativeImageFormat,
+        format: PixelFormat,
     ) -> PageTexture {
-        unsafe {
-            import_with_usage(
+        let texture = unsafe {
+            import_texture(
                 device,
                 buffer,
                 width,
                 height,
                 format,
-                ImportUsage {
-                    native: HardwareBufferUsage::GPU_SAMPLED_IMAGE,
-                    api: wgpu::TextureUsages::TEXTURE_BINDING,
-                    hal: wgpu::TextureUses::RESOURCE,
-                },
+                wgpu::TextureUsages::TEXTURE_BINDING,
+                "Monel Cherenkov Android hardware buffer",
             )
         }
+        .expect("Vulkan rejected the Monel AHardwareBuffer image");
+        PageTexture::from_imported(texture, RenderSize { width, height })
     }
 
     pub(super) unsafe fn import_render_target(
@@ -1508,50 +4290,23 @@ mod android_hardware_buffer {
         buffer: &HardwareBuffer,
         width: NonZeroU32,
         height: NonZeroU32,
-        format: NativeImageFormat,
+        format: PixelFormat,
     ) -> PageTexture {
-        unsafe {
-            import_with_usage(
+        let texture = unsafe {
+            import_texture(
                 device,
                 buffer,
                 width,
                 height,
                 format,
-                ImportUsage {
-                    native: HardwareBufferUsage::GPU_SAMPLED_IMAGE
-                        | HardwareBufferUsage::GPU_FRAMEBUFFER,
-                    api: wgpu::TextureUsages::STORAGE_BINDING
-                        | wgpu::TextureUsages::TEXTURE_BINDING
-                        | wgpu::TextureUsages::COPY_SRC,
-                    hal: wgpu::TextureUses::STORAGE_WRITE_ONLY
-                        | wgpu::TextureUses::RESOURCE
-                        | wgpu::TextureUses::COPY_SRC,
-                },
+                wgpu::TextureUsages::RENDER_ATTACHMENT
+                    | wgpu::TextureUsages::TEXTURE_BINDING
+                    | wgpu::TextureUsages::COPY_SRC
+                    | wgpu::TextureUsages::COPY_DST,
+                "Monel Cherenkov Android hardware buffer",
             )
         }
-    }
-
-    unsafe fn import_with_usage(
-        device: &wgpu::Device,
-        buffer: &HardwareBuffer,
-        width: NonZeroU32,
-        height: NonZeroU32,
-        format: NativeImageFormat,
-        usage: ImportUsage,
-    ) -> PageTexture {
-        validate_description(buffer, width, height, format, usage.native);
-        let descriptor = texture_descriptor(width, height, usage.api);
-        let hal_texture = {
-            let hal_device = unsafe { device.as_hal::<Vulkan>() }
-                .expect("Monel AHardwareBuffer import requires the wgpu Vulkan backend");
-            validate_extension(&hal_device);
-            let properties = unsafe { query_properties(&hal_device, buffer) };
-            let image =
-                unsafe { create_external_image(&hal_device, &descriptor, properties.format) };
-            let memory = unsafe { import_memory(&hal_device, buffer, image, &properties) };
-            unsafe { wrap_texture(&hal_device, image, memory, &descriptor, usage.hal) }
-        };
-        let texture = unsafe { device.create_texture_from_hal::<Vulkan>(hal_texture, &descriptor) };
+        .expect("Vulkan rejected the Monel AHardwareBuffer render target");
         PageTexture::from_imported(texture, RenderSize { width, height })
     }
 
@@ -1559,48 +4314,52 @@ mod android_hardware_buffer {
         buffer: &HardwareBuffer,
         width: NonZeroU32,
         height: NonZeroU32,
-        format: NativeImageFormat,
+        format: PixelFormat,
         required_usage: HardwareBufferUsage,
-    ) {
-        match format {
-            NativeImageFormat::Rgba8 => {}
-            NativeImageFormat::Bgrx8 | NativeImageFormat::Bgra8 => {
-                panic!("Monel Android external images require RGBA8 AHardwareBuffer storage")
+    ) -> Result<(), RenderRuntimeError> {
+        let expected_ahb = match format {
+            PixelFormat::Rgba8 | PixelFormat::Rgba8Unpremultiplied => {
+                HardwareBufferFormat::R8G8B8A8_UNORM
             }
-        }
+            PixelFormat::Rgb10 | PixelFormat::Rgb10A8 => HardwareBufferFormat::R10G10B10A2_UNORM,
+            PixelFormat::Rgba16F => HardwareBufferFormat::R16G16B16A16_FLOAT,
+            PixelFormat::Bgrx8 | PixelFormat::Bgra8 => {
+                return Err(RenderRuntimeError::ExternalImage(
+                    "Monel Android external images do not support BGRA AHardwareBuffer storage"
+                        .to_owned(),
+                ));
+            }
+        };
         let description = buffer.describe();
-        assert_eq!(
-            description.width,
-            width.get(),
-            "Monel received an AHardwareBuffer with the wrong width"
-        );
-        assert_eq!(
-            description.height,
-            height.get(),
-            "Monel received an AHardwareBuffer with the wrong height"
-        );
-        assert_eq!(
-            description.layers, 1,
-            "Monel external AHardwareBuffer images must have one layer"
-        );
-        assert_eq!(
-            description.format,
-            HardwareBufferFormat::R8G8B8A8_UNORM,
-            "Monel received an AHardwareBuffer with the wrong pixel format"
-        );
-        assert!(
-            description.usage.contains(required_usage),
-            "Monel external AHardwareBuffer lacks its required GPU usage"
-        );
+        if description.width != width.get()
+            || description.height != height.get()
+            || description.layers != 1
+            || description.format != expected_ahb
+            || !description.usage.contains(required_usage)
+        {
+            return Err(RenderRuntimeError::ExternalImage(format!(
+                "AHardwareBuffer metadata ({}x{} layers={} format={:?} usage={:?}) did not match requested {}x{} {format:?}",
+                description.width,
+                description.height,
+                description.layers,
+                description.format,
+                description.usage,
+                width.get(),
+                height.get(),
+            )));
+        }
+        Ok(())
     }
 
     fn texture_descriptor(
+        label: &'static str,
         width: NonZeroU32,
         height: NonZeroU32,
+        format: wgpu::TextureFormat,
         usage: wgpu::TextureUsages,
     ) -> wgpu::TextureDescriptor<'static> {
         wgpu::TextureDescriptor {
-            label: Some("Monel Vello Android hardware buffer"),
+            label: Some(label),
             size: wgpu::Extent3d {
                 width: width.get(),
                 height: height.get(),
@@ -1609,25 +4368,31 @@ mod android_hardware_buffer {
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba8Unorm,
+            format,
             usage,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         }
     }
 
-    fn validate_extension(device: &wgpu_hal::vulkan::Device) {
-        assert!(
-            device
-                .enabled_device_extensions()
-                .contains(&ash::android::external_memory_android_hardware_buffer::NAME),
-            "Monel Vulkan device lacks VK_ANDROID_external_memory_android_hardware_buffer"
-        );
+    fn validate_extension(device: &wgpu_hal::vulkan::Device) -> Result<(), RenderRuntimeError> {
+        if !device
+            .enabled_device_extensions()
+            .contains(&ash::android::external_memory_android_hardware_buffer::NAME)
+        {
+            return Err(RenderRuntimeError::ExternalImage(
+                "Monel Vulkan device lacks VK_ANDROID_external_memory_android_hardware_buffer"
+                    .to_owned(),
+            ));
+        }
+        Ok(())
     }
 
     unsafe fn query_properties(
         device: &wgpu_hal::vulkan::Device,
         buffer: &HardwareBuffer,
-    ) -> BufferProperties {
+        expected_format: PixelFormat,
+    ) -> Result<BufferProperties, RenderRuntimeError> {
         let external_memory = ash::android::external_memory_android_hardware_buffer::Device::new(
             device.shared_instance().raw_instance(),
             device.raw_device(),
@@ -1639,31 +4404,47 @@ mod android_hardware_buffer {
             unsafe {
                 external_memory
                     .get_android_hardware_buffer_properties(buffer.as_ptr().cast(), &mut properties)
-                    .expect("Vulkan rejected the Monel AHardwareBuffer properties query");
             }
+            .map_err(|err| {
+                RenderRuntimeError::ExternalImage(format!(
+                    "Vulkan rejected the Monel AHardwareBuffer properties query: {err}"
+                ))
+            })?;
             (
                 properties.allocation_size,
                 properties.memory_type_bits,
                 format_properties.format,
             )
         };
-        assert_eq!(
-            format,
-            vk::Format::R8G8B8A8_UNORM,
-            "Vulkan reported an unexpected Monel AHardwareBuffer format"
-        );
-        BufferProperties {
+        let expected_vk = match expected_format {
+            PixelFormat::Rgba8 | PixelFormat::Rgba8Unpremultiplied => vk::Format::R8G8B8A8_UNORM,
+            PixelFormat::Rgb10 | PixelFormat::Rgb10A8 => vk::Format::A2B10G10R10_UNORM_PACK32,
+            PixelFormat::Rgba16F => vk::Format::R16G16B16A16_SFLOAT,
+            PixelFormat::Bgrx8 | PixelFormat::Bgra8 => {
+                return Err(RenderRuntimeError::ExternalImage(
+                    "Monel Android external images do not support BGRA AHardwareBuffer storage"
+                        .to_owned(),
+                ));
+            }
+        };
+        if format != expected_vk {
+            return Err(RenderRuntimeError::ExternalImage(format!(
+                "Vulkan reported AHardwareBuffer format {format:?}, expected {expected_vk:?}"
+            )));
+        }
+        Ok(BufferProperties {
             allocation_size,
             memory_type_bits,
             format,
-        }
+        })
     }
 
     unsafe fn create_external_image(
         device: &wgpu_hal::vulkan::Device,
         descriptor: &wgpu::TextureDescriptor<'_>,
         format: vk::Format,
-    ) -> vk::Image {
+        vk_usage: vk::ImageUsageFlags,
+    ) -> Result<vk::Image, RenderRuntimeError> {
         let mut external = vk::ExternalMemoryImageCreateInfo::default()
             .handle_types(vk::ExternalMemoryHandleTypeFlags::ANDROID_HARDWARE_BUFFER_ANDROID);
         let info = vk::ImageCreateInfo::default()
@@ -1678,16 +4459,15 @@ mod android_hardware_buffer {
             .array_layers(1)
             .samples(vk::SampleCountFlags::TYPE_1)
             .tiling(vk::ImageTiling::OPTIMAL)
-            .usage(vk::ImageUsageFlags::SAMPLED)
+            .usage(vk_usage)
             .sharing_mode(vk::SharingMode::EXCLUSIVE)
             .initial_layout(vk::ImageLayout::UNDEFINED)
             .push_next(&mut external);
-        unsafe {
-            device
-                .raw_device()
-                .create_image(&info, None)
-                .expect("Vulkan failed to create the Monel AHardwareBuffer image")
-        }
+        unsafe { device.raw_device().create_image(&info, None) }.map_err(|err| {
+            RenderRuntimeError::ExternalImage(format!(
+                "Vulkan failed to create the Monel AHardwareBuffer image: {err}"
+            ))
+        })
     }
 
     unsafe fn import_memory(
@@ -1695,10 +4475,10 @@ mod android_hardware_buffer {
         buffer: &HardwareBuffer,
         image: vk::Image,
         properties: &BufferProperties,
-    ) -> vk::DeviceMemory {
+    ) -> Result<vk::DeviceMemory, RenderRuntimeError> {
         let requirements = unsafe { device.raw_device().get_image_memory_requirements(image) };
         let compatible_types = requirements.memory_type_bits & properties.memory_type_bits;
-        let memory_type_index = unsafe { memory_type_index(device, compatible_types) };
+        let memory_type_index = unsafe { memory_type_index(device, compatible_types)? };
         let mut dedicated = vk::MemoryDedicatedAllocateInfo::default().image(image);
         let mut import =
             vk::ImportAndroidHardwareBufferInfoANDROID::default().buffer(buffer.as_ptr().cast());
@@ -1707,22 +4487,25 @@ mod android_hardware_buffer {
             .memory_type_index(memory_type_index)
             .push_next(&mut import)
             .push_next(&mut dedicated);
-        let memory = unsafe {
-            device
-                .raw_device()
-                .allocate_memory(&info, None)
-                .expect("Vulkan failed to import the Monel AHardwareBuffer memory")
-        };
-        unsafe {
-            device
-                .raw_device()
-                .bind_image_memory(image, memory, 0)
-                .expect("Vulkan failed to bind the Monel AHardwareBuffer image");
+        let memory =
+            unsafe { device.raw_device().allocate_memory(&info, None) }.map_err(|err| {
+                RenderRuntimeError::ExternalImage(format!(
+                    "Vulkan failed to import the Monel AHardwareBuffer memory: {err}"
+                ))
+            })?;
+        if let Err(err) = unsafe { device.raw_device().bind_image_memory(image, memory, 0) } {
+            unsafe { device.raw_device().free_memory(memory, None) };
+            return Err(RenderRuntimeError::ExternalImage(format!(
+                "Vulkan failed to bind the Monel AHardwareBuffer image: {err}"
+            )));
         }
-        memory
+        Ok(memory)
     }
 
-    unsafe fn memory_type_index(device: &wgpu_hal::vulkan::Device, compatible_types: u32) -> u32 {
+    unsafe fn memory_type_index(
+        device: &wgpu_hal::vulkan::Device,
+        compatible_types: u32,
+    ) -> Result<u32, RenderRuntimeError> {
         let properties = unsafe {
             device
                 .shared_instance()
@@ -1736,7 +4519,11 @@ mod android_hardware_buffer {
                         .property_flags
                         .contains(vk::MemoryPropertyFlags::DEVICE_LOCAL)
             })
-            .expect("Monel AHardwareBuffer has no device-local Vulkan memory type")
+            .ok_or_else(|| {
+                RenderRuntimeError::ExternalImage(
+                    "Monel AHardwareBuffer has no device-local Vulkan memory type".to_owned(),
+                )
+            })
     }
 
     unsafe fn wrap_texture(
@@ -1756,6 +4543,7 @@ mod android_hardware_buffer {
             usage,
             memory_flags: wgpu_hal::MemoryFlags::empty(),
             view_formats: Vec::new(),
+            texture_binding_view_dimension: None,
         };
         unsafe {
             device.texture_from_raw(
@@ -1788,36 +4576,9 @@ impl ImageFilterKernel {
         let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("Monel FEImage"),
             entries: &[
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::StorageTexture {
-                        access: wgpu::StorageTextureAccess::WriteOnly,
-                        format: wgpu::TextureFormat::Rgba8Unorm,
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 2,
-                    visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                },
+                texture_binding(0, true),
+                storage_texture_binding(1),
+                buffer_binding(2, wgpu::BufferBindingType::Uniform),
                 wgpu::BindGroupLayoutEntry {
                     binding: 3,
                     visibility: wgpu::ShaderStages::COMPUTE,
@@ -1864,10 +4625,10 @@ impl ImageFilterKernel {
         queue: &wgpu::Queue,
         source: &wgpu::Texture,
         size: RenderSize,
-        source_rect: vello::kurbo::Rect,
-        destination_rect: vello::kurbo::Rect,
+        source_rect: Rect,
+        destination_rect: Rect,
     ) -> wgpu::Texture {
-        let rect = |rect: vello::kurbo::Rect, label: &str| {
+        let rect = |rect: Rect, label: &str| {
             [
                 rect.x0.to_f32().expect(label),
                 rect.y0.to_f32().expect(label),
@@ -1943,7 +4704,7 @@ struct LightingSpec {
     light_direction: [f32; 3],
     light_specular_exponent: f32,
     limiting_cone_angle: f32,
-    bounds: vello::kurbo::Rect,
+    bounds: Rect,
 }
 
 #[repr(C)]
@@ -1969,36 +4730,9 @@ impl LightingKernel {
         let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("Monel SVG lighting"),
             entries: &[
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::StorageTexture {
-                        access: wgpu::StorageTextureAccess::WriteOnly,
-                        format: wgpu::TextureFormat::Rgba8Unorm,
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 2,
-                    visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                },
+                texture_binding(0, false),
+                storage_texture_binding(1),
+                buffer_binding(2, wgpu::BufferBindingType::Uniform),
             ],
         });
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -2152,46 +4886,10 @@ impl TurbulenceKernel {
         let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("Monel turbulence filter"),
             entries: &[
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::StorageTexture {
-                        access: wgpu::StorageTextureAccess::WriteOnly,
-                        format: wgpu::TextureFormat::Rgba8Unorm,
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 2,
-                    visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Storage { read_only: true },
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 3,
-                    visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Storage { read_only: true },
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                },
+                storage_texture_binding(0),
+                buffer_binding(1, wgpu::BufferBindingType::Uniform),
+                buffer_binding(2, wgpu::BufferBindingType::Storage { read_only: true }),
+                buffer_binding(3, wgpu::BufferBindingType::Storage { read_only: true }),
             ],
         });
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -2431,36 +5129,9 @@ impl GaussianBlur {
         let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("Monel Gaussian blur"),
             entries: &[
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::StorageTexture {
-                        access: wgpu::StorageTextureAccess::WriteOnly,
-                        format: wgpu::TextureFormat::Rgba8Unorm,
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 2,
-                    visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                },
+                texture_binding(0, false),
+                storage_texture_binding(1),
+                buffer_binding(2, wgpu::BufferBindingType::Uniform),
             ],
         });
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -2505,11 +5176,11 @@ impl GaussianBlur {
                 && sigma_x >= 0.0
                 && sigma_y >= 0.0
                 && (sigma_x > 0.0 || sigma_y > 0.0),
-            "Vello Gaussian blur requires at least one finite positive sigma"
+            "Cherenkov Gaussian blur requires at least one finite positive sigma"
         );
         assert!(
             edge_mode <= 2,
-            "Vello Gaussian blur received an unknown edge mode"
+            "Cherenkov Gaussian blur received an unknown edge mode"
         );
         let horizontal = (sigma_x > 0.0).then(|| {
             let destination = rgba_storage_texture(device, size, "Monel horizontal Gaussian blur");
@@ -2525,7 +5196,7 @@ impl GaussianBlur {
                     radius: (sigma_x * 2.5)
                         .ceil()
                         .to_u32()
-                        .expect("Vello horizontal Gaussian radius exceeds wgpu limits"),
+                        .expect("Cherenkov horizontal Gaussian radius exceeds wgpu limits"),
                     edge_mode: u32::from(edge_mode),
                     _padding: [0; 3],
                 },
@@ -2549,7 +5220,7 @@ impl GaussianBlur {
                 radius: (sigma_y * 2.5)
                     .ceil()
                     .to_u32()
-                    .expect("Vello vertical Gaussian radius exceeds wgpu limits"),
+                    .expect("Cherenkov vertical Gaussian radius exceeds wgpu limits"),
                 edge_mode: u32::from(edge_mode),
                 _padding: [0; 3],
             },
@@ -2631,46 +5302,10 @@ impl DropShadowCompositor {
         let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("Monel drop shadow"),
             entries: &[
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 2,
-                    visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::StorageTexture {
-                        access: wgpu::StorageTextureAccess::WriteOnly,
-                        format: wgpu::TextureFormat::Rgba8Unorm,
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 3,
-                    visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                },
+                texture_binding(0, false),
+                texture_binding(1, false),
+                storage_texture_binding(2),
+                buffer_binding(3, wgpu::BufferBindingType::Uniform),
             ],
         });
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -2819,6 +5454,41 @@ struct ComponentTransferFilter {
     filter: ParameterizedUnaryFilter,
 }
 
+impl ComponentTransferFilter {
+    fn new(device: &wgpu::Device) -> Self {
+        Self {
+            filter: ParameterizedUnaryFilter::new(
+                device,
+                "Monel component transfer",
+                wgpu::BufferBindingType::Storage { read_only: true },
+                wgpu::BufferUsages::STORAGE,
+                include_str!("shaders/component_transfer.wgsl"),
+            ),
+        }
+    }
+
+    fn apply(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        source: &wgpu::Texture,
+        size: RenderSize,
+        values: &[u8; 1024],
+    ) -> wgpu::Texture {
+        let parameters = ComponentTransferParameters {
+            values: std::array::from_fn(|index| {
+                [
+                    u32::from(values[index]),
+                    u32::from(values[256 + index]),
+                    u32::from(values[512 + index]),
+                    u32::from(values[768 + index]),
+                ]
+            }),
+        };
+        self.filter.apply(device, queue, source, size, &parameters)
+    }
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct SvgFilterParameters {
@@ -2839,6 +5509,127 @@ struct SvgFilterKernel {
     bind_group_layout: wgpu::BindGroupLayout,
     pipeline: wgpu::ComputePipeline,
     sampler: wgpu::Sampler,
+}
+
+impl SvgFilterKernel {
+    const WORKGROUP_SIZE: u32 = 8;
+
+    fn new(device: &wgpu::Device) -> Self {
+        let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("Monel SVG filter"),
+            entries: &[
+                texture_binding(0, true),
+                texture_binding(1, true),
+                storage_texture_binding(2),
+                buffer_binding(3, wgpu::BufferBindingType::Uniform),
+                wgpu::BindGroupLayoutEntry {
+                    binding: 4,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("Monel SVG filter"),
+            bind_group_layouts: &[Some(&bind_group_layout)],
+            immediate_size: 0,
+        });
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("Monel SVG filter"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("shaders/svg_filter.wgsl").into()),
+        });
+        let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("Monel SVG filter"),
+            layout: Some(&pipeline_layout),
+            module: &shader,
+            entry_point: Some("apply"),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            cache: None,
+        });
+        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("Monel SVG filter linear sampler"),
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
+        Self {
+            bind_group_layout,
+            pipeline,
+            sampler,
+        }
+    }
+
+    fn apply(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        input: &wgpu::Texture,
+        input2: &wgpu::Texture,
+        size: RenderSize,
+        spec: SvgFilterSpec,
+    ) -> wgpu::Texture {
+        let parameters = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("Monel SVG filter parameters"),
+            contents: bytemuck::bytes_of(&SvgFilterParameters {
+                kind: spec.kind,
+                mode: spec.mode,
+                _padding: [0; 2],
+                vector: spec.vector,
+            }),
+            usage: wgpu::BufferUsages::UNIFORM,
+        });
+        let destination = rgba_storage_texture(device, size, "Monel SVG filter result");
+        let input_view = input.create_view(&wgpu::TextureViewDescriptor::default());
+        let backdrop_view = input2.create_view(&wgpu::TextureViewDescriptor::default());
+        let destination_view = destination.create_view(&wgpu::TextureViewDescriptor::default());
+        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("Monel SVG filter bind group"),
+            layout: &self.bind_group_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&input_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&backdrop_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::TextureView(&destination_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: parameters.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: wgpu::BindingResource::Sampler(&self.sampler),
+                },
+            ],
+        });
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("Monel SVG filter encoder"),
+        });
+        {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("Monel SVG filter pass"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&self.pipeline);
+            pass.set_bind_group(0, &bind_group, &[]);
+            pass.dispatch_workgroups(
+                size.width.get().div_ceil(Self::WORKGROUP_SIZE),
+                size.height.get().div_ceil(Self::WORKGROUP_SIZE),
+                1,
+            );
+        }
+        queue.submit([encoder.finish()]);
+        destination
+    }
 }
 
 #[repr(C)]
@@ -2980,7 +5771,7 @@ impl ConvolveMatrixFilter {
     }
 }
 
-fn texture_binding(binding: u32, filterable: bool) -> wgpu::BindGroupLayoutEntry {
+const fn texture_binding(binding: u32, filterable: bool) -> wgpu::BindGroupLayoutEntry {
     wgpu::BindGroupLayoutEntry {
         binding,
         visibility: wgpu::ShaderStages::COMPUTE,
@@ -2993,7 +5784,7 @@ fn texture_binding(binding: u32, filterable: bool) -> wgpu::BindGroupLayoutEntry
     }
 }
 
-fn storage_texture_binding(binding: u32) -> wgpu::BindGroupLayoutEntry {
+const fn storage_texture_binding(binding: u32) -> wgpu::BindGroupLayoutEntry {
     wgpu::BindGroupLayoutEntry {
         binding,
         visibility: wgpu::ShaderStages::COMPUTE,
@@ -3006,7 +5797,7 @@ fn storage_texture_binding(binding: u32) -> wgpu::BindGroupLayoutEntry {
     }
 }
 
-fn buffer_binding(binding: u32, ty: wgpu::BufferBindingType) -> wgpu::BindGroupLayoutEntry {
+const fn buffer_binding(binding: u32, ty: wgpu::BufferBindingType) -> wgpu::BindGroupLayoutEntry {
     wgpu::BindGroupLayoutEntry {
         binding,
         visibility: wgpu::ShaderStages::COMPUTE,
@@ -3016,198 +5807,6 @@ fn buffer_binding(binding: u32, ty: wgpu::BufferBindingType) -> wgpu::BindGroupL
             min_binding_size: None,
         },
         count: None,
-    }
-}
-
-impl SvgFilterKernel {
-    const WORKGROUP_SIZE: u32 = 8;
-
-    fn new(device: &wgpu::Device) -> Self {
-        let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("Monel SVG filter"),
-            entries: &[
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 2,
-                    visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::StorageTexture {
-                        access: wgpu::StorageTextureAccess::WriteOnly,
-                        format: wgpu::TextureFormat::Rgba8Unorm,
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 3,
-                    visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 4,
-                    visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                    count: None,
-                },
-            ],
-        });
-        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("Monel SVG filter"),
-            bind_group_layouts: &[Some(&bind_group_layout)],
-            immediate_size: 0,
-        });
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("Monel SVG filter"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("shaders/svg_filter.wgsl").into()),
-        });
-        let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some("Monel SVG filter"),
-            layout: Some(&pipeline_layout),
-            module: &shader,
-            entry_point: Some("apply"),
-            compilation_options: wgpu::PipelineCompilationOptions::default(),
-            cache: None,
-        });
-        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
-            label: Some("Monel SVG filter linear sampler"),
-            address_mode_u: wgpu::AddressMode::ClampToEdge,
-            address_mode_v: wgpu::AddressMode::ClampToEdge,
-            mag_filter: wgpu::FilterMode::Linear,
-            min_filter: wgpu::FilterMode::Linear,
-            ..Default::default()
-        });
-        Self {
-            bind_group_layout,
-            pipeline,
-            sampler,
-        }
-    }
-
-    fn apply(
-        &self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        input: &wgpu::Texture,
-        input2: &wgpu::Texture,
-        size: RenderSize,
-        spec: SvgFilterSpec,
-    ) -> wgpu::Texture {
-        let parameters = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("Monel SVG filter parameters"),
-            contents: bytemuck::bytes_of(&SvgFilterParameters {
-                kind: spec.kind,
-                mode: spec.mode,
-                _padding: [0; 2],
-                vector: spec.vector,
-            }),
-            usage: wgpu::BufferUsages::UNIFORM,
-        });
-        let destination = rgba_storage_texture(device, size, "Monel SVG filter result");
-        let input_view = input.create_view(&wgpu::TextureViewDescriptor::default());
-        let backdrop_view = input2.create_view(&wgpu::TextureViewDescriptor::default());
-        let destination_view = destination.create_view(&wgpu::TextureViewDescriptor::default());
-        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("Monel SVG filter bind group"),
-            layout: &self.bind_group_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::TextureView(&input_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(&backdrop_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::TextureView(&destination_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: parameters.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 4,
-                    resource: wgpu::BindingResource::Sampler(&self.sampler),
-                },
-            ],
-        });
-        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("Monel SVG filter encoder"),
-        });
-        {
-            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("Monel SVG filter pass"),
-                timestamp_writes: None,
-            });
-            pass.set_pipeline(&self.pipeline);
-            pass.set_bind_group(0, &bind_group, &[]);
-            pass.dispatch_workgroups(
-                size.width.get().div_ceil(Self::WORKGROUP_SIZE),
-                size.height.get().div_ceil(Self::WORKGROUP_SIZE),
-                1,
-            );
-        }
-        queue.submit([encoder.finish()]);
-        destination
-    }
-}
-
-impl ComponentTransferFilter {
-    fn new(device: &wgpu::Device) -> Self {
-        Self {
-            filter: ParameterizedUnaryFilter::new(
-                device,
-                "Monel component transfer",
-                wgpu::BufferBindingType::Storage { read_only: true },
-                wgpu::BufferUsages::STORAGE,
-                include_str!("shaders/component_transfer.wgsl"),
-            ),
-        }
-    }
-
-    fn apply(
-        &self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        source: &wgpu::Texture,
-        size: RenderSize,
-        values: &[u8; 1024],
-    ) -> wgpu::Texture {
-        let parameters = ComponentTransferParameters {
-            values: std::array::from_fn(|index| {
-                [
-                    u32::from(values[index]),
-                    u32::from(values[256 + index]),
-                    u32::from(values[512 + index]),
-                    u32::from(values[768 + index]),
-                ]
-            }),
-        };
-        self.filter.apply(device, queue, source, size, &parameters)
     }
 }
 
@@ -3231,36 +5830,9 @@ impl ParameterizedUnaryFilter {
         let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some(label),
             entries: &[
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::StorageTexture {
-                        access: wgpu::StorageTextureAccess::WriteOnly,
-                        format: wgpu::TextureFormat::Rgba8Unorm,
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 2,
-                    visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: parameter_type,
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                },
+                texture_binding(0, false),
+                storage_texture_binding(1),
+                buffer_binding(2, parameter_type),
             ],
         });
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -3359,6 +5931,7 @@ fn rgba_storage_texture(device: &wgpu::Device, size: RenderSize, label: &str) ->
             | wgpu::TextureUsages::STORAGE_BINDING
             | wgpu::TextureUsages::COPY_SRC,
         view_formats: &[],
+        texture_binding_view_dimension: None,
     })
 }
 
@@ -3379,16 +5952,7 @@ impl TextureConverter {
         let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some(label),
             entries: &[
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
+                texture_binding(0, false),
                 wgpu::BindGroupLayoutEntry {
                     binding: 1,
                     visibility: wgpu::ShaderStages::COMPUTE,
@@ -3472,24 +6036,15 @@ impl TextureConverter {
 mod tests {
     use std::num::NonZeroU32;
 
-    #[cfg(target_os = "macos")]
-    use objc2_core_foundation::{CFDictionary, CFNumber, CFRetained, CFType};
-    #[cfg(target_os = "macos")]
-    use objc2_io_surface::{
-        IOSurfaceLockOptions, IOSurfaceRef, kIOSurfaceBytesPerElement, kIOSurfaceHeight,
-        kIOSurfacePixelFormat, kIOSurfaceWidth,
-    };
-    #[cfg(target_os = "macos")]
-    use objc2_metal::{MTLOrigin, MTLPixelFormat, MTLRegion, MTLSize, MTLTexture};
-    use vello::kurbo::{Point, Rect};
-    use vello::peniko::Color;
+    use kurbo::{Point, Rect, RoundedRectRadii};
 
-    use super::RenderRuntime;
-    #[cfg(target_os = "macos")]
-    use crate::scene::{ExternalImageDraw, NativeImageDescriptor, Transform2d};
+    use super::{
+        ImageFilterKernel, LightingKernel, LightingSpec, RenderRuntime, RenderRuntimeError,
+        SvgFilterKernel, SvgFilterSpec, TurbulenceKernel, TurbulenceSpec,
+    };
     use crate::{
-        renderer::{PageTexture, RenderSize, readback_rgba8},
-        scene::{NativeImageFormat, PageExtent, Rgba8, VelloScene},
+        renderer::{PageTexture, RenderSize, readback_rgb10a2, readback_rgba8, readback_rgba16f},
+        scene::{CherenkovScene, ColorF32, ColorSpace, PageExtent, PixelFormat, Rgba8},
     };
 
     #[test]
@@ -3499,39 +6054,40 @@ mod tests {
             width: NonZeroU32::new(64).expect("nonzero width"),
             height: NonZeroU32::new(64).expect("nonzero height"),
         };
-        let source = PageTexture::new(&runtime.device, size, Some("Monel morphology source"));
-        let mut source_scene = vello::Scene::new();
-        source_scene.fill(
-            vello::peniko::Fill::NonZero,
-            vello::kurbo::Affine::IDENTITY,
-            Color::from_rgb8(255, 138, 91),
-            None,
-            &Rect::new(20.0, 20.0, 44.0, 44.0),
+        let source = PageTexture::new(runtime.device(), size, Some("Monel morphology source"));
+        let mut scene = CherenkovScene::new(PageExtent::new(64.0, 64.0).expect("page extent"));
+        scene.fill_rect_with_color(
+            Rect::new(20.0, 20.0, 44.0, 44.0),
+            Rgba8 {
+                red: 255,
+                green: 138,
+                blue: 91,
+                alpha: 255,
+            },
         );
         runtime
-            .renderer
             .render(
-                &runtime.device,
-                &runtime.queue,
-                &source_scene,
+                &scene.finish_submission(),
                 &source,
-                Color::from_rgba8(0, 0, 0, 0),
+                PixelFormat::Rgba8,
+                false,
             )
             .expect("morphology source render");
-        let filtered = runtime.svg_filter.apply(
-            &runtime.device,
-            &runtime.queue,
+        let svg_filter = SvgFilterKernel::new(runtime.device());
+        let filtered = svg_filter.apply(
+            runtime.device(),
+            runtime.queue(),
             source.texture(),
             source.texture(),
             size,
-            super::SvgFilterSpec {
+            SvgFilterSpec {
                 kind: 5,
                 mode: 2,
                 vector: [7.0, 4.0, 0.0, 0.0],
             },
         );
         let filtered = PageTexture::from_imported(filtered, size);
-        let pixels = readback_rgba8(&runtime.device, &runtime.queue, &filtered);
+        let pixels = readback_rgba8(runtime.device(), runtime.queue(), &filtered);
         for pixel in pixels.as_chunks::<4>().0 {
             if pixel[3] == 0 {
                 continue;
@@ -3558,39 +6114,40 @@ mod tests {
             width: NonZeroU32::new(32).expect("nonzero width"),
             height: NonZeroU32::new(32).expect("nonzero height"),
         };
-        let source = PageTexture::new(&runtime.device, size, Some("Monel tile source"));
-        let mut source_scene = vello::Scene::new();
-        source_scene.fill(
-            vello::peniko::Fill::NonZero,
-            vello::kurbo::Affine::IDENTITY,
-            Color::from_rgb8(118, 83, 230),
-            None,
-            &Rect::new(0.0, 0.0, 4.0, 4.0),
+        let source = PageTexture::new(runtime.device(), size, Some("Monel tile source"));
+        let mut scene = CherenkovScene::new(PageExtent::new(32.0, 32.0).expect("page extent"));
+        scene.fill_rect_with_color(
+            Rect::new(0.0, 0.0, 4.0, 4.0),
+            Rgba8 {
+                red: 118,
+                green: 83,
+                blue: 230,
+                alpha: 255,
+            },
         );
         runtime
-            .renderer
             .render(
-                &runtime.device,
-                &runtime.queue,
-                &source_scene,
+                &scene.finish_submission(),
                 &source,
-                Color::from_rgba8(0, 0, 0, 0),
+                PixelFormat::Rgba8,
+                false,
             )
             .expect("tile source render");
-        let filtered = runtime.svg_filter.apply(
-            &runtime.device,
-            &runtime.queue,
+        let svg_filter = SvgFilterKernel::new(runtime.device());
+        let filtered = svg_filter.apply(
+            runtime.device(),
+            runtime.queue(),
             source.texture(),
             source.texture(),
             size,
-            super::SvgFilterSpec {
+            SvgFilterSpec {
                 kind: 7,
                 mode: 0,
                 vector: [0.0, 0.0, 8.0, 8.0],
             },
         );
         let filtered = PageTexture::from_imported(filtered, size);
-        let pixels = readback_rgba8(&runtime.device, &runtime.queue, &filtered);
+        let pixels = readback_rgba8(runtime.device(), runtime.queue(), &filtered);
         for (x, y) in [(1, 1), (9, 1), (17, 9), (25, 25)] {
             let pixel = &pixels[(y * 32 + x) * 4..][..4];
             assert_eq!(pixel, &[118, 83, 230, 255], "tile mismatch at {x},{y}");
@@ -3608,39 +6165,40 @@ mod tests {
             width: NonZeroU32::new(8).expect("nonzero width"),
             height: NonZeroU32::new(8).expect("nonzero height"),
         };
-        let source = PageTexture::new(&runtime.device, source_size, Some("Monel FEImage source"));
-        let mut source_scene = vello::Scene::new();
-        source_scene.fill(
-            vello::peniko::Fill::NonZero,
-            vello::kurbo::Affine::IDENTITY,
-            Color::from_rgb8(215, 55, 84),
-            None,
-            &Rect::new(0.0, 0.0, 8.0, 8.0),
+        let source = PageTexture::new(runtime.device(), source_size, Some("Monel FEImage source"));
+        let mut scene = CherenkovScene::new(PageExtent::new(8.0, 8.0).expect("page extent"));
+        scene.fill_rect_with_color(
+            Rect::new(0.0, 0.0, 8.0, 8.0),
+            Rgba8 {
+                red: 215,
+                green: 55,
+                blue: 84,
+                alpha: 255,
+            },
         );
         runtime
-            .renderer
             .render(
-                &runtime.device,
-                &runtime.queue,
-                &source_scene,
+                &scene.finish_submission(),
                 &source,
-                Color::from_rgba8(0, 0, 0, 0),
+                PixelFormat::Rgba8,
+                false,
             )
             .expect("FEImage source render");
         let result_size = RenderSize {
             width: NonZeroU32::new(32).expect("nonzero width"),
             height: NonZeroU32::new(32).expect("nonzero height"),
         };
-        let filtered = runtime.image_filter.apply(
-            &runtime.device,
-            &runtime.queue,
+        let image_filter = ImageFilterKernel::new(runtime.device());
+        let filtered = image_filter.apply(
+            runtime.device(),
+            runtime.queue(),
             source.texture(),
             result_size,
             Rect::new(0.0, 0.0, 8.0, 8.0),
             Rect::new(8.0, 8.0, 24.0, 24.0),
         );
         let filtered = PageTexture::from_imported(filtered, result_size);
-        let pixels = readback_rgba8(&runtime.device, &runtime.queue, &filtered);
+        let pixels = readback_rgba8(runtime.device(), runtime.queue(), &filtered);
         assert_eq!(&pixels[(16 * 32 + 16) * 4..][..4], &[215, 55, 84, 255]);
         assert_eq!(&pixels[(4 * 32 + 4) * 4..][..4], &[0, 0, 0, 0]);
     }
@@ -3650,23 +6208,24 @@ mod tests {
         let mut seed = 1;
         let mut value = 0;
         for _ in 0..10_000 {
-            value = super::TurbulenceKernel::random(&mut seed);
+            value = TurbulenceKernel::random(&mut seed);
         }
         assert_eq!(value, 1_043_618_065);
     }
 
     #[test]
     fn zero_octave_fractal_noise_is_uniform_half_gray() {
-        let mut runtime = RenderRuntime::new().expect("real Monel render runtime");
+        let runtime = RenderRuntime::new().expect("real Monel render runtime");
         let size = RenderSize {
             width: NonZeroU32::new(4).expect("nonzero width"),
             height: NonZeroU32::new(4).expect("nonzero height"),
         };
-        let filtered = runtime.turbulence.apply(
-            &runtime.device,
-            &runtime.queue,
+        let mut turbulence = TurbulenceKernel::new(runtime.device());
+        let filtered = turbulence.apply(
+            runtime.device(),
+            runtime.queue(),
             size,
-            &super::TurbulenceSpec {
+            &TurbulenceSpec {
                 turbulence_type: 1,
                 base_frequency: [0.1, 0.1],
                 num_octaves: 0,
@@ -3677,7 +6236,7 @@ mod tests {
             },
         );
         let filtered = PageTexture::from_imported(filtered, size);
-        let pixels = readback_rgba8(&runtime.device, &runtime.queue, &filtered);
+        let pixels = readback_rgba8(runtime.device(), runtime.queue(), &filtered);
         for pixel in pixels.as_chunks::<4>().0 {
             assert!(
                 pixel[..3]
@@ -3694,16 +6253,17 @@ mod tests {
 
     #[test]
     fn stitched_turbulence_has_identical_opposite_edges() {
-        let mut runtime = RenderRuntime::new().expect("real Monel render runtime");
+        let runtime = RenderRuntime::new().expect("real Monel render runtime");
         let size = RenderSize {
             width: NonZeroU32::new(33).expect("nonzero width"),
             height: NonZeroU32::new(33).expect("nonzero height"),
         };
-        let filtered = runtime.turbulence.apply(
-            &runtime.device,
-            &runtime.queue,
+        let mut turbulence = TurbulenceKernel::new(runtime.device());
+        let filtered = turbulence.apply(
+            runtime.device(),
+            runtime.queue(),
             size,
-            &super::TurbulenceSpec {
+            &TurbulenceSpec {
                 turbulence_type: 1,
                 base_frequency: [0.125, 0.125],
                 num_octaves: 3,
@@ -3714,7 +6274,7 @@ mod tests {
             },
         );
         let filtered = PageTexture::from_imported(filtered, size);
-        let pixels = readback_rgba8(&runtime.device, &runtime.queue, &filtered);
+        let pixels = readback_rgba8(runtime.device(), runtime.queue(), &filtered);
         for coordinate in 0..33 {
             let left = &pixels[(coordinate * 33) * 4..][..4];
             let right = &pixels[(coordinate * 33 + 32) * 4..][..4];
@@ -3732,32 +6292,33 @@ mod tests {
             width: NonZeroU32::new(16).expect("nonzero width"),
             height: NonZeroU32::new(16).expect("nonzero height"),
         };
-        let source = PageTexture::new(&runtime.device, size, Some("Monel lighting source"));
-        let mut source_scene = vello::Scene::new();
-        source_scene.fill(
-            vello::peniko::Fill::NonZero,
-            vello::kurbo::Affine::IDENTITY,
-            Color::WHITE,
-            None,
-            &Rect::new(0.0, 0.0, 16.0, 16.0),
+        let source = PageTexture::new(runtime.device(), size, Some("Monel lighting source"));
+        let mut scene = CherenkovScene::new(PageExtent::new(16.0, 16.0).expect("page extent"));
+        scene.fill_rect_with_color(
+            Rect::new(0.0, 0.0, 16.0, 16.0),
+            Rgba8 {
+                red: 255,
+                green: 255,
+                blue: 255,
+                alpha: 255,
+            },
         );
         runtime
-            .renderer
             .render(
-                &runtime.device,
-                &runtime.queue,
-                &source_scene,
+                &scene.finish_submission(),
                 &source,
-                Color::from_rgba8(0, 0, 0, 0),
+                PixelFormat::Rgba8,
+                false,
             )
             .expect("lighting source render");
+        let lighting = LightingKernel::new(runtime.device());
         for (light_type, light_position) in [(0, [0.0, 90.0, 0.0]), (1, [8.0, 8.0, 100.0])] {
-            let filtered = runtime.lighting.apply(
-                &runtime.device,
-                &runtime.queue,
+            let filtered = lighting.apply(
+                runtime.device(),
+                runtime.queue(),
                 source.texture(),
                 size,
-                &super::LightingSpec {
+                &LightingSpec {
                     specular: false,
                     light_type,
                     lighting_color: Rgba8 {
@@ -3777,7 +6338,7 @@ mod tests {
                 },
             );
             let filtered = PageTexture::from_imported(filtered, size);
-            let pixels = readback_rgba8(&runtime.device, &runtime.queue, &filtered);
+            let pixels = readback_rgba8(runtime.device(), runtime.queue(), &filtered);
             assert_eq!(
                 &pixels[(8 * 16 + 8) * 4..][..4],
                 &[255, 0, 0, 255],
@@ -3793,10 +6354,10 @@ mod tests {
             width: NonZeroU32::new(32).expect("nonzero width"),
             height: NonZeroU32::new(32).expect("nonzero height"),
         };
-        let target = PageTexture::new_bgra(&runtime.device, size, Some("Monel preservation test"));
+        let target = PageTexture::new_bgra(runtime.device(), size, Some("Monel preservation test"));
         let extent = PageExtent::new(32.0, 32.0).expect("page extent");
 
-        let mut first = VelloScene::new(extent);
+        let mut first = CherenkovScene::new(extent);
         first.fill_rect_with_color(
             Rect::new(0.0, 0.0, 32.0, 32.0),
             Rgba8 {
@@ -3810,12 +6371,12 @@ mod tests {
             .render(
                 &first.finish_submission(),
                 &target,
-                NativeImageFormat::Bgra8,
+                PixelFormat::Bgra8,
                 false,
             )
-            .expect("initial Vello render");
+            .expect("initial Cherenkov render");
 
-        let mut second = VelloScene::new(extent);
+        let mut second = CherenkovScene::new(extent);
         second.fill_rect_with_color(
             Rect::new(12.0, 12.0, 20.0, 20.0),
             Rgba8 {
@@ -3829,12 +6390,12 @@ mod tests {
             .render(
                 &second.finish_submission(),
                 &target,
-                NativeImageFormat::Bgra8,
+                PixelFormat::Bgra8,
                 true,
             )
-            .expect("incremental Vello render");
+            .expect("incremental Cherenkov render");
 
-        let pixels = readback_rgba8(&runtime.device, &runtime.queue, &target);
+        let pixels = readback_rgba8(runtime.device(), runtime.queue(), &target);
         assert_eq!(
             &pixels[(4 * 32 + 4) * 4..(4 * 32 + 4) * 4 + 4],
             &[30, 20, 180, 255]
@@ -3853,12 +6414,12 @@ mod tests {
             height: NonZeroU32::new(16).expect("nonzero height"),
         };
         let target = PageTexture::new_bgra(
-            &runtime.device,
+            runtime.device(),
             size,
             Some("Monel premultiplied alpha preservation test"),
         );
         let extent = PageExtent::new(16.0, 16.0).expect("page extent");
-        let mut first = VelloScene::new(extent);
+        let mut first = CherenkovScene::new(extent);
         first.fill_rect_with_color(
             Rect::new(0.0, 0.0, 16.0, 16.0),
             Rgba8 {
@@ -3872,25 +6433,27 @@ mod tests {
             .render(
                 &first.finish_submission(),
                 &target,
-                NativeImageFormat::Bgra8,
+                PixelFormat::Bgra8,
                 false,
             )
             .expect("initial translucent render");
 
         let expected = [25, 50, 100, 128];
-        let first_pixels = readback_rgba8(&runtime.device, &runtime.queue, &target);
+        let first_pixels = readback_rgba8(runtime.device(), runtime.queue(), &target);
         assert_eq!(&first_pixels[(8 * 16 + 8) * 4..][..4], &expected);
 
-        let second = VelloScene::new(extent);
-        runtime
-            .render(
-                &second.finish_submission(),
-                &target,
-                NativeImageFormat::Bgra8,
-                true,
-            )
-            .expect("incremental translucent preservation");
-        let second_pixels = readback_rgba8(&runtime.device, &runtime.queue, &target);
+        for _ in 0..5 {
+            let empty = CherenkovScene::new(extent);
+            runtime
+                .render(
+                    &empty.finish_submission(),
+                    &target,
+                    PixelFormat::Bgra8,
+                    true,
+                )
+                .expect("incremental translucent preservation");
+        }
+        let second_pixels = readback_rgba8(runtime.device(), runtime.queue(), &target);
         assert_eq!(&second_pixels[(8 * 16 + 8) * 4..][..4], &expected);
     }
 
@@ -3901,9 +6464,9 @@ mod tests {
             width: NonZeroU32::new(64).expect("nonzero width"),
             height: NonZeroU32::new(64).expect("nonzero height"),
         };
-        let target = PageTexture::new_bgra(&runtime.device, size, Some("Monel shadow test"));
+        let target = PageTexture::new_bgra(runtime.device(), size, Some("Monel shadow test"));
         let extent = PageExtent::new(64.0, 64.0).expect("page extent");
-        let mut scene = VelloScene::new(extent);
+        let mut scene = CherenkovScene::new(extent);
         scene.set_drop_shadow(
             8.0,
             0.0,
@@ -3927,12 +6490,12 @@ mod tests {
             .render(
                 &scene.finish_submission(),
                 &target,
-                NativeImageFormat::Bgra8,
+                PixelFormat::Bgra8,
                 false,
             )
             .expect("path shadow render");
 
-        let pixels = readback_rgba8(&runtime.device, &runtime.queue, &target);
+        let pixels = readback_rgba8(runtime.device(), runtime.queue(), &target);
         let shadow = &pixels[(24 * 64 + 38) * 4..][..4];
         assert!(shadow[2] > 0);
         assert!(shadow[3] > 0);
@@ -3946,12 +6509,12 @@ mod tests {
             height: NonZeroU32::new(64).expect("nonzero height"),
         };
         let target = PageTexture::new_bgra(
-            &runtime.device,
+            runtime.device(),
             size,
             Some("Monel transform-independent shadow test"),
         );
         let extent = PageExtent::new(96.0, 64.0).expect("page extent");
-        let mut scene = VelloScene::new(extent);
+        let mut scene = CherenkovScene::new(extent);
         scene.scale(2.0, 2.0);
         scene.set_shadows_ignore_transforms(true);
         scene.set_fill_color(Rgba8 {
@@ -3983,12 +6546,12 @@ mod tests {
             .render(
                 &scene.finish_submission(),
                 &target,
-                NativeImageFormat::Bgra8,
+                PixelFormat::Bgra8,
                 false,
             )
             .expect("transform-independent path shadow render");
 
-        let pixels = readback_rgba8(&runtime.device, &runtime.queue, &target);
+        let pixels = readback_rgba8(runtime.device(), runtime.queue(), &target);
         let source = &pixels[(24 * 96 + 24) * 4..][..4];
         assert_eq!(source, &[0, 255, 0, 255]);
         let shadow = &pixels[(24 * 96 + 48) * 4..][..4];
@@ -4007,12 +6570,12 @@ mod tests {
             height: NonZeroU32::new(64).expect("nonzero height"),
         };
         let target = PageTexture::new_bgra(
-            &runtime.device,
+            runtime.device(),
             size,
             Some("Monel zero-blur rectangle shadow test"),
         );
         let extent = PageExtent::new(64.0, 64.0).expect("page extent");
-        let mut scene = VelloScene::new(extent);
+        let mut scene = CherenkovScene::new(extent);
         scene.set_drop_shadow(
             24.0,
             0.0,
@@ -4040,12 +6603,12 @@ mod tests {
             .render(
                 &scene.finish_submission(),
                 &target,
-                NativeImageFormat::Bgra8,
+                PixelFormat::Bgra8,
                 false,
             )
             .expect("zero-blur rectangle shadow render");
 
-        let pixels = readback_rgba8(&runtime.device, &runtime.queue, &target);
+        let pixels = readback_rgba8(runtime.device(), runtime.queue(), &target);
         let source = &pixels[(16 * 64 + 16) * 4..][..4];
         assert_eq!(source, &[0, 255, 0, 255]);
         let shadow = &pixels[(16 * 64 + 40) * 4..][..4];
@@ -4060,11 +6623,11 @@ mod tests {
             height: NonZeroU32::new(64).expect("nonzero height"),
         };
         let target = PageTexture::new_bgra(
-            &runtime.device,
+            runtime.device(),
             size,
             Some("Monel zero-blur stroke shadow test"),
         );
-        let mut scene = VelloScene::new(PageExtent::new(96.0, 64.0).expect("page extent"));
+        let mut scene = CherenkovScene::new(PageExtent::new(96.0, 64.0).expect("page extent"));
         scene.set_stroke_width(4.0);
         scene.set_stroke_color(Rgba8 {
             red: 255,
@@ -4092,12 +6655,12 @@ mod tests {
             .render(
                 &scene.finish_submission(),
                 &target,
-                NativeImageFormat::Bgra8,
+                PixelFormat::Bgra8,
                 false,
             )
             .expect("stroke shadow render");
 
-        let pixels = readback_rgba8(&runtime.device, &runtime.queue, &target);
+        let pixels = readback_rgba8(runtime.device(), runtime.queue(), &target);
         assert_eq!(&pixels[(16 * 96 + 16) * 4..][..4], &[0, 0, 255, 255]);
         assert_eq!(&pixels[(16 * 96 + 48) * 4..][..4], &[0, 255, 0, 255]);
     }
@@ -4109,9 +6672,9 @@ mod tests {
             width: NonZeroU32::new(64).expect("nonzero width"),
             height: NonZeroU32::new(64).expect("nonzero height"),
         };
-        let target = PageTexture::new_bgra(&runtime.device, size, Some("Monel inset shadow test"));
+        let target = PageTexture::new_bgra(runtime.device(), size, Some("Monel inset shadow test"));
         let extent = PageExtent::new(64.0, 64.0).expect("page extent");
-        let mut scene = VelloScene::new(extent);
+        let mut scene = CherenkovScene::new(extent);
         scene.set_drop_shadow(
             0.0,
             0.0,
@@ -4135,12 +6698,12 @@ mod tests {
             .render(
                 &scene.finish_submission(),
                 &target,
-                NativeImageFormat::Bgra8,
+                PixelFormat::Bgra8,
                 false,
             )
             .expect("inset shadow render");
 
-        let pixels = readback_rgba8(&runtime.device, &runtime.queue, &target);
+        let pixels = readback_rgba8(runtime.device(), runtime.queue(), &target);
         let edge = &pixels[(32 * 64 + 17) * 4..][..4];
         let center = &pixels[(32 * 64 + 32) * 4..][..4];
         let outside = &pixels[(32 * 64 + 8) * 4..][..4];
@@ -4157,12 +6720,12 @@ mod tests {
             height: NonZeroU32::new(32).expect("nonzero height"),
         };
         let target = PageTexture::new_bgra(
-            &runtime.device,
+            runtime.device(),
             size,
             Some("Monel transparency composite test"),
         );
         let extent = PageExtent::new(32.0, 32.0).expect("page extent");
-        let mut scene = VelloScene::new(extent);
+        let mut scene = CherenkovScene::new(extent);
         scene.begin_transparency_layer(1.0);
         scene.fill_rect_with_color(
             Rect::new(0.0, 0.0, 32.0, 32.0),
@@ -4207,12 +6770,12 @@ mod tests {
             .render(
                 &scene.finish_submission(),
                 &target,
-                NativeImageFormat::Bgra8,
+                PixelFormat::Bgra8,
                 false,
             )
             .expect("transparency composite render");
 
-        let pixels = readback_rgba8(&runtime.device, &runtime.queue, &target);
+        let pixels = readback_rgba8(runtime.device(), runtime.queue(), &target);
         let masked_in = &pixels[(16 * 32 + 8) * 4..][..4];
         assert_eq!(masked_in, &[240, 140, 80, 255]);
         let masked_out = &pixels[(16 * 32 + 24) * 4..][..4];
@@ -4231,12 +6794,12 @@ mod tests {
             height: NonZeroU32::new(32).expect("nonzero height"),
         };
         let target = PageTexture::new_bgra(
-            &runtime.device,
+            runtime.device(),
             size,
             Some("Monel transparency state restoration test"),
         );
         let extent = PageExtent::new(32.0, 32.0).expect("page extent");
-        let mut scene = VelloScene::new(extent);
+        let mut scene = CherenkovScene::new(extent);
         scene.set_fill_color(Rgba8 {
             red: 255,
             green: 0,
@@ -4257,12 +6820,12 @@ mod tests {
             .render(
                 &scene.finish_submission(),
                 &target,
-                NativeImageFormat::Bgra8,
+                PixelFormat::Bgra8,
                 false,
             )
             .expect("transparency state restoration render");
 
-        let pixels = readback_rgba8(&runtime.device, &runtime.queue, &target);
+        let pixels = readback_rgba8(runtime.device(), runtime.queue(), &target);
         assert_eq!(&pixels[(8 * 32 + 16) * 4..][..4], &[0, 255, 0, 255]);
         assert_eq!(&pixels[(24 * 32 + 16) * 4..][..4], &[0, 0, 255, 255]);
     }
@@ -4275,12 +6838,12 @@ mod tests {
             height: NonZeroU32::new(128).expect("nonzero height"),
         };
         let target = PageTexture::new_bgra(
-            &runtime.device,
+            runtime.device(),
             size,
             Some("Monel transformed copy composite test"),
         );
         let extent = PageExtent::new(128.0, 128.0).expect("page extent");
-        let mut scene = VelloScene::new(extent);
+        let mut scene = CherenkovScene::new(extent);
         scene.scale(2.0, 2.0);
         scene.fill_rect_with_color(
             Rect::new(0.0, 0.0, 64.0, 64.0),
@@ -4295,7 +6858,7 @@ mod tests {
             .render(
                 &scene.take_submission_scene().finish_submission(),
                 &target,
-                NativeImageFormat::Bgrx8,
+                PixelFormat::Bgrx8,
                 false,
             )
             .expect("initial composite render");
@@ -4337,12 +6900,12 @@ mod tests {
             .render(
                 &scene.finish_submission(),
                 &target,
-                NativeImageFormat::Bgrx8,
+                PixelFormat::Bgrx8,
                 true,
             )
             .expect("transformed copy composite render");
 
-        let pixels = readback_rgba8(&runtime.device, &runtime.queue, &target);
+        let pixels = readback_rgba8(runtime.device(), runtime.queue(), &target);
         assert_eq!(&pixels[(96 * 128 + 36) * 4..][..4], &[255, 255, 255, 255]);
         assert_eq!(&pixels[(32 * 128 + 36) * 4..][..4], &[180, 80, 20, 255]);
     }
@@ -4355,7 +6918,7 @@ mod tests {
             height: NonZeroU32::new(1024).expect("nonzero height"),
         };
         let target = PageTexture::new_bgra(
-            &runtime.device,
+            runtime.device(),
             size,
             Some("Monel translated page tile test"),
         );
@@ -4369,7 +6932,7 @@ mod tests {
             blue: 255,
             alpha: 255,
         };
-        let mut scene = VelloScene::new(extent);
+        let mut scene = CherenkovScene::new(extent);
         scene.scale(2.0, 2.0);
         scene.reset_clip();
         scene.clip_rect(local_tile);
@@ -4395,12 +6958,12 @@ mod tests {
             .render(
                 &scene.take_submission_scene().finish_submission(),
                 &target,
-                NativeImageFormat::Bgrx8,
+                PixelFormat::Bgrx8,
                 false,
             )
             .expect("translated page tile render");
 
-        let pixels = readback_rgba8(&runtime.device, &runtime.queue, &target);
+        let pixels = readback_rgba8(runtime.device(), runtime.queue(), &target);
         assert_eq!(&pixels[(8 * 3024 + 8) * 4..][..4], &[255, 255, 255, 255]);
         assert_eq!(
             &pixels[(512 * 3024 + 1512) * 4..][..4],
@@ -4420,12 +6983,12 @@ mod tests {
             height: NonZeroU32::new(32).expect("nonzero height"),
         };
         let target = PageTexture::new_bgra(
-            &runtime.device,
+            runtime.device(),
             size,
             Some("Monel bounded copy composite test"),
         );
         let extent = PageExtent::new(32.0, 32.0).expect("page extent");
-        let mut first = VelloScene::new(extent);
+        let mut first = CherenkovScene::new(extent);
         first.fill_rect_with_color(
             Rect::new(0.0, 0.0, 32.0, 32.0),
             Rgba8 {
@@ -4439,12 +7002,12 @@ mod tests {
             .render(
                 &first.finish_submission(),
                 &target,
-                NativeImageFormat::Bgra8,
+                PixelFormat::Bgra8,
                 false,
             )
             .expect("initial copy target render");
 
-        let mut second = VelloScene::new(extent);
+        let mut second = CherenkovScene::new(extent);
         second.fill_composited_rect(
             Rect::new(8.0, 8.0, 24.0, 24.0),
             Rgba8 {
@@ -4460,12 +7023,12 @@ mod tests {
             .render(
                 &second.finish_submission(),
                 &target,
-                NativeImageFormat::Bgra8,
+                PixelFormat::Bgra8,
                 true,
             )
             .expect("bounded copy render");
 
-        let pixels = readback_rgba8(&runtime.device, &runtime.queue, &target);
+        let pixels = readback_rgba8(runtime.device(), runtime.queue(), &target);
         assert_eq!(&pixels[(4 * 32 + 4) * 4..][..4], &[20, 80, 180, 255]);
         assert_eq!(&pixels[(16 * 32 + 16) * 4..][..4], &[220, 100, 20, 255]);
         assert_eq!(&pixels[(28 * 32 + 28) * 4..][..4], &[20, 80, 180, 255]);
@@ -4479,12 +7042,12 @@ mod tests {
             height: NonZeroU32::new(1024).expect("nonzero height"),
         };
         let target = PageTexture::new_bgra(
-            &runtime.device,
+            runtime.device(),
             size,
             Some("Monel retina tiled copy composite test"),
         );
         let extent = PageExtent::new(3024.0, 1024.0).expect("page extent");
-        let mut scene = VelloScene::new(extent);
+        let mut scene = CherenkovScene::new(extent);
         scene.scale(2.0, 2.0);
         let tile = Rect::new(0.0, 0.0, 1512.0, 512.0);
         scene.reset_clip();
@@ -4522,12 +7085,12 @@ mod tests {
             .render(
                 &scene.finish_submission(),
                 &target,
-                NativeImageFormat::Bgrx8,
+                PixelFormat::Bgrx8,
                 false,
             )
             .expect("retina tiled copy composite render");
 
-        let pixels = readback_rgba8(&runtime.device, &runtime.queue, &target);
+        let pixels = readback_rgba8(runtime.device(), runtime.queue(), &target);
         for pixel in pixels.as_chunks::<4>().0 {
             assert_eq!(pixel, &[255, 255, 255, 255]);
         }
@@ -4540,9 +7103,9 @@ mod tests {
             width: NonZeroU32::new(16).expect("nonzero width"),
             height: NonZeroU32::new(16).expect("nonzero height"),
         };
-        let target = PageTexture::new_bgra(&runtime.device, size, Some("Monel plus-darker test"));
+        let target = PageTexture::new_bgra(runtime.device(), size, Some("Monel plus-darker test"));
         let extent = PageExtent::new(16.0, 16.0).expect("page extent");
-        let mut scene = VelloScene::new(extent);
+        let mut scene = CherenkovScene::new(extent);
         scene.fill_rect_with_color(
             Rect::new(0.0, 0.0, 16.0, 16.0),
             Rgba8 {
@@ -4567,549 +7130,16 @@ mod tests {
             .render(
                 &scene.finish_submission(),
                 &target,
-                NativeImageFormat::Bgra8,
+                PixelFormat::Bgra8,
                 false,
             )
-            .expect("plus-darker Vello render");
+            .expect("plus-darker Cherenkov render");
 
-        let pixels = readback_rgba8(&runtime.device, &runtime.queue, &target);
+        let pixels = readback_rgba8(runtime.device(), runtime.queue(), &target);
         assert_eq!(
             &pixels[(8 * 16 + 8) * 4..(8 * 16 + 8) * 4 + 4],
             &[26, 77, 128, 255]
         );
-    }
-
-    #[cfg(target_os = "macos")]
-    fn test_surface_with_pixels(
-        width: NonZeroU32,
-        height: NonZeroU32,
-        pixel: impl Fn(u32, u32) -> [u8; 4],
-    ) -> CFRetained<IOSurfaceRef> {
-        let width_property = CFNumber::new_i64(i64::from(width.get()));
-        let height_property = CFNumber::new_i64(i64::from(height.get()));
-        let bytes_per_element_property = CFNumber::new_i64(4);
-        let bgra_pixel_format_property = CFNumber::new_i32(i32::from_be_bytes(*b"BGRA"));
-        let properties = CFDictionary::<CFType, CFType>::from_slices(
-            &[
-                unsafe { kIOSurfaceWidth }.as_ref(),
-                unsafe { kIOSurfaceHeight }.as_ref(),
-                unsafe { kIOSurfaceBytesPerElement }.as_ref(),
-                unsafe { kIOSurfacePixelFormat }.as_ref(),
-            ],
-            &[
-                width_property.as_ref(),
-                height_property.as_ref(),
-                bytes_per_element_property.as_ref(),
-                bgra_pixel_format_property.as_ref(),
-            ],
-        );
-        let surface = unsafe { IOSurfaceRef::new(properties.as_opaque()) }.expect("test IOSurface");
-        assert_eq!(surface.bytes_per_element(), 4);
-        assert_eq!(surface.pixel_format(), u32::from_be_bytes(*b"BGRA"));
-        assert!(surface.alloc_size() >= surface.bytes_per_row() * height.get() as usize);
-        assert_eq!(
-            unsafe { surface.lock(IOSurfaceLockOptions(0), std::ptr::null_mut()) },
-            0
-        );
-        let byte_length = surface.bytes_per_row() * height.get() as usize;
-        let pixels = unsafe {
-            std::slice::from_raw_parts_mut(
-                surface.base_address().as_ptr().cast::<u8>(),
-                byte_length,
-            )
-        };
-        let first_pixel = pixel(0, 0);
-        let bytes_per_row = surface.bytes_per_row();
-        for y in 0..height.get() {
-            for x in 0..width.get() {
-                let offset = y as usize * bytes_per_row + x as usize * 4;
-                pixels[offset..offset + 4].copy_from_slice(&pixel(x, y));
-            }
-        }
-        assert_eq!(
-            unsafe { surface.unlock(IOSurfaceLockOptions(0), std::ptr::null_mut()) },
-            0
-        );
-        assert_eq!(
-            unsafe { surface.lock(IOSurfaceLockOptions(0), std::ptr::null_mut()) },
-            0
-        );
-        let retained_bytes = unsafe {
-            std::slice::from_raw_parts(surface.base_address().as_ptr().cast::<u8>(), byte_length)
-        };
-        assert_eq!(&retained_bytes[..4], &first_pixel);
-        assert_eq!(
-            unsafe { surface.unlock(IOSurfaceLockOptions(0), std::ptr::null_mut()) },
-            0
-        );
-        surface
-    }
-
-    #[cfg(target_os = "macos")]
-    fn premultiplied_test_surface(
-        width: NonZeroU32,
-        height: NonZeroU32,
-    ) -> CFRetained<IOSurfaceRef> {
-        test_surface_with_pixels(width, height, |x, y| {
-            if x == 0 && y == 0 {
-                [32, 64, 96, 128]
-            } else {
-                [0, 0, 0, 0]
-            }
-        })
-    }
-
-    #[cfg(target_os = "macos")]
-    fn assert_imported_metal_pixel(imported: &PageTexture, width: NonZeroU32, height: NonZeroU32) {
-        use wgpu_hal::api::Metal;
-
-        let hal_texture =
-            unsafe { imported.texture().as_hal::<Metal>() }.expect("imported Metal texture");
-        let raw = hal_texture.raw_handle();
-        assert_eq!(raw.pixelFormat(), MTLPixelFormat::BGRA8Unorm);
-        assert_eq!(raw.width(), width.get() as usize);
-        assert_eq!(raw.height(), height.get() as usize);
-        let mut pixels = vec![0_u8; width.get() as usize * height.get() as usize * 4];
-        let pointer =
-            std::ptr::NonNull::new(pixels.as_mut_ptr().cast()).expect("test pixel buffer");
-        unsafe {
-            raw.getBytes_bytesPerRow_fromRegion_mipmapLevel(
-                pointer,
-                width.get() as usize * 4,
-                MTLRegion {
-                    origin: MTLOrigin { x: 0, y: 0, z: 0 },
-                    size: MTLSize {
-                        width: width.get() as usize,
-                        height: height.get() as usize,
-                        depth: 1,
-                    },
-                },
-                0,
-            );
-        }
-        assert_eq!(&pixels[..4], &[32, 64, 96, 128]);
-    }
-
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn imported_iosurface_preserves_premultiplied_alpha() {
-        let mut runtime = RenderRuntime::new().expect("real Monel render runtime");
-        let width = NonZeroU32::new(16).expect("nonzero width");
-        let height = NonZeroU32::new(16).expect("nonzero height");
-        let surface = premultiplied_test_surface(width, height);
-
-        let imported = unsafe {
-            runtime.import_iosurface(
-                CFRetained::as_ptr(&surface).as_ptr(),
-                width,
-                height,
-                NativeImageFormat::Bgra8,
-            )
-        };
-        assert_imported_metal_pixel(&imported, width, height);
-        let imported_pixels = readback_rgba8(&runtime.device, &runtime.queue, &imported);
-        assert_eq!(&imported_pixels[..4], &[32, 64, 96, 128]);
-        let rgba =
-            runtime.create_rgba_texture(RenderSize { width, height }, "Monel IOSurface alpha test");
-        runtime.bgra_to_rgba.convert(
-            &runtime.device,
-            &runtime.queue,
-            imported.texture(),
-            &rgba,
-            imported.size(),
-        );
-        runtime
-            .device
-            .poll(wgpu::PollType::wait_indefinitely())
-            .expect("IOSurface conversion completion");
-        let rgba = PageTexture::from_imported(rgba, RenderSize { width, height });
-        let pixels = readback_rgba8(&runtime.device, &runtime.queue, &rgba);
-        assert_eq!(&pixels[..4], &[96, 64, 32, 128]);
-
-        let mut scene =
-            VelloScene::new(PageExtent::new(16.0, 16.0).expect("external image extent"));
-        scene.set_fill_color(Rgba8 {
-            red: 36,
-            green: 27,
-            blue: 60,
-            alpha: 255,
-        });
-        scene.fill_rect(Rect::new(0.0, 0.0, 16.0, 16.0));
-        scene.draw_external_image(
-            NativeImageDescriptor::from_bridge(
-                CFRetained::as_ptr(&surface).as_ptr() as usize,
-                width.get(),
-                height.get(),
-                2,
-                0,
-                0,
-                0,
-            ),
-            ExternalImageDraw {
-                destination: Rect::new(0.0, 0.0, 16.0, 16.0),
-                image_transform: Transform2d::IDENTITY,
-                interpolation_quality: 2,
-                composite_operator: 2,
-                blend_mode: 1,
-            },
-        );
-        let target = PageTexture::new_bgra(
-            &runtime.device,
-            RenderSize { width, height },
-            Some("Monel IOSurface Vello sampling test"),
-        );
-        runtime
-            .render(
-                &scene.finish_submission(),
-                &target,
-                NativeImageFormat::Bgra8,
-                false,
-            )
-            .expect("external image Vello render");
-        let pixels = readback_rgba8(&runtime.device, &runtime.queue, &target);
-        assert_eq!(&pixels[..4], &[62, 77, 114, 255]);
-        assert_eq!(&pixels[8 * 4..8 * 4 + 4], &[60, 27, 36, 255]);
-    }
-
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn imported_iosurface_preserves_complete_previous_submission() {
-        let mut runtime = RenderRuntime::new().expect("real Monel render runtime");
-        let width = NonZeroU32::new(16).expect("nonzero width");
-        let height = NonZeroU32::new(16).expect("nonzero height");
-        let surface = premultiplied_test_surface(width, height);
-        let target = unsafe {
-            runtime.import_iosurface(
-                CFRetained::as_ptr(&surface).as_ptr(),
-                width,
-                height,
-                NativeImageFormat::Bgra8,
-            )
-        };
-        let extent = PageExtent::new(16.0, 16.0).expect("IOSurface page extent");
-
-        let mut first = VelloScene::new(extent);
-        first.fill_rect_with_color(
-            Rect::new(0.0, 0.0, 16.0, 16.0),
-            Rgba8 {
-                red: 180,
-                green: 20,
-                blue: 30,
-                alpha: 255,
-            },
-        );
-        runtime
-            .render(
-                &first.finish_submission(),
-                &target,
-                NativeImageFormat::Bgra8,
-                false,
-            )
-            .expect("initial imported IOSurface render");
-
-        let mut second = VelloScene::new(extent);
-        second.fill_rect_with_color(
-            Rect::new(8.0, 8.0, 16.0, 16.0),
-            Rgba8 {
-                red: 10,
-                green: 80,
-                blue: 210,
-                alpha: 255,
-            },
-        );
-        runtime
-            .render(
-                &second.finish_submission(),
-                &target,
-                NativeImageFormat::Bgra8,
-                true,
-            )
-            .expect("incremental imported IOSurface render");
-
-        let pixels = readback_rgba8(&runtime.device, &runtime.queue, &target);
-        assert_eq!(&pixels[(2 * 16 + 2) * 4..][..4], &[30, 20, 180, 255]);
-        assert_eq!(&pixels[(12 * 16 + 12) * 4..][..4], &[210, 80, 10, 255]);
-    }
-
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn bgra_copy_replaces_transparent_pixels_without_touching_pixels_outside_destination() {
-        let mut runtime = RenderRuntime::new().expect("real Monel render runtime");
-        let width = NonZeroU32::new(16).expect("nonzero width");
-        let height = NonZeroU32::new(16).expect("nonzero height");
-        let source_surface = test_surface_with_pixels(width, height, |x, _| {
-            if x < 8 {
-                [0, 0, 0, 0]
-            } else {
-                [20, 40, 200, 255]
-            }
-        });
-        let target_surface = premultiplied_test_surface(width, height);
-        let target = unsafe {
-            runtime.import_iosurface(
-                CFRetained::as_ptr(&target_surface).as_ptr(),
-                width,
-                height,
-                NativeImageFormat::Bgra8,
-            )
-        };
-        let extent = PageExtent::new(16.0, 16.0).expect("IOSurface page extent");
-
-        let mut stale_target = VelloScene::new(extent);
-        stale_target.fill_rect_with_color(
-            Rect::new(0.0, 0.0, 16.0, 16.0),
-            Rgba8 {
-                red: 90,
-                green: 60,
-                blue: 30,
-                alpha: 255,
-            },
-        );
-        runtime
-            .render(
-                &stale_target.finish_submission(),
-                &target,
-                NativeImageFormat::Bgra8,
-                false,
-            )
-            .expect("stale target IOSurface render");
-
-        let mut update = VelloScene::new(extent);
-        update.draw_external_image(
-            NativeImageDescriptor::from_bridge(
-                CFRetained::as_ptr(&source_surface).as_ptr() as usize,
-                width.get(),
-                height.get(),
-                2,
-                0,
-                0,
-                0,
-            ),
-            ExternalImageDraw {
-                destination: Rect::new(4.0, 4.0, 12.0, 12.0),
-                image_transform: Transform2d {
-                    a: 0.5,
-                    b: 0.0,
-                    c: 0.0,
-                    d: 0.5,
-                    e: 4.0,
-                    f: 4.0,
-                },
-                interpolation_quality: 0,
-                composite_operator: 1,
-                blend_mode: 1,
-            },
-        );
-        runtime
-            .render(
-                &update.finish_submission(),
-                &target,
-                NativeImageFormat::Bgra8,
-                true,
-            )
-            .expect("BGRA copy render");
-
-        let pixels = readback_rgba8(&runtime.device, &runtime.queue, &target);
-        assert_eq!(&pixels[(2 * 16 + 2) * 4..][..4], &[30, 60, 90, 255]);
-        assert_eq!(&pixels[(8 * 16 + 5) * 4..][..4], &[0, 0, 0, 0]);
-        assert_eq!(&pixels[(8 * 16 + 10) * 4..][..4], &[20, 40, 200, 255]);
-        assert_eq!(&pixels[(14 * 16 + 14) * 4..][..4], &[30, 60, 90, 255]);
-    }
-
-    #[cfg(target_os = "macos")]
-    fn render_retina_copy_forward_source(
-        runtime: &mut RenderRuntime,
-        target: &PageTexture,
-        extent: PageExtent,
-    ) {
-        let mut scene = VelloScene::new(extent);
-        for (rect, color) in [
-            (
-                Rect::new(0.0, 0.0, 3024.0, 1536.0),
-                Rgba8 {
-                    red: 248,
-                    green: 249,
-                    blue: 250,
-                    alpha: 255,
-                },
-            ),
-            (
-                Rect::new(2000.0, 0.0, 3024.0, 1536.0),
-                Rgba8 {
-                    red: 52,
-                    green: 168,
-                    blue: 83,
-                    alpha: 255,
-                },
-            ),
-            (
-                Rect::new(0.0, 1100.0, 3024.0, 1536.0),
-                Rgba8 {
-                    red: 251,
-                    green: 188,
-                    blue: 4,
-                    alpha: 255,
-                },
-            ),
-        ] {
-            scene.fill_rect_with_color(rect, color);
-        }
-        runtime
-            .render(
-                &scene.finish_submission(),
-                target,
-                NativeImageFormat::Bgrx8,
-                false,
-            )
-            .expect("source IOSurface render");
-    }
-
-    #[cfg(target_os = "macos")]
-    fn render_retina_copy_forward_update(
-        runtime: &mut RenderRuntime,
-        target: &PageTexture,
-        source_handle: usize,
-        size: RenderSize,
-        extent: PageExtent,
-        preserve_contents: bool,
-    ) {
-        let mut scene = VelloScene::new(extent);
-        scene.scale(2.0, 2.0);
-        scene.draw_external_image(
-            NativeImageDescriptor::from_bridge(
-                source_handle,
-                size.width.get(),
-                size.height.get(),
-                1,
-                0,
-                0,
-                0,
-            ),
-            ExternalImageDraw {
-                destination: Rect::new(0.0, 0.0, 1512.0, 768.0),
-                image_transform: Transform2d {
-                    a: 0.5,
-                    b: 0.0,
-                    c: 0.0,
-                    d: 0.5,
-                    e: 0.0,
-                    f: 0.0,
-                },
-                interpolation_quality: 2,
-                composite_operator: 1,
-                blend_mode: 1,
-            },
-        );
-        scene.clip_rect(Rect::new(164.0, 0.0, 816.0, 768.0));
-        scene.fill_rect_with_color(
-            Rect::new(164.0, 149.0, 816.0, 363.0),
-            Rgba8 {
-                red: 66,
-                green: 133,
-                blue: 244,
-                alpha: 255,
-            },
-        );
-        runtime
-            .render(
-                &scene.take_submission_scene().finish_submission(),
-                target,
-                NativeImageFormat::Bgrx8,
-                preserve_contents,
-            )
-            .expect("copy-forward IOSurface render");
-    }
-
-    #[cfg(target_os = "macos")]
-    fn assert_retina_copy_forward_pixels(runtime: &RenderRuntime, target: &PageTexture) {
-        let pixels = readback_rgba8(&runtime.device, &runtime.queue, target);
-        assert_eq!(
-            &pixels[(100 * 3024 + 100) * 4..][..4],
-            &[250, 249, 248, 255]
-        );
-        assert_eq!(&pixels[(500 * 3024 + 2500) * 4..][..4], &[83, 168, 52, 255]);
-        assert_eq!(&pixels[(1300 * 3024 + 100) * 4..][..4], &[4, 188, 251, 255]);
-        assert_eq!(
-            &pixels[(500 * 3024 + 1000) * 4..][..4],
-            &[244, 133, 66, 255]
-        );
-    }
-
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn retina_imported_iosurface_copy_forward_covers_the_complete_backing_store() {
-        let mut runtime = RenderRuntime::new().expect("real Monel render runtime");
-        let width = NonZeroU32::new(3024).expect("nonzero width");
-        let height = NonZeroU32::new(1536).expect("nonzero height");
-        let source_surface = premultiplied_test_surface(width, height);
-        let target_surface = premultiplied_test_surface(width, height);
-        let source = unsafe {
-            runtime.import_iosurface(
-                CFRetained::as_ptr(&source_surface).as_ptr(),
-                width,
-                height,
-                NativeImageFormat::Bgrx8,
-            )
-        };
-        let target = unsafe {
-            runtime.import_iosurface(
-                CFRetained::as_ptr(&target_surface).as_ptr(),
-                width,
-                height,
-                NativeImageFormat::Bgrx8,
-            )
-        };
-        let size = RenderSize { width, height };
-        let physical_extent = PageExtent::new(3024.0, 1536.0).expect("physical page extent");
-        render_retina_copy_forward_source(&mut runtime, &source, physical_extent);
-
-        let mut stale_target_scene = VelloScene::new(physical_extent);
-        stale_target_scene.fill_rect_with_color(
-            Rect::new(0.0, 0.0, 3024.0, 1536.0),
-            Rgba8 {
-                red: 255,
-                green: 47,
-                blue: 146,
-                alpha: 255,
-            },
-        );
-        runtime
-            .render(
-                &stale_target_scene.finish_submission(),
-                &target,
-                NativeImageFormat::Bgrx8,
-                false,
-            )
-            .expect("stale target IOSurface render");
-
-        render_retina_copy_forward_update(
-            &mut runtime,
-            &target,
-            CFRetained::as_ptr(&source_surface).as_ptr() as usize,
-            size,
-            physical_extent,
-            true,
-        );
-        assert_retina_copy_forward_pixels(&runtime, &target);
-
-        let cold_target_surface = premultiplied_test_surface(width, height);
-        let cold_target = unsafe {
-            runtime.import_iosurface(
-                CFRetained::as_ptr(&cold_target_surface).as_ptr(),
-                width,
-                height,
-                NativeImageFormat::Bgrx8,
-            )
-        };
-        render_retina_copy_forward_update(
-            &mut runtime,
-            &cold_target,
-            CFRetained::as_ptr(&source_surface).as_ptr() as usize,
-            size,
-            physical_extent,
-            false,
-        );
-        assert_retina_copy_forward_pixels(&runtime, &cold_target);
     }
 
     #[test]
@@ -5119,10 +7149,13 @@ mod tests {
             width: NonZeroU32::new(32).expect("nonzero width"),
             height: NonZeroU32::new(32).expect("nonzero height"),
         };
-        let target =
-            PageTexture::new_bgra(&runtime.device, size, Some("Monel color matrix style test"));
+        let target = PageTexture::new_bgra(
+            runtime.device(),
+            size,
+            Some("Monel color matrix style test"),
+        );
         let extent = PageExtent::new(32.0, 32.0).expect("page extent");
-        let mut scene = VelloScene::new(extent);
+        let mut scene = CherenkovScene::new(extent);
         scene.set_graphics_color_matrix([
             0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
             0.0, 1.0, 0.0,
@@ -5142,12 +7175,12 @@ mod tests {
             .render(
                 &scene.finish_submission(),
                 &target,
-                NativeImageFormat::Bgra8,
+                PixelFormat::Bgra8,
                 false,
             )
             .expect("color matrix style render");
 
-        let pixels = readback_rgba8(&runtime.device, &runtime.queue, &target);
+        let pixels = readback_rgba8(runtime.device(), runtime.queue(), &target);
         assert_eq!(
             &pixels[(16 * 32 + 16) * 4..(16 * 32 + 16) * 4 + 4],
             &[200, 40, 20, 255]
@@ -5166,9 +7199,9 @@ mod tests {
             height: NonZeroU32::new(16).expect("nonzero height"),
         };
         let target =
-            PageTexture::new_bgra(&runtime.device, size, Some("Monel luminance mask test"));
+            PageTexture::new_bgra(runtime.device(), size, Some("Monel luminance mask test"));
         let extent = PageExtent::new(16.0, 16.0).expect("page extent");
-        let mut scene = VelloScene::new(extent);
+        let mut scene = CherenkovScene::new(extent);
         scene.fill_rect_with_color(
             Rect::new(0.0, 0.0, 16.0, 16.0),
             Rgba8 {
@@ -5182,15 +7215,15 @@ mod tests {
             .render(
                 &scene.finish_submission(),
                 &target,
-                NativeImageFormat::Bgra8,
+                PixelFormat::Bgra8,
                 false,
             )
             .expect("luminance mask source render");
         runtime
-            .convert_to_luminance_mask(&target, NativeImageFormat::Bgra8)
+            .convert_to_luminance_mask(&target, PixelFormat::Bgra8)
             .expect("GPU luminance mask conversion");
 
-        let pixels = readback_rgba8(&runtime.device, &runtime.queue, &target);
+        let pixels = readback_rgba8(runtime.device(), runtime.queue(), &target);
         assert_eq!(
             &pixels[(8 * 16 + 8) * 4..(8 * 16 + 8) * 4 + 4],
             &[0, 0, 0, 36]
@@ -5204,10 +7237,13 @@ mod tests {
             width: NonZeroU32::new(32).expect("nonzero width"),
             height: NonZeroU32::new(32).expect("nonzero height"),
         };
-        let target =
-            PageTexture::new_bgra(&runtime.device, size, Some("Monel component transfer test"));
+        let target = PageTexture::new_bgra(
+            runtime.device(),
+            size,
+            Some("Monel component transfer test"),
+        );
         let extent = PageExtent::new(32.0, 32.0).expect("page extent");
-        let mut scene = VelloScene::new(extent);
+        let mut scene = CherenkovScene::new(extent);
         let transfer = Box::new(std::array::from_fn(|index| match index / 256 {
             0 => u8::MAX - u8::try_from(index).expect("red table index"),
             _ => u8::try_from(index % 256).expect("component table index"),
@@ -5228,12 +7264,12 @@ mod tests {
             .render(
                 &scene.finish_submission(),
                 &target,
-                NativeImageFormat::Bgra8,
+                PixelFormat::Bgra8,
                 false,
             )
             .expect("component transfer render");
 
-        let pixels = readback_rgba8(&runtime.device, &runtime.queue, &target);
+        let pixels = readback_rgba8(runtime.device(), runtime.queue(), &target);
         assert_eq!(
             &pixels[(16 * 32 + 16) * 4..(16 * 32 + 16) * 4 + 4],
             &[20, 40, 55, 255]
@@ -5247,10 +7283,13 @@ mod tests {
             width: NonZeroU32::new(64).expect("nonzero width"),
             height: NonZeroU32::new(64).expect("nonzero height"),
         };
-        let target =
-            PageTexture::new_bgra(&runtime.device, size, Some("Monel drop shadow filter test"));
+        let target = PageTexture::new_bgra(
+            runtime.device(),
+            size,
+            Some("Monel drop shadow filter test"),
+        );
         let extent = PageExtent::new(64.0, 64.0).expect("page extent");
-        let mut scene = VelloScene::new(extent);
+        let mut scene = CherenkovScene::new(extent);
         scene.set_graphics_drop_shadow(
             12.0,
             8.0,
@@ -5278,18 +7317,438 @@ mod tests {
             .render(
                 &scene.finish_submission(),
                 &target,
-                NativeImageFormat::Bgra8,
+                PixelFormat::Bgra8,
                 false,
             )
             .expect("drop shadow filter render");
 
-        let pixels = readback_rgba8(&runtime.device, &runtime.queue, &target);
+        let pixels = readback_rgba8(runtime.device(), runtime.queue(), &target);
         assert_eq!(
             &pixels[(20 * 64 + 20) * 4..(20 * 64 + 20) * 4 + 4],
             &[240, 160, 20, 255]
         );
-        let shadow = &pixels[(26 * 64 + 36) * 4..(26 * 64 + 36) * 4 + 4];
+        let shadow = &pixels[(26 * 64 + 36) * 4..][..4];
         assert!(shadow[2] > 0);
         assert!(shadow[3] > 0);
+    }
+
+    #[test]
+    fn hdr_rgba16f_preserves_extended_range_above_one() {
+        let mut runtime = RenderRuntime::new().expect("real Monel render runtime");
+        let size = RenderSize {
+            width: NonZeroU32::new(16).expect("nonzero width"),
+            height: NonZeroU32::new(16).expect("nonzero height"),
+        };
+        let target = PageTexture::new_with_format(
+            runtime.device(),
+            size,
+            Some("Monel HDR Rgba16F target"),
+            wgpu::TextureFormat::Rgba16Float,
+        );
+        let mut scene = CherenkovScene::new(PageExtent::new(16.0, 16.0).expect("page extent"));
+        scene.fill_rect_with_color_f32(
+            Rect::new(0.0, 0.0, 16.0, 16.0),
+            ColorF32 {
+                r: 3.0,
+                g: 1.5,
+                b: 0.5,
+                a: 1.0,
+                space: ColorSpace::LinearDisplayP3,
+            },
+        );
+        runtime
+            .render(
+                &scene.finish_submission(),
+                &target,
+                PixelFormat::Rgba16F,
+                false,
+            )
+            .expect("HDR Rgba16F render");
+        let pixels = readback_rgba16f(runtime.device(), runtime.queue(), &target);
+        let center = pixels[8 * 16 + 8];
+        assert!(center[0] > 2.9, "HDR red clamped: {center:?}");
+        assert!(center[1] > 1.4, "HDR green clamped: {center:?}");
+        assert!(
+            (center[2] - 0.5).abs() < 0.05,
+            "HDR blue mismatch: {center:?}"
+        );
+        assert!(
+            (center[3] - 1.0).abs() < 0.01,
+            "HDR alpha mismatch: {center:?}"
+        );
+    }
+
+    #[test]
+    fn rgb10a2_presents_ten_bit_display_p3_output() {
+        let mut runtime = RenderRuntime::new().expect("real Monel render runtime");
+        let size = RenderSize {
+            width: NonZeroU32::new(16).expect("nonzero width"),
+            height: NonZeroU32::new(16).expect("nonzero height"),
+        };
+        let target = PageTexture::new_with_format(
+            runtime.device(),
+            size,
+            Some("Monel RGB10A2 target"),
+            wgpu::TextureFormat::Rgb10a2Unorm,
+        );
+        let mut scene = CherenkovScene::new(PageExtent::new(16.0, 16.0).expect("page extent"));
+        scene.fill_rect_with_color_f32(
+            Rect::new(0.0, 0.0, 16.0, 16.0),
+            ColorF32 {
+                r: 1.0,
+                g: 0.5,
+                b: 0.25,
+                a: 1.0,
+                space: ColorSpace::DisplayP3,
+            },
+        );
+        runtime
+            .render(
+                &scene.finish_submission(),
+                &target,
+                PixelFormat::Rgb10,
+                false,
+            )
+            .expect("RGB10A2 render");
+        let pixels = readback_rgb10a2(runtime.device(), runtime.queue(), &target);
+        let center = pixels[8 * 16 + 8];
+        assert!(center[0] >= 1020, "10-bit red mismatch: {center:?}");
+        assert!(
+            (500..=525).contains(&center[1]),
+            "10-bit green mismatch: {center:?}"
+        );
+        assert!(
+            (245..=265).contains(&center[2]),
+            "10-bit blue mismatch: {center:?}"
+        );
+        assert_eq!(center[3], 3, "2-bit alpha mismatch: {center:?}");
+    }
+
+    #[test]
+    fn filtrate_gaussian_blur_and_analytic_box_shadow_render_on_gpu() {
+        let mut runtime = RenderRuntime::new().expect("real Monel render runtime");
+        let size = RenderSize {
+            width: NonZeroU32::new(64).expect("nonzero width"),
+            height: NonZeroU32::new(64).expect("nonzero height"),
+        };
+        let target = PageTexture::new(
+            runtime.device(),
+            size,
+            Some("Monel filtrate blur + box shadow test"),
+        );
+        let extent = PageExtent::new(64.0, 64.0).expect("page extent");
+        let mut scene = CherenkovScene::new(extent);
+        scene.draw_box_shadow(
+            Rect::new(16.0, 16.0, 36.0, 36.0),
+            RoundedRectRadii::from_single_radius(6.0),
+            6.0,
+            6.0,
+            8.0,
+            0.0,
+            ColorF32::srgb(0.0, 0.0, 1.0, 1.0),
+            false,
+        );
+        scene.set_graphics_gaussian_blur(2.0, 2.0);
+        scene.begin_transparency_layer(1.0);
+        scene.set_fill_color(Rgba8 {
+            red: 0,
+            green: 255,
+            blue: 0,
+            alpha: 255,
+        });
+        scene.fill_rounded_rect(
+            Rect::new(16.0, 16.0, 36.0, 36.0),
+            RoundedRectRadii::from_single_radius(6.0),
+        );
+        scene.end_transparency_layer();
+        runtime
+            .render(
+                &scene.finish_submission(),
+                &target,
+                PixelFormat::Rgba8,
+                false,
+            )
+            .expect("filtrate blur + analytic box shadow render");
+        let pixels = readback_rgba8(runtime.device(), runtime.queue(), &target);
+        let center = &pixels[(26 * 64 + 26) * 4..][..4];
+        assert!(
+            center[1] > 200,
+            "rounded rect center should be green: {center:?}"
+        );
+        let shadow = &pixels[(42 * 64 + 42) * 4..][..4];
+        assert!(
+            shadow[2] > 0 && shadow[3] > 0,
+            "analytic box shadow missing: {shadow:?}"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_dmabuf_allocate_upload_render_and_readback_roundtrip() {
+        use std::os::fd::AsRawFd;
+
+        use crate::scene::NativeImageDescriptor;
+
+        let mut runtime = RenderRuntime::new().expect("real Monel render runtime");
+        let allocated = runtime
+            .allocate_external_image(16, 16, PixelFormat::Bgra8)
+            .expect("allocate Linux Vulkan DMA-BUF");
+        assert_eq!(allocated.width.get(), 16);
+        assert_eq!(allocated.height.get(), 16);
+        assert!(allocated.stride >= 16 * 4);
+
+        let raw_fd = usize::try_from(allocated.fd.as_raw_fd()).expect("non-negative DMA-BUF fd");
+        let descriptor = NativeImageDescriptor::from_bridge(
+            raw_fd,
+            allocated.width.get(),
+            allocated.height.get(),
+            allocated.format,
+            allocated.modifier,
+            allocated.stride,
+            allocated.offset,
+        );
+
+        let mut uploaded = vec![0_u8; 16 * 16 * 4];
+        for px in uploaded.as_chunks_mut::<4>().0 {
+            *px = [20, 40, 220, 255];
+        }
+        unsafe { runtime.upload_external_image(descriptor, &uploaded) }
+            .expect("upload to Linux DMA-BUF");
+        let after_upload = unsafe { runtime.readback_external_image(descriptor) }
+            .expect("readback uploaded Linux DMA-BUF");
+        assert_eq!(after_upload, uploaded);
+
+        let (target, format) = unsafe { runtime.import_native_render_target(descriptor) };
+        let extent = PageExtent::new(16.0, 16.0).expect("extent");
+        let mut scene = CherenkovScene::new(extent);
+        scene.set_fill_color(Rgba8 {
+            red: 0,
+            green: 255,
+            blue: 0,
+            alpha: 255,
+        });
+        scene.fill_rect(Rect::new(4.0, 4.0, 12.0, 12.0));
+        runtime
+            .render(&scene.finish_submission(), &target, format, true)
+            .expect("render preserved onto Linux DMA-BUF");
+
+        let after_render = unsafe { runtime.readback_external_image(descriptor) }
+            .expect("readback rendered Linux DMA-BUF");
+        assert_eq!(
+            &after_render[0..4],
+            &[20, 40, 220, 255],
+            "outer corner should preserve uploaded BGRA pixel"
+        );
+        assert_eq!(
+            &after_render[(8 * 16 + 8) * 4..][..4],
+            &[0, 255, 0, 255],
+            "center should contain rendered green BGRA pixel"
+        );
+    }
+
+    #[test]
+    fn unregistered_font_and_corrupted_font_fail_cleanly_without_poisoning_runtime() {
+        let mut runtime = RenderRuntime::new().expect("real Monel render runtime");
+        assert!(matches!(
+            runtime.register_font(42, b"not-a-valid-ttf-font", 0),
+            Err(RenderRuntimeError::Resource(_))
+        ));
+
+        let size = RenderSize {
+            width: NonZeroU32::new(16).expect("nonzero width"),
+            height: NonZeroU32::new(16).expect("nonzero height"),
+        };
+        let target = PageTexture::new(
+            runtime.device(),
+            size,
+            Some("Monel unregistered font test target"),
+        );
+        let extent = PageExtent::new(16.0, 16.0).expect("page extent");
+        let mut bad_scene = CherenkovScene::new(extent);
+        bad_scene.draw_glyph_run(
+            999_999,
+            12.0,
+            &[crate::scene::PositionedGlyph {
+                glyph_id: 1,
+                x: 2.0,
+                y: 12.0,
+            }],
+            &[],
+            0.0,
+            0.0,
+        );
+        assert!(matches!(
+            runtime.render(
+                &bad_scene.finish_submission(),
+                &target,
+                PixelFormat::Rgba8,
+                false,
+            ),
+            Err(RenderRuntimeError::InvalidFont(999_999))
+        ));
+
+        // Verify the render thread remains healthy after both error paths.
+        let mut recovery_scene = CherenkovScene::new(extent);
+        recovery_scene.fill_rect_with_color(
+            Rect::new(0.0, 0.0, 16.0, 16.0),
+            Rgba8 {
+                red: 12,
+                green: 200,
+                blue: 80,
+                alpha: 255,
+            },
+        );
+        runtime
+            .render(
+                &recovery_scene.finish_submission(),
+                &target,
+                PixelFormat::Rgba8,
+                false,
+            )
+            .expect("runtime must recover after rejected font operations");
+        let pixels = readback_rgba8(runtime.device(), runtime.queue(), &target);
+        assert_eq!(&pixels[0..4], &[12, 200, 80, 255]);
+    }
+
+    #[test]
+    fn luminance_mask_rejects_unsupported_hdr_and_ten_bit_formats() {
+        let mut runtime = RenderRuntime::new().expect("real Monel render runtime");
+        let size = RenderSize {
+            width: NonZeroU32::new(8).expect("nonzero width"),
+            height: NonZeroU32::new(8).expect("nonzero height"),
+        };
+        let hdr_target = PageTexture::new_with_format(
+            runtime.device(),
+            size,
+            Some("Monel unsupported luminance mask hdr"),
+            wgpu::TextureFormat::Rgba16Float,
+        );
+        assert!(matches!(
+            runtime.convert_to_luminance_mask(&hdr_target, PixelFormat::Rgba16F),
+            Err(RenderRuntimeError::UnsupportedFormat(PixelFormat::Rgba16F))
+        ));
+
+        let ten_bit_target = PageTexture::new_with_format(
+            runtime.device(),
+            size,
+            Some("Monel unsupported luminance mask rgb10"),
+            wgpu::TextureFormat::Rgb10a2Unorm,
+        );
+        assert!(matches!(
+            runtime.convert_to_luminance_mask(&ten_bit_target, PixelFormat::Rgb10),
+            Err(RenderRuntimeError::UnsupportedFormat(PixelFormat::Rgb10))
+        ));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_dmabuf_rejects_zero_oversized_and_mismatched_uploads() {
+        use std::os::fd::AsRawFd;
+
+        use crate::scene::NativeImageDescriptor;
+
+        let runtime = RenderRuntime::new().expect("real Monel render runtime");
+        assert!(matches!(
+            runtime.allocate_external_image(0, 16, PixelFormat::Bgra8),
+            Err(RenderRuntimeError::ExternalImage(_))
+        ));
+        assert!(matches!(
+            runtime.allocate_external_image(16, 0, PixelFormat::Bgra8),
+            Err(RenderRuntimeError::ExternalImage(_))
+        ));
+        assert!(matches!(
+            runtime.allocate_external_image(u32::MAX, 16, PixelFormat::Bgra8),
+            Err(RenderRuntimeError::ExternalImage(_))
+        ));
+        assert!(matches!(
+            runtime.allocate_external_image(16, u32::MAX, PixelFormat::Bgra8),
+            Err(RenderRuntimeError::ExternalImage(_))
+        ));
+
+        let allocated = runtime
+            .allocate_external_image(8, 8, PixelFormat::Bgra8)
+            .expect("allocate valid Linux DMA-BUF");
+        let raw_fd = usize::try_from(allocated.fd.as_raw_fd()).expect("non-negative DMA-BUF fd");
+        let descriptor = NativeImageDescriptor::from_bridge(
+            raw_fd,
+            allocated.width.get(),
+            allocated.height.get(),
+            allocated.format,
+            allocated.modifier,
+            allocated.stride,
+            allocated.offset,
+        );
+        assert!(matches!(
+            unsafe { runtime.upload_external_image(descriptor, &[0_u8; 16]) },
+            Err(RenderRuntimeError::ExternalImage(_))
+        ));
+        assert!(matches!(
+            unsafe { runtime.upload_external_image(descriptor, &[0_u8; 8 * 8 * 4 + 4]) },
+            Err(RenderRuntimeError::ExternalImage(_))
+        ));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[should_panic(expected = "DMA-BUF")]
+    fn linux_dmabuf_import_rejects_closed_file_descriptor() {
+        use std::os::fd::{FromRawFd, IntoRawFd};
+
+        use crate::scene::NativeImageDescriptor;
+
+        let runtime = RenderRuntime::new().expect("real Monel render runtime");
+        let allocated = runtime
+            .allocate_external_image(8, 8, PixelFormat::Bgra8)
+            .expect("allocate temporary Linux DMA-BUF");
+        let raw_fd = allocated.fd.into_raw_fd();
+        // Close the fd before attempting import so Vulkan/dup sees EBADF.
+        drop(unsafe { std::os::fd::OwnedFd::from_raw_fd(raw_fd) });
+        let descriptor = NativeImageDescriptor::from_bridge(
+            usize::try_from(raw_fd).expect("non-negative fd"),
+            allocated.width.get(),
+            allocated.height.get(),
+            allocated.format,
+            allocated.modifier,
+            allocated.stride,
+            allocated.offset,
+        );
+        let _ = unsafe { runtime.import_native_render_target(descriptor) };
+    }
+
+    #[test]
+    fn rapid_runtime_create_render_and_drop_teardown_cycles_succeed() {
+        let size = RenderSize {
+            width: NonZeroU32::new(32).expect("nonzero width"),
+            height: NonZeroU32::new(32).expect("nonzero height"),
+        };
+        let extent = PageExtent::new(32.0, 32.0).expect("page extent");
+        for cycle in 0..6_u8 {
+            let mut runtime = RenderRuntime::new().expect("create Monel render runtime");
+            let target =
+                PageTexture::new(runtime.device(), size, Some("Monel teardown cycle target"));
+            let mut scene = CherenkovScene::new(extent);
+            let red = 40_u8.saturating_add(cycle.saturating_mul(30));
+            scene.fill_rect_with_color(
+                Rect::new(0.0, 0.0, 32.0, 32.0),
+                Rgba8 {
+                    red,
+                    green: 90,
+                    blue: 180,
+                    alpha: 255,
+                },
+            );
+            runtime
+                .render(
+                    &scene.finish_submission(),
+                    &target,
+                    PixelFormat::Rgba8,
+                    false,
+                )
+                .expect("render in teardown cycle");
+            let pixels = readback_rgba8(runtime.device(), runtime.queue(), &target);
+            assert_eq!(&pixels[(16 * 32 + 16) * 4..][..4], &[red, 90, 180, 255]);
+            drop(target);
+            drop(runtime);
+        }
     }
 }
