@@ -16,7 +16,7 @@ use waterkit_passkey::{
 use waterkit_permission::{Permission, PermissionError, PermissionStatus};
 use waterkit_regional::{RegionalContext, SystemSettingsContext};
 use waterkit_share::{ShareError, ShareResult, ShareSheet};
-use waterkit_system::{ConnectivityInfo, SystemLoad, ThermalState};
+use waterkit_system::{Connectivity, SystemError, SystemLoad, ThermalState};
 
 /// Direct `WaterKit` permission service owned by `UIProcess`.
 #[derive(Debug, Default)]
@@ -245,19 +245,31 @@ impl Default for RegionalService {
 pub struct SystemService;
 
 impl SystemService {
-    /// Returns the current native connectivity snapshot.
-    pub fn connectivity(&self) -> ConnectivityInfo {
-        waterkit_system::connectivity()
+    /// Follows the current native connectivity state.
+    ///
+    /// # Errors
+    ///
+    /// Returns the typed native system failure.
+    pub async fn connectivity(&self) -> Result<Connectivity, SystemError> {
+        waterkit_system::connectivity().await
     }
 
-    /// Returns the current native thermal state.
-    pub fn thermal_state(&self) -> ThermalState {
+    /// Returns the current native thermal state, when exposed by the platform.
+    ///
+    /// # Errors
+    ///
+    /// Returns the typed native system failure.
+    pub fn thermal_state(&self) -> Result<Option<ThermalState>, SystemError> {
         waterkit_system::thermal_state()
     }
 
     /// Returns the current native CPU and memory load.
-    pub fn load(&self) -> SystemLoad {
-        waterkit_system::load()
+    ///
+    /// # Errors
+    ///
+    /// Returns the typed native system failure.
+    pub async fn load(&self) -> Result<SystemLoad, SystemError> {
+        waterkit_system::load().await
     }
 }
 
@@ -271,11 +283,11 @@ impl NotificationService {
     /// # Errors
     ///
     /// Returns the typed native notification failure.
-    pub fn show(
+    pub async fn show(
         &self,
         notification: Notification,
     ) -> Result<NotificationHandle, NotificationError> {
-        notification.show()
+        notification.show().await
     }
 }
 
@@ -330,5 +342,44 @@ impl PasskeyService {
         options: AuthenticateOptions,
     ) -> Result<AuthenticationResult, PasskeyError> {
         waterkit_passkey::authenticate(options).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn system_thermal_state_returns_typed_result() {
+        let service = SystemService;
+        let result = service.thermal_state();
+        assert!(result.is_ok(), "thermal_state query failed: {result:?}");
+    }
+
+    #[test]
+    fn system_load_resolves_memory_metrics() {
+        let service = SystemService;
+        let load = pollster::block_on(service.load()).expect("system load query should succeed");
+        assert!(load.memory_total() > 0);
+    }
+
+    #[test]
+    fn async_waterkit_service_futures_are_well_typed() {
+        fn assert_connectivity_future(
+            service: &SystemService,
+        ) -> impl std::future::Future<Output = Result<Connectivity, SystemError>> + '_ {
+            service.connectivity()
+        }
+
+        fn assert_notification_future(
+            service: &NotificationService,
+            notification: Notification,
+        ) -> impl std::future::Future<Output = Result<NotificationHandle, NotificationError>> + '_
+        {
+            service.show(notification)
+        }
+
+        let _ = assert_connectivity_future;
+        let _ = assert_notification_future;
     }
 }

@@ -1,0 +1,3 @@
+repository=https://github.com/water-rs/waterui.git
+source=../waterui
+commit=bc77b188903a5e2dc8182942c4c2eaecbcdca273

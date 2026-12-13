@@ -1,5 +1,3 @@
-[build]
-rustc-wrapper = "sccache"
-
 [env]
-MONEL_WATERKIT_ROOT = { value = "../waterui/kit", relative = true }
+MONEL_WATERKIT_ROOT = { value = "../waterkit", relative = true }
+MONEL_WATERUI_ROOT = { value = "../waterui", relative = true }
