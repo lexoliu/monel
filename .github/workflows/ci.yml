@@ -30,23 +30,16 @@ jobs:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
     steps:
-      # WaterKit and WaterUI (Cherenkov + Filtrate) are consumed through relative
-      # path dependencies rooted at ../waterkit and ../waterui, so Monel sits
-      # one directory below the workspace root beside both pinned checkouts.
       - name: Check out Monel
         uses: actions/checkout@v4
-        with:
-          path: monel
 
       - name: Check out the HSTS preload list
-        working-directory: monel
         run: git submodule update --init --depth 1 third_party/hstspreload
 
       # monel-acceptance embeds 9 LayoutTests fixtures from the pinned WebKit
       # submodule. Sparse-checkout only those fixtures at the exact gitlink SHA
       # so PR CI avoids fetching hundreds of thousands of unrelated WebKit blobs.
       - name: Check out the WebKit submodule (acceptance fixtures only)
-        working-directory: monel
         run: |
           webkit_sha=$(git rev-parse HEAD:WebKit)
           webkit_url=$(git config -f .gitmodules submodule.WebKit.url)
@@ -58,26 +51,6 @@ jobs:
           git -C WebKit fetch --depth=1 --filter=blob:none origin "$webkit_sha"
           git -C WebKit checkout -q FETCH_HEAD
 
-      - name: Read sibling repository pins
-        id: pins
-        run: |
-          echo "waterkit=$(sed -n 's/^commit=//p' monel/pins/WaterKit.lock)" >> "$GITHUB_OUTPUT"
-          echo "waterui=$(sed -n 's/^commit=//p' monel/pins/WaterUI.lock)" >> "$GITHUB_OUTPUT"
-
-      - name: Check out WaterKit at pinned revision
-        uses: actions/checkout@v4
-        with:
-          repository: water-rs/waterkit
-          ref: ${{ steps.pins.outputs.waterkit }}
-          path: waterkit
-
-      - name: Check out WaterUI at pinned revision
-        uses: actions/checkout@v4
-        with:
-          repository: water-rs/waterui
-          ref: ${{ steps.pins.outputs.waterui }}
-          path: waterui
-
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
         with:
@@ -86,7 +59,7 @@ jobs:
       - name: Set up stow
         uses: water-rs/stow@main
         with:
-          workspaces: monel
+          workspaces: .
 
       - name: Install macOS contract-check tools
         if: matrix.platform == 'macos'
@@ -120,28 +93,24 @@ jobs:
           ld.lld --version
 
       - name: Check formatting
-        working-directory: monel
         run: tools/format.sh --check
 
       - name: Verify the architecture contract and embedder binary audit
-        working-directory: monel
         run: tools/verify-architecture.sh
 
       - name: Lint
-        working-directory: monel
         run: cargo clippy --workspace --all-targets -- -D warnings
 
       - name: Test (macOS full workspace)
         if: matrix.platform == 'macos'
-        working-directory: monel
         run: cargo test --workspace
 
       - name: Test (Linux non-GPU crates)
         if: matrix.platform == 'linux'
-        working-directory: monel
         run: |
           cargo test \
             -p monel \
+            -p monel-browser \
             -p monel-network \
             -p monel-platform \
             -p monel-process \

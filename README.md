@@ -10,17 +10,40 @@ Monel target.
 The implementation contract and acceptance gates are defined in
 `docs/research-and-roadmap.md`.
 
+## Quick Start
+
+Clone Monel standalone with its `WebKit` and `third_party/hstspreload`
+submodules and launch from the repository root with one command (building the
+auxiliary WebKit engine processes automatically when needed):
+
+```text
+git clone https://github.com/lexoliu/monel
+cd monel
+git submodule update --init --depth 1 WebKit third_party/hstspreload
+cargo run -- https://github.com/lexoliu/monel
+```
+
+Build the engine binaries without launching, force a rebuild, or run scripted
+interactions on Linux:
+
+```text
+cargo run -- --build-only
+cargo run -- --rebuild https://example.com
+cargo run -- https://example.com --size 1280x800 --out-dir /tmp/monel-frames \
+  --step "wait:500" --step "snapshot:01-home" --step "wheel:640,400,0,400" --step "snapshot:02-scrolled"
+```
+
 ## Source Baselines
 
-Exact source revisions are recorded in `pins/`.
+Exact dependency revisions are recorded in `pins/` and pinned directly in
+`Cargo.toml` and `Cargo.lock`:
 
-WaterKit is consumed directly from `../waterkit`. The architecture check
-requires that checkout to match `pins/WaterKit.lock`. Monel does not contain a
-WaterKit wrapper crate.
+WaterKit is consumed as pinned Cargo git dependencies from
+`https://github.com/water-rs/waterkit.git` matching `pins/WaterKit.lock`. Monel
+does not contain a WaterKit wrapper crate.
 
-Cherenkov and Filtrate are consumed directly from `../waterui`
-(`graphics/cherenkov` and `graphics/filtrate`). The architecture check
-requires that checkout to match `pins/WaterUI.lock`.
+Cherenkov and Filtrate are consumed as pinned Cargo git dependencies from
+`https://github.com/water-rs/waterui.git` matching `pins/WaterUI.lock`.
 
 H.264 and H.265 decoding is hardware-only. This is a deliberate licensing
 boundary. The WaterKit desktop software codec feature is used for AV1 only.
