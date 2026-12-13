@@ -141,7 +141,7 @@ check_gpu_tree() {
     tree_label=$2
     shift 2
 
-    gpu_tree=$(cargo tree -p monel-gpu-process "$@" --target "$tree_target" --prefix none)
+    gpu_tree=$(cargo tree --offline -p monel-gpu-process "$@" --target "$tree_target" --prefix none)
     if echo "$gpu_tree" | grep -E "$forbidden_tree_pattern"; then
         echo "GPUProcess ($tree_label) contains a forbidden HTTP, TLS, or renderer crate on $tree_target" >&2
         exit 1
@@ -154,27 +154,37 @@ check_gpu_tree() {
     fi
 }
 
-for target in aarch64-apple-darwin aarch64-unknown-linux-gnu \
-    x86_64-pc-windows-msvc aarch64-linux-android; do
+check_target_trees() {
+    target=$1
     check_gpu_tree "$target" "rendering" --no-default-features --features rendering
     check_gpu_tree "$target" "media" --no-default-features --features media
     check_gpu_tree "$target" "all-features" --all-features
 
-    for isolated_pkg in monel monel-network monel-ui-process; do
-        isolated_tree=$(cargo tree -p "$isolated_pkg" --all-features --target "$target" --prefix none)
-        if echo "$isolated_tree" | grep -E "$forbidden_tree_pattern"; then
-            echo "$isolated_pkg contains a forbidden crate on $target" >&2
-            exit 1
-        fi
-        if echo "$isolated_tree" | grep -E "$renderer_tree_pattern"; then
-            echo "$isolated_pkg must never link Cherenkov or Filtrate crates on $target" >&2
-            exit 1
-        fi
-        if echo "$isolated_tree" | grep -E "$bridge_tree_pattern"; then
-            echo "$isolated_pkg must never link C++ bridge crates on $target" >&2
-            exit 1
-        fi
-    done
+    isolated_tree=$(cargo tree --offline -p monel -p monel-network -p monel-ui-process --all-features --target "$target" --prefix none)
+    if echo "$isolated_tree" | grep -E "$forbidden_tree_pattern"; then
+        echo "Isolated embedder/network/UI crates contain a forbidden crate on $target" >&2
+        exit 1
+    fi
+    if echo "$isolated_tree" | grep -E "$renderer_tree_pattern"; then
+        echo "Isolated embedder/network/UI crates must never link Cherenkov or Filtrate crates on $target" >&2
+        exit 1
+    fi
+    if echo "$isolated_tree" | grep -E "$bridge_tree_pattern"; then
+        echo "Isolated embedder/network/UI crates must never link C++ bridge crates on $target" >&2
+        exit 1
+    fi
+}
+
+cargo fetch --locked --manifest-path "$repository_root/Cargo.toml"
+
+tree_pids=""
+for target in aarch64-apple-darwin aarch64-unknown-linux-gnu \
+    x86_64-pc-windows-msvc aarch64-linux-android; do
+    check_target_trees "$target" &
+    tree_pids="$tree_pids $!"
+done
+for pid in $tree_pids; do
+    wait "$pid"
 done
 
 # Build-time embedder binary audit (AGENTS.md): verify memory-safe `monel`

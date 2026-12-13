@@ -24,7 +24,7 @@ use thiserror::Error;
 use tokio::{
     net::lookup_host,
     runtime::Handle,
-    sync::Mutex as AsyncMutex,
+    sync::{Mutex as AsyncMutex, watch},
     task::{JoinHandle, JoinSet},
 };
 use tokio_util::sync::CancellationToken;
@@ -32,6 +32,10 @@ use tokio_util::sync::CancellationToken;
 use crate::{
     NetworkResponseFrame, NetworkResponseMetadata, NetworkTaskCancellation, NetworkTaskIdentifier,
     RequestBody,
+    encoding::{
+        ContentEncodingError, DecodedFrameState, DecodedStep, apply_default_accept_encoding,
+        prepare_response_decoder,
+    },
 };
 
 /// Default bounded capacity of the per-origin `Alt-Svc` LRU cache.
@@ -598,6 +602,12 @@ pub enum Http3Error {
     /// Underlying `zenwave` transport initialization failed.
     #[error("zenwave transport error: {0}")]
     Zenwave(String),
+    /// A coalesced single-flight QUIC dial for this origin failed.
+    #[error("coalesced QUIC handshake failed: {0}")]
+    CoalescedDialFailed(String),
+    /// Response `Content-Encoding` header or compressed payload was invalid.
+    #[error("HTTP/3 content decoding failed: {0}")]
+    ContentEncoding(#[from] ContentEncodingError),
 }
 
 #[derive(Clone)]
@@ -612,6 +622,18 @@ impl PooledH3Connection {
     }
 }
 
+#[derive(Clone)]
+enum ConnectAttemptState {
+    Pending,
+    Ready(PooledH3Connection),
+    Failed(String),
+}
+
+enum OriginPoolSlot {
+    Connected(PooledH3Connection),
+    Connecting(watch::Receiver<ConnectAttemptState>),
+}
+
 /// Shared HTTP/3 connection pool and `Alt-Svc` cache built on `quinn`, `h3`,
 /// `h3-quinn`, `zenwave`, and `rustls 0.23` (`aws-lc-rs`).
 #[derive(Clone)]
@@ -620,7 +642,7 @@ pub struct Http3Session {
     endpoint_v4: quinn::Endpoint,
     endpoint_v6: Option<quinn::Endpoint>,
     quic_client_config: quinn::ClientConfig,
-    pool: Arc<AsyncMutex<HashMap<AltSvcOrigin, PooledH3Connection>>>,
+    pool: Arc<AsyncMutex<HashMap<AltSvcOrigin, OriginPoolSlot>>>,
     alt_svc: AltSvcCache,
     zenwave_transport: zenwave::Transport,
     zenwave_backend: zenwave::backend::HyperBackend,
@@ -757,11 +779,13 @@ impl Http3Session {
         )
     }
 
-    /// Establishes or reuses a pooled HTTP/3 connection to `(host, udp_port)`.
+    /// Establishes or reuses a pooled HTTP/3 connection to `(host, udp_port)`
+    /// using single-flight dial coalescing.
     ///
-    /// This performs DNS resolution, QUIC + TLS 1.3 (`ALPN h3`) handshake, and
-    /// HTTP/3 control stream initialization before any request body is consumed,
-    /// enabling clean fallback to HTTP/2 or HTTP/1.1 if UDP/QUIC is unavailable.
+    /// Concurrent requests to the same origin share one QUIC + TLS 1.3
+    /// (`ALPN h3`) + HTTP/3 handshake instead of opening duplicate connections.
+    /// Handshake completion happens before any request body is consumed,
+    /// enabling clean fallback to HTTP/2 or HTTP/1.1 if UDP/QUIC fails.
     ///
     /// # Errors
     ///
@@ -774,37 +798,111 @@ impl Http3Session {
         cancellation: &CancellationToken,
     ) -> Result<Option<h3::client::SendRequest<h3_quinn::OpenStreams, Bytes>>, Http3Error> {
         let key = AltSvcOrigin::new(host, udp_port);
-        {
+        let mut waiter = {
             let mut guard = self.pool.lock().await;
-            if let Some(existing) = guard.get(&key) {
-                if !existing.is_closed() {
+            match guard.get(&key) {
+                Some(OriginPoolSlot::Connected(existing)) if !existing.is_closed() => {
                     return Ok(Some(existing.sender.clone()));
                 }
-                guard.remove(&key);
-            }
-        }
-
-        let connect_future = self.dial_origin(host, udp_port);
-        let connected = tokio::select! {
-            biased;
-            () = cancellation.cancelled() => return Ok(None),
-            result = tokio::time::timeout(self.connect_timeout, connect_future) => {
-                match result {
-                    Ok(inner) => inner?,
-                    Err(_) => return Err(Http3Error::ConnectTimeout(self.connect_timeout)),
+                Some(OriginPoolSlot::Connecting(rx)) => rx.clone(),
+                _ => {
+                    let (tx, rx) = watch::channel(ConnectAttemptState::Pending);
+                    guard.insert(key.clone(), OriginPoolSlot::Connecting(rx.clone()));
+                    self.spawn_single_flight_dial(key, host.to_owned(), udp_port, tx);
+                    rx
                 }
             }
         };
 
-        let mut guard = self.pool.lock().await;
-        if let Some(existing) = guard.get(&key)
-            && !existing.is_closed()
-        {
-            return Ok(Some(existing.sender.clone()));
+        loop {
+            match waiter.borrow().clone() {
+                ConnectAttemptState::Ready(connection) => {
+                    return Ok(Some(connection.sender));
+                }
+                ConnectAttemptState::Failed(message) => {
+                    return Err(Http3Error::CoalescedDialFailed(message));
+                }
+                ConnectAttemptState::Pending => {}
+            }
+            tokio::select! {
+                biased;
+                () = cancellation.cancelled() => return Ok(None),
+                changed = waiter.changed() => {
+                    if changed.is_err() {
+                        return Err(Http3Error::CoalescedDialFailed(
+                            "single-flight QUIC dial task terminated unexpectedly".to_owned(),
+                        ));
+                    }
+                }
+            }
         }
-        let sender = connected.sender.clone();
-        guard.insert(key, connected);
-        Ok(Some(sender))
+    }
+
+    fn spawn_single_flight_dial(
+        &self,
+        key: AltSvcOrigin,
+        host: String,
+        udp_port: u16,
+        tx: watch::Sender<ConnectAttemptState>,
+    ) {
+        let session = self.clone();
+        let _dial_task = self.runtime.spawn(async move {
+            struct DialAbortGuard {
+                tx: Option<watch::Sender<ConnectAttemptState>>,
+            }
+            impl Drop for DialAbortGuard {
+                fn drop(&mut self) {
+                    if let Some(tx) = self.tx.take() {
+                        let _ = tx.send_replace(ConnectAttemptState::Failed(
+                            "QUIC dial task aborted before completion".to_owned(),
+                        ));
+                    }
+                }
+            }
+
+            let mut guard = DialAbortGuard { tx: Some(tx) };
+            let dial_result = tokio::time::timeout(
+                session.connect_timeout,
+                session.dial_origin(&host, udp_port),
+            )
+            .await;
+            let outcome = match dial_result {
+                Ok(Ok(connection)) => {
+                    let mut pool = session.pool.lock().await;
+                    pool.insert(key, OriginPoolSlot::Connected(connection.clone()));
+                    ConnectAttemptState::Ready(connection)
+                }
+                Ok(Err(error)) => {
+                    let mut pool = session.pool.lock().await;
+                    if matches!(pool.get(&key), Some(OriginPoolSlot::Connecting(_))) {
+                        pool.remove(&key);
+                    }
+                    ConnectAttemptState::Failed(error.to_string())
+                }
+                Err(_) => {
+                    let mut pool = session.pool.lock().await;
+                    if matches!(pool.get(&key), Some(OriginPoolSlot::Connecting(_))) {
+                        pool.remove(&key);
+                    }
+                    ConnectAttemptState::Failed(format!(
+                        "QUIC handshake timed out after {:?}",
+                        session.connect_timeout
+                    ))
+                }
+            };
+            if let Some(tx) = guard.tx.take() {
+                let _ = tx.send_replace(outcome);
+            }
+        });
+    }
+
+    /// Evicts a dead or failing pooled connection for `(host, udp_port)`.
+    pub(crate) async fn evict_origin(&self, host: &str, udp_port: u16) {
+        let key = AltSvcOrigin::new(host, udp_port);
+        let mut guard = self.pool.lock().await;
+        if matches!(guard.get(&key), Some(OriginPoolSlot::Connected(_))) {
+            guard.remove(&key);
+        }
     }
 
     async fn dial_origin(
@@ -908,7 +1006,8 @@ impl Http3Session {
         request: Request<RequestBody>,
         cancellation: &CancellationToken,
     ) -> Result<Option<(NetworkResponseMetadata, Http3ResponseStream)>, Http3Error> {
-        let (parts, body) = request.into_parts();
+        let (mut parts, body) = request.into_parts();
+        sanitize_http3_request_headers(&mut parts.headers, parts.uri.authority().is_some());
         let origin = AltSvcOrigin::from_uri(&parts.uri);
         let head = Request::from_parts(parts, ());
 
@@ -967,6 +1066,27 @@ impl Http3Session {
             upload_task: Some(upload_task),
         };
         Ok(Some((metadata, response_stream)))
+    }
+}
+
+fn sanitize_http3_request_headers(headers: &mut HeaderMap, has_uri_authority: bool) {
+    // RFC 9114 Section 4.2 forbids HTTP/1.1 connection-specific headers on HTTP/3.
+    headers.remove(header::CONNECTION);
+    headers.remove("keep-alive");
+    headers.remove("proxy-connection");
+    headers.remove(header::TRANSFER_ENCODING);
+    headers.remove(header::UPGRADE);
+    if has_uri_authority {
+        // `:authority` already carries the request authority; keeping a `Host`
+        // header that differs only by default `:443` fails `h3` validation.
+        headers.remove(header::HOST);
+    }
+    let keep_te_trailers = headers
+        .get(header::TE)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.trim().eq_ignore_ascii_case("trailers"));
+    if !keep_te_trailers {
+        headers.remove(header::TE);
     }
 }
 
@@ -1130,6 +1250,7 @@ pub struct Http3Receiving {
 struct Http3ReceivingResponse {
     metadata: NetworkResponseMetadata,
     stream: Http3ResponseStream,
+    decoding: DecodedFrameState,
 }
 
 /// HTTP/3 response stream completed normally.
@@ -1219,6 +1340,32 @@ impl Http3TaskFailure {
     }
 }
 
+fn h3_cancelled_start(
+    identifier: NetworkTaskIdentifier,
+    cancellation: CancellationToken,
+) -> Http3TaskStart {
+    Http3TaskStart::Cancelled(Http3DataTask {
+        identifier,
+        cancellation,
+        state: Http3Cancelled,
+    })
+}
+
+fn h3_failed(
+    identifier: NetworkTaskIdentifier,
+    cancellation: CancellationToken,
+    error: Http3Error,
+) -> Http3TaskFailure {
+    Http3TaskFailure {
+        error,
+        task: Http3DataTask {
+            identifier,
+            cancellation,
+            state: Http3Failed,
+        },
+    }
+}
+
 impl Http3DataTask<Http3Created> {
     /// Connects (or reuses a pooled connection) and starts the HTTP/3 request.
     ///
@@ -1234,27 +1381,18 @@ impl Http3DataTask<Http3Created> {
         } = self;
         let Http3Created {
             session,
-            request,
+            mut request,
             udp_port_override,
         } = state;
 
         if cancellation.is_cancelled() {
-            return Ok(Http3TaskStart::Cancelled(Http3DataTask {
-                identifier,
-                cancellation,
-                state: Http3Cancelled,
-            }));
+            return Ok(h3_cancelled_start(identifier, cancellation));
         }
 
+        apply_default_accept_encoding(request.headers_mut());
+        let request_method = request.method().clone();
         let Some(origin) = AltSvcOrigin::from_uri(request.uri()) else {
-            return Err(Http3TaskFailure {
-                error: Http3Error::InvalidUri,
-                task: Http3DataTask {
-                    identifier,
-                    cancellation,
-                    state: Http3Failed,
-                },
-            });
+            return Err(h3_failed(identifier, cancellation, Http3Error::InvalidUri));
         };
         let target_port = udp_port_override.unwrap_or_else(|| origin.port());
 
@@ -1263,51 +1401,50 @@ impl Http3DataTask<Http3Created> {
             .await
         {
             Ok(Some(sender)) => sender,
-            Ok(None) => {
-                return Ok(Http3TaskStart::Cancelled(Http3DataTask {
-                    identifier,
-                    cancellation,
-                    state: Http3Cancelled,
-                }));
-            }
+            Ok(None) => return Ok(h3_cancelled_start(identifier, cancellation)),
             Err(error) => {
                 session.alt_svc.record_failure(&origin);
-                return Err(Http3TaskFailure {
-                    error,
-                    task: Http3DataTask {
-                        identifier,
-                        cancellation,
-                        state: Http3Failed,
-                    },
-                });
+                return Err(h3_failed(identifier, cancellation, error));
             }
         };
 
-        match session
+        let (mut metadata, stream) = match session
             .send_on_connection(sender, request, &cancellation)
             .await
         {
-            Ok(Some((metadata, stream))) => Ok(Http3TaskStart::Receiving(Http3DataTask {
-                identifier,
-                cancellation,
-                state: Http3Receiving {
-                    response: Box::new(Http3ReceivingResponse { metadata, stream }),
-                },
-            })),
-            Ok(None) => Ok(Http3TaskStart::Cancelled(Http3DataTask {
-                identifier,
-                cancellation,
-                state: Http3Cancelled,
-            })),
-            Err(error) => Err(Http3TaskFailure {
-                error,
-                task: Http3DataTask {
+            Ok(Some(parts)) => parts,
+            Ok(None) => return Ok(h3_cancelled_start(identifier, cancellation)),
+            Err(error) => return Err(h3_failed(identifier, cancellation, error)),
+        };
+
+        let decoder = match prepare_response_decoder(
+            &request_method,
+            metadata.status(),
+            metadata.headers_mut(),
+        ) {
+            Ok(decoder) => decoder,
+            Err(error) => {
+                return Err(h3_failed(
                     identifier,
                     cancellation,
-                    state: Http3Failed,
-                },
-            }),
+                    Http3Error::ContentEncoding(error),
+                ));
+            }
+        };
+        if decoder.is_some() {
+            metadata.clear_expected_content_length();
         }
+        Ok(Http3TaskStart::Receiving(Http3DataTask {
+            identifier,
+            cancellation,
+            state: Http3Receiving {
+                response: Box::new(Http3ReceivingResponse {
+                    metadata,
+                    stream,
+                    decoding: DecodedFrameState::new(decoder),
+                }),
+            },
+        }))
     }
 }
 
@@ -1329,41 +1466,67 @@ impl Http3DataTask<Http3Receiving> {
             mut state,
         } = self;
 
-        let frame = tokio::select! {
-            biased;
-            () = cancellation.cancelled() => {
-                state.response.stream.cancel();
-                return Ok(Http3TaskProgress::Cancelled(Http3DataTask {
-                    identifier,
-                    cancellation,
-                    state: Http3Cancelled,
-                }));
+        loop {
+            if let Some(step) = state.response.decoding.take_post_eof() {
+                return Ok(h3_progress_from_step(identifier, cancellation, state, step));
             }
-            frame = state.response.stream.next_frame() => frame,
-        };
 
-        match frame {
-            Ok(Some(frame)) => Ok(Http3TaskProgress::Frame(
-                frame,
-                Http3DataTask {
-                    identifier,
-                    cancellation,
-                    state,
-                },
-            )),
-            Ok(None) => Ok(Http3TaskProgress::Completed(Http3DataTask {
+            let frame = tokio::select! {
+                biased;
+                () = cancellation.cancelled() => {
+                    state.response.stream.cancel();
+                    return Ok(Http3TaskProgress::Cancelled(Http3DataTask {
+                        identifier,
+                        cancellation,
+                        state: Http3Cancelled,
+                    }));
+                }
+                frame = state.response.stream.next_frame() => frame,
+            };
+
+            let step = match frame {
+                Ok(Some(frame)) => state.response.decoding.on_frame(frame),
+                Ok(None) => state.response.decoding.on_eof(),
+                Err(error) => return Err(h3_failed(identifier, cancellation, error)),
+            };
+            match step {
+                Ok(DecodedStep::NeedMore) => {}
+                Ok(step) => {
+                    return Ok(h3_progress_from_step(identifier, cancellation, state, step));
+                }
+                Err(error) => {
+                    return Err(h3_failed(
+                        identifier,
+                        cancellation,
+                        Http3Error::ContentEncoding(error),
+                    ));
+                }
+            }
+        }
+    }
+}
+
+fn h3_progress_from_step(
+    identifier: NetworkTaskIdentifier,
+    cancellation: CancellationToken,
+    state: Http3Receiving,
+    step: DecodedStep,
+) -> Http3TaskProgress {
+    match step {
+        DecodedStep::Emit(frame) => Http3TaskProgress::Frame(
+            frame,
+            Http3DataTask {
+                identifier,
+                cancellation,
+                state,
+            },
+        ),
+        DecodedStep::Completed | DecodedStep::NeedMore => {
+            Http3TaskProgress::Completed(Http3DataTask {
                 identifier,
                 cancellation,
                 state: Http3Completed,
-            })),
-            Err(error) => Err(Http3TaskFailure {
-                error,
-                task: Http3DataTask {
-                    identifier,
-                    cancellation,
-                    state: Http3Failed,
-                },
-            }),
+            })
         }
     }
 }
@@ -1399,7 +1562,10 @@ fn build_quic_client_config(roots: RootCertStore) -> Result<quinn::ClientConfig,
         .max_idle_timeout(Some(idle_timeout))
         .keep_alive_interval(Some(QUIC_KEEP_ALIVE_INTERVAL))
         .stream_receive_window(QUIC_STREAM_RECEIVE_WINDOW)
-        .datagram_receive_buffer_size(Some(64 * 1024));
+        .datagram_receive_buffer_size(Some(64 * 1024))
+        // Disable UDP GSO segmentation offload so Linux virtual NICs that
+        // reject UDP_SEGMENT with EIO do not drop QUIC packets mid-handshake.
+        .enable_segmentation_offload(false);
 
     let mut config = quinn::ClientConfig::new(Arc::new(quic_tls));
     config.transport_config(Arc::new(transport));
@@ -1625,6 +1791,27 @@ mod tests {
                 let _ = stream.send_data(Bytes::from_static(b"first-chunk")).await;
                 tokio::time::sleep(Duration::from_secs(5)).await;
                 let _ = stream.send_data(Bytes::from_static(b"late-chunk")).await;
+                let _ = stream.finish().await;
+            }
+            (&Method::GET, "/gzip-html") => {
+                use std::io::Write as _;
+                let mut encoder =
+                    flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+                encoder
+                    .write_all(b"<html><body>compressed-over-h3</body></html>")
+                    .expect("gzip write");
+                let compressed = encoder.finish().expect("gzip finish");
+                let response = Response::builder()
+                    .status(StatusCode::OK)
+                    .header(header::CONTENT_TYPE, "text/html; charset=utf-8")
+                    .header(header::CONTENT_ENCODING, "gzip")
+                    .header(header::CONTENT_LENGTH, compressed.len().to_string())
+                    .body(())
+                    .expect("H3 gzip response");
+                if stream.send_response(response).await.is_err() {
+                    return;
+                }
+                let _ = stream.send_data(Bytes::from(compressed)).await;
                 let _ = stream.finish().await;
             }
             _ => {
@@ -2062,5 +2249,102 @@ mod tests {
         .expect("live address won QUIC race");
         assert!(!connected.is_closed());
         drop(blackhole);
+    }
+
+    #[tokio::test]
+    async fn sixty_concurrent_subresources_coalesce_onto_one_http3_connection() {
+        let pki = LoopbackPki::generate();
+        let h3_server = LoopbackH3Server::start(&pki);
+        let h2_port =
+            spawn_https_h2_server(&pki, format!(r#"h3=":{}"; ma=3600"#, h3_server.port)).await;
+
+        let session = NetworkSessionHyper::with_extra_roots_pem(
+            &tokio::runtime::Handle::current(),
+            None,
+            &pki.ca_pem,
+            Duration::from_secs(3),
+        )
+        .expect("NetworkSessionHyper with test CA");
+
+        // Seed Alt-Svc via initial HTTPS/HTTP2 HTML document request.
+        let seed_id = NetworkTaskIdentifier::new(NonZeroU64::new(300).expect("id"));
+        let seed_req = Request::get(format!("https://localhost:{h2_port}/doc"))
+            .body(empty_request_body())
+            .expect("seed request");
+        let (seed_task, _cancel) =
+            session.data_task(seed_id, seed_req, HstsRequestPolicy::new(false, false));
+        let NetworkTaskStart::Receiving(seed_task) = seed_task.start().await.expect("H2 seed")
+        else {
+            panic!("seed task did not enter receiving");
+        };
+        assert_eq!(seed_task.metadata().version(), Version::HTTP_2);
+        assert_eq!(collect_network_response(seed_task).await, b"from-h2");
+
+        // Launch 60 concurrent same-origin subresource requests (including gzipped
+        // responses and explicit HTTP/1.1 Connection/Host headers that H3 must sanitize).
+        let mut join_set = tokio::task::JoinSet::new();
+        for index in 0_u64..60 {
+            let session = session.clone();
+            let path = if index % 2 == 0 {
+                "/hello"
+            } else {
+                "/gzip-html"
+            };
+            let url = format!("https://localhost:{h2_port}{path}");
+            join_set.spawn(async move {
+                let id = NetworkTaskIdentifier::new(NonZeroU64::new(400 + index).expect("id"));
+                let mut req = Request::get(url)
+                    .header(header::HOST, "localhost")
+                    .header(header::CONNECTION, "keep-alive")
+                    .body(empty_request_body())
+                    .expect("subresource request");
+                // Ensure default Accept-Encoding is injected by start().
+                assert!(!req.headers().contains_key(header::ACCEPT_ENCODING));
+                let _ = req.headers_mut();
+                let (task, _cancel) =
+                    session.data_task(id, req, HstsRequestPolicy::new(false, false));
+                let NetworkTaskStart::Receiving(task) = task.start().await.expect("subresource h3")
+                else {
+                    panic!("subresource did not receive");
+                };
+                assert_eq!(task.metadata().version(), Version::HTTP_3);
+                if index % 2 == 1 {
+                    assert!(
+                        !task
+                            .metadata()
+                            .headers()
+                            .contains_key(header::CONTENT_ENCODING)
+                    );
+                    assert!(
+                        !task
+                            .metadata()
+                            .headers()
+                            .contains_key(header::CONTENT_LENGTH)
+                    );
+                    assert_eq!(task.metadata().expected_content_length(), None);
+                }
+                let body = collect_network_response(task).await;
+                if index % 2 == 0 {
+                    assert_eq!(body, b"hello-http3");
+                } else {
+                    assert_eq!(body, b"<html><body>compressed-over-h3</body></html>");
+                }
+            });
+        }
+
+        let mut completed = 0_usize;
+        while let Some(joined) = tokio::time::timeout(Duration::from_secs(10), join_set.join_next())
+            .await
+            .expect("60 concurrent HTTP/3 requests must not stall")
+        {
+            joined.expect("subresource task panicked");
+            completed += 1;
+        }
+        assert_eq!(completed, 60);
+        assert_eq!(
+            h3_server.accepted_connections.load(Ordering::SeqCst),
+            1,
+            "60 concurrent same-origin requests must coalesce onto a single QUIC/HTTP3 connection"
+        );
     }
 }

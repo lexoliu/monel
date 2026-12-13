@@ -10,7 +10,9 @@ repository.workspace = true
 [dependencies]
 async-stream.workspace = true
 async-channel.workspace = true
+brotli.workspace = true
 bytes.workspace = true
+flate2.workspace = true
 futures-util.workspace = true
 h3.workspace = true
 h3-quinn.workspace = true
@@ -23,6 +25,7 @@ lru.workspace = true
 quinn.workspace = true
 rustls.workspace = true
 rustls-native-certs.workspace = true
+ruzstd.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
@@ -40,6 +43,7 @@ hyper = { workspace = true, features = ["server", "http2"] }
 hyper-util = { workspace = true, features = ["server", "server-auto", "http1", "http2", "tokio"] }
 rcgen.workspace = true
 tokio-rustls.workspace = true
+tracing-subscriber.workspace = true
 
 [lints]
 workspace = true

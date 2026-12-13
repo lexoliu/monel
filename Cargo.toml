@@ -29,6 +29,7 @@ async-channel = "=2.5.0"
 async-stream = "=0.3.6"
 ash = "=0.38.0"
 axum = { version = "=0.8.9", features = ["ws"] }
+brotli = "=9.1.5"
 bytes = "=1.12.1"
 bytemuck = { version = "1.23", features = ["derive"] }
 core-foundation = "=0.10.1"
@@ -40,6 +41,7 @@ color = "0.3.3"
 cxx = "=1.0.198"
 filtrate = { path = "../waterui/graphics/filtrate" }
 filtrate-core = { path = "../waterui/graphics/filtrate/core" }
+flate2 = { version = "=1.1.9", default-features = false, features = ["rust_backend"] }
 futures-util = "=0.3.34"
 http-body-util = "=0.1.5"
 headers = "=0.4.1"
@@ -60,6 +62,7 @@ quinn = { version = "=0.11.12", default-features = false, features = ["bloom", "
 rcgen = { version = "=0.14.12", default-features = false, features = ["crypto", "aws_lc_rs", "pem"] }
 rustls = { version = "=0.23.46", default-features = false, features = ["aws_lc_rs", "logging", "std", "tls12"] }
 rustls-native-certs = "=0.8.4"
+ruzstd = "=0.9.1"
 serde = { version = "=1.0.229", features = ["derive"] }
 serde_json = "=1.0.154"
 shaderloom = { version = "0.4.0", default-features = false }

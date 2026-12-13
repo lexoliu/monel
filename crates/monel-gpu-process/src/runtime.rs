@@ -22,7 +22,7 @@ use cherenkov_gpu::{
     },
 };
 use filtrate::{OperatingSpace, filters::GaussianBlur as FiltrateGaussianBlur};
-use kurbo::{Affine, Rect};
+use kurbo::{Affine, Rect, Shape as _};
 use lru::LruCache;
 use num_traits::ToPrimitive;
 use thiserror::Error;
@@ -1418,9 +1418,29 @@ impl RenderWorker {
         filtered_textures: &[wgpu::Texture],
         use_scratch_surface: bool,
     ) -> Result<wgpu::Texture, RenderRuntimeError> {
-        if !program_contains_plus_darker(&program.ops) {
+        self.render_ops_with_multipass(
+            &program.ops,
+            size,
+            storage_space,
+            backdrop,
+            filtered_textures,
+            use_scratch_surface,
+        )
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn render_ops_with_multipass(
+        &mut self,
+        ops: &[SceneOp],
+        size: RenderSize,
+        storage_space: BlendSpace,
+        backdrop: Option<BackdropSource>,
+        filtered_textures: &[wgpu::Texture],
+        use_scratch_surface: bool,
+    ) -> Result<wgpu::Texture, RenderRuntimeError> {
+        if !program_needs_multipass(ops, &[], Affine::IDENTITY) {
             return self.render_ops_single_pass(
-                &program.ops,
+                ops,
                 size,
                 storage_space,
                 backdrop,
@@ -1429,15 +1449,21 @@ impl RenderWorker {
             );
         }
 
-        // Split top-level ops around PlusDarker nodes so each PlusDarker draw
-        // composites cleanly over the accumulated backdrop via `PlusDarkerPass`.
+        let storage_kind = match storage_space {
+            BlendSpace::SrgbEncoded => SOURCE_KIND_PREMUL_SRGB,
+            BlendSpace::Linear => SOURCE_KIND_PREMUL_LINEAR_P3,
+        };
         let mut current_backdrop = backdrop;
         let mut pending: Vec<SceneOp> = Vec::new();
-        let flattened = flatten_plus_darker(&program.ops, &[]);
+        let flattened = flatten_multipass(ops, &[], Affine::IDENTITY);
         for item in flattened {
             match item {
-                PlusDarkerChunk::Normal(op) => pending.push(*op),
-                PlusDarkerChunk::PlusDarker { clips, children } => {
+                MultipassChunk::Normal(op) => pending.push(*op),
+                MultipassChunk::PlusDarker {
+                    clips,
+                    transform,
+                    children,
+                } => {
                     let dst_tex = self.render_ops_single_pass(
                         &pending,
                         size,
@@ -1450,8 +1476,9 @@ impl RenderWorker {
                     let dst_copy =
                         self.snapshot_texture(&dst_tex, size, wgpu::TextureFormat::Rgba16Float);
 
-                    let wrapped_src = wrap_in_clips(&clips, children);
-                    let src_tex = self.render_ops_single_pass(
+                    let transformed_src = wrap_in_transform(transform, children);
+                    let wrapped_src = wrap_in_clips(&clips, transformed_src);
+                    let src_tex = self.render_ops_with_multipass(
                         &wrapped_src,
                         size,
                         storage_space,
@@ -1468,10 +1495,103 @@ impl RenderWorker {
                     );
                     current_backdrop = Some(BackdropSource {
                         texture: combined,
-                        source_kind: match storage_space {
-                            BlendSpace::SrgbEncoded => SOURCE_KIND_PREMUL_SRGB,
-                            BlendSpace::Linear => SOURCE_KIND_PREMUL_LINEAR_P3,
-                        },
+                        source_kind: storage_kind,
+                    });
+                }
+                MultipassChunk::MultiClipDestructive {
+                    clips,
+                    unclipped_op,
+                } => {
+                    let SimplifiedClips::Shapes(shapes) = simplify_clips(&clips) else {
+                        continue;
+                    };
+                    let dst_tex = self.render_ops_single_pass(
+                        &pending,
+                        size,
+                        storage_space,
+                        current_backdrop.take(),
+                        filtered_textures,
+                        use_scratch_surface,
+                    )?;
+                    pending.clear();
+                    let dst_copy =
+                        self.snapshot_texture(&dst_tex, size, wgpu::TextureFormat::Rgba16Float);
+
+                    let blended_tex = self.render_ops_with_multipass(
+                        std::slice::from_ref(unclipped_op.as_ref()),
+                        size,
+                        storage_space,
+                        Some(BackdropSource {
+                            texture: dst_copy.clone(),
+                            source_kind: storage_kind,
+                        }),
+                        filtered_textures,
+                        !use_scratch_surface,
+                    )?;
+                    let blended_copy =
+                        self.snapshot_texture(&blended_tex, size, wgpu::TextureFormat::Rgba16Float);
+
+                    let combined = self.composite_clipped_src_pass(
+                        &dst_copy,
+                        &blended_copy,
+                        &shapes,
+                        size,
+                        storage_space,
+                        use_scratch_surface,
+                    )?;
+                    let combined_copy =
+                        self.snapshot_texture(&combined, size, wgpu::TextureFormat::Rgba16Float);
+                    current_backdrop = Some(BackdropSource {
+                        texture: combined_copy,
+                        source_kind: storage_kind,
+                    });
+                }
+                MultipassChunk::NestedGroup {
+                    clips,
+                    transform,
+                    opacity,
+                    blend,
+                    blur_sigma,
+                    children,
+                } => {
+                    let dst_tex = self.render_ops_single_pass(
+                        &pending,
+                        size,
+                        storage_space,
+                        current_backdrop.take(),
+                        filtered_textures,
+                        use_scratch_surface,
+                    )?;
+                    pending.clear();
+                    let dst_copy =
+                        self.snapshot_texture(&dst_tex, size, wgpu::TextureFormat::Rgba16Float);
+
+                    let group_ops = wrap_in_transform(transform, children);
+                    let group_tex = self.render_ops_with_multipass(
+                        &group_ops,
+                        size,
+                        storage_space,
+                        None,
+                        filtered_textures,
+                        !use_scratch_surface,
+                    )?;
+                    let group_copy =
+                        self.snapshot_texture(&group_tex, size, wgpu::TextureFormat::Rgba16Float);
+
+                    let combined_copy = self.composite_group_texture_onto_backdrop(
+                        &dst_copy,
+                        &group_copy,
+                        &clips,
+                        opacity,
+                        blend,
+                        blur_sigma,
+                        size,
+                        storage_space,
+                        use_scratch_surface,
+                    )?;
+                    current_backdrop = Some(BackdropSource {
+                        texture: combined_copy,
+                        source_kind: storage_kind,
                     });
                 }
             }
@@ -1482,6 +1602,256 @@ impl RenderWorker {
             storage_space,
             current_backdrop,
             filtered_textures,
+            use_scratch_surface,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    fn composite_group_texture_onto_backdrop(
+        &mut self,
+        dst_copy: &wgpu::Texture,
+        group_copy: &wgpu::Texture,
+        clips: &[SceneShape],
+        opacity: f32,
+        blend: SceneBlend,
+        blur_sigma: Option<f32>,
+        size: RenderSize,
+        storage_space: BlendSpace,
+        use_scratch_surface: bool,
+    ) -> Result<wgpu::Texture, RenderRuntimeError> {
+        let SimplifiedClips::Shapes(shapes) = simplify_clips(clips) else {
+            return Ok(dst_copy.clone());
+        };
+        match blend {
+            SceneBlend::PlusDarker => {
+                let prepared_src = self.render_texture_layer_pass(
+                    None,
+                    group_copy,
+                    &shapes,
+                    opacity,
+                    BlendMode::Normal,
+                    blur_sigma,
+                    size,
+                    storage_space,
+                    !use_scratch_surface,
+                )?;
+                let combined = self.plus_darker.apply(
+                    &self.shared.device,
+                    &self.shared.queue,
+                    dst_copy,
+                    &prepared_src,
+                    size,
+                );
+                Ok(combined)
+            }
+            SceneBlend::Native(native_blend)
+                if is_multipass_destructive_blend(native_blend)
+                    && (shapes.len() >= 2
+                        || shapes.iter().any(|s| matches!(s, SceneShape::Path { .. }))) =>
+            {
+                let blended = self.render_texture_layer_pass(
+                    Some(dst_copy),
+                    group_copy,
+                    &[],
+                    opacity,
+                    native_blend,
+                    blur_sigma,
+                    size,
+                    storage_space,
+                    !use_scratch_surface,
+                )?;
+                let blended_copy =
+                    self.snapshot_texture(&blended, size, wgpu::TextureFormat::Rgba16Float);
+                let combined = self.composite_clipped_src_pass(
+                    dst_copy,
+                    &blended_copy,
+                    &shapes,
+                    size,
+                    storage_space,
+                    use_scratch_surface,
+                )?;
+                Ok(self.snapshot_texture(&combined, size, wgpu::TextureFormat::Rgba16Float))
+            }
+            SceneBlend::Native(native_blend) => {
+                let combined = self.render_texture_layer_pass(
+                    Some(dst_copy),
+                    group_copy,
+                    &shapes,
+                    opacity,
+                    native_blend,
+                    blur_sigma,
+                    size,
+                    storage_space,
+                    use_scratch_surface,
+                )?;
+                Ok(self.snapshot_texture(&combined, size, wgpu::TextureFormat::Rgba16Float))
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    fn render_texture_layer_pass(
+        &mut self,
+        backdrop: Option<&wgpu::Texture>,
+        src_texture: &wgpu::Texture,
+        clips: &[SceneShape],
+        opacity: f32,
+        blend: BlendMode,
+        blur_sigma: Option<f32>,
+        size: RenderSize,
+        storage_space: BlendSpace,
+        use_scratch_surface: bool,
+    ) -> Result<wgpu::Texture, RenderRuntimeError> {
+        let mut blur_map = HashMap::new();
+        if let Some(sigma) = blur_sigma {
+            let id = self.ensure_blur_filter(sigma, storage_space);
+            blur_map.insert(sigma.to_bits(), id);
+        }
+        let dims = (size.width.get(), size.height.get());
+        let storage_kind = match storage_space {
+            BlendSpace::SrgbEncoded => SOURCE_KIND_PREMUL_SRGB,
+            BlendSpace::Linear => SOURCE_KIND_PREMUL_LINEAR_P3,
+        };
+        let surface_map = if use_scratch_surface {
+            &mut self.scratch_surfaces
+        } else {
+            &mut self.primary_surfaces
+        };
+        let cached = Self::acquire_surface(&self.engine, surface_map, dims, storage_space)?;
+        cached.surface.clear_color(WorkingColor::TRANSPARENT);
+
+        let old_children = std::mem::take(&mut cached.live_root_children);
+        let _old_layers = std::mem::take(&mut cached.live_layers);
+        let _old_producers = std::mem::take(&mut cached.live_producers);
+
+        let mut new_root_children = Vec::new();
+        let mut new_layers = Vec::new();
+        let mut new_producers = Vec::new();
+
+        let shared_device = &self.shared.device;
+        let engine = &self.engine;
+        let fonts = &self.fonts;
+        let external_sampler = &self.external_sampler;
+        let mut ctx = LoweringContext {
+            device: shared_device,
+            engine,
+            fonts,
+            blur_map: &blur_map,
+            external_sampler,
+            filtered_textures: &[],
+            size: dims,
+            layers: &mut new_layers,
+            producers: &mut new_producers,
+        };
+
+        let full_rect = Rect::new(0.0, 0.0, f64::from(dims.0), f64::from(dims.1));
+        cached.surface.update(|tx| {
+            let root = cached.surface.root();
+            for old in &old_children {
+                tx[root].remove(old);
+            }
+            tx[root].clear_content();
+
+            if let Some(bg) = backdrop {
+                let bg_layer = cached.surface.layer();
+                let bg_producer = make_fullscreen_sample_producer(
+                    ctx.engine,
+                    ctx.external_sampler,
+                    bg.clone(),
+                    storage_kind,
+                    Affine::IDENTITY,
+                    full_rect,
+                    (full_rect.width(), full_rect.height()),
+                    false,
+                    false,
+                    false,
+                    1.0,
+                );
+                tx[&bg_layer].content(bg_producer.at(dims));
+                tx[root].push(&bg_layer);
+                ctx.producers.push(bg_producer);
+                new_root_children.push(bg_layer);
+            }
+
+            let src_producer = make_fullscreen_sample_producer(
+                ctx.engine,
+                ctx.external_sampler,
+                src_texture.clone(),
+                storage_kind,
+                Affine::IDENTITY,
+                full_rect,
+                (full_rect.width(), full_rect.height()),
+                false,
+                false,
+                false,
+                1.0,
+            );
+            emit_blended_layer(
+                &cached.surface,
+                tx,
+                root,
+                &BlendedLayerSpec {
+                    blend,
+                    opacity,
+                    blur_sigma,
+                    clips,
+                    inner_blends: false,
+                    allow_direct_clip_on_normal: false,
+                    is_gpu_content: true,
+                },
+                &mut ctx,
+                &mut new_root_children,
+                |_surface, tx, target, ctx, _nested| {
+                    tx[target].content(src_producer.at(dims));
+                    ctx.producers.push(src_producer);
+                },
+            );
+        });
+
+        cached.live_root_children = new_root_children;
+        cached.live_layers = new_layers;
+        cached.live_producers = new_producers;
+
+        while cached.wake_rx.try_recv().is_ok() {}
+        let mut next = self.engine.render(FrameTime::now())?;
+        while self.engine.stats().filters_pending > 0 {
+            if matches!(next, cherenkov::Next::Idle) {
+                let _ = cached
+                    .wake_rx
+                    .recv_timeout(std::time::Duration::from_secs(30));
+            }
+            while cached.wake_rx.try_recv().is_ok() {}
+            next = self.engine.render(FrameTime::now())?;
+        }
+        while let Ok(texture) = cached.textures.try_recv() {
+            cached.current = Some(texture);
+        }
+        let texture = cached
+            .current
+            .as_ref()
+            .expect("Cherenkov TextureTarget delivered no rendered texture")
+            .clone();
+        Ok(texture)
+    }
+
+    fn composite_clipped_src_pass(
+        &mut self,
+        dst_copy: &wgpu::Texture,
+        blended_copy: &wgpu::Texture,
+        clips: &[SceneShape],
+        size: RenderSize,
+        storage_space: BlendSpace,
+        use_scratch_surface: bool,
+    ) -> Result<wgpu::Texture, RenderRuntimeError> {
+        self.render_texture_layer_pass(
+            Some(dst_copy),
+            blended_copy,
+            clips,
+            1.0,
+            BlendMode::Src,
+            None,
+            size,
+            storage_space,
             use_scratch_surface,
         )
     }
@@ -1586,6 +1956,8 @@ impl RenderWorker {
                     tx,
                     root,
                     ops,
+                    &[],
+                    Affine::IDENTITY,
                     &mut ctx,
                     &mut new_root_children,
                 );
@@ -2221,70 +2593,335 @@ const fn output_color_for(format: PixelFormat, space: ColorSpace) -> OutputColor
     }
 }
 
-fn program_contains_plus_darker(ops: &[SceneOp]) -> bool {
+const fn is_multipass_destructive_blend(blend: BlendMode) -> bool {
+    matches!(
+        blend,
+        BlendMode::SrcIn | BlendMode::SrcOut | BlendMode::DestAtop
+    )
+}
+
+const fn is_curved_analytic_clip(shape: &SceneShape) -> bool {
+    matches!(shape, SceneShape::RoundedRect(_) | SceneShape::Ellipse(_))
+}
+
+fn contains_gpu_content(ops: &[SceneOp]) -> bool {
     ops.iter().any(|op| match op {
-        SceneOp::Group {
-            blend: SceneBlend::PlusDarker,
-            ..
-        }
-        | SceneOp::ExternalImage {
-            blend: SceneBlend::PlusDarker,
-            ..
-        }
-        | SceneOp::ExternalPatternStroke {
-            blend: SceneBlend::PlusDarker,
-            ..
-        }
-        | SceneOp::FilteredImage {
-            blend: SceneBlend::PlusDarker,
-            ..
-        } => true,
+        SceneOp::ImageMask { .. }
+        | SceneOp::ExternalImage { .. }
+        | SceneOp::ExternalPatternStroke { .. }
+        | SceneOp::FilteredImage { .. } => true,
         SceneOp::Clip { children, .. }
         | SceneOp::Transform { children, .. }
-        | SceneOp::Group { children, .. }
-        | SceneOp::ImageMask { children, .. } => program_contains_plus_darker(children),
+        | SceneOp::Group { children, .. } => contains_gpu_content(children),
         _ => false,
     })
 }
 
-enum PlusDarkerChunk {
+fn contains_path_clip(ops: &[SceneOp]) -> bool {
+    ops.iter().any(|op| match op {
+        SceneOp::Clip { shape, children } => {
+            matches!(shape, SceneShape::Path { .. }) || contains_path_clip(children)
+        }
+        SceneOp::Transform { children, .. }
+        | SceneOp::Group { children, .. }
+        | SceneOp::ImageMask { children, .. } => contains_path_clip(children),
+        _ => false,
+    })
+}
+
+fn op_needs_clipped_multipass(
+    blend: SceneBlend,
+    effective_clips: &[SceneShape],
+    is_gpu_content: bool,
+) -> bool {
+    match blend {
+        SceneBlend::PlusDarker => true,
+        SceneBlend::Native(native) if is_multipass_destructive_blend(native) => {
+            match simplify_clips(effective_clips) {
+                SimplifiedClips::Empty => false,
+                SimplifiedClips::Shapes(shapes) => {
+                    shapes.len() >= 2
+                        || (is_gpu_content
+                            && shapes.iter().any(|s| matches!(s, SceneShape::Path { .. })))
+                }
+            }
+        }
+        SceneBlend::Native(_) => false,
+    }
+}
+
+fn op_effective_clips_for_multipass(
+    op: &SceneOp,
+    active_clips: &[SceneShape],
+    active_transform: Affine,
+) -> Vec<SceneShape> {
+    let mut clips = active_clips.to_vec();
+    match op {
+        SceneOp::Fill {
+            shape,
+            transform,
+            blend,
+            ..
+        } if blend.is_destructive() => {
+            clips.push(shape.transformed(active_transform * *transform));
+        }
+        SceneOp::ExternalImage { clip, .. } => {
+            clips.push(clip.transformed(active_transform));
+        }
+        SceneOp::FilteredImage { clip: Some(c), .. } => {
+            clips.push(c.transformed(active_transform));
+        }
+        _ => {}
+    }
+    clips
+}
+
+fn program_needs_multipass(
+    ops: &[SceneOp],
+    active_clips: &[SceneShape],
+    active_transform: Affine,
+) -> bool {
+    ops.iter().any(|op| match op {
+        SceneOp::Clip { shape, children } => {
+            let mut next_clips = active_clips.to_vec();
+            next_clips.push(shape.transformed(active_transform));
+            match simplify_clips(&next_clips) {
+                SimplifiedClips::Empty => false,
+                SimplifiedClips::Shapes(simplified) => {
+                    program_needs_multipass(children, &simplified, active_transform)
+                }
+            }
+        }
+        SceneOp::Transform {
+            transform,
+            children,
+        } => program_needs_multipass(children, active_clips, active_transform * *transform),
+        SceneOp::Group {
+            blend, children, ..
+        } => {
+            let is_gpu = contains_gpu_content(children);
+            op_needs_clipped_multipass(*blend, active_clips, is_gpu)
+                || program_needs_multipass(children, &[], active_transform)
+        }
+        SceneOp::ImageMask { children, .. } => {
+            program_needs_multipass(children, &[], active_transform)
+        }
+        SceneOp::Fill { blend, .. }
+        | SceneOp::Stroke { blend, .. }
+        | SceneOp::GlyphRun { blend, .. } => {
+            let clips = op_effective_clips_for_multipass(op, active_clips, active_transform);
+            op_needs_clipped_multipass(SceneBlend::Native(*blend), &clips, false)
+        }
+        SceneOp::ExternalImage { blend, .. }
+        | SceneOp::ExternalPatternStroke { blend, .. }
+        | SceneOp::FilteredImage { blend, .. } => {
+            let clips = op_effective_clips_for_multipass(op, active_clips, active_transform);
+            op_needs_clipped_multipass(*blend, &clips, true)
+        }
+        SceneOp::Shadow { .. } | SceneOp::Clear { .. } | SceneOp::ClearStroke { .. } => false,
+    })
+}
+
+enum MultipassChunk {
     Normal(Box<SceneOp>),
     PlusDarker {
         clips: Vec<SceneShape>,
+        transform: Affine,
+        children: Vec<SceneOp>,
+    },
+    MultiClipDestructive {
+        clips: Vec<SceneShape>,
+        unclipped_op: Box<SceneOp>,
+    },
+    NestedGroup {
+        clips: Vec<SceneShape>,
+        transform: Affine,
+        opacity: f32,
+        blend: SceneBlend,
+        blur_sigma: Option<f32>,
         children: Vec<SceneOp>,
     },
 }
 
-fn flatten_plus_darker(ops: &[SceneOp], active_clips: &[SceneShape]) -> Vec<PlusDarkerChunk> {
+#[allow(clippy::too_many_lines)]
+fn flatten_multipass(
+    ops: &[SceneOp],
+    active_clips: &[SceneShape],
+    active_transform: Affine,
+) -> Vec<MultipassChunk> {
     let mut chunks = Vec::new();
     for op in ops {
         match op {
-            SceneOp::Group {
-                blend: SceneBlend::PlusDarker,
-                children,
-                ..
-            } => {
-                chunks.push(PlusDarkerChunk::PlusDarker {
-                    clips: active_clips.to_vec(),
-                    children: children.clone(),
-                });
-            }
-            SceneOp::Clip { shape, children } if program_contains_plus_darker(children) => {
+            SceneOp::Clip { shape, children } => {
                 let mut next_clips = active_clips.to_vec();
-                next_clips.push(shape.clone());
-                chunks.extend(flatten_plus_darker(children, &next_clips));
+                next_clips.push(shape.transformed(active_transform));
+                let SimplifiedClips::Shapes(simplified) = simplify_clips(&next_clips) else {
+                    continue;
+                };
+                if program_needs_multipass(children, &simplified, active_transform) {
+                    chunks.extend(flatten_multipass(children, &simplified, active_transform));
+                } else {
+                    let wrapped = wrap_single_in_clips_and_transform(
+                        active_clips,
+                        active_transform,
+                        op.clone(),
+                    );
+                    chunks.push(MultipassChunk::Normal(Box::new(wrapped)));
+                }
+            }
+            SceneOp::Transform {
+                transform,
+                children,
+            } => {
+                let next_tf = active_transform * *transform;
+                if program_needs_multipass(children, active_clips, next_tf) {
+                    chunks.extend(flatten_multipass(children, active_clips, next_tf));
+                } else {
+                    let wrapped = wrap_single_in_clips_and_transform(
+                        active_clips,
+                        active_transform,
+                        op.clone(),
+                    );
+                    chunks.push(MultipassChunk::Normal(Box::new(wrapped)));
+                }
+            }
+            SceneOp::Group {
+                opacity,
+                blend,
+                blur_sigma,
+                children,
+            } => {
+                if *blend == SceneBlend::PlusDarker
+                    && *opacity >= 1.0
+                    && blur_sigma.is_none()
+                    && !program_needs_multipass(children, &[], active_transform)
+                {
+                    chunks.push(MultipassChunk::PlusDarker {
+                        clips: active_clips.to_vec(),
+                        transform: active_transform,
+                        children: children.clone(),
+                    });
+                } else if program_needs_multipass(children, &[], active_transform)
+                    || *blend == SceneBlend::PlusDarker
+                {
+                    chunks.push(MultipassChunk::NestedGroup {
+                        clips: active_clips.to_vec(),
+                        transform: active_transform,
+                        opacity: *opacity,
+                        blend: *blend,
+                        blur_sigma: *blur_sigma,
+                        children: children.clone(),
+                    });
+                } else if op_needs_clipped_multipass(
+                    *blend,
+                    active_clips,
+                    contains_gpu_content(children),
+                ) {
+                    let unclipped = wrap_single_in_transform(active_transform, op.clone());
+                    chunks.push(MultipassChunk::MultiClipDestructive {
+                        clips: active_clips.to_vec(),
+                        unclipped_op: Box::new(unclipped),
+                    });
+                } else {
+                    let wrapped = wrap_single_in_clips_and_transform(
+                        active_clips,
+                        active_transform,
+                        op.clone(),
+                    );
+                    chunks.push(MultipassChunk::Normal(Box::new(wrapped)));
+                }
+            }
+            SceneOp::Fill { blend, .. }
+            | SceneOp::Stroke { blend, .. }
+            | SceneOp::GlyphRun { blend, .. } => {
+                let clips = op_effective_clips_for_multipass(op, active_clips, active_transform);
+                if op_needs_clipped_multipass(SceneBlend::Native(*blend), &clips, false) {
+                    let unclipped = wrap_single_in_transform(active_transform, op.clone());
+                    chunks.push(MultipassChunk::MultiClipDestructive {
+                        clips,
+                        unclipped_op: Box::new(unclipped),
+                    });
+                } else {
+                    let wrapped = wrap_single_in_clips_and_transform(
+                        active_clips,
+                        active_transform,
+                        op.clone(),
+                    );
+                    chunks.push(MultipassChunk::Normal(Box::new(wrapped)));
+                }
+            }
+            SceneOp::ExternalImage { blend, .. }
+            | SceneOp::ExternalPatternStroke { blend, .. }
+            | SceneOp::FilteredImage { blend, .. } => {
+                let clips = op_effective_clips_for_multipass(op, active_clips, active_transform);
+                if *blend == SceneBlend::PlusDarker {
+                    let normal_op = with_normal_blend(op);
+                    chunks.push(MultipassChunk::PlusDarker {
+                        clips: active_clips.to_vec(),
+                        transform: active_transform,
+                        children: vec![normal_op],
+                    });
+                } else if op_needs_clipped_multipass(*blend, &clips, true) {
+                    let unclipped = wrap_single_in_transform(active_transform, op.clone());
+                    chunks.push(MultipassChunk::MultiClipDestructive {
+                        clips,
+                        unclipped_op: Box::new(unclipped),
+                    });
+                } else {
+                    let wrapped = wrap_single_in_clips_and_transform(
+                        active_clips,
+                        active_transform,
+                        op.clone(),
+                    );
+                    chunks.push(MultipassChunk::Normal(Box::new(wrapped)));
+                }
             }
             other => {
-                let wrapped = if active_clips.is_empty() {
-                    other.clone()
-                } else {
-                    wrap_single_in_clips(active_clips, other.clone())
-                };
-                chunks.push(PlusDarkerChunk::Normal(Box::new(wrapped)));
+                let wrapped = wrap_single_in_clips_and_transform(
+                    active_clips,
+                    active_transform,
+                    other.clone(),
+                );
+                chunks.push(MultipassChunk::Normal(Box::new(wrapped)));
             }
         }
     }
     chunks
+}
+
+fn with_normal_blend(op: &SceneOp) -> SceneOp {
+    let mut cloned = op.clone();
+    match &mut cloned {
+        SceneOp::ExternalImage { blend, .. }
+        | SceneOp::ExternalPatternStroke { blend, .. }
+        | SceneOp::FilteredImage { blend, .. } => {
+            *blend = SceneBlend::Native(BlendMode::Normal);
+        }
+        _ => {}
+    }
+    cloned
+}
+
+fn wrap_in_transform(transform: Affine, children: Vec<SceneOp>) -> Vec<SceneOp> {
+    if transform == Affine::IDENTITY {
+        children
+    } else {
+        vec![SceneOp::Transform {
+            transform,
+            children,
+        }]
+    }
+}
+
+fn wrap_single_in_transform(transform: Affine, op: SceneOp) -> SceneOp {
+    if transform == Affine::IDENTITY {
+        op
+    } else {
+        SceneOp::Transform {
+            transform,
+            children: vec![op],
+        }
+    }
 }
 
 fn wrap_in_clips(clips: &[SceneShape], children: Vec<SceneOp>) -> Vec<SceneOp> {
@@ -2298,8 +2935,12 @@ fn wrap_in_clips(clips: &[SceneShape], children: Vec<SceneOp>) -> Vec<SceneOp> {
     current
 }
 
-fn wrap_single_in_clips(clips: &[SceneShape], op: SceneOp) -> SceneOp {
-    let mut current = op;
+fn wrap_single_in_clips_and_transform(
+    clips: &[SceneShape],
+    transform: Affine,
+    op: SceneOp,
+) -> SceneOp {
+    let mut current = wrap_single_in_transform(transform, op);
     for clip in clips.iter().rev() {
         current = SceneOp::Clip {
             shape: clip.clone(),
@@ -2383,9 +3024,176 @@ fn record_vector_ops(
 ) -> Picture {
     Picture::record(|r| {
         for op in ops {
-            record_vector_op(r, op, fonts, blur_map);
+            record_vector_op(r, op, false, fonts, blur_map);
         }
     })
+}
+
+fn record_vector_ops_in_clips(
+    r: &mut StaticRecorder,
+    ops: &[SceneOp],
+    clips: &[SceneShape],
+    in_curved_clip: bool,
+    transform: Affine,
+    fonts: &HashMap<u64, Font>,
+    blur_map: &HashMap<u32, FilterId>,
+) {
+    if let Some((first, rest)) = clips.split_first() {
+        if in_curved_clip && matches!(first, SceneShape::Path { .. }) {
+            // Isolate path clips inside curved analytic clips (RoundedRect /
+            // Ellipse) via DestIn vector masking so Cherenkov's `run_clipped`
+            // never merges a ClipMask onto the curved analytic DeviceClip and
+            // clobbers its aspect/exponent fields.
+            r.group(Group::new(), |r| {
+                record_vector_ops_in_clips(r, ops, rest, false, transform, fonts, blur_map);
+                r.group(Group::new().blend(BlendMode::DestIn), |r| {
+                    record_shape_fill(r, first, Paint::Solid(WorkingColor::WHITE));
+                });
+            });
+        } else {
+            let next_curved = in_curved_clip || is_curved_analytic_clip(first);
+            record_shape_clip(r, first, |r| {
+                record_vector_ops_in_clips(r, ops, rest, next_curved, transform, fonts, blur_map);
+            });
+        }
+    } else if transform == Affine::IDENTITY {
+        for op in ops {
+            record_vector_op(r, op, in_curved_clip, fonts, blur_map);
+        }
+    } else {
+        r.transform(transform, |r| {
+            for op in ops {
+                record_vector_op(r, op, in_curved_clip, fonts, blur_map);
+            }
+        });
+    }
+}
+
+fn record_vector_ops_with_context(
+    ops: &[SceneOp],
+    clips: &[SceneShape],
+    transform: Affine,
+    fonts: &HashMap<u64, Font>,
+    blur_map: &HashMap<u32, FilterId>,
+) -> Picture {
+    Picture::record(|r| {
+        record_vector_ops_in_clips(r, ops, clips, false, transform, fonts, blur_map);
+    })
+}
+
+/// Returns whether lowering `ops` directly into a wrapper `Clip` or `Transform`
+/// Cherenkov `Layer` would emit an unisolated non-`Normal` child `Layer`.
+///
+/// In Cherenkov's `Surface` tree, any non-root `Layer` whose direct child has
+/// `blend != BlendMode::Normal` sets `blends_within() == true` and isolates
+/// itself into an empty scratch target. Wrapping non-`Normal` ops in a
+/// `Clip`/`Transform` `Layer` would therefore steal the isolation boundary from
+/// the enclosing transparency group and make blends like `DestIn` (CSS
+/// `mask-image`) composite against transparent black instead of the group's
+/// prior contents.
+fn contains_unisolated_blend(ops: &[SceneOp]) -> bool {
+    ops.iter().any(|op| match op {
+        SceneOp::Fill { blend, .. }
+        | SceneOp::Stroke { blend, .. }
+        | SceneOp::GlyphRun { blend, .. } => *blend != BlendMode::Normal,
+        SceneOp::Clear { .. } | SceneOp::ClearStroke { .. } => true,
+        SceneOp::Group { blend, .. }
+        | SceneOp::ExternalImage { blend, .. }
+        | SceneOp::ExternalPatternStroke { blend, .. }
+        | SceneOp::FilteredImage { blend, .. } => !blend.is_default(),
+        SceneOp::Clip { children, .. } | SceneOp::Transform { children, .. } => {
+            contains_unisolated_blend(children)
+        }
+        SceneOp::Shadow { .. } | SceneOp::ImageMask { .. } => false,
+    })
+}
+
+/// Returns whether `ops` contains any inner clip, group, or full-surface GPU
+/// content producer that could allocate a nested isolation scratch larger than
+/// an outer destructive clip region.
+fn contains_nested_clip_or_gpu_content(ops: &[SceneOp]) -> bool {
+    ops.iter().any(|op| match op {
+        SceneOp::Clip { .. }
+        | SceneOp::Group { .. }
+        | SceneOp::ImageMask { .. }
+        | SceneOp::ExternalImage { .. }
+        | SceneOp::ExternalPatternStroke { .. }
+        | SceneOp::FilteredImage { .. } => true,
+        SceneOp::Transform { children, .. } => contains_nested_clip_or_gpu_content(children),
+        SceneOp::Fill { .. }
+        | SceneOp::Stroke { .. }
+        | SceneOp::Shadow { .. }
+        | SceneOp::GlyphRun { .. }
+        | SceneOp::Clear { .. }
+        | SceneOp::ClearStroke { .. } => false,
+    })
+}
+
+enum SimplifiedClips {
+    Empty,
+    Shapes(Vec<SceneShape>),
+}
+
+fn shape_bounding_box(shape: &SceneShape) -> Rect {
+    match shape {
+        SceneShape::Rect(rect) => rect.abs(),
+        SceneShape::RoundedRect(rr) => rr.rect().abs(),
+        SceneShape::Ellipse(ellipse) => ellipse.bounding_box().abs(),
+        SceneShape::Line(line) => line.bounding_box().abs(),
+        SceneShape::Path { path, .. } => path.bounding_box().abs(),
+    }
+}
+
+fn rect_contains_rect(outer: Rect, inner: Rect) -> bool {
+    outer.x0 <= inner.x0 && outer.y0 <= inner.y0 && outer.x1 >= inner.x1 && outer.y1 >= inner.y1
+}
+
+/// Intersects axis-aligned rect clips and drops any rect clip that completely
+/// encloses another clip shape.
+fn simplify_clips(clips: &[SceneShape]) -> SimplifiedClips {
+    let mut merged_rect: Option<Rect> = None;
+    let mut non_rects: Vec<SceneShape> = Vec::new();
+    for shape in clips {
+        match shape {
+            SceneShape::Rect(rect) => {
+                let normalized = rect.abs();
+                let next = merged_rect.map_or(normalized, |current| current.intersect(normalized));
+                if next.width() <= 0.0 || next.height() <= 0.0 {
+                    return SimplifiedClips::Empty;
+                }
+                merged_rect = Some(next);
+            }
+            other => {
+                let bbox = shape_bounding_box(other);
+                if bbox.width() <= 0.0 || bbox.height() <= 0.0 {
+                    return SimplifiedClips::Empty;
+                }
+                if !non_rects.contains(other) {
+                    non_rects.push(other.clone());
+                }
+            }
+        }
+    }
+    if let Some(mr) = merged_rect {
+        let mut rect_is_redundant = false;
+        for shape in &non_rects {
+            let bbox = shape_bounding_box(shape);
+            let inter = mr.intersect(bbox);
+            if inter.width() <= 0.0 || inter.height() <= 0.0 {
+                return SimplifiedClips::Empty;
+            }
+            if rect_contains_rect(mr, bbox) {
+                rect_is_redundant = true;
+            }
+        }
+        if !rect_is_redundant {
+            let mut result = Vec::with_capacity(non_rects.len() + 1);
+            result.push(SceneShape::Rect(mr));
+            result.extend(non_rects);
+            return SimplifiedClips::Shapes(result);
+        }
+    }
+    SimplifiedClips::Shapes(non_rects)
 }
 
 fn record_shape_fill(r: &mut StaticRecorder, shape: &SceneShape, paint: Paint) {
@@ -2513,6 +3321,7 @@ fn build_glyph_run(
 fn record_vector_op(
     r: &mut StaticRecorder,
     op: &SceneOp,
+    in_curved_clip: bool,
     fonts: &HashMap<u64, Font>,
     blur_map: &HashMap<u32, FilterId>,
 ) {
@@ -2665,16 +3474,28 @@ fn record_vector_op(
         } => {
             r.transform(*transform, |r| {
                 for child in children {
-                    record_vector_op(r, child, fonts, blur_map);
+                    record_vector_op(r, child, in_curved_clip, fonts, blur_map);
                 }
             });
         }
         SceneOp::Clip { shape, children } => {
-            record_shape_clip(r, shape, |r| {
-                for child in children {
-                    record_vector_op(r, child, fonts, blur_map);
-                }
-            });
+            if in_curved_clip && matches!(shape, SceneShape::Path { .. }) {
+                r.group(Group::new(), |r| {
+                    for child in children {
+                        record_vector_op(r, child, false, fonts, blur_map);
+                    }
+                    r.group(Group::new().blend(BlendMode::DestIn), |r| {
+                        record_shape_fill(r, shape, Paint::Solid(WorkingColor::WHITE));
+                    });
+                });
+            } else {
+                let next_curved = in_curved_clip || is_curved_analytic_clip(shape);
+                record_shape_clip(r, shape, |r| {
+                    for child in children {
+                        record_vector_op(r, child, next_curved, fonts, blur_map);
+                    }
+                });
+            }
         }
         SceneOp::Group {
             opacity,
@@ -2688,9 +3509,11 @@ fn record_vector_op(
             {
                 group = group.filter(filter_id);
             }
+            let isolates = *opacity < 1.0 || *blend != BlendMode::Normal || blur_sigma.is_some();
+            let child_curved = if isolates { false } else { in_curved_clip };
             r.group(group, |r| {
                 for child in children {
-                    record_vector_op(r, child, fonts, blur_map);
+                    record_vector_op(r, child, child_curved, fonts, blur_map);
                 }
             });
         }
@@ -2710,12 +3533,385 @@ struct LoweringContext<'a> {
     producers: &'a mut Vec<GpuProducer<Gpu>>,
 }
 
-#[allow(clippy::too_many_lines)]
+struct BlendedLayerSpec<'a> {
+    blend: BlendMode,
+    opacity: f32,
+    blur_sigma: Option<f32>,
+    clips: &'a [SceneShape],
+    inner_blends: bool,
+    allow_direct_clip_on_normal: bool,
+    is_gpu_content: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn wrap_layer_in_clips(
+    surface: &Surface<Gpu>,
+    tx: &mut cherenkov::Transaction<'_, Gpu>,
+    parent: &Layer,
+    clips: &[SceneShape],
+    inner: Layer,
+    is_gpu_content: bool,
+    ctx: &mut LoweringContext<'_>,
+    parent_children: &mut Vec<Layer>,
+) {
+    // Precompute whether each clip has an outer curved analytic clip
+    // (RoundedRect / Ellipse). Cherenkov merges a Path ClipMask onto a curved
+    // analytic DeviceClip and overwrites its aspect/exponent fields, so a Path
+    // clip inside a curved clip must isolate via DestIn vector masking instead.
+    // Likewise, Cherenkov's `layer_items` overwrites `inst.uv[2..4]` on a
+    // GpuContent quad, clobbering any cached Path ClipMask atlas origin, so a
+    // Path clip directly wrapping GpuContent must also isolate via DestIn.
+    let mut has_outer_curved = Vec::with_capacity(clips.len());
+    let mut seen_curved = false;
+    for clip in clips {
+        has_outer_curved.push(seen_curved);
+        seen_curved |= is_curved_analytic_clip(clip);
+    }
+
+    let mut current = inner;
+    let mut current_is_gpu_content = is_gpu_content;
+    for (idx, clip) in clips.iter().enumerate().rev() {
+        let needs_dest_in_mask = matches!(clip, SceneShape::Path { .. })
+            && (current_is_gpu_content || has_outer_curved[idx]);
+        if needs_dest_in_mask {
+            let masked_group = surface.layer();
+            let mask_pic = Picture::record(|r| {
+                record_shape_fill(r, clip, Paint::Solid(WorkingColor::WHITE));
+            });
+            let mask_layer = surface.layer();
+            tx[&mask_layer].blend(BlendMode::DestIn).content(mask_pic);
+            tx[&masked_group].push(&current).push(&mask_layer);
+            ctx.layers.push(current);
+            ctx.layers.push(mask_layer);
+            current = masked_group;
+            current_is_gpu_content = false;
+        } else {
+            let clip_layer = surface.layer();
+            apply_layer_clip(&mut tx[&clip_layer], clip);
+            tx[&clip_layer].push(&current);
+            ctx.layers.push(current);
+            current = clip_layer;
+        }
+    }
+    tx[parent].push(&current);
+    parent_children.push(current);
+}
+
+fn make_full_surface_white_layer(
+    surface: &Surface<Gpu>,
+    tx: &mut cherenkov::Transaction<'_, Gpu>,
+    size: (u32, u32),
+) -> Layer {
+    let rect = Rect::new(0.0, 0.0, f64::from(size.0), f64::from(size.1));
+    let picture = Picture::record(|r| {
+        r.fill(rect, Paint::Solid(WorkingColor::WHITE));
+    });
+    let layer = surface.layer();
+    tx[&layer].content(picture);
+    layer
+}
+
+fn apply_optional_blur(
+    edit: &mut cherenkov::LayerEdit<Gpu>,
+    blur_sigma: Option<f32>,
+    blur_map: &HashMap<u32, FilterId>,
+) {
+    if let Some(sigma) = blur_sigma
+        && let Some(&filter_id) = blur_map.get(&sigma.to_bits())
+    {
+        edit.filter(filter_id);
+    }
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
+    reason = "single-pass lowering preserves exact clipped Porter-Duff and group isolation semantics"
+)]
+fn emit_blended_layer<F>(
+    surface: &Surface<Gpu>,
+    tx: &mut cherenkov::Transaction<'_, Gpu>,
+    parent: &Layer,
+    spec: &BlendedLayerSpec<'_>,
+    ctx: &mut LoweringContext<'_>,
+    parent_children: &mut Vec<Layer>,
+    populate: F,
+) where
+    F: FnOnce(
+        &Surface<Gpu>,
+        &mut cherenkov::Transaction<'_, Gpu>,
+        &Layer,
+        &mut LoweringContext<'_>,
+        &mut Vec<Layer>,
+    ),
+{
+    let SimplifiedClips::Shapes(shapes) = simplify_clips(spec.clips) else {
+        return;
+    };
+
+    let direct_path_on_gpu =
+        spec.is_gpu_content && shapes.len() == 1 && matches!(shapes[0], SceneShape::Path { .. });
+
+    if spec.blend == BlendMode::Normal {
+        let inner = surface.layer();
+        tx[&inner].opacity(spec.opacity).blend(BlendMode::Normal);
+        apply_optional_blur(&mut tx[&inner], spec.blur_sigma, ctx.blur_map);
+        let mut nested = Vec::new();
+        populate(surface, tx, &inner, ctx, &mut nested);
+        ctx.layers.extend(nested);
+        if spec.allow_direct_clip_on_normal
+            && shapes.len() == 1
+            && spec.blur_sigma.is_none()
+            && !spec.inner_blends
+            && !direct_path_on_gpu
+        {
+            apply_layer_clip(&mut tx[&inner], &shapes[0]);
+            tx[parent].push(&inner);
+            parent_children.push(inner);
+        } else {
+            // Keep ancestor clips outside the Normal group layer so the group's
+            // own isolation starts with an unclipped scratch and never collides
+            // with inner rounded-rect / path clips (e.g. CSS mask-image inside
+            // overflow:hidden + border-radius).
+            wrap_layer_in_clips(
+                surface,
+                tx,
+                parent,
+                &shapes,
+                inner,
+                spec.is_gpu_content,
+                ctx,
+                parent_children,
+            );
+        }
+        return;
+    }
+
+    if !spec.blend.is_destructive() {
+        // Non-destructive blends satisfy blend(0, dst) == dst, so clipping the
+        // source inside the blended layer's own scratch preserves dst outside
+        // the intersection of all active clips while attaching the blended
+        // layer directly to `parent` so `parent.blends_within()` isolates it.
+        let outer = surface.layer();
+        if shapes.is_empty() {
+            tx[&outer].opacity(spec.opacity).blend(spec.blend);
+            apply_optional_blur(&mut tx[&outer], spec.blur_sigma, ctx.blur_map);
+            let mut nested = Vec::new();
+            populate(surface, tx, &outer, ctx, &mut nested);
+            ctx.layers.extend(nested);
+        } else if shapes.len() == 1
+            && spec.blur_sigma.is_none()
+            && !spec.inner_blends
+            && !direct_path_on_gpu
+        {
+            apply_layer_clip(&mut tx[&outer], &shapes[0]);
+            tx[&outer].opacity(spec.opacity).blend(spec.blend);
+            let mut nested = Vec::new();
+            populate(surface, tx, &outer, ctx, &mut nested);
+            ctx.layers.extend(nested);
+        } else {
+            tx[&outer].blend(spec.blend);
+            let inner = surface.layer();
+            tx[&inner].opacity(spec.opacity);
+            apply_optional_blur(&mut tx[&inner], spec.blur_sigma, ctx.blur_map);
+            let mut nested = Vec::new();
+            populate(surface, tx, &inner, ctx, &mut nested);
+            ctx.layers.extend(nested);
+            let mut clipped = Vec::new();
+            wrap_layer_in_clips(
+                surface,
+                tx,
+                &outer,
+                &shapes,
+                inner,
+                spec.is_gpu_content,
+                ctx,
+                &mut clipped,
+            );
+            ctx.layers.extend(clipped);
+        }
+        tx[parent].push(&outer);
+        parent_children.push(outer);
+        return;
+    }
+
+    // Destructive blends (Clear, Src, SrcIn, SrcOut, DestIn, DestAtop) modify
+    // destination pixels even where source alpha is zero. When there is at most
+    // one clip shape and no nested blends inside the scratch, Cherenkov applies
+    // that clip natively to the destructive composite on `outer`.
+    if shapes.is_empty() {
+        let outer = surface.layer();
+        tx[&outer].opacity(spec.opacity).blend(spec.blend);
+        apply_optional_blur(&mut tx[&outer], spec.blur_sigma, ctx.blur_map);
+        let mut nested = Vec::new();
+        populate(surface, tx, &outer, ctx, &mut nested);
+        ctx.layers.extend(nested);
+        tx[parent].push(&outer);
+        parent_children.push(outer);
+        return;
+    }
+
+    if shapes.len() == 1 && spec.blur_sigma.is_none() && !spec.inner_blends && !direct_path_on_gpu {
+        let outer = surface.layer();
+        apply_layer_clip(&mut tx[&outer], &shapes[0]);
+        tx[&outer].opacity(spec.opacity).blend(spec.blend);
+        let mut nested = Vec::new();
+        populate(surface, tx, &outer, ctx, &mut nested);
+        ctx.layers.extend(nested);
+        tx[parent].push(&outer);
+        parent_children.push(outer);
+        return;
+    }
+
+    match spec.blend {
+        BlendMode::DestIn => {
+            // Exact single-pass clipped DestIn identity for arbitrary clip
+            // intersections C = C_1 intersect ... intersect C_K:
+            //   clip_C(DestIn(src, dst)) = DestIn((1 - alpha_C) + alpha_C * src, dst).
+            let outer = surface.layer();
+            tx[&outer].blend(BlendMode::DestIn);
+
+            let base_white = make_full_surface_white_layer(surface, tx, ctx.size);
+            tx[&outer].push(&base_white);
+            ctx.layers.push(base_white);
+
+            let punch = surface.layer();
+            tx[&punch].blend(BlendMode::DestOut);
+            let punch_white = make_full_surface_white_layer(surface, tx, ctx.size);
+            let mut punch_children = Vec::new();
+            wrap_layer_in_clips(
+                surface,
+                tx,
+                &punch,
+                &shapes,
+                punch_white,
+                false,
+                ctx,
+                &mut punch_children,
+            );
+            ctx.layers.extend(punch_children);
+            tx[&outer].push(&punch);
+            ctx.layers.push(punch);
+
+            let masked_src = surface.layer();
+            tx[&masked_src].blend(BlendMode::PlusLighter);
+            let inner = surface.layer();
+            tx[&inner].opacity(spec.opacity);
+            apply_optional_blur(&mut tx[&inner], spec.blur_sigma, ctx.blur_map);
+            let mut nested = Vec::new();
+            populate(surface, tx, &inner, ctx, &mut nested);
+            ctx.layers.extend(nested);
+            let mut masked_children = Vec::new();
+            wrap_layer_in_clips(
+                surface,
+                tx,
+                &masked_src,
+                &shapes,
+                inner,
+                spec.is_gpu_content,
+                ctx,
+                &mut masked_children,
+            );
+            ctx.layers.extend(masked_children);
+            tx[&outer].push(&masked_src);
+            ctx.layers.push(masked_src);
+
+            tx[parent].push(&outer);
+            parent_children.push(outer);
+        }
+        BlendMode::Clear => {
+            let clear_layer = surface.layer();
+            tx[&clear_layer].blend(BlendMode::DestOut);
+            let white = make_full_surface_white_layer(surface, tx, ctx.size);
+            let mut clipped = Vec::new();
+            wrap_layer_in_clips(
+                surface,
+                tx,
+                &clear_layer,
+                &shapes,
+                white,
+                false,
+                ctx,
+                &mut clipped,
+            );
+            ctx.layers.extend(clipped);
+            tx[parent].push(&clear_layer);
+            parent_children.push(clear_layer);
+        }
+        BlendMode::Src => {
+            let clear_layer = surface.layer();
+            tx[&clear_layer].blend(BlendMode::DestOut);
+            let white = make_full_surface_white_layer(surface, tx, ctx.size);
+            let mut clear_clipped = Vec::new();
+            wrap_layer_in_clips(
+                surface,
+                tx,
+                &clear_layer,
+                &shapes,
+                white,
+                false,
+                ctx,
+                &mut clear_clipped,
+            );
+            ctx.layers.extend(clear_clipped);
+            tx[parent].push(&clear_layer);
+            parent_children.push(clear_layer);
+
+            let add_layer = surface.layer();
+            tx[&add_layer].blend(BlendMode::PlusLighter);
+            let inner = surface.layer();
+            tx[&inner].opacity(spec.opacity);
+            apply_optional_blur(&mut tx[&inner], spec.blur_sigma, ctx.blur_map);
+            let mut nested = Vec::new();
+            populate(surface, tx, &inner, ctx, &mut nested);
+            ctx.layers.extend(nested);
+            let mut add_clipped = Vec::new();
+            wrap_layer_in_clips(
+                surface,
+                tx,
+                &add_layer,
+                &shapes,
+                inner,
+                spec.is_gpu_content,
+                ctx,
+                &mut add_clipped,
+            );
+            ctx.layers.extend(add_clipped);
+            tx[parent].push(&add_layer);
+            parent_children.push(add_layer);
+        }
+        BlendMode::SrcIn | BlendMode::SrcOut | BlendMode::DestAtop => {
+            assert!(
+                shapes.len() == 1 && !direct_path_on_gpu,
+                "multi-clip or path-clipped GPU-content {:?} must be split by render_ops_with_multipass",
+                spec.blend
+            );
+            let outer = surface.layer();
+            apply_layer_clip(&mut tx[&outer], &shapes[0]);
+            tx[&outer].blend(spec.blend);
+            let inner = surface.layer();
+            tx[&inner].opacity(spec.opacity);
+            apply_optional_blur(&mut tx[&inner], spec.blur_sigma, ctx.blur_map);
+            let mut nested = Vec::new();
+            populate(surface, tx, &inner, ctx, &mut nested);
+            ctx.layers.extend(nested);
+            tx[&outer].push(&inner);
+            ctx.layers.push(inner);
+            tx[parent].push(&outer);
+            parent_children.push(outer);
+        }
+        other => unreachable!("non-destructive blend {other:?} reached destructive branch"),
+    }
+}
+
+#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
 fn lower_ops_into_layer(
     surface: &Surface<Gpu>,
     tx: &mut cherenkov::Transaction<'_, Gpu>,
     parent: &Layer,
     ops: &[SceneOp],
+    active_clips: &[SceneShape],
+    active_transform: Affine,
     ctx: &mut LoweringContext<'_>,
     parent_children: &mut Vec<Layer>,
 ) {
@@ -2726,7 +3922,20 @@ fn lower_ops_into_layer(
             while index < ops.len() && is_pure_vector_op(&ops[index]) {
                 index += 1;
             }
-            let picture = record_vector_ops(&ops[start..index], ctx.fonts, ctx.blur_map);
+            let picture = if active_clips.is_empty() && active_transform == Affine::IDENTITY {
+                record_vector_ops(&ops[start..index], ctx.fonts, ctx.blur_map)
+            } else {
+                let SimplifiedClips::Shapes(shapes) = simplify_clips(active_clips) else {
+                    continue;
+                };
+                record_vector_ops_with_context(
+                    &ops[start..index],
+                    &shapes,
+                    active_transform,
+                    ctx.fonts,
+                    ctx.blur_map,
+                )
+            };
             let child = surface.layer();
             tx[&child].content(picture);
             tx[parent].push(&child);
@@ -2741,22 +3950,39 @@ fn lower_ops_into_layer(
                 paint,
                 blend,
             } => {
+                let total_transform = active_transform * *transform;
                 let picture = Picture::record(|r| {
-                    if *transform == Affine::IDENTITY {
+                    if total_transform == Affine::IDENTITY {
                         record_shape_fill(r, shape, paint.clone());
                     } else {
-                        r.transform(*transform, |r| {
+                        r.transform(total_transform, |r| {
                             record_shape_fill(r, shape, paint.clone());
                         });
                     }
                 });
-                let child = surface.layer();
+                let mut effective_clips = active_clips.to_vec();
                 if blend.is_destructive() {
-                    apply_layer_clip(&mut tx[&child], &shape.transformed(*transform));
+                    effective_clips.push(shape.transformed(total_transform));
                 }
-                tx[&child].blend(*blend).content(picture);
-                tx[parent].push(&child);
-                parent_children.push(child);
+                emit_blended_layer(
+                    surface,
+                    tx,
+                    parent,
+                    &BlendedLayerSpec {
+                        blend: *blend,
+                        opacity: 1.0,
+                        blur_sigma: None,
+                        clips: &effective_clips,
+                        inner_blends: false,
+                        allow_direct_clip_on_normal: true,
+                        is_gpu_content: false,
+                    },
+                    ctx,
+                    parent_children,
+                    |_surface, tx, target, _ctx, _nested| {
+                        tx[target].content(picture);
+                    },
+                );
             }
             SceneOp::Stroke {
                 shape,
@@ -2765,19 +3991,35 @@ fn lower_ops_into_layer(
                 paint,
                 blend,
             } => {
+                let total_transform = active_transform * *transform;
                 let picture = Picture::record(|r| {
-                    if *transform == Affine::IDENTITY {
+                    if total_transform == Affine::IDENTITY {
                         record_shape_stroke(r, shape, stroke.clone(), paint.clone());
                     } else {
-                        r.transform(*transform, |r| {
+                        r.transform(total_transform, |r| {
                             record_shape_stroke(r, shape, stroke.clone(), paint.clone());
                         });
                     }
                 });
-                let child = surface.layer();
-                tx[&child].blend(*blend).content(picture);
-                tx[parent].push(&child);
-                parent_children.push(child);
+                emit_blended_layer(
+                    surface,
+                    tx,
+                    parent,
+                    &BlendedLayerSpec {
+                        blend: *blend,
+                        opacity: 1.0,
+                        blur_sigma: None,
+                        clips: active_clips,
+                        inner_blends: false,
+                        allow_direct_clip_on_normal: true,
+                        is_gpu_content: false,
+                    },
+                    ctx,
+                    parent_children,
+                    |_surface, tx, target, _ctx, _nested| {
+                        tx[target].content(picture);
+                    },
+                );
             }
             SceneOp::GlyphRun {
                 font_id,
@@ -2790,6 +4032,7 @@ fn lower_ops_into_layer(
                 paint,
                 blend,
             } => {
+                let total_transform = active_transform * *transform;
                 let font = ctx
                     .fonts
                     .get(font_id)
@@ -2817,39 +4060,71 @@ fn lower_ops_into_layer(
                             r.glyphs(bold_run, paint.clone());
                         }
                     };
-                    if *transform == Affine::IDENTITY {
+                    if total_transform == Affine::IDENTITY {
                         emit_glyphs(r);
                     } else {
-                        r.transform(*transform, emit_glyphs);
+                        r.transform(total_transform, emit_glyphs);
                     }
                 });
-                let child = surface.layer();
-                tx[&child].blend(*blend).content(picture);
-                tx[parent].push(&child);
-                parent_children.push(child);
+                emit_blended_layer(
+                    surface,
+                    tx,
+                    parent,
+                    &BlendedLayerSpec {
+                        blend: *blend,
+                        opacity: 1.0,
+                        blur_sigma: None,
+                        clips: active_clips,
+                        inner_blends: false,
+                        allow_direct_clip_on_normal: true,
+                        is_gpu_content: false,
+                    },
+                    ctx,
+                    parent_children,
+                    |_surface, tx, target, _ctx, _nested| {
+                        tx[target].content(picture);
+                    },
+                );
             }
             SceneOp::Clear { shape, transform } => {
+                let total_transform = active_transform * *transform;
                 let picture = Picture::record(|r| {
-                    if *transform == Affine::IDENTITY {
+                    if total_transform == Affine::IDENTITY {
                         record_shape_fill(r, shape, Paint::Solid(WorkingColor::WHITE));
                     } else {
-                        r.transform(*transform, |r| {
+                        r.transform(total_transform, |r| {
                             record_shape_fill(r, shape, Paint::Solid(WorkingColor::WHITE));
                         });
                     }
                 });
-                let child = surface.layer();
-                tx[&child].blend(BlendMode::DestOut).content(picture);
-                tx[parent].push(&child);
-                parent_children.push(child);
+                emit_blended_layer(
+                    surface,
+                    tx,
+                    parent,
+                    &BlendedLayerSpec {
+                        blend: BlendMode::DestOut,
+                        opacity: 1.0,
+                        blur_sigma: None,
+                        clips: active_clips,
+                        inner_blends: false,
+                        allow_direct_clip_on_normal: true,
+                        is_gpu_content: false,
+                    },
+                    ctx,
+                    parent_children,
+                    |_surface, tx, target, _ctx, _nested| {
+                        tx[target].content(picture);
+                    },
+                );
             }
             SceneOp::ClearStroke {
                 shape,
                 stroke,
                 transform,
             } => {
+                let total_transform = active_transform * *transform;
                 let picture = Picture::record(|r| {
-                    if *transform == Affine::IDENTITY {
+                    if total_transform == Affine::IDENTITY {
                         record_shape_stroke(
                             r,
                             shape,
@@ -2857,7 +4132,7 @@ fn lower_ops_into_layer(
                             Paint::Solid(WorkingColor::WHITE),
                         );
                     } else {
-                        r.transform(*transform, |r| {
+                        r.transform(total_transform, |r| {
                             record_shape_stroke(
                                 r,
                                 shape,
@@ -2867,31 +4142,103 @@ fn lower_ops_into_layer(
                         });
                     }
                 });
-                let child = surface.layer();
-                tx[&child].blend(BlendMode::DestOut).content(picture);
-                tx[parent].push(&child);
-                parent_children.push(child);
+                emit_blended_layer(
+                    surface,
+                    tx,
+                    parent,
+                    &BlendedLayerSpec {
+                        blend: BlendMode::DestOut,
+                        opacity: 1.0,
+                        blur_sigma: None,
+                        clips: active_clips,
+                        inner_blends: false,
+                        allow_direct_clip_on_normal: true,
+                        is_gpu_content: false,
+                    },
+                    ctx,
+                    parent_children,
+                    |_surface, tx, target, _ctx, _nested| {
+                        tx[target].content(picture);
+                    },
+                );
             }
             SceneOp::Clip { shape, children } => {
-                let child = surface.layer();
-                apply_layer_clip(&mut tx[&child], shape);
-                let mut nested = Vec::new();
-                lower_ops_into_layer(surface, tx, &child, children, ctx, &mut nested);
-                ctx.layers.extend(nested);
-                tx[parent].push(&child);
-                parent_children.push(child);
+                let device_shape = shape.transformed(active_transform);
+                if active_clips.is_empty()
+                    && active_transform == Affine::IDENTITY
+                    && !contains_unisolated_blend(children)
+                    && !(matches!(device_shape, SceneShape::Path { .. })
+                        && contains_gpu_content(children))
+                    && !(is_curved_analytic_clip(&device_shape) && contains_path_clip(children))
+                {
+                    let child = surface.layer();
+                    apply_layer_clip(&mut tx[&child], &device_shape);
+                    let mut nested = Vec::new();
+                    lower_ops_into_layer(
+                        surface,
+                        tx,
+                        &child,
+                        children,
+                        &[],
+                        Affine::IDENTITY,
+                        ctx,
+                        &mut nested,
+                    );
+                    ctx.layers.extend(nested);
+                    tx[parent].push(&child);
+                    parent_children.push(child);
+                } else {
+                    let mut next_clips = Vec::with_capacity(active_clips.len() + 1);
+                    next_clips.extend_from_slice(active_clips);
+                    next_clips.push(device_shape);
+                    if let SimplifiedClips::Shapes(simplified) = simplify_clips(&next_clips) {
+                        lower_ops_into_layer(
+                            surface,
+                            tx,
+                            parent,
+                            children,
+                            &simplified,
+                            active_transform,
+                            ctx,
+                            parent_children,
+                        );
+                    }
+                }
             }
             SceneOp::Transform {
                 transform,
                 children,
             } => {
-                let child = surface.layer();
-                tx[&child].transform(*transform);
-                let mut nested = Vec::new();
-                lower_ops_into_layer(surface, tx, &child, children, ctx, &mut nested);
-                ctx.layers.extend(nested);
-                tx[parent].push(&child);
-                parent_children.push(child);
+                let next_transform = active_transform * *transform;
+                if active_clips.is_empty() && !contains_unisolated_blend(children) {
+                    let child = surface.layer();
+                    tx[&child].transform(next_transform);
+                    let mut nested = Vec::new();
+                    lower_ops_into_layer(
+                        surface,
+                        tx,
+                        &child,
+                        children,
+                        &[],
+                        Affine::IDENTITY,
+                        ctx,
+                        &mut nested,
+                    );
+                    ctx.layers.extend(nested);
+                    tx[parent].push(&child);
+                    parent_children.push(child);
+                } else {
+                    lower_ops_into_layer(
+                        surface,
+                        tx,
+                        parent,
+                        children,
+                        active_clips,
+                        next_transform,
+                        ctx,
+                        parent_children,
+                    );
+                }
             }
             SceneOp::Group {
                 opacity,
@@ -2899,18 +4246,37 @@ fn lower_ops_into_layer(
                 blur_sigma,
                 children,
             } => {
-                let child = surface.layer();
-                tx[&child].opacity(*opacity).blend(*blend);
-                if let Some(sigma) = blur_sigma
-                    && let Some(&filter_id) = ctx.blur_map.get(&sigma.to_bits())
-                {
-                    tx[&child].filter(filter_id);
-                }
-                let mut nested = Vec::new();
-                lower_ops_into_layer(surface, tx, &child, children, ctx, &mut nested);
-                ctx.layers.extend(nested);
-                tx[parent].push(&child);
-                parent_children.push(child);
+                let inner_blends = contains_unisolated_blend(children)
+                    || (blend.is_destructive() && contains_nested_clip_or_gpu_content(children));
+                let is_gpu_content = contains_gpu_content(children);
+                emit_blended_layer(
+                    surface,
+                    tx,
+                    parent,
+                    &BlendedLayerSpec {
+                        blend: *blend,
+                        opacity: *opacity,
+                        blur_sigma: *blur_sigma,
+                        clips: active_clips,
+                        inner_blends,
+                        allow_direct_clip_on_normal: false,
+                        is_gpu_content,
+                    },
+                    ctx,
+                    parent_children,
+                    |surface, tx, target, ctx, nested| {
+                        lower_ops_into_layer(
+                            surface,
+                            tx,
+                            target,
+                            children,
+                            &[],
+                            active_transform,
+                            ctx,
+                            nested,
+                        );
+                    },
+                );
             }
             SceneOp::ImageMask {
                 image,
@@ -2918,41 +4284,62 @@ fn lower_ops_into_layer(
                 clip,
                 children,
             } => {
-                let group = surface.layer();
-                apply_layer_clip(&mut tx[&group], clip);
-                let mut nested = Vec::new();
-                lower_ops_into_layer(surface, tx, &group, children, ctx, &mut nested);
+                let mut mask_clips = Vec::with_capacity(active_clips.len() + 1);
+                mask_clips.extend_from_slice(active_clips);
+                mask_clips.push(clip.transformed(active_transform));
+                if let SimplifiedClips::Shapes(shapes) = simplify_clips(&mask_clips) {
+                    let group = surface.layer();
+                    let mut nested = Vec::new();
+                    lower_ops_into_layer(
+                        surface,
+                        tx,
+                        &group,
+                        children,
+                        &[],
+                        active_transform,
+                        ctx,
+                        &mut nested,
+                    );
 
-                let imported = import_external_image(ctx.device, image);
-                let src_rect = Rect::new(
-                    0.0,
-                    0.0,
-                    f64::from(image.width.get()),
-                    f64::from(image.height.get()),
-                );
-                let producer = make_fullscreen_sample_producer(
-                    ctx.engine,
-                    ctx.external_sampler,
-                    imported.texture().clone(),
-                    source_kind_for_external(image.format),
-                    *image_transform,
-                    src_rect,
-                    (src_rect.width(), src_rect.height()),
-                    false,
-                    false,
-                    true,
-                    1.0,
-                );
-                let mask_layer = surface.layer();
-                tx[&mask_layer]
-                    .blend(BlendMode::DestIn)
-                    .content(producer.at(ctx.size));
-                tx[&group].push(&mask_layer);
-                ctx.producers.push(producer);
-                ctx.layers.extend(nested);
-                ctx.layers.push(mask_layer);
-                tx[parent].push(&group);
-                parent_children.push(group);
+                    let imported = import_external_image(ctx.device, image);
+                    let src_rect = Rect::new(
+                        0.0,
+                        0.0,
+                        f64::from(image.width.get()),
+                        f64::from(image.height.get()),
+                    );
+                    let producer = make_fullscreen_sample_producer(
+                        ctx.engine,
+                        ctx.external_sampler,
+                        imported.texture().clone(),
+                        source_kind_for_external(image.format),
+                        active_transform * *image_transform,
+                        src_rect,
+                        (src_rect.width(), src_rect.height()),
+                        false,
+                        false,
+                        true,
+                        1.0,
+                    );
+                    let mask_layer = surface.layer();
+                    tx[&mask_layer]
+                        .blend(BlendMode::DestIn)
+                        .content(producer.at(ctx.size));
+                    tx[&group].push(&mask_layer);
+                    ctx.producers.push(producer);
+                    ctx.layers.extend(nested);
+                    ctx.layers.push(mask_layer);
+                    wrap_layer_in_clips(
+                        surface,
+                        tx,
+                        parent,
+                        &shapes,
+                        group,
+                        false,
+                        ctx,
+                        parent_children,
+                    );
+                }
             }
             SceneOp::ExternalImage {
                 image,
@@ -2966,6 +4353,9 @@ fn lower_ops_into_layer(
                 alpha,
                 blend: SceneBlend::Native(blend),
             } => {
+                let mut effective_clips = Vec::with_capacity(active_clips.len() + 1);
+                effective_clips.extend_from_slice(active_clips);
+                effective_clips.push(clip.transformed(active_transform));
                 let imported = import_external_image(ctx.device, image);
                 let bilinear = *interpolation_quality != 1 && *interpolation_quality != 3;
                 let producer = make_fullscreen_sample_producer(
@@ -2973,7 +4363,7 @@ fn lower_ops_into_layer(
                     ctx.external_sampler,
                     imported.texture().clone(),
                     source_kind_for_external(image.format),
-                    *image_to_device,
+                    active_transform * *image_to_device,
                     *src_rect,
                     *cell_size,
                     *repeat_x,
@@ -2981,12 +4371,26 @@ fn lower_ops_into_layer(
                     bilinear,
                     *alpha,
                 );
-                let child = surface.layer();
-                apply_layer_clip(&mut tx[&child], clip);
-                tx[&child].blend(*blend).content(producer.at(ctx.size));
-                tx[parent].push(&child);
-                ctx.producers.push(producer);
-                parent_children.push(child);
+                emit_blended_layer(
+                    surface,
+                    tx,
+                    parent,
+                    &BlendedLayerSpec {
+                        blend: *blend,
+                        opacity: 1.0,
+                        blur_sigma: None,
+                        clips: &effective_clips,
+                        inner_blends: false,
+                        allow_direct_clip_on_normal: true,
+                        is_gpu_content: true,
+                    },
+                    ctx,
+                    parent_children,
+                    |_surface, tx, target, ctx, _nested| {
+                        tx[target].content(producer.at(ctx.size));
+                        ctx.producers.push(producer);
+                    },
+                );
             }
             SceneOp::ExternalPatternStroke {
                 image,
@@ -3000,6 +4404,7 @@ fn lower_ops_into_layer(
                 alpha,
                 blend: SceneBlend::Native(blend),
             } => {
+                let total_transform = active_transform * *transform;
                 let imported = import_external_image(ctx.device, image);
                 let bilinear = *interpolation_quality != 1 && *interpolation_quality != 3;
                 let src_rect = Rect::new(
@@ -3013,7 +4418,7 @@ fn lower_ops_into_layer(
                     ctx.external_sampler,
                     imported.texture().clone(),
                     source_kind_for_external(image.format),
-                    *image_to_device,
+                    active_transform * *image_to_device,
                     src_rect,
                     (src_rect.width(), src_rect.height()),
                     *repeat_x,
@@ -3021,13 +4426,8 @@ fn lower_ops_into_layer(
                     bilinear,
                     *alpha,
                 );
-                let container = surface.layer();
-                tx[&container].blend(*blend);
-                let pattern_layer = surface.layer();
-                tx[&pattern_layer].content(producer.at(ctx.size));
-                let stroke_mask = surface.layer();
                 let mask_pic = Picture::record(|r| {
-                    if *transform == Affine::IDENTITY {
+                    if total_transform == Affine::IDENTITY {
                         record_shape_stroke(
                             r,
                             shape,
@@ -3035,7 +4435,7 @@ fn lower_ops_into_layer(
                             Paint::Solid(WorkingColor::WHITE),
                         );
                     } else {
-                        r.transform(*transform, |r| {
+                        r.transform(total_transform, |r| {
                             record_shape_stroke(
                                 r,
                                 shape,
@@ -3045,13 +4445,32 @@ fn lower_ops_into_layer(
                         });
                     }
                 });
-                tx[&stroke_mask].blend(BlendMode::DestIn).content(mask_pic);
-                tx[&container].push(&pattern_layer).push(&stroke_mask);
-                tx[parent].push(&container);
-                ctx.producers.push(producer);
-                ctx.layers.push(pattern_layer);
-                ctx.layers.push(stroke_mask);
-                parent_children.push(container);
+                emit_blended_layer(
+                    surface,
+                    tx,
+                    parent,
+                    &BlendedLayerSpec {
+                        blend: *blend,
+                        opacity: 1.0,
+                        blur_sigma: None,
+                        clips: active_clips,
+                        inner_blends: true,
+                        allow_direct_clip_on_normal: false,
+                        is_gpu_content: false,
+                    },
+                    ctx,
+                    parent_children,
+                    |surface, tx, target, ctx, nested| {
+                        let pattern_layer = surface.layer();
+                        tx[&pattern_layer].content(producer.at(ctx.size));
+                        let stroke_mask = surface.layer();
+                        tx[&stroke_mask].blend(BlendMode::DestIn).content(mask_pic);
+                        tx[target].push(&pattern_layer).push(&stroke_mask);
+                        ctx.producers.push(producer);
+                        nested.push(pattern_layer);
+                        nested.push(stroke_mask);
+                    },
+                );
             }
             SceneOp::FilteredImage {
                 index: filter_index,
@@ -3060,6 +4479,11 @@ fn lower_ops_into_layer(
                 alpha,
                 blend: SceneBlend::Native(blend),
             } => {
+                let mut effective_clips = Vec::with_capacity(active_clips.len() + 1);
+                effective_clips.extend_from_slice(active_clips);
+                if let Some(clip_shape) = clip {
+                    effective_clips.push(clip_shape.transformed(active_transform));
+                }
                 let texture = ctx.filtered_textures[*filter_index].clone();
                 let src_rect = Rect::new(
                     0.0,
@@ -3072,7 +4496,7 @@ fn lower_ops_into_layer(
                     ctx.external_sampler,
                     texture,
                     SOURCE_KIND_PREMUL_SRGB,
-                    *output_transform,
+                    active_transform * *output_transform,
                     src_rect,
                     (src_rect.width(), src_rect.height()),
                     false,
@@ -3080,14 +4504,26 @@ fn lower_ops_into_layer(
                     false,
                     *alpha,
                 );
-                let child = surface.layer();
-                if let Some(clip_shape) = clip {
-                    apply_layer_clip(&mut tx[&child], clip_shape);
-                }
-                tx[&child].blend(*blend).content(producer.at(ctx.size));
-                tx[parent].push(&child);
-                ctx.producers.push(producer);
-                parent_children.push(child);
+                emit_blended_layer(
+                    surface,
+                    tx,
+                    parent,
+                    &BlendedLayerSpec {
+                        blend: *blend,
+                        opacity: 1.0,
+                        blur_sigma: None,
+                        clips: &effective_clips,
+                        inner_blends: false,
+                        allow_direct_clip_on_normal: true,
+                        is_gpu_content: true,
+                    },
+                    ctx,
+                    parent_children,
+                    |_surface, tx, target, ctx, _nested| {
+                        tx[target].content(producer.at(ctx.size));
+                        ctx.producers.push(producer);
+                    },
+                );
             }
             _ => unreachable!("PlusDarker should be split before single-pass lowering"),
         }
@@ -7749,5 +9185,675 @@ mod tests {
             drop(target);
             drop(runtime);
         }
+    }
+
+    #[test]
+    fn css_mask_image_inside_overflow_hidden_clips_properly() {
+        let size = RenderSize {
+            width: NonZeroU32::new(80).expect("nonzero width"),
+            height: NonZeroU32::new(80).expect("nonzero height"),
+        };
+        let extent = PageExtent::new(80.0, 80.0).expect("page extent");
+        let mut runtime = RenderRuntime::new().expect("real Monel render runtime");
+
+        let white = Rgba8 {
+            red: 255,
+            green: 255,
+            blue: 255,
+            alpha: 255,
+        };
+        let icon_gray = Rgba8 {
+            red: 64,
+            green: 66,
+            blue: 68,
+            alpha: 255,
+        };
+        let mask_black = Rgba8 {
+            red: 0,
+            green: 0,
+            blue: 0,
+            alpha: 255,
+        };
+
+        // Case A: overflow:hidden rect clip around paintBackgroundForFragments and
+        // paintMaskForFragments inside an isolated RenderLayer transparency group.
+        // Case B: overflow:hidden + border-radius (rect clip + rounded-rect clip).
+        // Case C: non-nested overlapping rect clip + rounded-rect clip around DestIn.
+        for (label, use_rounded, offset_rounded) in [
+            ("overflow_hidden_rect", false, false),
+            ("overflow_hidden_border_radius", true, false),
+            ("overflow_hidden_partial_overlap_clips", true, true),
+        ] {
+            let target = PageTexture::new(runtime.device(), size, Some(label));
+            let mut scene = CherenkovScene::new(extent);
+            scene.fill_rect_with_color(Rect::new(0.0, 0.0, 80.0, 80.0), white);
+
+            // RenderLayer::beginTransparencyLayers
+            scene.save();
+            scene.clip_rect(Rect::new(10.0, 10.0, 60.0, 60.0));
+            scene.begin_transparency_layer(1.0);
+
+            // RenderLayer::paintBackgroundForFragments
+            scene.save();
+            scene.clip_rect(Rect::new(10.0, 10.0, 60.0, 60.0));
+            if use_rounded {
+                let rr = if offset_rounded {
+                    Rect::new(12.0, 12.0, 64.0, 64.0)
+                } else {
+                    Rect::new(10.0, 10.0, 60.0, 60.0)
+                };
+                scene.clip_rounded_rect(rr, RoundedRectRadii::from_single_radius(6.0));
+            }
+            scene.fill_rect_with_color(Rect::new(15.0, 15.0, 55.0, 55.0), icon_gray);
+            scene.restore();
+
+            // RenderLayer::paintMaskForFragments -> RenderBox::paintMaskImages
+            scene.save();
+            scene.clip_rect(Rect::new(10.0, 10.0, 60.0, 60.0));
+            if use_rounded {
+                let rr = if offset_rounded {
+                    Rect::new(12.0, 12.0, 64.0, 64.0)
+                } else {
+                    Rect::new(10.0, 10.0, 60.0, 60.0)
+                };
+                scene.clip_rounded_rect(rr, RoundedRectRadii::from_single_radius(6.0));
+            }
+            scene.set_composite_mode(7 /* DestinationIn */, 1 /* Normal */);
+            scene.begin_transparency_layer(1.0);
+            // Horizontal mask bar in the middle of the icon; top/bottom must be masked out!
+            scene.fill_rect_with_color(Rect::new(20.0, 30.0, 50.0, 40.0), mask_black);
+            scene.end_transparency_layer();
+            scene.restore();
+
+            scene.end_transparency_layer();
+            scene.restore();
+
+            runtime
+                .render(
+                    &scene.finish_submission(),
+                    &target,
+                    PixelFormat::Rgba8,
+                    false,
+                )
+                .expect("render masked icon inside overflow:hidden");
+            let pixels = readback_rgba8(runtime.device(), runtime.queue(), &target);
+            let px = |x: usize, y: usize| -> [u8; 4] {
+                let i = (y * 80 + x) * 4;
+                [pixels[i], pixels[i + 1], pixels[i + 2], pixels[i + 3]]
+            };
+
+            // Inside the mask bar (35, 35) must remain icon gray.
+            assert_eq!(
+                px(35, 35),
+                [64, 66, 68, 255],
+                "{label}: pixel inside mask bar must keep icon color"
+            );
+            // Inside the icon background rect (35, 20) but OUTSIDE the mask bar must
+            // be masked out to the white page background (NOT a solid gray square!).
+            assert_eq!(
+                px(35, 20),
+                [255, 255, 255, 255],
+                "{label}: pixel outside mask bar must reveal white background"
+            );
+            // Outside the icon rect entirely (5, 5) must stay white.
+            assert_eq!(
+                px(5, 5),
+                [255, 255, 255, 255],
+                "{label}: page background outside clip must stay white"
+            );
+        }
+    }
+
+    #[test]
+    fn clipped_clear_rect_and_multiply_blend_against_existing_destination() {
+        let size = RenderSize {
+            width: NonZeroU32::new(80).expect("nonzero width"),
+            height: NonZeroU32::new(80).expect("nonzero height"),
+        };
+        let extent = PageExtent::new(80.0, 80.0).expect("page extent");
+        let mut runtime = RenderRuntime::new().expect("real Monel render runtime");
+
+        let target = PageTexture::new(runtime.device(), size, Some("clipped_blends"));
+        let mut scene = CherenkovScene::new(extent);
+        scene.fill_rect_with_color(
+            Rect::new(0.0, 0.0, 80.0, 80.0),
+            Rgba8 {
+                red: 200,
+                green: 100,
+                blue: 50,
+                alpha: 255,
+            },
+        );
+        scene.save();
+        scene.clip_rect(Rect::new(10.0, 10.0, 40.0, 40.0));
+        scene.clear_rect(Rect::new(0.0, 0.0, 80.0, 80.0));
+        scene.restore();
+
+        scene.save();
+        scene.clip_rect(Rect::new(50.0, 10.0, 70.0, 40.0));
+        scene.set_composite_mode(2 /* SourceOver */, 2 /* Multiply */);
+        scene.fill_rect_with_color(
+            Rect::new(40.0, 0.0, 80.0, 80.0),
+            Rgba8 {
+                red: 255,
+                green: 0,
+                blue: 255,
+                alpha: 255,
+            },
+        );
+        scene.restore();
+
+        runtime
+            .render(
+                &scene.finish_submission(),
+                &target,
+                PixelFormat::Rgba8,
+                false,
+            )
+            .expect("render clipped clear_rect and Multiply");
+        let pixels = readback_rgba8(runtime.device(), runtime.queue(), &target);
+        let px = |x: usize, y: usize| -> [u8; 4] {
+            let i = (y * 80 + x) * 4;
+            [pixels[i], pixels[i + 1], pixels[i + 2], pixels[i + 3]]
+        };
+        assert_eq!(
+            px(25, 25),
+            [0, 0, 0, 0],
+            "clear_rect inside clip must clear"
+        );
+        assert_eq!(
+            px(5, 5),
+            [200, 100, 50, 255],
+            "clear_rect must not affect pixels outside clip"
+        );
+        assert_eq!(
+            px(60, 25),
+            [200, 0, 50, 255],
+            "Multiply inside clip must blend with existing destination"
+        );
+        assert_eq!(
+            px(45, 25),
+            [200, 100, 50, 255],
+            "Multiply must not affect pixels outside clip"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn css_external_image_mask_inside_overflow_hidden_border_radius_clips_properly() {
+        use std::os::fd::AsRawFd;
+
+        use crate::scene::{ExternalImageDraw, NativeImageDescriptor, Transform2d};
+
+        let size = RenderSize {
+            width: NonZeroU32::new(80).expect("nonzero width"),
+            height: NonZeroU32::new(80).expect("nonzero height"),
+        };
+        let extent = PageExtent::new(80.0, 80.0).expect("page extent");
+        let mut runtime = RenderRuntime::new().expect("real Monel render runtime");
+
+        let mask = runtime
+            .allocate_external_image(40, 40, PixelFormat::Rgba8)
+            .expect("allocate external mask DMA-BUF");
+        let mut mask_bytes = vec![0_u8; 40 * 40 * 4];
+        for y in 15..25 {
+            for x in 5..35 {
+                let offset = (y * 40 + x) * 4;
+                mask_bytes[offset..offset + 4].copy_from_slice(&[0, 0, 0, 255]);
+            }
+        }
+        let descriptor = NativeImageDescriptor::from_bridge(
+            usize::try_from(mask.fd.as_raw_fd()).expect("non-negative DMA-BUF fd"),
+            mask.width.get(),
+            mask.height.get(),
+            mask.format,
+            mask.modifier,
+            mask.stride,
+            mask.offset,
+        );
+        unsafe { runtime.upload_external_image(descriptor, &mask_bytes) }
+            .expect("upload external mask pixels");
+
+        let target = PageTexture::new(
+            runtime.device(),
+            size,
+            Some("external_mask_overflow_hidden_border_radius"),
+        );
+        let clip = Rect::new(10.0, 10.0, 60.0, 60.0);
+        let radii = RoundedRectRadii::from_single_radius(6.0);
+        let mut scene = CherenkovScene::new(extent);
+        scene.fill_rect_with_color(
+            Rect::new(0.0, 0.0, 80.0, 80.0),
+            Rgba8 {
+                red: 255,
+                green: 255,
+                blue: 255,
+                alpha: 255,
+            },
+        );
+        scene.save();
+        scene.clip_rect(clip);
+        scene.begin_transparency_layer(1.0);
+
+        scene.save();
+        scene.clip_rect(clip);
+        scene.clip_rounded_rect(clip, radii);
+        scene.fill_rect_with_color(
+            Rect::new(15.0, 15.0, 55.0, 55.0),
+            Rgba8 {
+                red: 64,
+                green: 66,
+                blue: 68,
+                alpha: 255,
+            },
+        );
+        scene.restore();
+
+        scene.save();
+        scene.clip_rect(clip);
+        scene.clip_rounded_rect(clip, radii);
+        scene.set_composite_mode(7 /* DestinationIn */, 1 /* Normal */);
+        scene.begin_transparency_layer(1.0);
+        scene.draw_external_image(
+            descriptor,
+            ExternalImageDraw {
+                destination: Rect::new(15.0, 15.0, 55.0, 55.0),
+                image_transform: Transform2d {
+                    a: 1.0,
+                    b: 0.0,
+                    c: 0.0,
+                    d: 1.0,
+                    e: 15.0,
+                    f: 15.0,
+                },
+                interpolation_quality: 0,
+                composite_operator: 2,
+                blend_mode: 1,
+            },
+        );
+        scene.end_transparency_layer();
+        scene.restore();
+
+        scene.end_transparency_layer();
+        scene.restore();
+
+        runtime
+            .render(
+                &scene.finish_submission(),
+                &target,
+                PixelFormat::Rgba8,
+                false,
+            )
+            .expect("render external image mask inside overflow:hidden + border-radius");
+        let pixels = readback_rgba8(runtime.device(), runtime.queue(), &target);
+        let px = |x: usize, y: usize| -> [u8; 4] {
+            let i = (y * 80 + x) * 4;
+            [pixels[i], pixels[i + 1], pixels[i + 2], pixels[i + 3]]
+        };
+        assert_eq!(px(35, 35), [64, 66, 68, 255], "inside external mask band");
+        assert_eq!(
+            px(35, 20),
+            [255, 255, 255, 255],
+            "outside external mask band must be masked out to white"
+        );
+    }
+
+    #[test]
+    fn bug_a_src_in_src_out_dest_atop_under_overlapping_clips_render_accurately() {
+        let size = RenderSize {
+            width: NonZeroU32::new(80).expect("nonzero width"),
+            height: NonZeroU32::new(80).expect("nonzero height"),
+        };
+        let extent = PageExtent::new(80.0, 80.0).expect("page extent");
+        let mut runtime = RenderRuntime::new().expect("real Monel render runtime");
+
+        let dst_color = Rgba8 {
+            red: 200,
+            green: 100,
+            blue: 40,
+            alpha: 255,
+        };
+        let src_color = Rgba8 {
+            red: 20,
+            green: 160,
+            blue: 220,
+            alpha: 255,
+        };
+
+        // Test SrcIn (3), SrcOut (4), and DestAtop (9) under 2 irreducible
+        // overlapping clips (Rect + offset RoundedRect) both at top-level and
+        // inside an explicit transparency group.
+        for (label, op_code, inside_group, expected_inside_both, expected_outside_src) in [
+            ("src_in_top", 3_u8, false, [20, 160, 220, 255], [0, 0, 0, 0]),
+            (
+                "src_in_group",
+                3_u8,
+                true,
+                [20, 160, 220, 255],
+                [0, 0, 0, 0],
+            ),
+            ("src_out_top", 4_u8, false, [0, 0, 0, 0], [0, 0, 0, 0]),
+            (
+                "dest_atop_top",
+                9_u8,
+                false,
+                [200, 100, 40, 255],
+                [0, 0, 0, 0],
+            ),
+        ] {
+            let target = PageTexture::new(runtime.device(), size, Some(label));
+            let mut scene = CherenkovScene::new(extent);
+            if inside_group {
+                scene.begin_transparency_layer(1.0);
+            }
+            // Paint destination over the entire surface.
+            scene.fill_rect_with_color(Rect::new(0.0, 0.0, 80.0, 80.0), dst_color);
+
+            // Apply two irreducible overlapping clips: Rect(10..60) and
+            // RoundedRect(15..65, r=6).
+            scene.save();
+            scene.clip_rect(Rect::new(10.0, 10.0, 60.0, 60.0));
+            scene.clip_rounded_rect(
+                Rect::new(15.0, 15.0, 65.0, 65.0),
+                RoundedRectRadii::from_single_radius(6.0),
+            );
+            scene.set_composite_mode(op_code, 1 /* Normal */);
+            scene.begin_transparency_layer(1.0);
+            // Source covers (20..50, 20..40) inside the clip intersection.
+            scene.fill_rect_with_color(Rect::new(20.0, 20.0, 50.0, 40.0), src_color);
+            scene.end_transparency_layer();
+            scene.restore();
+
+            if inside_group {
+                scene.end_transparency_layer();
+            }
+
+            runtime
+                .render(
+                    &scene.finish_submission(),
+                    &target,
+                    PixelFormat::Rgba8,
+                    false,
+                )
+                .expect("render multi-clip destructive blend without panic");
+            let pixels = readback_rgba8(runtime.device(), runtime.queue(), &target);
+            let px = |x: usize, y: usize| -> [u8; 4] {
+                let i = (y * 80 + x) * 4;
+                [pixels[i], pixels[i + 1], pixels[i + 2], pixels[i + 3]]
+            };
+
+            let approx_eq = |actual: [u8; 4], expected: [u8; 4], msg: &str| {
+                for c in 0..4 {
+                    assert!(
+                        actual[c].abs_diff(expected[c]) <= 1,
+                        "{label}: {msg} channel {c}: actual={actual:?} expected={expected:?}"
+                    );
+                }
+            };
+
+            // Pixel inside both clips AND inside source (35, 30).
+            approx_eq(px(35, 30), expected_inside_both, "inside src+clip");
+            // Pixel inside both clips but OUTSIDE source (35, 50) must be cleared
+            // by destructive SrcIn/SrcOut/DestAtop.
+            assert_eq!(
+                px(35, 50),
+                expected_outside_src,
+                "{label}: inside clip, outside src"
+            );
+            // Pixel outside the Rect clip (5, 5) must preserve destination.
+            approx_eq(px(5, 5), [200, 100, 40, 255], "outside rect clip");
+            // Pixel inside Rect(10..60) but OUTSIDE RoundedRect(15..65) at (12, 30)
+            // must ALSO preserve destination!
+            approx_eq(
+                px(12, 30),
+                [200, 100, 40, 255],
+                "outside rounded clip must preserve destination",
+            );
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn bug_b_external_image_under_cached_path_clip_never_samples_atlas_origin() {
+        use std::os::fd::AsRawFd;
+
+        use kurbo::{Point, RoundedRect, Shape as _};
+
+        use crate::scene::{ExternalImageDraw, NativeImageDescriptor, Transform2d};
+
+        let size = RenderSize {
+            width: NonZeroU32::new(80).expect("nonzero width"),
+            height: NonZeroU32::new(80).expect("nonzero height"),
+        };
+        let extent = PageExtent::new(80.0, 80.0).expect("page extent");
+        let mut runtime = RenderRuntime::new().expect("real Monel render runtime");
+
+        let push_rounded_path_clip = |scene: &mut CherenkovScene| {
+            let rr = RoundedRect::from_rect(
+                Rect::new(10.0, 10.0, 70.0, 70.0),
+                RoundedRectRadii::from_single_radius(8.0),
+            );
+            scene.begin_path();
+            for el in rr.path_elements(0.1) {
+                match el {
+                    kurbo::PathEl::MoveTo(p) => scene.path_move_to(p),
+                    kurbo::PathEl::LineTo(p) => scene.path_line_to(p),
+                    kurbo::PathEl::QuadTo(c, p) => scene.path_quad_to(c, p),
+                    kurbo::PathEl::CurveTo(c1, c2, p) => scene.path_curve_to(c1, c2, p),
+                    kurbo::PathEl::ClosePath => scene.path_close(),
+                }
+            }
+            scene.clip_path(false);
+        };
+
+        // Frame 1: populate atlas origin (0, 0) with a small path mask and cache
+        // the rounded-rect path clip at a non-zero atlas cell origin.
+        let warmup_target = PageTexture::new(runtime.device(), size, Some("bug_b_warmup"));
+        let mut warmup = CherenkovScene::new(extent);
+        warmup.save();
+        warmup.begin_path();
+        warmup.path_move_to(Point::new(2.0, 2.0));
+        warmup.path_line_to(Point::new(10.0, 2.0));
+        warmup.path_line_to(Point::new(2.0, 10.0));
+        warmup.path_close();
+        warmup.clip_path(false);
+        warmup.fill_rect_with_color(
+            Rect::new(0.0, 0.0, 12.0, 12.0),
+            Rgba8 {
+                red: 255,
+                green: 0,
+                blue: 0,
+                alpha: 255,
+            },
+        );
+        warmup.restore();
+        warmup.save();
+        push_rounded_path_clip(&mut warmup);
+        warmup.fill_rect_with_color(
+            Rect::new(10.0, 10.0, 70.0, 70.0),
+            Rgba8 {
+                red: 200,
+                green: 200,
+                blue: 200,
+                alpha: 255,
+            },
+        );
+        warmup.restore();
+        runtime
+            .render(
+                &warmup.finish_submission(),
+                &warmup_target,
+                PixelFormat::Rgba8,
+                false,
+            )
+            .expect("render warmup frame");
+
+        // Frame 2: draw a solid green ExternalImage under the exact same cached
+        // Path clip (reproducing Bilibili video cards and GitHub avatar).
+        let img = runtime
+            .allocate_external_image(60, 60, PixelFormat::Rgba8)
+            .expect("allocate green DMA-BUF thumbnail");
+        let mut bytes = vec![0_u8; 60 * 60 * 4];
+        for px in bytes.as_chunks_mut::<4>().0 {
+            *px = [20, 180, 60, 255];
+        }
+        let descriptor = NativeImageDescriptor::from_bridge(
+            usize::try_from(img.fd.as_raw_fd()).expect("non-negative fd"),
+            img.width.get(),
+            img.height.get(),
+            img.format,
+            img.modifier,
+            img.stride,
+            img.offset,
+        );
+        unsafe { runtime.upload_external_image(descriptor, &bytes) }
+            .expect("upload green thumbnail");
+
+        let target = PageTexture::new(runtime.device(), size, Some("bug_b_thumbnail"));
+        let mut scene = CherenkovScene::new(extent);
+        scene.fill_rect_with_color(
+            Rect::new(0.0, 0.0, 80.0, 80.0),
+            Rgba8 {
+                red: 255,
+                green: 255,
+                blue: 255,
+                alpha: 255,
+            },
+        );
+        scene.save();
+        push_rounded_path_clip(&mut scene);
+        scene.draw_external_image(
+            descriptor,
+            ExternalImageDraw {
+                destination: Rect::new(10.0, 10.0, 70.0, 70.0),
+                image_transform: Transform2d {
+                    a: 1.0,
+                    b: 0.0,
+                    c: 0.0,
+                    d: 1.0,
+                    e: 10.0,
+                    f: 10.0,
+                },
+                interpolation_quality: 0,
+                composite_operator: 2,
+                blend_mode: 1,
+            },
+        );
+        scene.restore();
+        runtime
+            .render(
+                &scene.finish_submission(),
+                &target,
+                PixelFormat::Rgba8,
+                false,
+            )
+            .expect("render external image under cached path clip");
+        let pixels = readback_rgba8(runtime.device(), runtime.queue(), &target);
+        let px = |x: usize, y: usize| -> [u8; 4] {
+            let i = (y * 80 + x) * 4;
+            [pixels[i], pixels[i + 1], pixels[i + 2], pixels[i + 3]]
+        };
+        assert_eq!(
+            px(40, 40),
+            [20, 180, 60, 255],
+            "center of path-clipped ExternalImage must remain solid green (not atlas origin)"
+        );
+        assert_eq!(
+            px(18, 18),
+            [20, 180, 60, 255],
+            "upper-left interior of path-clipped ExternalImage must remain solid green"
+        );
+        assert_eq!(
+            px(11, 11),
+            [255, 255, 255, 255],
+            "corner outside rounded path clip must remain white"
+        );
+    }
+
+    #[test]
+    fn bug_d_rounded_rect_clip_with_inner_clip_out_path_preserves_rounded_corners() {
+        use kurbo::{RoundedRect, Shape as _};
+
+        let size = RenderSize {
+            width: NonZeroU32::new(80).expect("nonzero width"),
+            height: NonZeroU32::new(80).expect("nonzero height"),
+        };
+        let extent = PageExtent::new(80.0, 80.0).expect("page extent");
+        let mut runtime = RenderRuntime::new().expect("real Monel render runtime");
+        let target = PageTexture::new(runtime.device(), size, Some("bug_d_rounded_border"));
+
+        let mut scene = CherenkovScene::new(extent);
+        scene.fill_rect_with_color(
+            Rect::new(0.0, 0.0, 80.0, 80.0),
+            Rgba8 {
+                red: 255,
+                green: 255,
+                blue: 255,
+                alpha: 255,
+            },
+        );
+        // Reproduces WebCore BorderPainter for `border: 2px solid #d9dce0; border-radius: 20px`:
+        // outer analytic clip_rounded_rect + inner clip_out_path + filled border rect.
+        scene.save();
+        scene.clip_rounded_rect(
+            Rect::new(10.0, 10.0, 70.0, 70.0),
+            RoundedRectRadii::from_single_radius(20.0),
+        );
+        let inner = RoundedRect::from_rect(
+            Rect::new(12.0, 12.0, 68.0, 68.0),
+            RoundedRectRadii::from_single_radius(18.0),
+        );
+        scene.begin_path();
+        for el in inner.path_elements(0.1) {
+            match el {
+                kurbo::PathEl::MoveTo(p) => scene.path_move_to(p),
+                kurbo::PathEl::LineTo(p) => scene.path_line_to(p),
+                kurbo::PathEl::QuadTo(c, p) => scene.path_quad_to(c, p),
+                kurbo::PathEl::CurveTo(c1, c2, p) => scene.path_curve_to(c1, c2, p),
+                kurbo::PathEl::ClosePath => scene.path_close(),
+            }
+        }
+        scene.clip_out_path();
+        scene.fill_rect_with_color(
+            Rect::new(10.0, 10.0, 70.0, 70.0),
+            Rgba8 {
+                red: 217,
+                green: 220,
+                blue: 224,
+                alpha: 255,
+            },
+        );
+        scene.restore();
+
+        runtime
+            .render(
+                &scene.finish_submission(),
+                &target,
+                PixelFormat::Rgba8,
+                false,
+            )
+            .expect("render rounded border with clip_rounded_rect + clip_out_path");
+        let pixels = readback_rgba8(runtime.device(), runtime.queue(), &target);
+        let px = |x: usize, y: usize| -> [u8; 4] {
+            let i = (y * 80 + x) * 4;
+            [pixels[i], pixels[i + 1], pixels[i + 2], pixels[i + 3]]
+        };
+        // Corner pixel outside the 20px outer radius (11, 11) MUST stay white,
+        // NOT a solid grey corner triangle!
+        assert_eq!(
+            px(11, 11),
+            [255, 255, 255, 255],
+            "outer corner outside rounded border radius must remain white"
+        );
+        // Top border edge pixel (40, 11) must be border grey.
+        assert_eq!(
+            px(40, 11),
+            [217, 220, 224, 255],
+            "top border edge must render border color"
+        );
+        // Interior pixel (40, 40) must remain white.
+        assert_eq!(px(40, 40), [255, 255, 255, 255], "interior must stay white");
     }
 }

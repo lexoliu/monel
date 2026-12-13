@@ -1,6 +1,7 @@
 //! Zenwave, Hyper, QUIC/HTTP/3, WebTransport, and rustls production transport
 //! for the `WebKit` `NetworkProcess`.
 
+pub mod encoding;
 pub mod hsts;
 pub mod http3;
 pub mod websocket;
@@ -39,6 +40,10 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 
 use crate::{
+    encoding::{
+        ContentEncodingError, DecodedFrameState, DecodedStep, apply_default_accept_encoding,
+        prepare_response_decoder,
+    },
     hsts::{HstsError, HstsRequestPolicy, HstsService},
     http3::{
         AltSvcCache, AltSvcOrigin, Http3Error, Http3ResponseStream, Http3Session,
@@ -251,6 +256,9 @@ pub enum NetworkError {
     /// WebTransport session failed.
     #[error("WebTransport failed: {0}")]
     WebTransport(#[from] WebTransportError),
+    /// Response `Content-Encoding` header or compressed stream was invalid.
+    #[error("response content decoding failed: {0}")]
+    ContentEncoding(#[from] ContentEncodingError),
 }
 
 /// Nonzero task identity supplied by `WebKit`'s `NetworkProcess`.
@@ -296,6 +304,7 @@ enum ReceivingBody {
 struct ReceivingResponse {
     metadata: NetworkResponseMetadata,
     body: ReceivingBody,
+    decoding: DecodedFrameState,
 }
 
 /// Response body and trailers completed normally.
@@ -437,6 +446,14 @@ impl NetworkResponseMetadata {
     /// Returns all response headers without normalization loss.
     pub const fn headers(&self) -> &HeaderMap {
         &self.headers
+    }
+
+    pub(crate) const fn headers_mut(&mut self) -> &mut HeaderMap {
+        &mut self.headers
+    }
+
+    pub(crate) const fn clear_expected_content_length(&mut self) {
+        self.expected_content_length = None;
     }
 
     /// Returns Hyper's validated exact response-body length when the framing
@@ -843,12 +860,15 @@ impl NetworkDataTaskHyper<Created> {
             });
         }
         let mut request = request;
+        apply_default_accept_encoding(request.headers_mut());
+        let request_method = request.method().clone();
         if let Some((origin, udp_port)) = select_http3_target(&session, &request_uri, &request) {
             match try_start_http3(
                 &session,
                 identifier,
                 &cancellation,
                 &request_uri,
+                &request_method,
                 hsts_policy,
                 &origin,
                 udp_port,
@@ -870,43 +890,77 @@ impl NetworkDataTaskHyper<Created> {
         };
         match response {
             Ok(response) => {
-                let (parts, body) = response.into_parts();
-                let hsts_result = tokio::select! {
-                    biased;
-                    () = cancellation.cancelled() => {
-                        return Ok(cancelled_start(identifier, cancellation));
-                    }
-                    result = session.hsts.observe_secure_response(&request_uri, &parts.headers, hsts_policy) => result,
-                };
-                hsts_result.map_err(|error| {
-                    failed_start(identifier, cancellation.clone(), NetworkError::Hsts(error))
-                })?;
-                if let Some(origin) = AltSvcOrigin::from_uri(&request_uri) {
-                    session
-                        .http3
-                        .alt_svc()
-                        .observe_headers(&origin, &parts.headers);
-                }
-                let expected_content_length = body.size_hint().exact();
-                Ok(NetworkTaskStart::Receiving(NetworkDataTaskHyper {
+                finalize_hyper_response(
+                    &session,
                     identifier,
                     cancellation,
-                    state: Receiving {
-                        response: Box::new(ReceivingResponse {
-                            metadata: NetworkResponseMetadata {
-                                status: parts.status,
-                                version: parts.version,
-                                headers: parts.headers,
-                                expected_content_length,
-                            },
-                            body: ReceivingBody::Hyper(body),
-                        }),
-                    },
-                }))
+                    &request_uri,
+                    &request_method,
+                    hsts_policy,
+                    response,
+                )
+                .await
             }
             Err(error) => Err(failed_start(identifier, cancellation, error)),
         }
     }
+}
+
+async fn finalize_hyper_response(
+    session: &NetworkSessionHyper,
+    identifier: NetworkTaskIdentifier,
+    cancellation: CancellationToken,
+    request_uri: &Uri,
+    request_method: &Method,
+    hsts_policy: HstsRequestPolicy,
+    response: hyper::Response<Incoming>,
+) -> Result<NetworkTaskStart, NetworkTaskFailure> {
+    let (mut parts, body) = response.into_parts();
+    let hsts_result = tokio::select! {
+        biased;
+        () = cancellation.cancelled() => {
+            return Ok(cancelled_start(identifier, cancellation));
+        }
+        result = session.hsts.observe_secure_response(request_uri, &parts.headers, hsts_policy) => result,
+    };
+    hsts_result.map_err(|error| {
+        failed_start(identifier, cancellation.clone(), NetworkError::Hsts(error))
+    })?;
+    if let Some(origin) = AltSvcOrigin::from_uri(request_uri) {
+        session
+            .http3
+            .alt_svc()
+            .observe_headers(&origin, &parts.headers);
+    }
+    let decoder = prepare_response_decoder(request_method, parts.status, &mut parts.headers)
+        .map_err(|error| {
+            failed_start(
+                identifier,
+                cancellation.clone(),
+                NetworkError::ContentEncoding(error),
+            )
+        })?;
+    let expected_content_length = if decoder.is_some() {
+        None
+    } else {
+        body.size_hint().exact()
+    };
+    Ok(NetworkTaskStart::Receiving(NetworkDataTaskHyper {
+        identifier,
+        cancellation,
+        state: Receiving {
+            response: Box::new(ReceivingResponse {
+                metadata: NetworkResponseMetadata {
+                    status: parts.status,
+                    version: parts.version,
+                    headers: parts.headers,
+                    expected_content_length,
+                },
+                body: ReceivingBody::Hyper(body),
+                decoding: DecodedFrameState::new(decoder),
+            }),
+        },
+    }))
 }
 
 enum Http3Attempt {
@@ -938,6 +992,7 @@ async fn try_start_http3(
     identifier: NetworkTaskIdentifier,
     cancellation: &CancellationToken,
     request_uri: &Uri,
+    request_method: &Method,
     hsts_policy: HstsRequestPolicy,
     origin: &AltSvcOrigin,
     udp_port: u16,
@@ -968,47 +1023,46 @@ async fn try_start_http3(
         }
     };
 
+    let replayable_empty_head = request.body().is_end_stream().then(|| {
+        (
+            request.method().clone(),
+            request.uri().clone(),
+            request.headers().clone(),
+        )
+    });
+
     match session
         .http3
         .send_on_connection(sender, request, cancellation)
         .await
     {
-        Ok(Some((metadata, stream))) => {
-            let hsts_result = tokio::select! {
-                biased;
-                () = cancellation.cancelled() => {
-                    return Http3Attempt::Finished(Ok(cancelled_start(
-                        identifier,
-                        cancellation.clone(),
-                    )));
-                }
-                result = session.hsts.observe_secure_response(
-                    request_uri,
-                    metadata.headers(),
-                    hsts_policy,
-                ) => result,
-            };
-            if let Err(error) = hsts_result {
-                return Http3Attempt::Finished(Err(failed_start(
-                    identifier,
-                    cancellation.clone(),
-                    NetworkError::Hsts(error),
-                )));
-            }
-            Http3Attempt::Finished(Ok(NetworkTaskStart::Receiving(NetworkDataTaskHyper {
+        Ok(Some((metadata, stream))) => Http3Attempt::Finished(
+            finalize_http3_response(
+                session,
                 identifier,
-                cancellation: cancellation.clone(),
-                state: Receiving {
-                    response: Box::new(ReceivingResponse {
-                        metadata,
-                        body: ReceivingBody::Http3(stream),
-                    }),
-                },
-            })))
-        }
+                cancellation.clone(),
+                request_uri,
+                request_method,
+                hsts_policy,
+                metadata,
+                stream,
+            )
+            .await,
+        ),
         Ok(None) => Http3Attempt::Finished(Ok(cancelled_start(identifier, cancellation.clone()))),
         Err(error) => {
+            session.http3.evict_origin(origin.host(), udp_port).await;
             session.http3.alt_svc().record_failure(origin);
+            if let Some(fallback) = build_empty_fallback_request(replayable_empty_head) {
+                tracing::debug!(
+                    task = %identifier.get(),
+                    host = %origin.host(),
+                    udp_port,
+                    %error,
+                    "HTTP/3 stream failed before headers; falling back to HTTP/2 or HTTP/1.1"
+                );
+                return Http3Attempt::Fallback(fallback);
+            }
             Http3Attempt::Finished(Err(failed_start(
                 identifier,
                 cancellation.clone(),
@@ -1016,6 +1070,70 @@ async fn try_start_http3(
             )))
         }
     }
+}
+
+fn build_empty_fallback_request(
+    head: Option<(Method, Uri, HeaderMap)>,
+) -> Option<Request<RequestBody>> {
+    let (method, uri, headers) = head?;
+    let mut fallback = Request::builder()
+        .method(method)
+        .uri(uri)
+        .version(Version::HTTP_11)
+        .body(empty_request_body())
+        .ok()?;
+    *fallback.headers_mut() = headers;
+    Some(fallback)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn finalize_http3_response(
+    session: &NetworkSessionHyper,
+    identifier: NetworkTaskIdentifier,
+    cancellation: CancellationToken,
+    request_uri: &Uri,
+    request_method: &Method,
+    hsts_policy: HstsRequestPolicy,
+    mut metadata: NetworkResponseMetadata,
+    stream: Http3ResponseStream,
+) -> Result<NetworkTaskStart, NetworkTaskFailure> {
+    let hsts_result = tokio::select! {
+        biased;
+        () = cancellation.cancelled() => {
+            return Ok(cancelled_start(identifier, cancellation));
+        }
+        result = session.hsts.observe_secure_response(
+            request_uri,
+            metadata.headers(),
+            hsts_policy,
+        ) => result,
+    };
+    hsts_result.map_err(|error| {
+        failed_start(identifier, cancellation.clone(), NetworkError::Hsts(error))
+    })?;
+    let decoder =
+        prepare_response_decoder(request_method, metadata.status(), metadata.headers_mut())
+            .map_err(|error| {
+                failed_start(
+                    identifier,
+                    cancellation.clone(),
+                    NetworkError::ContentEncoding(error),
+                )
+            })?;
+    if decoder.is_some() {
+        metadata.clear_expected_content_length();
+    }
+    Ok(NetworkTaskStart::Receiving(NetworkDataTaskHyper {
+        identifier,
+        cancellation,
+        state: Receiving {
+            response: Box::new(ReceivingResponse {
+                metadata,
+                body: ReceivingBody::Http3(stream),
+                decoding: DecodedFrameState::new(decoder),
+            }),
+        },
+    }))
 }
 
 impl NetworkDataTaskHyper<Receiving> {
@@ -1035,85 +1153,114 @@ impl NetworkDataTaskHyper<Receiving> {
             cancellation,
             state,
         } = self;
-        let Receiving { response } = state;
-        let ReceivingResponse { metadata, mut body } = *response;
-        match &mut body {
-            ReceivingBody::Hyper(incoming) => {
-                let frame = tokio::select! {
-                    biased;
-                    () = cancellation.cancelled() => {
-                        return Ok(NetworkTaskProgress::Cancelled(NetworkDataTaskHyper {
-                            identifier,
-                            cancellation,
-                            state: Cancelled,
-                        }));
-                    }
-                    frame = incoming.frame() => frame,
-                };
-                match frame {
-                    Some(Ok(frame)) => Ok(NetworkTaskProgress::Frame(
-                        split_response_frame(frame),
-                        NetworkDataTaskHyper {
-                            identifier,
-                            cancellation,
-                            state: Receiving {
-                                response: Box::new(ReceivingResponse { metadata, body }),
-                            },
-                        },
-                    )),
-                    Some(Err(error)) => Err(NetworkTaskFailure {
-                        error: NetworkError::Body(error),
-                        task: NetworkDataTaskHyper {
-                            identifier,
-                            cancellation,
-                            state: Failed,
-                        },
-                    }),
-                    None => Ok(NetworkTaskProgress::Completed(NetworkDataTaskHyper {
+        let Receiving { mut response } = state;
+        loop {
+            if let Some(step) = response.decoding.take_post_eof() {
+                return Ok(network_progress_from_step(
+                    identifier,
+                    cancellation,
+                    response,
+                    step,
+                ));
+            }
+            let step = match next_raw_frame(&mut response.body, &cancellation).await {
+                RawFrameOutcome::Cancelled => {
+                    return Ok(NetworkTaskProgress::Cancelled(NetworkDataTaskHyper {
                         identifier,
                         cancellation,
-                        state: Completed,
-                    })),
+                        state: Cancelled,
+                    }));
+                }
+                RawFrameOutcome::Error(error) => {
+                    return Err(failed_start(identifier, cancellation, error));
+                }
+                RawFrameOutcome::Frame(frame) => response.decoding.on_frame(frame),
+                RawFrameOutcome::Eof => response.decoding.on_eof(),
+            };
+            match step {
+                Ok(DecodedStep::NeedMore) => {}
+                Ok(step) => {
+                    return Ok(network_progress_from_step(
+                        identifier,
+                        cancellation,
+                        response,
+                        step,
+                    ));
+                }
+                Err(error) => {
+                    return Err(failed_start(
+                        identifier,
+                        cancellation,
+                        NetworkError::ContentEncoding(error),
+                    ));
                 }
             }
-            ReceivingBody::Http3(stream) => {
-                let frame = tokio::select! {
-                    biased;
-                    () = cancellation.cancelled() => {
-                        stream.cancel();
-                        return Ok(NetworkTaskProgress::Cancelled(NetworkDataTaskHyper {
-                            identifier,
-                            cancellation,
-                            state: Cancelled,
-                        }));
-                    }
-                    frame = stream.next_frame() => frame,
-                };
-                match frame {
-                    Ok(Some(frame)) => Ok(NetworkTaskProgress::Frame(
-                        frame,
-                        NetworkDataTaskHyper {
-                            identifier,
-                            cancellation,
-                            state: Receiving {
-                                response: Box::new(ReceivingResponse { metadata, body }),
-                            },
-                        },
-                    )),
-                    Ok(None) => Ok(NetworkTaskProgress::Completed(NetworkDataTaskHyper {
-                        identifier,
-                        cancellation,
-                        state: Completed,
-                    })),
-                    Err(error) => Err(NetworkTaskFailure {
-                        error: NetworkError::Http3(error),
-                        task: NetworkDataTaskHyper {
-                            identifier,
-                            cancellation,
-                            state: Failed,
-                        },
-                    }),
+        }
+    }
+}
+
+fn network_progress_from_step(
+    identifier: NetworkTaskIdentifier,
+    cancellation: CancellationToken,
+    response: Box<ReceivingResponse>,
+    step: DecodedStep,
+) -> NetworkTaskProgress {
+    match step {
+        DecodedStep::Emit(frame) => NetworkTaskProgress::Frame(
+            frame,
+            NetworkDataTaskHyper {
+                identifier,
+                cancellation,
+                state: Receiving { response },
+            },
+        ),
+        DecodedStep::Completed | DecodedStep::NeedMore => {
+            NetworkTaskProgress::Completed(NetworkDataTaskHyper {
+                identifier,
+                cancellation,
+                state: Completed,
+            })
+        }
+    }
+}
+
+enum RawFrameOutcome {
+    Frame(NetworkResponseFrame),
+    Eof,
+    Cancelled,
+    Error(NetworkError),
+}
+
+async fn next_raw_frame(
+    body: &mut ReceivingBody,
+    cancellation: &CancellationToken,
+) -> RawFrameOutcome {
+    match body {
+        ReceivingBody::Hyper(incoming) => {
+            let frame = tokio::select! {
+                biased;
+                () = cancellation.cancelled() => return RawFrameOutcome::Cancelled,
+                frame = incoming.frame() => frame,
+            };
+            match frame {
+                Some(Ok(frame)) => RawFrameOutcome::Frame(split_response_frame(frame)),
+                Some(Err(error)) => RawFrameOutcome::Error(NetworkError::Body(error)),
+                None => RawFrameOutcome::Eof,
+            }
+        }
+        ReceivingBody::Http3(stream) => {
+            let frame = tokio::select! {
+                biased;
+                () = cancellation.cancelled() => {
+                    stream.cancel();
+                    return RawFrameOutcome::Cancelled;
                 }
+                frame = stream.next_frame() => frame,
+            };
+            match frame {
+                Ok(Some(frame)) => RawFrameOutcome::Frame(frame),
+                Ok(None) => RawFrameOutcome::Eof,
+                Err(error) => RawFrameOutcome::Error(NetworkError::Http3(error)),
             }
         }
     }
@@ -1414,5 +1561,304 @@ mod tests {
         drop(sender);
 
         assert_eq!(consumer.await.expect("upload consumer"), "stream-body");
+    }
+
+    async fn read_task_body(mut task: super::NetworkDataTaskHyper<super::Receiving>) -> Vec<u8> {
+        let mut output = Vec::new();
+        loop {
+            match task.next().await.expect("frame") {
+                NetworkTaskProgress::Frame(NetworkResponseFrame::Data(chunk), next) => {
+                    output.extend_from_slice(&chunk);
+                    task = next;
+                }
+                NetworkTaskProgress::Frame(NetworkResponseFrame::Trailers(_), next) => {
+                    task = next;
+                }
+                NetworkTaskProgress::Completed(_) => return output,
+                NetworkTaskProgress::Cancelled(_) => panic!("unexpected cancel"),
+            }
+        }
+    }
+
+    fn encode_test_payload(path: &str, plain: &[u8]) -> (&'static str, Vec<u8>) {
+        use std::io::Write as _;
+
+        use flate2::{
+            Compression,
+            write::{DeflateEncoder, GzEncoder, ZlibEncoder},
+        };
+
+        match path {
+            "/gzip" | "/x-gzip" => {
+                let mut enc = GzEncoder::new(Vec::new(), Compression::default());
+                enc.write_all(plain).expect("gzip");
+                let label = if path == "/x-gzip" { "x-gzip" } else { "gzip" };
+                (label, enc.finish().expect("gzip finish"))
+            }
+            "/deflate-zlib" => {
+                let mut enc = ZlibEncoder::new(Vec::new(), Compression::default());
+                enc.write_all(plain).expect("zlib");
+                ("deflate", enc.finish().expect("zlib finish"))
+            }
+            "/deflate-raw" => {
+                let mut enc = DeflateEncoder::new(Vec::new(), Compression::default());
+                enc.write_all(plain).expect("raw deflate");
+                ("deflate", enc.finish().expect("raw deflate finish"))
+            }
+            "/br" => {
+                let mut out = Vec::new();
+                {
+                    let mut enc = brotli::CompressorWriter::new(&mut out, 4096, 4, 22);
+                    enc.write_all(plain).expect("br");
+                }
+                ("br", out)
+            }
+            "/zstd" => (
+                "zstd",
+                ruzstd::encoding::compress_to_vec(
+                    std::io::Cursor::new(plain),
+                    ruzstd::encoding::CompressionLevel::Fastest,
+                ),
+            ),
+            "/chained" => {
+                let mut gz = GzEncoder::new(Vec::new(), Compression::default());
+                gz.write_all(plain).expect("gz");
+                let gz_bytes = gz.finish().expect("gz finish");
+                let mut br_bytes = Vec::new();
+                {
+                    let mut enc = brotli::CompressorWriter::new(&mut br_bytes, 4096, 4, 22);
+                    enc.write_all(&gz_bytes).expect("br");
+                }
+                ("gzip, br", br_bytes)
+            }
+            "/corrupt" => ("gzip", b"not-valid-gzip-bytes".to_vec()),
+            _ => ("identity", plain.to_vec()),
+        }
+    }
+
+    async fn spawn_encoded_test_server(plain: Vec<u8>) -> std::net::SocketAddr {
+        use hyper::{StatusCode, header};
+
+        let listener = TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .expect("loopback listener");
+        let address = listener.local_addr().expect("loopback address");
+        let _server = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let plain = plain.clone();
+                let _conn = tokio::spawn(async move {
+                    let service = service_fn(move |req: Request<hyper::body::Incoming>| {
+                        let plain = plain.clone();
+                        async move {
+                            let accept = req
+                                .headers()
+                                .get(header::ACCEPT_ENCODING)
+                                .and_then(|value| value.to_str().ok())
+                                .unwrap_or("");
+                            assert_eq!(accept, crate::encoding::DEFAULT_ACCEPT_ENCODING);
+                            let (encoding, bytes) = encode_test_payload(req.uri().path(), &plain);
+                            let chunks: Vec<Result<Frame<Bytes>, Infallible>> = bytes
+                                .chunks(19)
+                                .map(|slice| Ok(Frame::data(Bytes::copy_from_slice(slice))))
+                                .collect();
+                            let response = Response::builder()
+                                .status(StatusCode::OK)
+                                .header(header::CONTENT_ENCODING, encoding)
+                                .header(header::CONTENT_LENGTH, bytes.len().to_string())
+                                .body(StreamBody::new(stream::iter(chunks)))
+                                .expect("encoded response");
+                            Ok::<_, Infallible>(response)
+                        }
+                    });
+                    let _ = http1::Builder::new()
+                        .keep_alive(false)
+                        .serve_connection(TokioIo::new(stream), service)
+                        .await;
+                });
+            }
+        });
+        address
+    }
+
+    #[tokio::test]
+    async fn content_encoding_streams_gzip_deflate_brotli_zstd_chained_and_rejects_corrupt() {
+        use hyper::header;
+
+        let plain =
+            b"<!DOCTYPE html><html><title>Bilibili</title><body>Decoded HTML payload</body></html>"
+                .repeat(16);
+        let address = spawn_encoded_test_server(plain.clone()).await;
+
+        let session = NetworkSessionHyper::new().expect("session");
+        for (index, path) in [
+            "/gzip",
+            "/x-gzip",
+            "/deflate-zlib",
+            "/deflate-raw",
+            "/br",
+            "/zstd",
+            "/chained",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let id = NetworkTaskIdentifier::new(
+                NonZeroU64::new(500 + u64::try_from(index).expect("index")).expect("id"),
+            );
+            let request = Request::get(format!("http://{address}{path}"))
+                .body(empty_request_body())
+                .expect("request");
+            let (task, _cancel) =
+                session.data_task(id, request, HstsRequestPolicy::new(false, false));
+            let NetworkTaskStart::Receiving(task) = task.start().await.expect("start") else {
+                panic!("task for {path} did not enter receiving");
+            };
+            assert!(
+                !task
+                    .metadata()
+                    .headers()
+                    .contains_key(header::CONTENT_ENCODING),
+                "{path} must strip Content-Encoding"
+            );
+            assert!(
+                !task
+                    .metadata()
+                    .headers()
+                    .contains_key(header::CONTENT_LENGTH),
+                "{path} must strip Content-Length"
+            );
+            assert_eq!(task.metadata().expected_content_length(), None);
+            assert_eq!(read_task_body(task).await, plain, "mismatch on {path}");
+        }
+
+        // Corrupt gzip payload must fail cleanly with NetworkError::ContentEncoding.
+        let id = NetworkTaskIdentifier::new(NonZeroU64::new(599).expect("id"));
+        let request = Request::get(format!("http://{address}/corrupt"))
+            .body(empty_request_body())
+            .expect("corrupt request");
+        let (task, _cancel) = session.data_task(id, request, HstsRequestPolicy::new(false, false));
+        let NetworkTaskStart::Receiving(mut task) = task.start().await.expect("start corrupt")
+        else {
+            panic!("corrupt task did not enter receiving");
+        };
+        let failure = loop {
+            match task.next().await {
+                Ok(NetworkTaskProgress::Frame(_, next)) => task = next,
+                Ok(NetworkTaskProgress::Completed(_)) => panic!("corrupt gzip succeeded"),
+                Ok(NetworkTaskProgress::Cancelled(_)) => panic!("corrupt gzip cancelled"),
+                Err(failure) => break failure,
+            }
+        };
+        assert!(matches!(
+            failure.error(),
+            crate::NetworkError::ContentEncoding(_)
+        ));
+    }
+
+    async fn fetch_live_get(
+        session: &NetworkSessionHyper,
+        id: u64,
+        url: &str,
+        user_agent: Option<&str>,
+    ) -> (hyper::Version, hyper::HeaderMap, Vec<u8>) {
+        use hyper::header;
+
+        let mut builder = Request::get(url);
+        if let Some(ua) = user_agent {
+            builder = builder.header(header::USER_AGENT, ua);
+        }
+        let req = builder.body(empty_request_body()).expect("live request");
+        let (task, _cancel) = session.data_task(
+            NetworkTaskIdentifier::new(NonZeroU64::new(id).expect("nonzero id")),
+            req,
+            HstsRequestPolicy::new(true, true),
+        );
+        let NetworkTaskStart::Receiving(task) = task.start().await.expect("live request start")
+        else {
+            panic!("{url} did not start receiving");
+        };
+        let version = task.metadata().version();
+        let headers = task.metadata().headers().clone();
+        let bytes = read_task_body(task).await;
+        (version, headers, bytes)
+    }
+
+    #[tokio::test]
+    #[ignore = "requires live internet access"]
+    async fn live_smoke_bilibili_youtube_and_mdn_concurrency() {
+        use hyper::header;
+
+        let _ = tracing_subscriber::fmt()
+            .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+            .try_init();
+        let session = NetworkSessionHyper::new().expect("live session");
+
+        // 1. Bilibili: verify gzip HTML decodes to readable UTF-8 markup (not raw gzip bytes).
+        let (_ver, headers, bili_bytes) =
+            fetch_live_get(&session, 9001, "https://www.bilibili.com/", None).await;
+        assert!(!headers.contains_key(header::CONTENT_ENCODING));
+        let bili_html = String::from_utf8(bili_bytes).expect("bilibili HTML must be valid UTF-8");
+        assert!(
+            bili_html.contains('<'),
+            "bilibili decoded body did not contain HTML markup: {:?}",
+            &bili_html[..bili_html.len().min(120)]
+        );
+
+        // 2. YouTube: initial HTTPS + 10 concurrent follow-ups exercising Alt-Svc H3 coalescing.
+        let (_ver, _hdrs, yt_body) =
+            fetch_live_get(&session, 9002, "https://www.youtube.com/", None).await;
+        assert_ne!(yt_body.len(), 0);
+
+        let mut yt_join = tokio::task::JoinSet::new();
+        for i in 0_u64..10 {
+            let session = session.clone();
+            yt_join.spawn(async move {
+                let (_v, _h, body) = fetch_live_get(
+                    &session,
+                    9100 + i,
+                    "https://www.youtube.com/favicon.ico",
+                    None,
+                )
+                .await;
+                assert_ne!(body.len(), 0);
+            });
+        }
+        while let Some(res) = timeout(Duration::from_secs(10), yt_join.join_next())
+            .await
+            .expect("youtube concurrent burst timed out")
+        {
+            res.expect("youtube subresource task failed");
+        }
+
+        // 3. MDN Canvas API: HTML + 25 concurrent same-origin requests.
+        let (_ver, _hdrs, mdn_bytes) = fetch_live_get(
+            &session,
+            9003,
+            "https://developer.mozilla.org/en-US/docs/Web/API/Canvas_API",
+            None,
+        )
+        .await;
+        let mdn_html = String::from_utf8(mdn_bytes).expect("mdn UTF-8 HTML");
+        assert!(mdn_html.contains("Canvas"));
+
+        let mut mdn_join = tokio::task::JoinSet::new();
+        for i in 0_u64..25 {
+            let session = session.clone();
+            mdn_join.spawn(async move {
+                let _ = fetch_live_get(
+                    &session,
+                    9200 + i,
+                    "https://developer.mozilla.org/favicon-48x48.png",
+                    None,
+                )
+                .await;
+            });
+        }
+        while let Some(res) = timeout(Duration::from_secs(10), mdn_join.join_next())
+            .await
+            .expect("mdn concurrent burst timed out")
+        {
+            res.expect("mdn subresource task failed");
+        }
     }
 }
