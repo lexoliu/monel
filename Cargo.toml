@@ -35,14 +35,14 @@ brotli = "=9.1.5"
 bytes = "=1.12.1"
 bytemuck = { version = "1.23", features = ["derive"] }
 core-foundation = "=0.10.1"
-cherenkov = { git = "https://github.com/water-rs/waterui.git", rev = "bc77b188903a5e2dc8182942c4c2eaecbcdca273" }
-cherenkov-gpu = { git = "https://github.com/water-rs/waterui.git", rev = "bc77b188903a5e2dc8182942c4c2eaecbcdca273" }
-cherenkov-record = { git = "https://github.com/water-rs/waterui.git", rev = "bc77b188903a5e2dc8182942c4c2eaecbcdca273" }
+cherenkov = "=0.1.0"
+cherenkov-gpu = "=0.1.0"
+cherenkov-record = "=0.1.0"
 clap = { version = "=4.6.4", features = ["derive"] }
 color = "0.3.3"
 cxx = "=1.0.198"
-filtrate = { git = "https://github.com/water-rs/waterui.git", rev = "bc77b188903a5e2dc8182942c4c2eaecbcdca273" }
-filtrate-core = { git = "https://github.com/water-rs/waterui.git", rev = "bc77b188903a5e2dc8182942c4c2eaecbcdca273" }
+filtrate = "=0.3.0"
+filtrate-core = "=0.3.0"
 flate2 = { version = "=1.1.9", default-features = false, features = ["rust_backend"] }
 futures-util = "=0.3.34"
 http-body-util = "=0.1.5"
@@ -94,8 +94,8 @@ tokio-util = "=0.7.19"
 tracing = "=0.1.44"
 tracing-subscriber = { version = "=0.3.23", features = ["env-filter", "fmt"] }
 url = "=2.5.8"
-wgpu = "31.0.1"
-wgpu-hal = "31.0.1"
+wgpu = "=31.0.1"
+wgpu-hal = "=31.0.1"
 wayland-client = "=0.31.11"
 windows = { version = "=0.62.2", features = ["Win32_Foundation", "Win32_Graphics_Direct3D12", "Win32_Graphics_Dxgi_Common", "Win32_System_Threading", "Win32_UI_WindowsAndMessaging"] }
 zenwave = { version = "=0.14.0", default-features = false, features = ["hyper-backend", "rustls-ring", "http2", "http3", "webtransport", "ws"] }
@@ -111,21 +111,21 @@ monel-linux = { path = "platforms/monel-linux" }
 monel-macos = { path = "platforms/monel-macos" }
 monel-windows = { path = "platforms/monel-windows" }
 
-waterkit-audio = { git = "https://github.com/water-rs/waterkit.git", rev = "b22028a48b2dbfe58cb9e956d8243cc6df25a04a", default-features = false, features = ["recording", "streaming", "media-session"] }
-waterkit-camera = { git = "https://github.com/water-rs/waterkit.git", rev = "b22028a48b2dbfe58cb9e956d8243cc6df25a04a" }
-waterkit-clipboard = { git = "https://github.com/water-rs/waterkit.git", rev = "b22028a48b2dbfe58cb9e956d8243cc6df25a04a" }
-waterkit-codec = { git = "https://github.com/water-rs/waterkit.git", rev = "b22028a48b2dbfe58cb9e956d8243cc6df25a04a", default-features = false, features = ["gpu", "software-decode"] }
-waterkit-dialog = { git = "https://github.com/water-rs/waterkit.git", rev = "b22028a48b2dbfe58cb9e956d8243cc6df25a04a" }
-waterkit-fs = { git = "https://github.com/water-rs/waterkit.git", rev = "b22028a48b2dbfe58cb9e956d8243cc6df25a04a" }
-waterkit-location = { git = "https://github.com/water-rs/waterkit.git", rev = "b22028a48b2dbfe58cb9e956d8243cc6df25a04a" }
-waterkit-notification = { git = "https://github.com/water-rs/waterkit.git", rev = "b22028a48b2dbfe58cb9e956d8243cc6df25a04a" }
-waterkit-passkey = { git = "https://github.com/water-rs/waterkit.git", rev = "b22028a48b2dbfe58cb9e956d8243cc6df25a04a" }
-waterkit-permission = { git = "https://github.com/water-rs/waterkit.git", rev = "b22028a48b2dbfe58cb9e956d8243cc6df25a04a" }
-waterkit-regional = { git = "https://github.com/water-rs/waterkit.git", rev = "b22028a48b2dbfe58cb9e956d8243cc6df25a04a" }
-waterkit-screen = { git = "https://github.com/water-rs/waterkit.git", rev = "b22028a48b2dbfe58cb9e956d8243cc6df25a04a" }
-waterkit-share = { git = "https://github.com/water-rs/waterkit.git", rev = "b22028a48b2dbfe58cb9e956d8243cc6df25a04a" }
-waterkit-system = { git = "https://github.com/water-rs/waterkit.git", rev = "b22028a48b2dbfe58cb9e956d8243cc6df25a04a" }
-waterkit-video = { git = "https://github.com/water-rs/waterkit.git", rev = "b22028a48b2dbfe58cb9e956d8243cc6df25a04a", default-features = false, features = ["container", "processing"] }
+waterkit-audio = { version = "=0.4.0", default-features = false, features = ["recording", "streaming", "media-session"] }
+waterkit-camera = "=0.4.0"
+waterkit-clipboard = "=0.4.0"
+waterkit-codec = { version = "=0.4.0", default-features = false, features = ["gpu", "software-decode"] }
+waterkit-dialog = "=0.4.0"
+waterkit-fs = "=0.4.0"
+waterkit-location = "=0.4.0"
+waterkit-notification = "=0.4.0"
+waterkit-passkey = "=0.4.0"
+waterkit-permission = "=0.4.0"
+waterkit-regional = "=0.4.0"
+waterkit-screen = "=0.4.0"
+waterkit-share = "=0.4.0"
+waterkit-system = "=0.4.0"
+waterkit-video = { version = "=0.4.0", default-features = false, features = ["container", "processing"] }
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
@@ -151,17 +151,3 @@ strip = "none"
 
 [patch.crates-io]
 hyper-util = { path = "third_party/hyper-util" }
-
-wgpu = { git = "https://github.com/water-rs/wgpu", rev = "5df0d2db9d8cafa49d46e2c3e42b6b450fbb646d" }
-wgpu-core = { git = "https://github.com/water-rs/wgpu", rev = "5df0d2db9d8cafa49d46e2c3e42b6b450fbb646d" }
-wgpu-core-deps-apple = { git = "https://github.com/water-rs/wgpu", rev = "5df0d2db9d8cafa49d46e2c3e42b6b450fbb646d" }
-wgpu-core-deps-emscripten = { git = "https://github.com/water-rs/wgpu", rev = "5df0d2db9d8cafa49d46e2c3e42b6b450fbb646d" }
-wgpu-core-deps-linux-android-bsd = { git = "https://github.com/water-rs/wgpu", rev = "5df0d2db9d8cafa49d46e2c3e42b6b450fbb646d" }
-wgpu-core-deps-wasm = { git = "https://github.com/water-rs/wgpu", rev = "5df0d2db9d8cafa49d46e2c3e42b6b450fbb646d" }
-wgpu-core-deps-windows = { git = "https://github.com/water-rs/wgpu", rev = "5df0d2db9d8cafa49d46e2c3e42b6b450fbb646d" }
-wgpu-hal = { git = "https://github.com/water-rs/wgpu", rev = "5df0d2db9d8cafa49d46e2c3e42b6b450fbb646d" }
-wgpu-naga-bridge = { git = "https://github.com/water-rs/wgpu", rev = "5df0d2db9d8cafa49d46e2c3e42b6b450fbb646d" }
-wgpu-sync = { git = "https://github.com/water-rs/wgpu", rev = "5df0d2db9d8cafa49d46e2c3e42b6b450fbb646d" }
-wgpu-types = { git = "https://github.com/water-rs/wgpu", rev = "5df0d2db9d8cafa49d46e2c3e42b6b450fbb646d" }
-naga = { git = "https://github.com/water-rs/wgpu", rev = "5df0d2db9d8cafa49d46e2c3e42b6b450fbb646d" }
-naga-types = { git = "https://github.com/water-rs/wgpu", rev = "5df0d2db9d8cafa49d46e2c3e42b6b450fbb646d" }

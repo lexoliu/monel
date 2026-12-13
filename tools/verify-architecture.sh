@@ -12,7 +12,7 @@ if rg -n '\.\./water(kit|ui)' \
     exit 1
 fi
 
-verify_cargo_git_pin() {
+verify_crates_io_pin() {
     pin_name=$1
     pin_file=$2
     pkg_pattern=$3
@@ -24,32 +24,28 @@ verify_cargo_git_pin() {
 
     pin_repo=$(sed -n 's/^repository=//p' "$pin_file")
     pin_source=$(sed -n 's/^source=//p' "$pin_file")
-    pin_commit=$(sed -n 's/^commit=//p' "$pin_file")
 
-    if [ "$pin_source" != "git" ]; then
-        echo "$pin_name lock file source '$pin_source' does not match expected 'git'" >&2
+    if [ "$pin_source" != "crates.io" ]; then
+        echo "$pin_name lock file source '$pin_source' does not match expected 'crates.io'" >&2
         exit 1
     fi
 
-    if [ -z "$pin_repo" ] || [ -z "$pin_commit" ]; then
-        echo "$pin_name lock file $pin_file is missing repository= or commit=" >&2
+    if [ -z "$pin_repo" ]; then
+        echo "$pin_name lock file $pin_file is missing repository=" >&2
         exit 1
     fi
 
-    if ! rg -q "git = \"$pin_repo\", rev = \"$pin_commit\"" "$repository_root/Cargo.toml"; then
-        echo "$repository_root/Cargo.toml does not pin $pin_repo at rev = $pin_commit" >&2
+    if rg -q "git = \"$pin_repo\"" "$repository_root/Cargo.toml"; then
+        echo "$repository_root/Cargo.toml must consume $pin_name from crates.io, not git" >&2
         exit 1
     fi
 
-    pin_repo_base=${pin_repo%.git}
     bad_locks=$(
-        awk -v pat="$pkg_pattern" -v repo="$pin_repo_base" -v rev="$pin_commit" '
+        awk -v pat="$pkg_pattern" '
             function check_pkg() {
                 if (name != "" && name ~ pat) {
-                    expected1 = "git+" repo ".git?rev=" rev "#" rev
-                    expected2 = "git+" repo "?rev=" rev "#" rev
-                    if (src != expected1 && src != expected2) {
-                        print name " -> " (src == "" ? "<no-git-source>" : src)
+                    if (src != "registry+https://github.com/rust-lang/crates.io-index") {
+                        print name " -> " (src == "" ? "<no-registry-source>" : src)
                     }
                 }
             }
@@ -64,7 +60,7 @@ verify_cargo_git_pin() {
         ' "$repository_root/Cargo.lock"
     )
     if [ -n "$bad_locks" ]; then
-        echo "$pin_name Cargo.lock entries do not match $pin_repo @ $pin_commit:" >&2
+        echo "$pin_name Cargo.lock entries must resolve from crates.io:" >&2
         echo "$bad_locks" >&2
         exit 1
     fi
@@ -84,8 +80,8 @@ verify_cargo_git_pin() {
     fi
 }
 
-verify_cargo_git_pin "WaterKit" "$repository_root/pins/WaterKit.lock" "^waterkit-"
-verify_cargo_git_pin "WaterUI" "$repository_root/pins/WaterUI.lock" "^(cherenkov|filtrate)"
+verify_crates_io_pin "WaterKit" "$repository_root/pins/WaterKit.lock" "^waterkit-"
+verify_crates_io_pin "WaterUI" "$repository_root/pins/WaterUI.lock" "^(cherenkov|filtrate)"
 
 if LC_ALL=C grep -n '[^ -~	]' "$repository_root/docs/research-and-roadmap.md"; then
     echo "The implementation plan contains non-ASCII text" >&2

@@ -131,11 +131,11 @@ int main()
         return 3;
     if (waterkit.find("repository=https://github.com/water-rs/waterkit.git") == std::string::npos)
         return 4;
-    if (waterkit.find("commit=") == std::string::npos)
+    if (waterkit.find("source=crates.io") == std::string::npos || waterkit.find("version=") == std::string::npos)
         return 5;
     if (waterui.find("repository=https://github.com/water-rs/waterui.git") == std::string::npos)
         return 6;
-    if (waterui.find("commit=") == std::string::npos)
+    if (waterui.find("source=crates.io") == std::string::npos || waterui.find("release=") == std::string::npos)
         return 7;
 
     auto session = monel::new_network_session_bridge("");
