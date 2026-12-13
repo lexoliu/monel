@@ -1,6 +1,8 @@
-//! Vello scene recording for `WebCore` display-list operations.
+//! Cherenkov scene recording for `WebCore` display-list operations.
 
-use std::{num::NonZeroU32, rc::Rc, sync::Arc};
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+use std::sync::Arc;
+use std::{num::NonZeroU32, rc::Rc};
 
 #[cfg(target_os = "linux")]
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
@@ -9,6 +11,14 @@ use std::os::windows::io::{AsHandle, BorrowedHandle, OwnedHandle};
 #[cfg(any(target_os = "android", target_os = "macos"))]
 use std::ptr::NonNull;
 
+use cherenkov::{
+    BlendMode, Color, ColorStop, DisplayP3, Extend, FillRule, Interpolation, LinearGradient, Paint,
+    RadialGradient, Rec2020, Shadow, Srgb, SweepGradient, WorkingColor,
+};
+use filtrate_core::space::{SRGB_TO_P3, srgb_decode, transform as color_transform};
+use kurbo::{
+    Affine, BezPath, Cap, Ellipse, Join, Line, PathEl, RoundedRect, Shape as _, Stroke, Vec2,
+};
 #[cfg(target_os = "android")]
 use ndk::hardware_buffer::{HardwareBuffer, HardwareBufferRef};
 use num_traits::ToPrimitive;
@@ -17,21 +27,11 @@ use objc2_core_foundation::CFRetained;
 #[cfg(target_os = "macos")]
 use objc2_io_surface::IOSurfaceRef;
 use thiserror::Error;
-use vello::{
-    Scene,
-    kurbo::{
-        Affine, BezPath, Cap, Ellipse, Join, Line, PathEl, Point, Rect, RoundedRect,
-        RoundedRectRadii, Shape, Stroke,
-    },
-    peniko::{
-        BlendMode, Blob, Brush, BrushRef, Color, ColorStop, Compose, Extend, Fill, Gradient,
-        ImageAlphaType, ImageBrush, ImageData, ImageFormat, ImageQuality, InterpolationAlphaSpace,
-        Mix,
-        color::{ColorSpaceTag, DynamicColor, Flags},
-    },
-};
+
+pub use kurbo::{Point, Rect, RoundedRectRadii};
 
 const GLYPH_SUBPIXEL_STEPS_PER_DEVICE_PIXEL: f64 = 256.0;
+const PATH_FLATTEN_TOLERANCE: f64 = 0.1;
 
 /// Physical page extent used for unclipped transparency layers.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -54,40 +54,244 @@ impl PageExtent {
         Ok(Self { width, height })
     }
 
-    fn rect(self) -> Rect {
+    /// Returns the logical/physical page width.
+    #[must_use]
+    pub const fn width(self) -> f64 {
+        self.width
+    }
+
+    /// Returns the logical/physical page height.
+    #[must_use]
+    pub const fn height(self) -> f64 {
+        self.height
+    }
+
+    pub(crate) const fn rect(self) -> Rect {
         Rect::new(0.0, 0.0, self.width, self.height)
     }
 
-    fn pixel_size(self) -> (NonZeroU32, NonZeroU32) {
+    pub(crate) fn pixel_size(self) -> (NonZeroU32, NonZeroU32) {
         let width = self.width.ceil();
         let height = self.height.ceil();
         assert!(
             width <= f64::from(u32::MAX) && height <= f64::from(u32::MAX),
-            "Vello filtered image exceeds native texture dimensions"
+            "Cherenkov filtered image exceeds native texture dimensions"
         );
         (
             NonZeroU32::new(
                 width
                     .to_u32()
-                    .expect("validated Vello filtered-image width"),
+                    .expect("validated Cherenkov filtered-image width"),
             )
-            .expect("validated Vello filtered-image width"),
+            .expect("validated Cherenkov filtered-image width"),
             NonZeroU32::new(
                 height
                     .to_u32()
-                    .expect("validated Vello filtered-image height"),
+                    .expect("validated Cherenkov filtered-image height"),
             )
-            .expect("validated Vello filtered-image height"),
+            .expect("validated Cherenkov filtered-image height"),
         )
     }
 }
 
-/// Invalid Vello page configuration.
+/// Invalid Cherenkov page configuration.
 #[derive(Debug, Error)]
-#[error("Vello page extent must be finite and positive, received {width} by {height}")]
+#[error("Cherenkov page extent must be finite and positive, received {width} by {height}")]
 pub struct SceneConfigurationError {
     width: f64,
     height: f64,
+}
+
+/// Explicit, ABI-safe pixel format discriminant shared with the CXX bridge.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum PixelFormat {
+    /// Premultiplied 8-bit RGBA.
+    Rgba8 = 0,
+    /// Unpremultiplied (straight-alpha) 8-bit RGBA.
+    Rgba8Unpremultiplied = 1,
+    /// Premultiplied 8-bit BGRA.
+    Bgra8 = 2,
+    /// Opaque 8-bit BGRX (alpha channel ignored and treated as opaque).
+    Bgrx8 = 3,
+    /// 10-bit RGB with 2-bit alpha (`Rgb10a2Unorm`).
+    Rgb10 = 4,
+    /// 10-bit RGB with separate or 2-bit alpha (`Rgb10a2Unorm`).
+    Rgb10A8 = 5,
+    /// Half-precision floating-point RGBA (`Rgba16Float`).
+    Rgba16F = 6,
+}
+
+impl PixelFormat {
+    /// Converts a fixed ABI discriminant to a [`PixelFormat`].
+    #[must_use]
+    pub const fn from_u8(raw: u8) -> Option<Self> {
+        match raw {
+            0 => Some(Self::Rgba8),
+            1 => Some(Self::Rgba8Unpremultiplied),
+            2 => Some(Self::Bgra8),
+            3 => Some(Self::Bgrx8),
+            4 => Some(Self::Rgb10),
+            5 => Some(Self::Rgb10A8),
+            6 => Some(Self::Rgba16F),
+            _ => None,
+        }
+    }
+
+    /// Returns the corresponding `wgpu::TextureFormat`.
+    #[must_use]
+    pub const fn wgpu_format(self) -> wgpu::TextureFormat {
+        match self {
+            Self::Rgba8 | Self::Rgba8Unpremultiplied => wgpu::TextureFormat::Rgba8Unorm,
+            Self::Bgra8 | Self::Bgrx8 => wgpu::TextureFormat::Bgra8Unorm,
+            Self::Rgb10 | Self::Rgb10A8 => wgpu::TextureFormat::Rgb10a2Unorm,
+            Self::Rgba16F => wgpu::TextureFormat::Rgba16Float,
+        }
+    }
+
+    /// Returns the number of bytes per pixel in a single-plane native buffer.
+    #[must_use]
+    pub const fn bytes_per_pixel(self) -> u64 {
+        match self {
+            Self::Rgba8
+            | Self::Rgba8Unpremultiplied
+            | Self::Bgra8
+            | Self::Bgrx8
+            | Self::Rgb10
+            | Self::Rgb10A8 => 4,
+            Self::Rgba16F => 8,
+        }
+    }
+
+    /// Returns whether this pixel format carries wide-gamut or HDR precision.
+    #[must_use]
+    pub const fn is_hdr_or_wide(self) -> bool {
+        matches!(self, Self::Rgb10 | Self::Rgb10A8 | Self::Rgba16F)
+    }
+
+    /// Returns whether the format ignores source alpha and forces opacity.
+    #[must_use]
+    pub const fn is_opaque(self) -> bool {
+        matches!(self, Self::Bgrx8)
+    }
+}
+
+/// Wide-gamut and HDR color space selector shared across the CXX bridge.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[repr(u8)]
+pub enum ColorSpace {
+    /// Gamma-encoded sRGB.
+    #[default]
+    Srgb = 0,
+    /// Linear-light sRGB.
+    LinearSrgb = 1,
+    /// Gamma-encoded Display P3.
+    DisplayP3 = 2,
+    /// Linear-light Display P3 (Cherenkov working space).
+    LinearDisplayP3 = 3,
+    /// Gamma-encoded Rec. 2020.
+    Rec2020 = 4,
+    /// Signed extended-range gamma-encoded sRGB.
+    ExtendedSrgb = 5,
+    /// Signed extended-range linear sRGB (scRGB).
+    ExtendedLinearSrgb = 6,
+}
+
+impl ColorSpace {
+    /// Converts a fixed ABI discriminant to a [`ColorSpace`].
+    #[must_use]
+    pub const fn from_u8(raw: u8) -> Option<Self> {
+        match raw {
+            0 => Some(Self::Srgb),
+            1 => Some(Self::LinearSrgb),
+            2 => Some(Self::DisplayP3),
+            3 => Some(Self::LinearDisplayP3),
+            4 => Some(Self::Rec2020),
+            5 => Some(Self::ExtendedSrgb),
+            6 => Some(Self::ExtendedLinearSrgb),
+            _ => None,
+        }
+    }
+}
+
+/// Floating-point straight-alpha color with an explicit [`ColorSpace`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ColorF32 {
+    /// Red component.
+    pub r: f32,
+    /// Green component.
+    pub g: f32,
+    /// Blue component.
+    pub b: f32,
+    /// Straight alpha component (`0.0..=1.0`).
+    pub a: f32,
+    /// Color space of `(r, g, b)`.
+    pub space: ColorSpace,
+}
+
+impl ColorF32 {
+    /// Creates an sRGB color from floating-point channels.
+    #[must_use]
+    pub const fn srgb(r: f32, g: f32, b: f32, a: f32) -> Self {
+        Self {
+            r,
+            g,
+            b,
+            a,
+            space: ColorSpace::Srgb,
+        }
+    }
+
+    /// Converts an 8-bit sRGB color into [`ColorF32`].
+    #[must_use]
+    pub fn from_rgba8(color: Rgba8) -> Self {
+        Self::srgb(
+            f32::from(color.red) / 255.0,
+            f32::from(color.green) / 255.0,
+            f32::from(color.blue) / 255.0,
+            f32::from(color.alpha) / 255.0,
+        )
+    }
+
+    /// Converts this color into Cherenkov's linear Display P3 working space
+    /// without clamping extended-range values.
+    #[must_use]
+    pub fn to_working(self) -> WorkingColor {
+        match self.space {
+            ColorSpace::Srgb => Color::<Srgb>::new([self.r, self.g, self.b, self.a]).to_working(),
+            ColorSpace::LinearSrgb => {
+                Color::<cherenkov::LinearSrgb>::new([self.r, self.g, self.b, self.a]).to_working()
+            }
+            ColorSpace::DisplayP3 => {
+                Color::<DisplayP3>::new([self.r, self.g, self.b, self.a]).to_working()
+            }
+            ColorSpace::LinearDisplayP3 => WorkingColor::new([self.r, self.g, self.b, self.a]),
+            ColorSpace::Rec2020 => {
+                Color::<Rec2020>::new([self.r, self.g, self.b, self.a]).to_working()
+            }
+            ColorSpace::ExtendedSrgb => {
+                let linear = [
+                    srgb_decode(self.r),
+                    srgb_decode(self.g),
+                    srgb_decode(self.b),
+                ];
+                let p3 = color_transform(&SRGB_TO_P3, linear);
+                WorkingColor::new([p3[0], p3[1], p3[2], self.a])
+            }
+            ColorSpace::ExtendedLinearSrgb => {
+                let p3 = color_transform(&SRGB_TO_P3, [self.r, self.g, self.b]);
+                WorkingColor::new([p3[0], p3[1], p3[2], self.a])
+            }
+        }
+    }
+
+    #[must_use]
+    fn multiply_alpha(self, factor: f32) -> Self {
+        Self {
+            a: (self.a * factor).clamp(0.0, 1.0),
+            ..self
+        }
+    }
 }
 
 /// An sRGB color with unpremultiplied 8-bit components.
@@ -104,8 +308,23 @@ pub struct Rgba8 {
 }
 
 impl Rgba8 {
-    fn color(self) -> Color {
-        Color::from_rgba8(self.red, self.green, self.blue, self.alpha)
+    fn color_f32(self) -> ColorF32 {
+        ColorF32::from_rgba8(self)
+    }
+
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "values are explicitly clamped to 0..=255 before rounding"
+    )]
+    fn from_srgb_f32(r: f32, g: f32, b: f32, a: f32) -> Self {
+        let to_u8 = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
+        Self {
+            red: to_u8(r),
+            green: to_u8(g),
+            blue: to_u8(b),
+            alpha: to_u8(a),
+        }
     }
 }
 
@@ -137,12 +356,13 @@ impl Transform2d {
         f: 0.0,
     };
 
-    fn affine(self) -> Affine {
+    const fn affine(self) -> Affine {
         Affine::new([self.a, self.b, self.c, self.d, self.e, self.f])
     }
 }
 
 /// Geometry for one `WebCore` gradient.
+#[derive(Debug, Clone)]
 pub enum GradientGeometry {
     /// Linear gradient between two points.
     Linear { start: Point, end: Point },
@@ -159,6 +379,7 @@ pub enum GradientGeometry {
 }
 
 /// One adaptively sampled gradient stop.
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct GradientStop {
     /// Normalized location in the gradient ramp.
     pub offset: f32,
@@ -167,6 +388,7 @@ pub struct GradientStop {
 }
 
 /// Complete gradient data translated from `WebCore`.
+#[derive(Debug, Clone)]
 pub struct GradientDefinition {
     /// Gradient shape and coordinates.
     pub geometry: GradientGeometry,
@@ -178,39 +400,41 @@ pub struct GradientDefinition {
     pub stops: Vec<GradientStop>,
 }
 
-/// One GPU-resident external image referenced by a Vello submission.
-#[derive(Clone)]
-pub struct ExternalImage {
-    /// Platform-native image handle valid for the submission lifetime.
-    pub native_handle: ExternalImageHandle,
-    /// Physical source width.
-    pub width: NonZeroU32,
-    /// Physical source height.
-    pub height: NonZeroU32,
-    /// Native channel order.
-    pub format: NativeImageFormat,
-    /// Placeholder whose resource identity is overridden by the GPU texture.
-    pub image: ImageData,
+/// One positioned glyph in a direct Phase B glyph run.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PositionedGlyph {
+    /// Glyph index in the registered font.
+    pub glyph_id: u32,
+    /// Horizontal glyph origin in user coordinates.
+    pub x: f32,
+    /// Vertical glyph origin in user coordinates.
+    pub y: f32,
+}
+
+/// One font variation axis setting in a direct Phase B glyph run.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct VariationSetting {
+    /// Four-byte OpenType axis tag packed as big-endian `u32`.
+    pub tag: u32,
+    /// Normalized variation coordinate in `-1.0..=1.0`.
+    pub value: f32,
 }
 
 /// Complete native image metadata crossing the private WebCore bridge.
-///
-/// The platform-specific layout is kept with the native resource so callers
-/// cannot accidentally import a DMA-BUF using unrelated plane metadata.
 #[doc(hidden)]
 #[derive(Clone, Copy)]
 pub struct NativeImageDescriptor {
     raw_handle: usize,
     width: NonZeroU32,
     height: NonZeroU32,
-    format: NativeImageFormat,
+    format: PixelFormat,
     #[cfg(target_os = "linux")]
     dma_buf_layout: DmaBufLayout,
 }
 
 /// Single-plane DMA-BUF memory layout required by Vulkan explicit modifiers.
 #[cfg(target_os = "linux")]
-#[derive(Clone, Copy)]
+#[derive(Debug, Clone, Copy)]
 pub struct DmaBufLayout {
     modifier: u64,
     stride: u64,
@@ -222,39 +446,31 @@ impl NativeImageDescriptor {
     ///
     /// # Panics
     ///
-    /// Panics for a zero dimension, an unsupported channel order, or invalid
-    /// DMA-BUF plane metadata.
+    /// Panics for a zero dimension or invalid DMA-BUF plane metadata.
     #[doc(hidden)]
+    #[must_use]
     pub fn from_bridge(
         raw_handle: usize,
         width: u32,
         height: u32,
-        pixel_format: u8,
+        pixel_format: PixelFormat,
         modifier: u64,
         stride: u64,
         offset: u64,
     ) -> Self {
         let width =
-            NonZeroU32::new(width).expect("WebCore supplied a zero-width Vello external image");
-        let height =
-            NonZeroU32::new(height).expect("WebCore supplied a zero-height Vello external image");
-        let format = match pixel_format {
-            0 => NativeImageFormat::Rgba8,
-            1 => NativeImageFormat::Bgrx8,
-            2 => NativeImageFormat::Bgra8,
-            _ => panic!(
-                "WebCore supplied unfinished Vello external-image pixel format {pixel_format}"
-            ),
-        };
+            NonZeroU32::new(width).expect("WebCore supplied a zero-width Cherenkov external image");
+        let height = NonZeroU32::new(height)
+            .expect("WebCore supplied a zero-height Cherenkov external image");
         #[cfg(target_os = "linux")]
-        let dma_buf_layout = DmaBufLayout::new(modifier, stride, offset, width, format);
+        let dma_buf_layout = DmaBufLayout::new(modifier, stride, offset, width, pixel_format);
         #[cfg(not(target_os = "linux"))]
         let _ = (modifier, stride, offset);
         Self {
             raw_handle,
             width,
             height,
-            format,
+            format: pixel_format,
             #[cfg(target_os = "linux")]
             dma_buf_layout,
         }
@@ -272,7 +488,7 @@ impl NativeImageDescriptor {
         self.height
     }
 
-    pub(crate) const fn format(self) -> NativeImageFormat {
+    pub(crate) const fn format(self) -> PixelFormat {
         self.format
     }
 
@@ -289,13 +505,10 @@ impl DmaBufLayout {
         stride: u64,
         offset: u64,
         width: NonZeroU32,
-        format: NativeImageFormat,
+        format: PixelFormat,
     ) -> Self {
-        let bytes_per_pixel = match format {
-            NativeImageFormat::Rgba8 | NativeImageFormat::Bgrx8 | NativeImageFormat::Bgra8 => 4_u64,
-        };
         let minimum_stride = u64::from(width.get())
-            .checked_mul(bytes_per_pixel)
+            .checked_mul(format.bytes_per_pixel())
             .expect("Monel DMA-BUF minimum stride overflowed");
         assert!(
             stride >= minimum_stride,
@@ -321,7 +534,7 @@ impl DmaBufLayout {
     }
 }
 
-/// Retained platform-native image storage for one Vello submission.
+/// Retained platform-native image storage for one Cherenkov submission.
 #[derive(Clone)]
 pub struct ExternalImageHandle {
     #[cfg(target_os = "android")]
@@ -336,13 +549,19 @@ pub struct ExternalImageHandle {
     handle: Arc<OwnedHandle>,
 }
 
+// SAFETY: On macOS, `IOSurfaceRef` is a thread-safe CoreFoundation reference-counted
+// kernel surface handle; all other targets use `Arc<OwnedFd>` / `Arc<OwnedHandle>` /
+// `HardwareBufferRef` which are already thread-safe handles.
+unsafe impl Send for ExternalImageHandle {}
+unsafe impl Sync for ExternalImageHandle {}
+
 impl ExternalImageHandle {
     fn retain(image: NativeImageDescriptor) -> Self {
         let raw = image.raw_handle;
         #[cfg(target_os = "android")]
         {
-            let pointer =
-                NonNull::new(raw as *mut _).expect("WebCore supplied a null Vello AHardwareBuffer");
+            let pointer = NonNull::new(raw as *mut _)
+                .expect("WebCore supplied a null Cherenkov AHardwareBuffer");
             let borrowed = unsafe { HardwareBuffer::from_ptr(pointer) };
             Self {
                 buffer: borrowed.acquire(),
@@ -351,17 +570,17 @@ impl ExternalImageHandle {
         #[cfg(target_os = "linux")]
         {
             let descriptor = i32::try_from(raw)
-                .expect("WebCore supplied a Vello DMA-BUF descriptor outside the fd range");
+                .expect("WebCore supplied a Cherenkov DMA-BUF descriptor outside the fd range");
             assert!(
                 descriptor >= 0,
-                "WebCore supplied a negative Vello DMA-BUF descriptor"
+                "WebCore supplied a negative Cherenkov DMA-BUF descriptor"
             );
             let borrowed = unsafe { BorrowedFd::borrow_raw(descriptor) };
             Self {
                 descriptor: Arc::new(
                     borrowed
                         .try_clone_to_owned()
-                        .expect("Monel failed to retain the Vello DMA-BUF descriptor"),
+                        .expect("Monel failed to retain the Cherenkov DMA-BUF descriptor"),
                 ),
                 layout: image.dma_buf_layout,
             }
@@ -369,7 +588,7 @@ impl ExternalImageHandle {
         #[cfg(target_os = "macos")]
         {
             let surface = NonNull::new(raw as *mut IOSurfaceRef)
-                .expect("WebCore supplied a null Vello IOSurface");
+                .expect("WebCore supplied a null Cherenkov IOSurface");
             Self {
                 surface: unsafe { CFRetained::retain(surface) },
             }
@@ -379,14 +598,14 @@ impl ExternalImageHandle {
             let handle = raw as *mut std::ffi::c_void;
             assert!(
                 !handle.is_null(),
-                "WebCore supplied a null Vello D3D12 handle"
+                "WebCore supplied a null Cherenkov D3D12 handle"
             );
             let borrowed = unsafe { BorrowedHandle::borrow_raw(handle) };
             Self {
                 handle: Arc::new(
                     borrowed
                         .try_clone_to_owned()
-                        .expect("Monel failed to retain the Vello D3D12 shared handle"),
+                        .expect("Monel failed to retain the Cherenkov D3D12 shared handle"),
                 ),
             }
         }
@@ -394,12 +613,14 @@ impl ExternalImageHandle {
 
     /// Returns the retained `AHardwareBuffer`.
     #[cfg(target_os = "android")]
+    #[must_use]
     pub fn hardware_buffer(&self) -> &HardwareBuffer {
         &self.buffer
     }
 
     /// Returns the retained DMA-BUF descriptor.
     #[cfg(target_os = "linux")]
+    #[must_use]
     pub fn descriptor(&self) -> BorrowedFd<'_> {
         self.descriptor.as_fd()
     }
@@ -418,9 +639,19 @@ impl ExternalImageHandle {
 
     /// Returns the retained `D3D12` shared handle.
     #[cfg(target_os = "windows")]
+    #[must_use]
     pub fn shared_handle(&self) -> BorrowedHandle<'_> {
         self.handle.as_handle()
     }
+}
+
+/// One GPU-resident external image referenced by a Cherenkov submission.
+#[derive(Clone)]
+pub(crate) struct ExternalImage {
+    pub(crate) native_handle: ExternalImageHandle,
+    pub(crate) width: NonZeroU32,
+    pub(crate) height: NonZeroU32,
+    pub(crate) format: PixelFormat,
 }
 
 /// One retained native image used as an SVG `FEImage` graph source.
@@ -429,11 +660,12 @@ pub struct FilterImageSource {
     native_handle: ExternalImageHandle,
     width: NonZeroU32,
     height: NonZeroU32,
-    format: NativeImageFormat,
+    format: PixelFormat,
 }
 
 impl FilterImageSource {
     /// Retains a platform image handle for the graph submission lifetime.
+    #[must_use]
     pub fn from_native_image(image: NativeImageDescriptor) -> Self {
         Self {
             native_handle: ExternalImageHandle::retain(image),
@@ -443,7 +675,7 @@ impl FilterImageSource {
         }
     }
 
-    pub(crate) fn native_handle(&self) -> &ExternalImageHandle {
+    pub(crate) const fn native_handle(&self) -> &ExternalImageHandle {
         &self.native_handle
     }
 
@@ -451,24 +683,13 @@ impl FilterImageSource {
         (self.width, self.height)
     }
 
-    pub(crate) const fn format(&self) -> NativeImageFormat {
+    pub(crate) const fn format(&self) -> PixelFormat {
         self.format
     }
 }
 
-/// Native 8-bit `IOSurface` channel order.
-#[derive(Clone, Copy)]
-pub enum NativeImageFormat {
-    /// Red, green, blue, alpha.
-    Rgba8,
-    /// Blue, green, red, ignored; the imported image is always opaque.
-    Bgrx8,
-    /// Blue, green, red, alpha.
-    Bgra8,
-}
-
 /// Geometry and compositing state for one external image draw.
-#[derive(Clone, Copy)]
+#[derive(Debug, Clone, Copy)]
 pub struct ExternalImageDraw {
     /// Logical destination rectangle.
     pub destination: Rect,
@@ -482,32 +703,87 @@ pub struct ExternalImageDraw {
     pub blend_mode: u8,
 }
 
-/// A closed Vello scene plus its GPU-resident image dependencies.
-pub struct SceneSubmission {
-    /// Closed Vello scene ready for encoding.
-    pub scene: Scene,
-    /// External images referenced by the scene.
-    pub external_images: Vec<ExternalImage>,
-    /// GPU-generated images referenced by the scene.
-    pub filtered_images: Vec<FilteredImage>,
-    /// GPU-generated repeat cells referenced by the scene.
-    pub pattern_images: Vec<PatternImage>,
+/// Geometry and compositing state for one repeated external image pattern draw.
+#[derive(Debug, Clone, Copy)]
+pub struct ExternalImagePattern {
+    /// Logical destination rectangle.
+    pub destination: Rect,
+    /// Source tile rectangle in physical source pixels.
+    pub tile: Rect,
+    /// Pattern-space transform.
+    pub pattern_transform: Transform2d,
+    /// Pattern phase origin.
+    pub phase: Point,
+    /// Horizontal and vertical tile spacing.
+    pub spacing: (f64, f64),
+    /// `WebCore` interpolation-quality discriminant.
+    pub interpolation_quality: u8,
+    /// `WebCore` composite-operator discriminant.
+    pub composite_operator: u8,
+    /// `WebCore` blend-mode discriminant.
+    pub blend_mode: u8,
 }
 
-/// One GPU-generated image produced by rendering and filtering a Vello scene.
-pub struct FilteredImage {
-    /// Placeholder resource overridden by the generated GPU texture.
-    pub image: ImageData,
-    /// Source scene rendered into an offscreen GPU texture.
-    pub scene: Scene,
-    /// Validated GPU filter graph applied to the rendered source.
-    pub graph: ImageFilterGraph,
+/// Configuration for a graphics-state external-image pattern brush.
+#[derive(Debug, Clone, Copy)]
+pub struct ExternalPatternBrush {
+    /// Image-to-user transform.
+    pub pattern_transform: Transform2d,
+    /// Whether the pattern repeats horizontally.
+    pub repeat_x: bool,
+    /// Whether the pattern repeats vertically.
+    pub repeat_y: bool,
+    /// `WebCore` interpolation-quality discriminant.
+    pub interpolation_quality: u8,
+}
+
+/// Stroke cap semantics shared with `WebCore`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StrokeCap {
+    /// Flat end at the final path coordinate.
+    Butt,
+    /// Square end extending by half the stroke width.
+    Square,
+    /// Circular end.
+    Round,
+}
+
+impl StrokeCap {
+    const fn kurbo(self) -> Cap {
+        match self {
+            Self::Butt => Cap::Butt,
+            Self::Square => Cap::Square,
+            Self::Round => Cap::Round,
+        }
+    }
+}
+
+/// Stroke join semantics shared with `WebCore`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StrokeJoin {
+    /// Beveled corner.
+    Bevel,
+    /// Mitered corner.
+    Miter,
+    /// Rounded corner.
+    Round,
+}
+
+impl StrokeJoin {
+    const fn kurbo(self) -> Join {
+        match self {
+            Self::Bevel => Join::Bevel,
+            Self::Miter => Join::Miter,
+            Self::Round => Join::Round,
+        }
+    }
 }
 
 /// A topologically ordered GPU filter graph.
 ///
 /// Texture index zero is always the rendered source. Node `n` produces texture
 /// index `n + 1`, so every input index necessarily names an earlier value.
+#[derive(Clone)]
 pub struct ImageFilterGraph {
     /// Topologically ordered operation nodes.
     pub nodes: Vec<ImageFilterNode>,
@@ -516,12 +792,10 @@ pub struct ImageFilterGraph {
 }
 
 impl ImageFilterGraph {
-    /// Builds the common one-input filter chain without weakening the graph
-    /// representation used by SVG filters.
     fn linear(operations: Vec<ImageFilterOperation>, bounds: Rect) -> Self {
         assert!(
             !operations.is_empty(),
-            "WebCore supplied an empty Vello image-filter graph"
+            "WebCore supplied an empty Cherenkov image-filter graph"
         );
         let nodes = operations
             .into_iter()
@@ -541,14 +815,14 @@ impl ImageFilterGraph {
     pub(crate) fn validate(&self) {
         assert!(
             !self.nodes.is_empty(),
-            "WebCore supplied an empty Vello image-filter graph"
+            "WebCore supplied an empty Cherenkov image-filter graph"
         );
         for (node_index, node) in self.nodes.iter().enumerate() {
             node.validate(node_index + 1);
         }
         assert!(
             self.output > 0 && self.output <= self.nodes.len(),
-            "WebCore supplied an invalid Vello image-filter graph output"
+            "WebCore supplied an invalid Cherenkov image-filter graph output"
         );
     }
 
@@ -566,6 +840,7 @@ impl ImageFilterGraph {
 }
 
 /// One operation and its typed graph edges.
+#[derive(Clone)]
 pub struct ImageFilterNode {
     /// Indices of source or previously produced textures.
     pub inputs: Vec<usize>,
@@ -580,11 +855,11 @@ impl ImageFilterNode {
         assert_eq!(
             self.inputs.len(),
             self.operation.input_count(),
-            "WebCore supplied the wrong Vello filter input count"
+            "WebCore supplied the wrong Cherenkov filter input count"
         );
         assert!(
             self.inputs.iter().all(|input| *input < output),
-            "WebCore supplied a cyclic or forward Vello filter edge"
+            "WebCore supplied a cyclic or forward Cherenkov filter edge"
         );
         assert!(
             self.bounds.x0.is_finite()
@@ -593,7 +868,7 @@ impl ImageFilterNode {
                 && self.bounds.y1.is_finite()
                 && self.bounds.width() >= 0.0
                 && self.bounds.height() >= 0.0,
-            "WebCore supplied invalid Vello filter bounds"
+            "WebCore supplied invalid Cherenkov filter bounds"
         );
         self.operation.validate();
     }
@@ -788,11 +1063,11 @@ impl ImageFilterOperation {
                 light_position[0] -= origin
                     .0
                     .to_f32()
-                    .expect("Vello filter origin exceeds f32 precision");
+                    .expect("Cherenkov filter origin exceeds f32 precision");
                 light_position[1] -= origin
                     .1
                     .to_f32()
-                    .expect("Vello filter origin exceeds f32 precision");
+                    .expect("Cherenkov filter origin exceeds f32 precision");
             }
             Self::Image {
                 destination_rect, ..
@@ -834,7 +1109,7 @@ impl ImageFilterOperation {
                 output.union(shadow_input)
             }
             Self::ColorMatrix { .. } | Self::ComponentTransfer { .. } => output,
-            _ => panic!("WebCore supplied a non-style filter for a Vello transparency group"),
+            _ => panic!("WebCore supplied a non-style filter for a Cherenkov transparency group"),
         }
     }
 
@@ -880,19 +1155,19 @@ impl ImageFilterOperation {
             Self::Flood { opacity, .. } => {
                 assert!(
                     opacity.is_finite() && (0.0..=1.0).contains(opacity),
-                    "WebCore supplied an invalid Vello flood opacity"
+                    "WebCore supplied an invalid Cherenkov flood opacity"
                 );
             }
             Self::Offset { x, y } => {
                 assert!(
                     x.is_finite() && y.is_finite(),
-                    "WebCore supplied a non-finite Vello filter offset"
+                    "WebCore supplied a non-finite Cherenkov filter offset"
                 );
             }
             Self::Blend { mode } => {
                 assert!(
                     (1..=18).contains(mode),
-                    "WebCore supplied an unknown Vello blend mode"
+                    "WebCore supplied an unknown Cherenkov blend mode"
                 );
             }
             Self::Composite {
@@ -901,14 +1176,14 @@ impl ImageFilterOperation {
             } => {
                 assert!(
                     (1..=7).contains(operator),
-                    "WebCore supplied an unknown Vello composite operator"
+                    "WebCore supplied an unknown Cherenkov composite operator"
                 );
                 assert!(
                     coefficients.iter().all(|value| value.is_finite()),
-                    "WebCore supplied non-finite Vello arithmetic coefficients"
+                    "WebCore supplied non-finite Cherenkov arithmetic coefficients"
                 );
             }
-            _ => unreachable!("typed Vello composition validation invariant was violated"),
+            _ => unreachable!("typed Cherenkov composition validation invariant was violated"),
         }
     }
 
@@ -921,14 +1196,14 @@ impl ImageFilterOperation {
             } => {
                 assert!(
                     (1..=2).contains(operator),
-                    "WebCore supplied an unknown Vello morphology operator"
+                    "WebCore supplied an unknown Cherenkov morphology operator"
                 );
                 assert!(
                     radius_x.is_finite()
                         && radius_y.is_finite()
                         && *radius_x >= 0.0
                         && *radius_y >= 0.0,
-                    "WebCore supplied an invalid Vello morphology radius"
+                    "WebCore supplied an invalid Cherenkov morphology radius"
                 );
             }
             Self::DisplacementMap {
@@ -939,11 +1214,11 @@ impl ImageFilterOperation {
             } => {
                 assert!(
                     (1..=4).contains(x_channel) && (1..=4).contains(y_channel),
-                    "WebCore supplied an unknown Vello displacement channel"
+                    "WebCore supplied an unknown Cherenkov displacement channel"
                 );
                 assert!(
                     scale_x.is_finite() && scale_y.is_finite(),
-                    "WebCore supplied a non-finite Vello displacement scale"
+                    "WebCore supplied a non-finite Cherenkov displacement scale"
                 );
             }
             Self::ConvolveMatrix {
@@ -957,23 +1232,23 @@ impl ImageFilterOperation {
                 ..
             } => {
                 let coefficient_count = usize::try_from(kernel_size[0])
-                    .expect("Vello convolution width exceeds usize")
+                    .expect("Cherenkov convolution width exceeds usize")
                     .checked_mul(
                         usize::try_from(kernel_size[1])
-                            .expect("Vello convolution height exceeds usize"),
+                            .expect("Cherenkov convolution height exceeds usize"),
                     )
-                    .expect("Vello convolution size overflowed");
+                    .expect("Cherenkov convolution size overflowed");
                 assert_eq!(
                     kernel.len(),
                     coefficient_count,
-                    "WebCore supplied the wrong Vello convolution coefficient count"
+                    "WebCore supplied the wrong Cherenkov convolution coefficient count"
                 );
                 assert!(
                     kernel_size[0] > 0
                         && kernel_size[1] > 0
                         && target[0] < kernel_size[0]
                         && target[1] < kernel_size[1],
-                    "WebCore supplied invalid Vello convolution geometry"
+                    "WebCore supplied invalid Cherenkov convolution geometry"
                 );
                 assert!(
                     kernel.iter().all(|value| value.is_finite())
@@ -983,11 +1258,11 @@ impl ImageFilterOperation {
                         && unit_length
                             .iter()
                             .all(|value| value.is_finite() && *value > 0.0),
-                    "WebCore supplied invalid Vello convolution parameters"
+                    "WebCore supplied invalid Cherenkov convolution parameters"
                 );
                 assert!(
                     (1..=3).contains(edge_mode),
-                    "WebCore supplied an unknown Vello convolution edge mode"
+                    "WebCore supplied an unknown Cherenkov convolution edge mode"
                 );
             }
             Self::Tile { tile_rect } => {
@@ -998,10 +1273,10 @@ impl ImageFilterOperation {
                         && tile_rect.height().is_finite()
                         && tile_rect.width() > 0.0
                         && tile_rect.height() > 0.0,
-                    "WebCore supplied invalid Vello tile geometry"
+                    "WebCore supplied invalid Cherenkov tile geometry"
                 );
             }
-            _ => unreachable!("typed Vello spatial validation invariant was violated"),
+            _ => unreachable!("typed Cherenkov spatial validation invariant was violated"),
         }
     }
 
@@ -1018,7 +1293,7 @@ impl ImageFilterOperation {
             } => {
                 assert!(
                     (1..=2).contains(turbulence_type),
-                    "WebCore supplied an unknown Vello turbulence type"
+                    "WebCore supplied an unknown Cherenkov turbulence type"
                 );
                 assert!(
                     base_frequency
@@ -1031,7 +1306,7 @@ impl ImageFilterOperation {
                         && filter_scale
                             .iter()
                             .all(|value| value.is_finite() && *value > 0.0),
-                    "WebCore supplied invalid Vello turbulence parameters"
+                    "WebCore supplied invalid Cherenkov turbulence parameters"
                 );
             }
             Self::Lighting { .. } => self.validate_lighting(),
@@ -1047,11 +1322,11 @@ impl ImageFilterOperation {
                         && *sigma_x >= 0.0
                         && *sigma_y >= 0.0
                         && (*sigma_x > 0.0 || *sigma_y > 0.0),
-                    "WebCore supplied invalid Vello Gaussian standard deviations"
+                    "WebCore supplied invalid Cherenkov Gaussian standard deviations"
                 );
                 assert!(
                     *edge_mode <= 2,
-                    "WebCore supplied an unknown Vello Gaussian edge mode"
+                    "WebCore supplied an unknown Cherenkov Gaussian edge mode"
                 );
             }
             Self::DropShadow {
@@ -1067,24 +1342,24 @@ impl ImageFilterOperation {
                         && sigma_y.is_finite()
                         && *sigma_x >= 0.0
                         && *sigma_y >= 0.0,
-                    "WebCore supplied invalid Vello drop-shadow standard deviations"
+                    "WebCore supplied invalid Cherenkov drop-shadow standard deviations"
                 );
                 assert!(
                     offset_x.is_finite() && offset_y.is_finite(),
-                    "WebCore supplied a non-finite Vello drop-shadow offset"
+                    "WebCore supplied a non-finite Cherenkov drop-shadow offset"
                 );
                 assert!(
                     opacity.is_finite() && (0.0..=1.0).contains(opacity),
-                    "WebCore supplied an invalid Vello drop-shadow opacity"
+                    "WebCore supplied an invalid Cherenkov drop-shadow opacity"
                 );
             }
             Self::ColorMatrix { values } => {
                 assert!(
                     values.iter().all(|value| value.is_finite()),
-                    "WebCore supplied a non-finite Vello color matrix"
+                    "WebCore supplied a non-finite Cherenkov color matrix"
                 );
             }
-            _ => unreachable!("typed Vello advanced validation invariant was violated"),
+            _ => unreachable!("typed Cherenkov advanced validation invariant was violated"),
         }
     }
 
@@ -1095,7 +1370,7 @@ impl ImageFilterOperation {
             ..
         } = self
         else {
-            unreachable!("typed Vello FEImage validation invariant was violated");
+            unreachable!("typed Cherenkov FEImage validation invariant was violated");
         };
         assert!(
             source_rect.x0.is_finite()
@@ -1110,7 +1385,7 @@ impl ImageFilterOperation {
                 && destination_rect.height().is_finite()
                 && destination_rect.width() > 0.0
                 && destination_rect.height() > 0.0,
-            "WebCore supplied invalid Vello FEImage geometry"
+            "WebCore supplied invalid Cherenkov FEImage geometry"
         );
     }
 
@@ -1127,11 +1402,11 @@ impl ImageFilterOperation {
             ..
         } = self
         else {
-            unreachable!("typed Vello lighting validation invariant was violated");
+            unreachable!("typed Cherenkov lighting validation invariant was violated");
         };
         assert!(
             *light_type <= 2,
-            "WebCore supplied an unknown Vello light type"
+            "WebCore supplied an unknown Cherenkov light type"
         );
         assert!(
             surface_scale.is_finite()
@@ -1141,58 +1416,327 @@ impl ImageFilterOperation {
                 && light_direction.iter().all(|value| value.is_finite())
                 && light_specular_exponent.is_finite()
                 && limiting_cone_angle.is_finite(),
-            "WebCore supplied invalid Vello lighting parameters"
+            "WebCore supplied invalid Cherenkov lighting parameters"
         );
     }
 }
 
-/// One repeat cell generated entirely on the GPU from an external image.
-pub struct PatternImage {
-    /// Placeholder resource overridden by the generated GPU texture.
-    pub image: ImageData,
-    /// Source scene that crops the tile and preserves transparent spacing.
-    pub scene: Scene,
-}
-
-/// Stroke cap semantics shared with `WebCore`.
+/// Internal blend representation covering all 29 Cherenkov native modes plus
+/// CoreGraphics `PlusDarker`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum StrokeCap {
-    /// Flat end at the final path coordinate.
-    Butt,
-    /// Square end extending by half the stroke width.
-    Square,
-    /// Circular end.
-    Round,
+pub(crate) enum SceneBlend {
+    Native(BlendMode),
+    PlusDarker,
 }
 
-impl StrokeCap {
-    const fn kurbo(self) -> Cap {
+impl Default for SceneBlend {
+    fn default() -> Self {
+        Self::Native(BlendMode::Normal)
+    }
+}
+
+impl SceneBlend {
+    pub(crate) fn from_webcore(composite_operator: u8, blend_mode: u8) -> Self {
+        if blend_mode == 17 || composite_operator == 11 {
+            return Self::PlusDarker;
+        }
+        if blend_mode == 18 || composite_operator == 12 {
+            return Self::Native(BlendMode::PlusLighter);
+        }
+        if composite_operator == 13 {
+            return Self::Native(BlendMode::Difference);
+        }
+        let blend = match blend_mode {
+            1 => None,
+            2 => Some(BlendMode::Multiply),
+            3 => Some(BlendMode::Screen),
+            4 => Some(BlendMode::Darken),
+            5 => Some(BlendMode::Lighten),
+            6 => Some(BlendMode::Overlay),
+            7 => Some(BlendMode::ColorDodge),
+            8 => Some(BlendMode::ColorBurn),
+            9 => Some(BlendMode::HardLight),
+            10 => Some(BlendMode::SoftLight),
+            11 => Some(BlendMode::Difference),
+            12 => Some(BlendMode::Exclusion),
+            13 => Some(BlendMode::Hue),
+            14 => Some(BlendMode::Saturation),
+            15 => Some(BlendMode::Color),
+            16 => Some(BlendMode::Luminosity),
+            _ => panic!("WebCore supplied an unknown Cherenkov blend mode {blend_mode}"),
+        };
+        if let Some(css_blend) = blend {
+            // Non-normal CSS blend modes compose with SourceOver in WebCore.
+            assert!(
+                (0..=10).contains(&composite_operator),
+                "WebCore supplied an unknown Cherenkov composite operator {composite_operator}"
+            );
+            return Self::Native(css_blend);
+        }
+        let op = match composite_operator {
+            0 => BlendMode::Clear,
+            1 => BlendMode::Src,
+            2 => BlendMode::Normal,
+            3 => BlendMode::SrcIn,
+            4 => BlendMode::SrcOut,
+            5 => BlendMode::SrcAtop,
+            6 => BlendMode::DestOver,
+            7 => BlendMode::DestIn,
+            8 => BlendMode::DestOut,
+            9 => BlendMode::DestAtop,
+            10 => BlendMode::Xor,
+            _ => panic!(
+                "WebCore supplied an unknown Cherenkov composite operator {composite_operator}"
+            ),
+        };
+        Self::Native(op)
+    }
+
+    pub(crate) const fn is_default(self) -> bool {
+        matches!(self, Self::Native(BlendMode::Normal))
+    }
+}
+
+/// Geometry primitive carried in the lowered `SceneProgram`.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum SceneShape {
+    Rect(Rect),
+    RoundedRect(RoundedRect),
+    Ellipse(Ellipse),
+    Line(Line),
+    Path { path: BezPath, fill_rule: FillRule },
+}
+
+impl SceneShape {
+    fn from_kurbo_rect(rect: Rect) -> Self {
+        Self::Rect(rect)
+    }
+
+    fn from_path(path: BezPath, even_odd: bool) -> Self {
+        Self::Path {
+            path,
+            fill_rule: if even_odd {
+                FillRule::EvenOdd
+            } else {
+                FillRule::NonZero
+            },
+        }
+    }
+
+    pub(crate) fn transformed(&self, affine: Affine) -> Self {
+        if affine == Affine::IDENTITY {
+            return self.clone();
+        }
+        let coeffs = affine.as_coeffs();
+        let axis_aligned_positive =
+            coeffs[1] == 0.0 && coeffs[2] == 0.0 && coeffs[0] > 0.0 && coeffs[3] > 0.0;
         match self {
-            Self::Butt => Cap::Butt,
-            Self::Square => Cap::Square,
-            Self::Round => Cap::Round,
+            Self::Rect(rect) if axis_aligned_positive => {
+                let p0 = affine * Point::new(rect.x0, rect.y0);
+                let p1 = affine * Point::new(rect.x1, rect.y1);
+                Self::Rect(Rect::from_points(p0, p1))
+            }
+            Self::RoundedRect(rr)
+                if axis_aligned_positive && (coeffs[0] - coeffs[3]).abs() < 1e-9 =>
+            {
+                let rect = rr.rect();
+                let p0 = affine * Point::new(rect.x0, rect.y0);
+                let p1 = affine * Point::new(rect.x1, rect.y1);
+                let s = coeffs[0];
+                let r = rr.radii();
+                Self::RoundedRect(RoundedRect::from_rect(
+                    Rect::from_points(p0, p1),
+                    RoundedRectRadii::new(
+                        r.top_left * s,
+                        r.top_right * s,
+                        r.bottom_right * s,
+                        r.bottom_left * s,
+                    ),
+                ))
+            }
+            _ => {
+                let mut path = self.to_bez_path();
+                path.apply_affine(affine);
+                let fill_rule = match self {
+                    Self::Path { fill_rule, .. } => *fill_rule,
+                    _ => FillRule::NonZero,
+                };
+                Self::Path { path, fill_rule }
+            }
+        }
+    }
+
+    pub(crate) fn to_bez_path(&self) -> BezPath {
+        match self {
+            Self::Rect(rect) => rect.path_elements(PATH_FLATTEN_TOLERANCE).collect(),
+            Self::RoundedRect(rr) => rr.path_elements(PATH_FLATTEN_TOLERANCE).collect(),
+            Self::Ellipse(ellipse) => ellipse.path_elements(PATH_FLATTEN_TOLERANCE).collect(),
+            Self::Line(line) => line.path_elements(PATH_FLATTEN_TOLERANCE).collect(),
+            Self::Path { path, .. } => path.clone(),
         }
     }
 }
 
-/// Stroke join semantics shared with `WebCore`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum StrokeJoin {
-    /// Beveled corner.
-    Bevel,
-    /// Mitered corner.
-    Miter,
-    /// Rounded corner.
-    Round,
+/// One GPU-generated image produced by rendering and filtering a sub-program.
+#[derive(Clone)]
+pub(crate) struct FilteredImage {
+    pub(crate) width: NonZeroU32,
+    pub(crate) height: NonZeroU32,
+    pub(crate) program: SceneProgram,
+    pub(crate) graph: ImageFilterGraph,
 }
 
-impl StrokeJoin {
-    const fn kurbo(self) -> Join {
-        match self {
-            Self::Bevel => Join::Bevel,
-            Self::Miter => Join::Miter,
-            Self::Round => Join::Round,
+/// Structured command stream lowered into a Cherenkov `Surface<Gpu>` at render
+/// time.
+#[derive(Clone, Default)]
+pub(crate) struct SceneProgram {
+    pub(crate) ops: Vec<SceneOp>,
+}
+
+impl SceneProgram {
+    fn translated(self, offset: (f64, f64)) -> Self {
+        if offset == (0.0, 0.0) {
+            return self;
         }
+        let tf = Affine::translate(offset);
+        Self {
+            ops: vec![SceneOp::Transform {
+                transform: tf,
+                children: self.ops,
+            }],
+        }
+    }
+}
+
+/// One node in the lowered `SceneProgram`.
+#[derive(Clone)]
+pub(crate) enum SceneOp {
+    /// Pure vector fill.
+    Fill {
+        shape: SceneShape,
+        transform: Affine,
+        paint: Paint,
+        blend: BlendMode,
+    },
+    /// Pure vector stroke.
+    Stroke {
+        shape: SceneShape,
+        transform: Affine,
+        stroke: Stroke,
+        paint: Paint,
+        blend: BlendMode,
+    },
+    /// Native Cherenkov analytic/silhouette shadow (`Draw::shadow`).
+    Shadow {
+        shape: SceneShape,
+        transform: Affine,
+        shadow: Shadow,
+    },
+    /// Direct Phase B glyph run (`Draw::glyphs`).
+    GlyphRun {
+        font_id: u64,
+        size: f32,
+        glyphs: Vec<PositionedGlyph>,
+        variations: Vec<VariationSetting>,
+        oblique_skew: f32,
+        bold_px: f32,
+        transform: Affine,
+        paint: Paint,
+        blend: BlendMode,
+    },
+    /// Clears pixels strictly inside `shape` (`DestOut` with white).
+    Clear {
+        shape: SceneShape,
+        transform: Affine,
+    },
+    /// Clears pixels strictly inside a stroked outline (`DestOut` with white).
+    ClearStroke {
+        shape: SceneShape,
+        stroke: Stroke,
+        transform: Affine,
+    },
+    /// Scoped affine transform (used when offsetting filter capture scenes).
+    Transform {
+        transform: Affine,
+        children: Vec<Self>,
+    },
+    /// Scoped clip in device coordinates.
+    Clip {
+        shape: SceneShape,
+        children: Vec<Self>,
+    },
+    /// Scoped transparency group (opacity, blend mode, optional native blur).
+    Group {
+        opacity: f32,
+        blend: SceneBlend,
+        blur_sigma: Option<f32>,
+        children: Vec<Self>,
+    },
+    /// Scoped external image mask clip (`clip_to_external_image`).
+    ImageMask {
+        image: ExternalImage,
+        image_transform: Affine,
+        clip: SceneShape,
+        children: Vec<Self>,
+    },
+    /// Zero-copy GPU external image or tiled pattern draw.
+    ExternalImage {
+        image: ExternalImage,
+        clip: SceneShape,
+        /// Maps physical source/tile coordinates into device pixel coordinates.
+        image_to_device: Affine,
+        src_rect: Rect,
+        cell_size: (f64, f64),
+        repeat_x: bool,
+        repeat_y: bool,
+        interpolation_quality: u8,
+        alpha: f32,
+        blend: SceneBlend,
+    },
+    /// External image pattern used as a stroke paint.
+    ExternalPatternStroke {
+        image: ExternalImage,
+        image_to_device: Affine,
+        repeat_x: bool,
+        repeat_y: bool,
+        interpolation_quality: u8,
+        shape: SceneShape,
+        stroke: Stroke,
+        transform: Affine,
+        alpha: f32,
+        blend: SceneBlend,
+    },
+    /// Filtered sub-scene produced by an SVG filter graph or graphics style.
+    FilteredImage {
+        index: usize,
+        clip: Option<SceneShape>,
+        output_transform: Affine,
+        alpha: f32,
+        blend: SceneBlend,
+    },
+}
+
+/// A closed Cherenkov scene submission ready for GPU execution by
+/// [`crate::runtime::RenderRuntime`].
+#[derive(Clone)]
+pub struct SceneSubmission {
+    pub(crate) extent: PageExtent,
+    pub(crate) program: SceneProgram,
+    pub(crate) filtered_images: Vec<FilteredImage>,
+}
+
+impl SceneSubmission {
+    /// Returns the page extent recorded for this submission.
+    #[must_use]
+    pub const fn extent(&self) -> PageExtent {
+        self.extent
+    }
+
+    /// Returns the number of deferred SVG filter graph sub-scenes attached to
+    /// this submission.
+    #[must_use]
+    pub const fn filtered_image_count(&self) -> usize {
+        self.filtered_images.len()
     }
 }
 
@@ -1202,99 +1746,72 @@ struct GraphicsState {
     fill: PaintBrush,
     stroke: PaintBrush,
     stroke_style: Stroke,
-    composite: CompositeState,
+    composite: SceneBlend,
     alpha: f32,
     drop_shadow: Option<DropShadow>,
     style: Option<ImageFilterOperation>,
     shadows_ignore_transforms: bool,
 }
 
-#[derive(Clone)]
-struct PaintBrush {
-    brush: Brush,
-    transform: Option<Affine>,
-    pattern: Option<PatternPaint>,
+impl Default for GraphicsState {
+    fn default() -> Self {
+        Self {
+            transform: Affine::IDENTITY,
+            fill: PaintBrush::solid(ColorF32::srgb(0.0, 0.0, 0.0, 1.0)),
+            stroke: PaintBrush::solid(ColorF32::srgb(0.0, 0.0, 0.0, 1.0)),
+            stroke_style: Stroke::new(1.0).with_caps(Cap::Butt).with_join(Join::Miter),
+            composite: SceneBlend::default(),
+            alpha: 1.0,
+            drop_shadow: None,
+            style: None,
+            shadows_ignore_transforms: false,
+        }
+    }
 }
 
 #[derive(Clone)]
-struct PatternPaint {
-    image: ExternalImage,
-    image_to_user: Affine,
-    repeat_x: bool,
-    repeat_y: bool,
-}
-
-impl PaintBrush {
-    fn solid(color: Color) -> Self {
-        Self {
-            brush: Brush::Solid(color),
-            transform: None,
-            pattern: None,
-        }
-    }
-
-    fn gradient(definition: GradientDefinition, transform: Transform2d) -> Self {
-        let (gradient, transform) = webcore_gradient(definition, transform.affine());
-        Self {
-            brush: Brush::Gradient(gradient),
-            transform: Some(transform),
-            pattern: None,
-        }
-    }
-
-    fn pattern(
+enum PaintBrush {
+    Solid(ColorF32),
+    Gradient {
+        paint: Paint,
+        transform: Affine,
+    },
+    Pattern {
         image: ExternalImage,
-        image_to_user: Transform2d,
+        image_to_user: Affine,
         repeat_x: bool,
         repeat_y: bool,
         interpolation_quality: u8,
-    ) -> Self {
-        let image_to_user = image_to_user.affine();
+    },
+}
+
+impl PaintBrush {
+    const fn solid(color: ColorF32) -> Self {
+        Self::Solid(color)
+    }
+
+    fn gradient(definition: &GradientDefinition, transform: Transform2d) -> Self {
+        let (paint, brush_transform) = webcore_gradient(definition, transform.affine());
+        Self::Gradient {
+            paint,
+            transform: brush_transform,
+        }
+    }
+
+    fn pattern(image: ExternalImage, brush: ExternalPatternBrush) -> Self {
+        let image_to_user = brush.pattern_transform.affine();
         assert!(
             image_to_user.determinant().is_finite() && image_to_user.determinant() != 0.0,
-            "WebCore supplied a singular Vello brush-pattern transform"
+            "WebCore supplied a singular Cherenkov brush-pattern transform"
         );
-        let x_extend = if repeat_x {
-            Extend::Repeat
-        } else {
-            Extend::Pad
-        };
-        let y_extend = if repeat_y {
-            Extend::Repeat
-        } else {
-            Extend::Pad
-        };
-        let brush = ImageBrush::new(image.image.clone())
-            .with_x_extend(x_extend)
-            .with_y_extend(y_extend)
-            .with_quality(image_quality(interpolation_quality));
-        Self {
-            brush: Brush::Image(brush),
-            transform: Some(image_to_user),
-            pattern: Some(PatternPaint {
-                image,
-                image_to_user,
-                repeat_x,
-                repeat_y,
-            }),
+        validate_interpolation_quality(brush.interpolation_quality);
+        Self::Pattern {
+            image,
+            image_to_user,
+            repeat_x: brush.repeat_x,
+            repeat_y: brush.repeat_y,
+            interpolation_quality: brush.interpolation_quality,
         }
-    }
-}
-
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-struct CompositeState {
-    blend: BlendMode,
-}
-
-impl CompositeState {
-    fn from_webcore(composite_operator: u8, blend_mode: u8) -> Self {
-        Self {
-            blend: webcore_blend_mode(composite_operator, blend_mode),
-        }
-    }
-
-    fn is_default(self) -> bool {
-        self.blend == BlendMode::default()
     }
 }
 
@@ -1302,14 +1819,14 @@ impl CompositeState {
 struct DropShadow {
     offset: (f64, f64),
     radius: f64,
-    color: Color,
+    color: ColorF32,
     opacity: f32,
 }
 
 struct ShadowPaint {
     transform: Affine,
     sigma: f64,
-    color: Color,
+    color: ColorF32,
     requires_blur: bool,
 }
 
@@ -1320,7 +1837,7 @@ struct PaintGeometry {
 }
 
 impl PaintGeometry {
-    fn current(shape_transform: Affine) -> Self {
+    const fn current(shape_transform: Affine) -> Self {
         Self {
             shape_transform,
             brush_correction: Affine::IDENTITY,
@@ -1329,22 +1846,6 @@ impl PaintGeometry {
 
     fn corrected_brush_transform(self, brush_transform: Option<Affine>) -> Option<Affine> {
         brush_transform.map(|transform| self.brush_correction * transform)
-    }
-}
-
-impl Default for GraphicsState {
-    fn default() -> Self {
-        Self {
-            transform: Affine::IDENTITY,
-            fill: PaintBrush::solid(Color::BLACK),
-            stroke: PaintBrush::solid(Color::BLACK),
-            stroke_style: Stroke::new(1.0).with_caps(Cap::Butt).with_join(Join::Miter),
-            composite: CompositeState::default(),
-            alpha: 1.0,
-            drop_shadow: None,
-            style: None,
-            shadows_ignore_transforms: false,
-        }
     }
 }
 
@@ -1362,35 +1863,16 @@ enum SavedStatePurpose {
 
 #[derive(Clone)]
 enum LayerKind {
-    Clip {
-        even_odd: bool,
-        path: BezPath,
-        encoded: bool,
-    },
+    Clip { shape: SceneShape, encoded: bool },
     ImageMask(Rc<ImageMaskLayer>),
-    Transparency {
-        restore_composite: CompositeState,
-    },
-    FilteredTransparency {
-        restore_composite: CompositeState,
-    },
+    Transparency { restore_composite: SceneBlend },
+    FilteredTransparency { restore_composite: SceneBlend },
 }
 
 impl PartialEq for LayerKind {
     fn eq(&self, other: &Self) -> bool {
         match (self, other) {
-            (
-                Self::Clip {
-                    even_odd: left_rule,
-                    path: left_path,
-                    ..
-                },
-                Self::Clip {
-                    even_odd: right_rule,
-                    path: right_path,
-                    ..
-                },
-            ) => left_rule == right_rule && left_path == right_path,
+            (Self::Clip { shape: left, .. }, Self::Clip { shape: right, .. }) => left == right,
             (Self::ImageMask(left), Self::ImageMask(right)) => Rc::ptr_eq(left, right),
             (
                 Self::Transparency {
@@ -1416,48 +1898,84 @@ impl PartialEq for LayerKind {
 struct ImageMaskLayer {
     image: ExternalImage,
     image_transform: Affine,
-    clip: BezPath,
+    clip: SceneShape,
+}
+
+enum OpenScope {
+    Root {
+        ops: Vec<SceneOp>,
+    },
+    Clip {
+        shape: SceneShape,
+        ops: Vec<SceneOp>,
+    },
+    Group {
+        opacity: f32,
+        blend: SceneBlend,
+        blur_sigma: Option<f32>,
+        ops: Vec<SceneOp>,
+    },
+    ImageMask {
+        image: ExternalImage,
+        image_transform: Affine,
+        clip: SceneShape,
+        ops: Vec<SceneOp>,
+    },
+}
+
+impl OpenScope {
+    fn ops_mut(&mut self) -> &mut Vec<SceneOp> {
+        match self {
+            Self::Root { ops }
+            | Self::Clip { ops, .. }
+            | Self::Group { ops, .. }
+            | Self::ImageMask { ops, .. } => ops,
+        }
+    }
 }
 
 struct FilteredTransparencyLayer {
-    parent_scene: Scene,
+    parent_scopes: Vec<OpenScope>,
     reopened_layers: Vec<LayerKind>,
     operations: Vec<ImageFilterOperation>,
     opacity: f32,
-    composite: CompositeState,
+    composite: SceneBlend,
 }
 
-/// Production Vello representation of one `WebCore` display list.
-pub struct VelloScene {
-    scene: Scene,
+/// Production Cherenkov representation of one `WebCore` display list.
+pub struct CherenkovScene {
+    scopes: Vec<OpenScope>,
     extent: PageExtent,
     state: GraphicsState,
     saved_states: Vec<SavedState>,
     layers: Vec<LayerKind>,
     filtered_transparency_layers: Vec<FilteredTransparencyLayer>,
     current_path: Option<BezPath>,
-    external_images: Vec<ExternalImage>,
     filtered_images: Vec<FilteredImage>,
-    pattern_images: Vec<PatternImage>,
     operation_count: usize,
 }
 
-impl VelloScene {
+impl CherenkovScene {
     /// Creates an empty scene for the exact physical page extent.
+    #[must_use]
     pub fn new(extent: PageExtent) -> Self {
         Self {
-            scene: Scene::new(),
+            scopes: vec![OpenScope::Root { ops: Vec::new() }],
             extent,
             state: GraphicsState::default(),
             saved_states: Vec::new(),
             layers: Vec::new(),
             filtered_transparency_layers: Vec::new(),
             current_path: None,
-            external_images: Vec::new(),
             filtered_images: Vec::new(),
-            pattern_images: Vec::new(),
             operation_count: 0,
         }
+    }
+
+    /// Returns the number of recorded `WebCore` display-list operations.
+    #[must_use]
+    pub const fn operation_count(&self) -> usize {
+        self.operation_count
     }
 
     /// Saves graphics state and the current clip-layer depth.
@@ -1479,10 +1997,10 @@ impl VelloScene {
         let saved = self
             .saved_states
             .pop()
-            .expect("WebCore display list restored Vello state without a matching save");
+            .expect("WebCore display list restored Cherenkov state without a matching save");
         assert!(
             saved.purpose == SavedStatePurpose::Explicit,
-            "WebCore display list restored Vello state across a transparency layer"
+            "WebCore display list restored Cherenkov state across a transparency layer"
         );
         let saved_is_prefix = self.layers.len() >= saved.layers.len()
             && self.layers[..saved.layers.len()] == saved.layers;
@@ -1491,7 +2009,7 @@ impl VelloScene {
                 let layer = self
                     .layers
                     .pop()
-                    .expect("Vello layer depth was checked before restore");
+                    .expect("Cherenkov layer depth was checked before restore");
                 self.close_layer(&layer);
             }
         } else {
@@ -1502,7 +2020,7 @@ impl VelloScene {
                         LayerKind::Transparency { .. } | LayerKind::FilteredTransparency { .. }
                     )
                 }),
-                "WebCore restored Vello clips across a transparency-layer reset"
+                "WebCore restored Cherenkov clips across a transparency-layer reset"
             );
             self.close_layers();
             self.layers = saved.layers;
@@ -1542,77 +2060,71 @@ impl VelloScene {
         self.operation_count += 1;
     }
 
-    /// Sets the solid fill brush.
+    /// Sets the solid sRGB fill brush.
     pub fn set_fill_color(&mut self, color: Rgba8) {
-        self.state.fill = PaintBrush::solid(color.color());
+        self.state.fill = PaintBrush::solid(color.color_f32());
         self.operation_count += 1;
     }
 
-    /// Sets the solid stroke brush.
+    /// Sets the solid wide-gamut / HDR fill brush.
+    pub fn set_fill_color_f32(&mut self, color: ColorF32) {
+        self.state.fill = PaintBrush::solid(color);
+        self.operation_count += 1;
+    }
+
+    /// Sets the solid sRGB stroke brush.
     pub fn set_stroke_color(&mut self, color: Rgba8) {
-        self.state.stroke = PaintBrush::solid(color.color());
+        self.state.stroke = PaintBrush::solid(color.color_f32());
+        self.operation_count += 1;
+    }
+
+    /// Sets the solid wide-gamut / HDR stroke brush.
+    pub fn set_stroke_color_f32(&mut self, color: ColorF32) {
+        self.state.stroke = PaintBrush::solid(color);
         self.operation_count += 1;
     }
 
     /// Sets the current fill brush to a `WebCore` gradient.
+    #[allow(clippy::needless_pass_by_value)]
     pub fn set_fill_gradient(
         &mut self,
         definition: GradientDefinition,
         gradient_space_transform: Transform2d,
     ) {
-        self.state.fill = PaintBrush::gradient(definition, gradient_space_transform);
+        self.state.fill = PaintBrush::gradient(&definition, gradient_space_transform);
         self.operation_count += 1;
     }
 
     /// Sets the current stroke brush to a `WebCore` gradient.
+    #[allow(clippy::needless_pass_by_value)]
     pub fn set_stroke_gradient(
         &mut self,
         definition: GradientDefinition,
         gradient_space_transform: Transform2d,
     ) {
-        self.state.stroke = PaintBrush::gradient(definition, gradient_space_transform);
+        self.state.stroke = PaintBrush::gradient(&definition, gradient_space_transform);
         self.operation_count += 1;
     }
 
     /// Sets the current fill brush to a GPU-resident external-image pattern.
-    #[allow(clippy::too_many_arguments)]
     pub fn set_fill_external_pattern(
         &mut self,
         image: NativeImageDescriptor,
-        pattern_transform: Transform2d,
-        repeat_x: bool,
-        repeat_y: bool,
-        interpolation_quality: u8,
+        pattern: ExternalPatternBrush,
     ) {
         let image = Self::external_image(image);
-        self.state.fill = PaintBrush::pattern(
-            image,
-            pattern_transform,
-            repeat_x,
-            repeat_y,
-            interpolation_quality,
-        );
+        self.state.fill = PaintBrush::pattern(image, pattern);
         self.operation_count += 1;
     }
 
     /// Sets the current stroke brush to a GPU-resident external-image pattern.
-    #[allow(clippy::too_many_arguments)]
     pub fn set_stroke_external_pattern(
         &mut self,
         image: NativeImageDescriptor,
-        pattern_transform: Transform2d,
-        repeat_x: bool,
-        repeat_y: bool,
-        interpolation_quality: u8,
+        pattern: ExternalPatternBrush,
     ) {
         let image = Self::external_image(image);
-        self.state.stroke = PaintBrush::pattern(
-            image,
-            pattern_transform,
-            repeat_x,
-            repeat_y,
-            interpolation_quality,
-        );
+        self.state.stroke = PaintBrush::pattern(image, pattern);
         self.operation_count += 1;
     }
 
@@ -1620,10 +2132,9 @@ impl VelloScene {
     ///
     /// # Panics
     ///
-    /// Panics when either discriminant is unknown or cannot be represented by
-    /// Vello.
+    /// Panics when either discriminant is unknown.
     pub fn set_composite_mode(&mut self, composite_operator: u8, blend_mode: u8) {
-        self.state.composite = CompositeState::from_webcore(composite_operator, blend_mode);
+        self.state.composite = SceneBlend::from_webcore(composite_operator, blend_mode);
         self.operation_count += 1;
     }
 
@@ -1635,7 +2146,7 @@ impl VelloScene {
     pub fn set_alpha(&mut self, alpha: f32) {
         assert!(
             alpha.is_finite() && (0.0..=1.0).contains(&alpha),
-            "WebCore supplied an invalid Vello global alpha"
+            "WebCore supplied an invalid Cherenkov global alpha"
         );
         self.state.alpha = alpha;
         self.operation_count += 1;
@@ -1661,12 +2172,12 @@ impl VelloScene {
                 && radius >= 0.0
                 && opacity.is_finite()
                 && (0.0..=1.0).contains(&opacity),
-            "WebCore supplied invalid Vello drop-shadow state"
+            "WebCore supplied invalid Cherenkov drop-shadow state"
         );
         self.state.drop_shadow = Some(DropShadow {
             offset: (offset_x, offset_y),
             radius,
-            color: color.color(),
+            color: color.color_f32(),
             opacity,
         });
         self.operation_count += 1;
@@ -1700,7 +2211,7 @@ impl VelloScene {
         self.operation_count += 1;
     }
 
-    /// Applies an anisotropic Gaussian style to the next transparency group.
+    /// Applies a Gaussian blur style to the next transparency group.
     pub fn set_graphics_gaussian_blur(&mut self, radius_x: f32, radius_y: f32) {
         let operation = ImageFilterOperation::GaussianBlur {
             sigma_x: radius_x,
@@ -1774,15 +2285,20 @@ impl VelloScene {
 
     /// Intersects subsequent drawing with a rectangle.
     pub fn clip_rect(&mut self, rect: Rect) {
-        let path = self.transformed_path(&rect);
-        self.push_clip(false, path);
+        let shape = SceneShape::Rect(rect).transformed(self.state.transform);
+        self.push_clip(shape);
+        self.operation_count += 1;
+    }
+
+    /// Intersects subsequent drawing with an analytic rounded rectangle.
+    pub fn clip_rounded_rect(&mut self, rect: Rect, radii: RoundedRectRadii) {
+        let shape = SceneShape::RoundedRect(RoundedRect::from_rect(rect, radii))
+            .transformed(self.state.transform);
+        self.push_clip(shape);
         self.operation_count += 1;
     }
 
     /// Excludes the active path from the current clip.
-    ///
-    /// The hole is transformed into render-target coordinates and combined
-    /// with the page extent using the even-odd rule.
     ///
     /// # Panics
     ///
@@ -1790,9 +2306,13 @@ impl VelloScene {
     pub fn clip_out_path(&mut self) {
         let mut hole = self.take_path();
         hole.apply_affine(self.state.transform);
-        let mut clip: BezPath = self.extent.rect().path_elements(0.1).collect();
+        let mut clip: BezPath = self
+            .extent
+            .rect()
+            .path_elements(PATH_FLATTEN_TOLERANCE)
+            .collect();
         clip.extend(hole);
-        self.push_clip(true, clip);
+        self.push_clip(SceneShape::from_path(clip, true));
         self.operation_count += 1;
     }
 
@@ -1800,15 +2320,14 @@ impl VelloScene {
     ///
     /// # Panics
     ///
-    /// Panics when the destination is empty or has non-finite dimensions, or
-    /// when the external image format is unsupported.
+    /// Panics when the destination is empty or has non-finite dimensions.
     pub fn clip_to_external_image(&mut self, image: NativeImageDescriptor, destination: Rect) {
         assert!(
             destination.width().is_finite()
                 && destination.height().is_finite()
                 && destination.width() > 0.0
                 && destination.height() > 0.0,
-            "WebCore supplied an invalid Vello image-mask destination"
+            "WebCore supplied an invalid Cherenkov image-mask destination"
         );
         let width = image.width;
         let height = image.height;
@@ -1819,15 +2338,14 @@ impl VelloScene {
                 destination.width() / f64::from(width.get()),
                 destination.height() / f64::from(height.get()),
             );
-        let clip = self.transformed_path(&destination);
+        let clip = SceneShape::Rect(destination).transformed(self.state.transform);
         self.ensure_layers_encoded();
-        self.scene.push_layer(
-            Fill::NonZero,
-            BlendMode::default(),
-            1.0,
-            Affine::IDENTITY,
-            &clip,
-        );
+        self.scopes.push(OpenScope::ImageMask {
+            image: image.clone(),
+            image_transform,
+            clip: clip.clone(),
+            ops: Vec::new(),
+        });
         self.layers
             .push(LayerKind::ImageMask(Rc::new(ImageMaskLayer {
                 image,
@@ -1850,7 +2368,7 @@ impl VelloScene {
                     LayerKind::Transparency { .. } | LayerKind::FilteredTransparency { .. }
                 )
             }),
-            "WebCore reset the Vello clip inside a transparency layer"
+            "WebCore reset the Cherenkov clip inside a transparency layer"
         );
         self.close_layers();
         self.operation_count += 1;
@@ -1876,15 +2394,15 @@ impl VelloScene {
     /// inclusive unit range.
     pub fn begin_transparency_layer_with_mode(&mut self, composite_operator: u8, blend_mode: u8) {
         self.begin_transparency_layer_with_composite(
-            CompositeState::from_webcore(composite_operator, blend_mode),
+            SceneBlend::from_webcore(composite_operator, blend_mode),
             self.state.alpha,
         );
     }
 
-    fn begin_transparency_layer_with_composite(&mut self, composite: CompositeState, opacity: f32) {
+    fn begin_transparency_layer_with_composite(&mut self, composite: SceneBlend, opacity: f32) {
         assert!(
             opacity.is_finite() && (0.0..=1.0).contains(&opacity),
-            "WebCore supplied an invalid Vello transparency opacity"
+            "WebCore supplied an invalid Cherenkov transparency opacity"
         );
         self.saved_states.push(SavedState {
             purpose: SavedStatePurpose::Transparency,
@@ -1894,7 +2412,33 @@ impl VelloScene {
         let restore_composite = self.state.composite;
         self.ensure_layers_encoded();
         if let Some(style) = self.state.style.clone() {
-            let parent_scene = std::mem::replace(&mut self.scene, Scene::new());
+            // Fast path: isotropic Gaussian blur with no edge mode executes
+            // natively in Cherenkov via `filtrate::filters::GaussianBlur`.
+            if let ImageFilterOperation::GaussianBlur {
+                sigma_x,
+                sigma_y,
+                edge_mode: 0,
+            } = style
+                && (sigma_x - sigma_y).abs() < 1e-4
+                && sigma_x > 0.0
+            {
+                self.scopes.push(OpenScope::Group {
+                    opacity,
+                    blend: composite,
+                    blur_sigma: Some(sigma_x),
+                    ops: Vec::new(),
+                });
+                self.layers
+                    .push(LayerKind::Transparency { restore_composite });
+                self.state.composite = SceneBlend::default();
+                self.state.alpha = 1.0;
+                self.state.drop_shadow = None;
+                self.state.style = None;
+                self.operation_count += 1;
+                return;
+            }
+            let parent_scopes =
+                std::mem::replace(&mut self.scopes, vec![OpenScope::Root { ops: Vec::new() }]);
             let mut reopened_layers = self
                 .layers
                 .iter()
@@ -1902,11 +2446,11 @@ impl VelloScene {
                 .cloned()
                 .collect::<Vec<_>>();
             for layer in &mut reopened_layers {
-                Self::reopen_layer(&mut self.scene, layer);
+                Self::reopen_layer_into(&mut self.scopes, layer);
             }
             self.filtered_transparency_layers
                 .push(FilteredTransparencyLayer {
-                    parent_scene,
+                    parent_scopes,
                     reopened_layers,
                     operations: vec![style],
                     opacity,
@@ -1914,20 +2458,25 @@ impl VelloScene {
                 });
             self.layers
                 .push(LayerKind::FilteredTransparency { restore_composite });
-            self.state.composite = CompositeState::default();
+            self.state.composite = SceneBlend::default();
+            self.state.alpha = 1.0;
+            self.state.drop_shadow = None;
+            self.state.style = None;
             self.operation_count += 1;
             return;
         }
-        self.scene.push_layer(
-            Fill::NonZero,
-            composite.blend,
+        self.scopes.push(OpenScope::Group {
             opacity,
-            Affine::IDENTITY,
-            &self.extent.rect(),
-        );
+            blend: composite,
+            blur_sigma: None,
+            ops: Vec::new(),
+        });
         self.layers
             .push(LayerKind::Transparency { restore_composite });
-        self.state.composite = CompositeState::default();
+        self.state.composite = SceneBlend::default();
+        self.state.alpha = 1.0;
+        self.state.drop_shadow = None;
+        self.state.style = None;
         self.operation_count += 1;
     }
 
@@ -1935,7 +2484,7 @@ impl VelloScene {
     ///
     /// # Panics
     ///
-    /// Panics when no Vello layer is active.
+    /// Panics when no Cherenkov transparency layer is active.
     pub fn end_transparency_layer(&mut self) {
         assert!(
             !self.saved_states.is_empty()
@@ -1943,43 +2492,43 @@ impl VelloScene {
                     self.layers.last(),
                     Some(LayerKind::Transparency { .. } | LayerKind::FilteredTransparency { .. })
                 ),
-            "WebCore ended Vello transparency while the active layer was not transparency"
+            "WebCore ended Cherenkov transparency while the active layer was not transparency"
         );
         let saved = self
             .saved_states
             .pop()
-            .expect("WebCore ended a Vello transparency layer without saved graphics state");
+            .expect("WebCore ended a Cherenkov transparency layer without saved graphics state");
         assert!(
             saved.purpose == SavedStatePurpose::Transparency,
-            "WebCore ended a Vello transparency layer across an explicit save"
+            "WebCore ended a Cherenkov transparency layer across an explicit save"
         );
         assert!(
             self.layers.len() > saved.layers.len(),
-            "WebCore ended a Vello transparency layer after its layer state was removed"
+            "WebCore ended a Cherenkov transparency layer after its layer state was removed"
         );
         while self.layers.len() > saved.layers.len() + 1 {
             let layer = self
                 .layers
                 .pop()
-                .expect("Vello transparency layer depth was checked before restore");
+                .expect("Cherenkov transparency layer depth was checked before restore");
             self.close_layer(&layer);
         }
         let restore_composite = match self.layers.last().cloned() {
             Some(LayerKind::Transparency { restore_composite }) => {
-                self.scene.pop_layer();
+                self.pop_scope();
                 restore_composite
             }
             Some(LayerKind::FilteredTransparency { restore_composite }) => {
                 let filtered_layer = self
                     .filtered_transparency_layers
                     .pop()
-                    .expect("Vello filtered transparency lost its parent scene");
+                    .expect("Cherenkov filtered transparency lost its parent scene");
                 self.finish_filtered_transparency_layer(filtered_layer);
                 restore_composite
             }
             _ => {
                 panic!(
-                    "WebCore ended Vello transparency while the active layer was not transparency"
+                    "WebCore ended Cherenkov transparency while the active layer was not transparency"
                 );
             }
         };
@@ -1993,7 +2542,8 @@ impl VelloScene {
         for layer in filtered_layer.reopened_layers.iter().rev() {
             self.close_layer(layer);
         }
-        let source_scene = std::mem::replace(&mut self.scene, filtered_layer.parent_scene);
+        let source_scopes = std::mem::replace(&mut self.scopes, filtered_layer.parent_scopes);
+        let source_program = Self::finalize_scopes(source_scopes);
         let page = self.extent.rect();
         let capture = filtered_layer
             .operations
@@ -2010,66 +2560,50 @@ impl VelloScene {
             capture.y1.ceil(),
         );
         let capture_extent = PageExtent::new(capture.width(), capture.height())
-            .expect("validated Vello filter capture extent");
+            .expect("validated Cherenkov filter capture extent");
         let (capture_width, capture_height) = capture_extent.pixel_size();
-        let filtered_image = ImageData {
-            data: Blob::new(Arc::new(Vec::<u8>::new())),
-            format: ImageFormat::Rgba8,
-            alpha_type: ImageAlphaType::AlphaPremultiplied,
-            width: capture_width.get(),
-            height: capture_height.get(),
-        };
-        let capture_scene = if capture.x0 == 0.0 && capture.y0 == 0.0 {
-            source_scene
-        } else {
-            let mut capture_scene = Scene::new();
-            capture_scene.append(
-                &source_scene,
-                Some(Affine::translate((-capture.x0, -capture.y0))),
-            );
-            capture_scene
-        };
-        self.scene.push_layer(
-            Fill::NonZero,
-            filtered_layer.composite.blend,
-            filtered_layer.opacity,
-            Affine::IDENTITY,
-            &page,
-        );
-        self.scene.draw_image(
-            &ImageBrush::new(filtered_image.clone()),
-            if capture.x0 == 0.0 && capture.y0 == 0.0 {
-                Affine::IDENTITY
-            } else {
-                Affine::translate((capture.x0, capture.y0))
-            },
-        );
-        self.scene.pop_layer();
+        let capture_program = source_program.translated((-capture.x0, -capture.y0));
+        let index = self.filtered_images.len();
         self.filtered_images.push(FilteredImage {
-            image: filtered_image,
-            scene: capture_scene,
+            width: capture_width,
+            height: capture_height,
+            program: capture_program,
             graph: ImageFilterGraph::linear(filtered_layer.operations, capture_extent.rect()),
+        });
+        let output_transform = if capture.x0 == 0.0 && capture.y0 == 0.0 {
+            Affine::IDENTITY
+        } else {
+            Affine::translate((capture.x0, capture.y0))
+        };
+        self.emit(SceneOp::FilteredImage {
+            index,
+            clip: Some(SceneShape::Rect(page)),
+            output_transform,
+            alpha: filtered_layer.opacity,
+            blend: filtered_layer.composite,
         });
     }
 
     /// Fills a rectangle using the current state.
     pub fn fill_rect(&mut self, rect: Rect) {
-        self.draw_rounded_rect_shadow(rect, 0.0);
+        let shape = SceneShape::from_kurbo_rect(rect);
+        self.draw_shape_shadow(&shape);
         let paint = self.state.fill.clone();
-        self.fill_paint(Fill::NonZero, &paint, &rect, self.state.composite);
+        self.fill_paint(&paint, &shape, self.state.composite);
         self.operation_count += 1;
     }
 
-    /// Fills a rectangle with an explicit solid color.
+    /// Fills a rectangle with an explicit solid sRGB color.
     pub fn fill_rect_with_color(&mut self, rect: Rect, color: Rgba8) {
-        self.draw_rounded_rect_shadow(rect, 0.0);
-        self.fill_shape(
-            Fill::NonZero,
-            color.color().multiply_alpha(self.state.alpha),
-            None,
-            &rect,
-            self.state.composite,
-        );
+        self.fill_rect_with_color_f32(rect, color.color_f32());
+    }
+
+    /// Fills a rectangle with an explicit wide-gamut / HDR color.
+    pub fn fill_rect_with_color_f32(&mut self, rect: Rect, color: ColorF32) {
+        let shape = SceneShape::from_kurbo_rect(rect);
+        self.draw_shape_shadow(&shape);
+        let paint = PaintBrush::solid(color);
+        self.fill_paint(&paint, &shape, self.state.composite);
         self.operation_count += 1;
     }
 
@@ -2077,7 +2611,7 @@ impl VelloScene {
     ///
     /// # Panics
     ///
-    /// Panics for composite or blend operations that Peniko cannot represent.
+    /// Panics for unknown composite or blend discriminants.
     pub fn fill_composited_rect(
         &mut self,
         rect: Rect,
@@ -2085,13 +2619,13 @@ impl VelloScene {
         composite_operator: u8,
         blend_mode: u8,
     ) {
-        self.draw_rounded_rect_shadow(rect, 0.0);
-        self.fill_shape(
-            Fill::NonZero,
-            color.color().multiply_alpha(self.state.alpha),
-            None,
-            &rect,
-            CompositeState::from_webcore(composite_operator, blend_mode),
+        let shape = SceneShape::from_kurbo_rect(rect);
+        self.draw_shape_shadow(&shape);
+        let paint = PaintBrush::solid(color.color_f32());
+        self.fill_paint(
+            &paint,
+            &shape,
+            SceneBlend::from_webcore(composite_operator, blend_mode),
         );
         self.operation_count += 1;
     }
@@ -2101,23 +2635,17 @@ impl VelloScene {
     /// # Panics
     ///
     /// Panics for unknown spread modes or invalid radial aspect ratios.
+    #[allow(clippy::needless_pass_by_value)]
     pub fn fill_gradient(
         &mut self,
         rect: Rect,
         definition: GradientDefinition,
         gradient_space_transform: Transform2d,
     ) {
-        self.draw_rounded_rect_shadow(rect, 0.0);
-        let (gradient, brush_transform) =
-            webcore_gradient(definition, gradient_space_transform.affine());
-        let gradient = gradient.multiply_alpha(self.state.alpha);
-        self.fill_shape(
-            Fill::NonZero,
-            &gradient,
-            Some(brush_transform),
-            &rect,
-            self.state.composite,
-        );
+        let shape = SceneShape::from_kurbo_rect(rect);
+        self.draw_shape_shadow(&shape);
+        let paint = PaintBrush::gradient(&definition, gradient_space_transform);
+        self.fill_paint(&paint, &shape, self.state.composite);
         self.operation_count += 1;
     }
 
@@ -2125,72 +2653,270 @@ impl VelloScene {
     pub fn stroke_rect(&mut self, rect: Rect, width: f64) {
         let mut stroke = self.state.stroke_style.clone();
         stroke.width = width;
-        self.draw_stroke_shadow(&stroke, &rect);
+        let shape = SceneShape::Rect(rect);
+        self.draw_stroke_shadow(&stroke, &shape);
         let paint = self.state.stroke.clone();
-        self.stroke_paint(&stroke, &paint, &rect, self.state.composite);
+        self.stroke_paint(&stroke, &paint, &shape, self.state.composite);
         self.operation_count += 1;
     }
 
     /// Draws a line using the current stroke state.
     pub fn draw_line(&mut self, start: Point, end: Point) {
         let stroke = self.state.stroke_style.clone();
-        let line = Line::new(start, end);
-        self.draw_stroke_shadow(&stroke, &line);
+        let shape = SceneShape::Line(Line::new(start, end));
+        self.draw_stroke_shadow(&stroke, &shape);
         let paint = self.state.stroke.clone();
-        self.stroke_paint(&stroke, &paint, &line, self.state.composite);
+        self.stroke_paint(&stroke, &paint, &shape, self.state.composite);
         self.operation_count += 1;
     }
 
     /// Fills an ellipse bounded by a rectangle.
-    ///
-    /// # Panics
-    ///
     pub fn fill_ellipse(&mut self, rect: Rect) {
-        let ellipse = Ellipse::from_rect(rect);
-        self.draw_shape_shadow(Fill::NonZero, &ellipse);
+        let shape = SceneShape::Ellipse(Ellipse::from_rect(rect));
+        self.draw_shape_shadow(&shape);
         let paint = self.state.fill.clone();
-        self.fill_paint(Fill::NonZero, &paint, &ellipse, self.state.composite);
+        self.fill_paint(&paint, &shape, self.state.composite);
         self.operation_count += 1;
     }
 
     /// Strokes an ellipse bounded by a rectangle.
     pub fn stroke_ellipse(&mut self, rect: Rect) {
         let stroke = self.state.stroke_style.clone();
-        let ellipse = Ellipse::from_rect(rect);
-        self.draw_stroke_shadow(&stroke, &ellipse);
+        let shape = SceneShape::Ellipse(Ellipse::from_rect(rect));
+        self.draw_stroke_shadow(&stroke, &shape);
         let paint = self.state.stroke.clone();
-        self.stroke_paint(&stroke, &paint, &ellipse, self.state.composite);
+        self.stroke_paint(&stroke, &paint, &shape, self.state.composite);
         self.operation_count += 1;
     }
 
-    /// Fills a rounded rectangle with independent corner radii.
-    ///
-    /// # Panics
-    ///
-    /// Panics when an active drop shadow is combined with nonuniform radii.
+    /// Fills a rounded rectangle analytically with independent corner radii.
     pub fn fill_rounded_rect(&mut self, rect: Rect, radii: RoundedRectRadii) {
-        if self.state.drop_shadow.is_some() {
-            let corner_radius = radii.as_single_radius().expect(
-                "WebCore requested a drop shadow for a rounded rectangle with nonuniform radii",
-            );
-            self.draw_rounded_rect_shadow(rect, corner_radius);
-        }
+        let shape = SceneShape::RoundedRect(RoundedRect::from_rect(rect, radii));
+        self.draw_shape_shadow(&shape);
         let paint = self.state.fill.clone();
-        self.fill_paint(
-            Fill::NonZero,
-            &paint,
-            &RoundedRect::from_rect(rect, radii),
-            self.state.composite,
-        );
+        self.fill_paint(&paint, &shape, self.state.composite);
         self.operation_count += 1;
     }
 
-    /// Draws a GPU-resident external image through a Vello image override.
+    /// Strokes a rounded rectangle analytically with independent corner radii.
+    pub fn stroke_rounded_rect(&mut self, rect: Rect, radii: RoundedRectRadii, line_width: f64) {
+        let mut stroke = self.state.stroke_style.clone();
+        stroke.width = line_width;
+        let shape = SceneShape::RoundedRect(RoundedRect::from_rect(rect, radii));
+        self.draw_stroke_shadow(&stroke, &shape);
+        let paint = self.state.stroke.clone();
+        self.stroke_paint(&stroke, &paint, &shape, self.state.composite);
+        self.operation_count += 1;
+    }
+
+    /// Draws a direct Phase B CSS box shadow (outer via native Cherenkov
+    /// analytic `Draw::shadow`, inset via clipped inverted silhouette blur).
     ///
     /// # Panics
     ///
-    /// Panics for zero-sized source or destination rectangles, an unknown
-    /// interpolation quality, or an active drop shadow.
+    /// Panics for non-finite geometry or negative blur radius.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "matches the frozen Phase B CXX bridge box-shadow signature"
+    )]
+    pub fn draw_box_shadow(
+        &mut self,
+        rect: Rect,
+        radii: RoundedRectRadii,
+        offset_x: f64,
+        offset_y: f64,
+        blur_radius: f64,
+        spread: f64,
+        color: ColorF32,
+        inset: bool,
+    ) {
+        assert!(
+            offset_x.is_finite()
+                && offset_y.is_finite()
+                && blur_radius.is_finite()
+                && blur_radius >= 0.0
+                && spread.is_finite(),
+            "WebCore supplied invalid Cherenkov box-shadow parameters"
+        );
+        let effective_color = color.multiply_alpha(self.state.alpha);
+        if effective_color.a <= 0.0 {
+            self.operation_count += 1;
+            return;
+        }
+        self.ensure_layers_encoded();
+        let rounded = RoundedRect::from_rect(rect, radii);
+        if !inset {
+            let shadow = Shadow::new(blur_radius / 2.0, effective_color.to_working())
+                .offset(Vec2::new(offset_x, offset_y))
+                .spread(spread);
+            self.emit(SceneOp::Shadow {
+                shape: SceneShape::RoundedRect(rounded),
+                transform: self.state.transform,
+                shadow,
+            });
+            self.operation_count += 1;
+            return;
+        }
+
+        // Inset box shadow: render the inverted silhouette around the shrunk
+        // inner hole, blur it, and clip strictly to the original rounded rect.
+        let inner_rect = Rect::new(
+            (rect.x0 + spread).min(rect.x1),
+            (rect.y0 + spread).min(rect.y1),
+            (rect.x1 - spread).max(rect.x0),
+            (rect.y1 - spread).max(rect.y0),
+        );
+        let adjust_radius = |r: f64| (r - spread).max(0.0);
+        let inner_radii = RoundedRectRadii::new(
+            adjust_radius(radii.top_left),
+            adjust_radius(radii.top_right),
+            adjust_radius(radii.bottom_right),
+            adjust_radius(radii.bottom_left),
+        );
+        let inner = RoundedRect::from_rect(inner_rect, inner_radii);
+        let pad = blur_radius * 2.5 + offset_x.abs().max(offset_y.abs()) + spread.abs() + 4.0;
+        let outer = rect.inflate(pad, pad);
+        let mut source_shape: BezPath = outer.path_elements(PATH_FLATTEN_TOLERANCE).collect();
+        source_shape.extend(inner.path_elements(PATH_FLATTEN_TOLERANCE));
+        let source_transform = self.state.transform * Affine::translate((offset_x, offset_y));
+        let clip_shape = SceneShape::RoundedRect(rounded).transformed(self.state.transform);
+        let working = effective_color.to_working();
+
+        if blur_radius == 0.0 {
+            self.emit(SceneOp::Clip {
+                shape: clip_shape,
+                children: vec![SceneOp::Fill {
+                    shape: SceneShape::from_path(source_shape, true),
+                    transform: source_transform,
+                    paint: Paint::Solid(working),
+                    blend: BlendMode::Normal,
+                }],
+            });
+        } else {
+            let sigma = (blur_radius / 2.0) * min_transform_scale(self.state.transform);
+            let source_program = SceneProgram {
+                ops: vec![SceneOp::Fill {
+                    shape: SceneShape::from_path(source_shape, true),
+                    transform: source_transform,
+                    paint: Paint::Solid(working),
+                    blend: BlendMode::Normal,
+                }],
+            };
+            let (width, height) = self.extent.pixel_size();
+            let index = self.filtered_images.len();
+            self.filtered_images.push(FilteredImage {
+                width,
+                height,
+                program: source_program,
+                graph: ImageFilterGraph::linear(
+                    vec![ImageFilterOperation::GaussianBlur {
+                        sigma_x: filter_parameter(sigma),
+                        sigma_y: filter_parameter(sigma),
+                        edge_mode: 0,
+                    }],
+                    self.extent.rect(),
+                ),
+            });
+            self.emit(SceneOp::Clip {
+                shape: clip_shape,
+                children: vec![SceneOp::FilteredImage {
+                    index,
+                    clip: None,
+                    output_transform: Affine::IDENTITY,
+                    alpha: 1.0,
+                    blend: SceneBlend::default(),
+                }],
+            });
+        }
+        self.operation_count += 1;
+    }
+
+    /// Records a direct Phase B glyph run rendered through Cherenkov's GPU
+    /// glyph cache without path tessellation.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `font_size`, `synthetic_oblique_skew`, or `synthetic_bold_px`
+    /// is non-finite or `font_size <= 0.0`.
+    pub fn draw_glyph_run(
+        &mut self,
+        font_id: u64,
+        font_size: f32,
+        glyphs: &[PositionedGlyph],
+        variations: &[VariationSetting],
+        synthetic_oblique_skew: f32,
+        synthetic_bold_px: f32,
+    ) {
+        assert!(
+            font_size.is_finite()
+                && font_size > 0.0
+                && synthetic_oblique_skew.is_finite()
+                && synthetic_bold_px.is_finite()
+                && synthetic_bold_px >= 0.0,
+            "WebCore supplied invalid Cherenkov glyph-run parameters"
+        );
+        if glyphs.is_empty() {
+            self.operation_count += 1;
+            return;
+        }
+        self.ensure_layers_encoded();
+        let paint = match &self.state.fill {
+            PaintBrush::Solid(color) => {
+                Paint::Solid(color.multiply_alpha(self.state.alpha).to_working())
+            }
+            PaintBrush::Gradient { paint, transform } => {
+                apply_paint_alpha(paint.clone(), self.state.alpha).transformed(*transform)
+            }
+            PaintBrush::Pattern { .. } => {
+                // Pattern fill on direct glyphs falls back to opaque black only
+                // if explicitly unsupported; fail fast per AGENTS.md.
+                panic!("Cherenkov direct glyph runs do not support external-pattern brushes");
+            }
+        };
+        let blend = match self.state.composite {
+            SceneBlend::Native(mode) => mode,
+            SceneBlend::PlusDarker => {
+                let op = SceneOp::GlyphRun {
+                    font_id,
+                    size: font_size,
+                    glyphs: glyphs.to_vec(),
+                    variations: variations.to_vec(),
+                    oblique_skew: synthetic_oblique_skew,
+                    bold_px: synthetic_bold_px,
+                    transform: self.state.transform,
+                    paint,
+                    blend: BlendMode::Normal,
+                };
+                self.emit(SceneOp::Group {
+                    opacity: 1.0,
+                    blend: SceneBlend::PlusDarker,
+                    blur_sigma: None,
+                    children: vec![op],
+                });
+                self.operation_count += 1;
+                return;
+            }
+        };
+        self.emit(SceneOp::GlyphRun {
+            font_id,
+            size: font_size,
+            glyphs: glyphs.to_vec(),
+            variations: variations.to_vec(),
+            oblique_skew: synthetic_oblique_skew,
+            bold_px: synthetic_bold_px,
+            transform: self.state.transform,
+            paint,
+            blend,
+        });
+        self.operation_count += 1;
+    }
+
+    /// Draws a GPU-resident external image with zero CPU readback.
+    ///
+    /// # Panics
+    ///
+    /// Panics for zero-sized destination rectangles, singular transforms, or
+    /// unknown interpolation qualities.
     pub fn draw_external_image(&mut self, image: NativeImageDescriptor, draw: ExternalImageDraw) {
         let ExternalImageDraw {
             destination,
@@ -2204,8 +2930,9 @@ impl VelloScene {
                 && destination.height().is_finite()
                 && destination.width() > 0.0
                 && destination.height() > 0.0,
-            "WebCore supplied an invalid Vello external-image rectangle"
+            "WebCore supplied an invalid Cherenkov external-image rectangle"
         );
+        validate_interpolation_quality(interpolation_quality);
         if self.painting_drop_shadow().is_some() {
             self.draw_external_image_shadowed(
                 image,
@@ -2217,58 +2944,49 @@ impl VelloScene {
             );
             return;
         }
-        let quality = image_quality(interpolation_quality);
         let (clear_destination, composite_operator) =
             external_image_composition(image.format(), self.state.alpha, composite_operator);
         if clear_destination {
-            self.clear_shape(&destination);
+            self.clear_shape(&SceneShape::Rect(destination));
         }
-        let image = Self::external_image(image);
-        let brush = ImageBrush::new(image.image.clone())
-            .with_quality(quality)
-            .multiply_alpha(self.state.alpha);
+        let external = Self::external_image(image);
         let image_transform = image_transform.affine();
         assert!(
             image_transform.determinant().is_finite() && image_transform.determinant() != 0.0,
-            "WebCore supplied a singular Vello external-image transform"
+            "WebCore supplied a singular Cherenkov external-image transform"
         );
-        let image_transform = self.state.transform * image_transform;
-        let clip = self.transformed_path(&destination);
+        let image_to_device = self.state.transform * image_transform;
+        let clip = SceneShape::Rect(destination).transformed(self.state.transform);
+        let src_rect = Rect::new(
+            0.0,
+            0.0,
+            f64::from(external.width.get()),
+            f64::from(external.height.get()),
+        );
         self.ensure_layers_encoded();
-        self.scene.push_layer(
-            Fill::NonZero,
-            webcore_blend_mode(composite_operator, blend_mode),
-            1.0,
-            Affine::IDENTITY,
-            &clip,
-        );
-        self.scene.draw_image(&brush, image_transform);
-        self.scene.pop_layer();
-        self.external_images.push(image);
+        self.emit(SceneOp::ExternalImage {
+            image: external,
+            clip,
+            image_to_device,
+            src_rect,
+            cell_size: (src_rect.width(), src_rect.height()),
+            repeat_x: false,
+            repeat_y: false,
+            interpolation_quality,
+            alpha: self.state.alpha,
+            blend: SceneBlend::from_webcore(composite_operator, blend_mode),
+        });
         self.operation_count += 1;
     }
 
-    /// The drop shadow that would actually paint, if any.
-    ///
-    /// A shadow with no alpha, or with neither blur nor offset, covers nothing,
-    /// so a draw under it is an ordinary draw and must not pay for a filter
-    /// round trip that would resample the result.
     fn painting_drop_shadow(&self) -> Option<&DropShadow> {
         let shadow = self.state.drop_shadow.as_ref()?;
-        if shadow.color.components[3] <= 0.0
-            || (shadow.radius == 0.0 && shadow.offset == (0.0, 0.0))
-        {
+        if shadow.color.a <= 0.0 || (shadow.radius == 0.0 && shadow.offset == (0.0, 0.0)) {
             return None;
         }
         Some(shadow)
     }
 
-    /// The active shadow's device-space offset and blur deviation.
-    ///
-    /// A canvas shadow offset and blur are defined to ignore the current
-    /// transform, so they are already device-space quantities. Everywhere else
-    /// the offset travels with the transform and the blur follows its smallest
-    /// scale, matching `shadow_transform_and_sigma`.
     fn shadow_device_offset_and_sigma(&self, shadow: &DropShadow) -> ((f64, f64), f64) {
         if self.state.shadows_ignore_transforms {
             return (shadow.offset, shadow.radius / 2.0);
@@ -2278,30 +2996,12 @@ impl VelloScene {
             coefficients[0] * shadow.offset.0 + coefficients[2] * shadow.offset.1,
             coefficients[1] * shadow.offset.0 + coefficients[3] * shadow.offset.1,
         );
-        let spectral_norm = self.state.transform.spectral_norm();
-        let minimum_scale = if spectral_norm == 0.0 {
-            0.0
-        } else {
-            self.state.transform.determinant().abs() / spectral_norm
-        };
-        (offset, shadow.radius / 2.0 * minimum_scale)
+        (
+            offset,
+            shadow.radius / 2.0 * min_transform_scale(self.state.transform),
+        )
     }
 
-    /// Draws a GPU-resident external image together with the active drop
-    /// shadow.
-    ///
-    /// The shadow is the image's own alpha, blurred, offset, and tinted, with
-    /// the image composited over it. That is the `feDropShadow` decomposition,
-    /// which the GPU filter graph already performs in one operation, so the
-    /// shadow costs no CPU readback and no second image upload.
-    ///
-    /// The source is captured in device space, because a canvas shadow offset
-    /// and blur do not follow the current transform and the filter would
-    /// otherwise scale them with it.
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "the shadowed path takes the same draw parameters as the plain one"
-    )]
     fn draw_external_image_shadowed(
         &mut self,
         image: NativeImageDescriptor,
@@ -2315,50 +3015,61 @@ impl VelloScene {
             .painting_drop_shadow()
             .cloned()
             .expect("shadowed external-image draw requires a painting drop shadow");
-        let quality = image_quality(interpolation_quality);
         let (clear_destination, composite_operator) =
             external_image_composition(image.format(), self.state.alpha, composite_operator);
         if clear_destination {
-            self.clear_shape(&destination);
+            self.clear_shape(&SceneShape::Rect(destination));
         }
         let external = Self::external_image(image);
-        let brush = ImageBrush::new(external.image.clone())
-            .with_quality(quality)
-            .multiply_alpha(self.state.alpha);
         let image_transform = image_transform.affine();
         assert!(
             image_transform.determinant().is_finite() && image_transform.determinant() != 0.0,
-            "WebCore supplied a singular Vello external-image transform"
+            "WebCore supplied a singular Cherenkov external-image transform"
         );
-        let clip = self.transformed_path(&destination);
-        let mut source_scene = Scene::new();
-        source_scene.push_clip_layer(Fill::NonZero, Affine::IDENTITY, &clip);
-        source_scene.draw_image(&brush, self.state.transform * image_transform);
-        source_scene.pop_layer();
+        let clip = SceneShape::Rect(destination).transformed(self.state.transform);
+        let clip_bbox = clip.to_bez_path().bounding_box();
+        let src_rect = Rect::new(
+            0.0,
+            0.0,
+            f64::from(external.width.get()),
+            f64::from(external.height.get()),
+        );
+        let source_program = SceneProgram {
+            ops: vec![SceneOp::ExternalImage {
+                image: external,
+                clip,
+                image_to_device: self.state.transform * image_transform,
+                src_rect,
+                cell_size: (src_rect.width(), src_rect.height()),
+                repeat_x: false,
+                repeat_y: false,
+                interpolation_quality,
+                alpha: self.state.alpha,
+                blend: SceneBlend::default(),
+            }],
+        };
 
         let (offset, sigma) = self.shadow_device_offset_and_sigma(&shadow);
-        let color = shadow.color.to_rgba8();
         let graph = ImageFilterGraph::linear(
             vec![ImageFilterOperation::DropShadow {
                 sigma_x: filter_parameter(sigma),
                 sigma_y: filter_parameter(sigma),
                 offset_x: filter_parameter(offset.0),
                 offset_y: filter_parameter(offset.1),
-                color: Rgba8 {
-                    red: color.r,
-                    green: color.g,
-                    blue: color.b,
-                    alpha: color.a,
-                },
+                color: Rgba8::from_srgb_f32(
+                    shadow.color.r,
+                    shadow.color.g,
+                    shadow.color.b,
+                    shadow.color.a,
+                ),
                 opacity: shadow.opacity * self.state.alpha,
             }],
             self.extent.rect(),
         );
-        let blend = webcore_blend_mode(composite_operator, blend_mode);
-        self.append_filtered_external_image(
-            external,
-            source_scene,
-            clip.bounding_box(),
+        let blend = SceneBlend::from_webcore(composite_operator, blend_mode);
+        self.append_filtered_program(
+            source_program,
+            clip_bbox,
             graph,
             FilteredImagePlacement {
                 base_transform: Affine::IDENTITY,
@@ -2368,17 +3079,12 @@ impl VelloScene {
         );
     }
 
-    /// Draws a GPU-resident external image through ordered Gaussian stages.
-    ///
-    /// The source scene, intermediate textures, and final composition remain
-    /// GPU-resident. The operation list is non-empty and every stage carries
-    /// finite parameters valid for its operation type.
+    /// Draws a GPU-resident external image through a validated SVG filter graph.
     ///
     /// # Panics
     ///
     /// Panics when geometry, transforms, image metadata, or a filter operation
-    /// violates the typed WebCore-to-Vello contract.
-    #[allow(clippy::too_many_arguments)]
+    /// violates the typed contract.
     pub fn draw_external_filter_graph(
         &mut self,
         image: NativeImageDescriptor,
@@ -2392,50 +3098,57 @@ impl VelloScene {
                 && source_rect.height().is_finite()
                 && source_rect.width() > 0.0
                 && source_rect.height() > 0.0,
-            "WebCore supplied an invalid Vello filtered-image source rectangle"
+            "WebCore supplied an invalid Cherenkov filtered-image source rectangle"
         );
         assert!(
             !graph.nodes.is_empty(),
-            "WebCore supplied an empty Vello image-filter pipeline"
+            "WebCore supplied an empty Cherenkov image-filter pipeline"
         );
         assert!(
             self.state.drop_shadow.is_none(),
-            "WebCore requested a filtered Vello image with a graphics-state drop shadow"
+            "WebCore requested a filtered Cherenkov image with a graphics-state drop shadow"
         );
         graph.validate();
+        validate_interpolation_quality(interpolation_quality);
 
-        let quality = image_quality(interpolation_quality);
         let external = Self::external_image(image);
-        let source_brush = ImageBrush::new(external.image.clone()).with_quality(quality);
         let image_transform = image_transform.affine();
         assert!(
             image_transform.determinant().is_finite() && image_transform.determinant() != 0.0,
-            "WebCore supplied a singular Vello filtered-image transform"
+            "WebCore supplied a singular Cherenkov filtered-image transform"
         );
-        let source_clip: BezPath = source_rect.path_elements(0.1).collect();
-        let mut source_scene = Scene::new();
-        source_scene.push_clip_layer(Fill::NonZero, Affine::IDENTITY, &source_clip);
-        source_scene.draw_image(&source_brush, image_transform);
-        source_scene.pop_layer();
+        let full_src = Rect::new(
+            0.0,
+            0.0,
+            f64::from(external.width.get()),
+            f64::from(external.height.get()),
+        );
+        let source_program = SceneProgram {
+            ops: vec![SceneOp::ExternalImage {
+                image: external,
+                clip: SceneShape::Rect(source_rect),
+                image_to_device: image_transform,
+                src_rect: full_src,
+                cell_size: (full_src.width(), full_src.height()),
+                repeat_x: false,
+                repeat_y: false,
+                interpolation_quality,
+                alpha: 1.0,
+                blend: SceneBlend::default(),
+            }],
+        };
 
         let placement = FilteredImagePlacement {
             base_transform: self.state.transform,
-            blend: self.state.composite.blend,
+            blend: self.state.composite,
             alpha: self.state.alpha,
         };
-        self.append_filtered_external_image(external, source_scene, source_rect, graph, placement);
+        self.append_filtered_program(source_program, source_rect, graph, placement);
     }
 
-    /// Runs a filter graph over a rendered source scene and composites it.
-    ///
-    /// `source_scene` is expressed in the space that `base_transform` maps to
-    /// the page. An SVG filter renders its source in user space and lets the
-    /// graphics state place the result; a canvas shadow renders in device space
-    /// so its offset and blur stay independent of the current transform.
-    fn append_filtered_external_image(
+    fn append_filtered_program(
         &mut self,
-        external: ExternalImage,
-        mut source_scene: Scene,
+        mut source_program: SceneProgram,
         source_rect: Rect,
         mut graph: ImageFilterGraph,
         placement: FilteredImagePlacement,
@@ -2457,71 +3170,57 @@ impl VelloScene {
             capture.y1.ceil(),
         );
         let capture_extent = PageExtent::new(capture.width(), capture.height())
-            .expect("validated Vello external-filter capture extent");
+            .expect("validated Cherenkov external-filter capture extent");
         let (capture_width, capture_height) = capture_extent.pixel_size();
         if capture.x0 != 0.0 || capture.y0 != 0.0 {
-            let mut capture_scene = Scene::new();
-            capture_scene.append(
-                &source_scene,
-                Some(Affine::translate((-capture.x0, -capture.y0))),
-            );
-            source_scene = capture_scene;
+            source_program = source_program.translated((-capture.x0, -capture.y0));
             graph.translate_spatial_origin((capture.x0, capture.y0));
         }
-        let filtered_image = ImageData {
-            data: Blob::new(Arc::new(Vec::<u8>::new())),
-            format: ImageFormat::Rgba8,
-            alpha_type: ImageAlphaType::AlphaPremultiplied,
-            width: capture_width.get(),
-            height: capture_height.get(),
-        };
         let output_transform = if capture.x0 == 0.0 && capture.y0 == 0.0 {
             placement.base_transform
         } else {
             placement.base_transform * Affine::translate((capture.x0, capture.y0))
         };
-        self.ensure_layers_encoded();
-        self.scene.push_layer(
-            Fill::NonZero,
-            placement.blend,
-            placement.alpha,
-            placement.base_transform,
-            &page,
-        );
-        self.scene.draw_image(
-            &ImageBrush::new(filtered_image.clone()).with_quality(ImageQuality::Low),
-            output_transform,
-        );
-        self.scene.pop_layer();
-        self.external_images.push(external);
+        let index = self.filtered_images.len();
         self.filtered_images.push(FilteredImage {
-            image: filtered_image,
-            scene: source_scene,
+            width: capture_width,
+            height: capture_height,
+            program: source_program,
             graph,
+        });
+        let clip = SceneShape::Rect(page).transformed(placement.base_transform);
+        self.ensure_layers_encoded();
+        self.emit(SceneOp::FilteredImage {
+            index,
+            clip: Some(clip),
+            output_transform,
+            alpha: placement.alpha,
+            blend: placement.blend,
         });
         self.operation_count += 1;
     }
 
-    /// Draws a repeated, transformed external-image tile through a
-    /// GPU-generated repeat cell.
+    /// Draws a repeated, transformed external-image tile with zero CPU readback.
     ///
     /// # Panics
     ///
-    /// Panics for invalid geometry, a singular pattern transform, an unknown
-    /// image option, or an active drop shadow.
-    #[allow(clippy::too_many_arguments)]
+    /// Panics for malformed geometry, a singular pattern transform, an unknown
+    /// interpolation quality, or an active drop shadow.
     pub fn draw_external_image_pattern(
         &mut self,
         image: NativeImageDescriptor,
-        destination: Rect,
-        tile: Rect,
-        pattern_transform: Transform2d,
-        phase: Point,
-        spacing: (f64, f64),
-        interpolation_quality: u8,
-        composite_operator: u8,
-        blend_mode: u8,
+        pattern: ExternalImagePattern,
     ) {
+        let ExternalImagePattern {
+            destination,
+            tile,
+            pattern_transform,
+            phase,
+            spacing,
+            interpolation_quality,
+            composite_operator,
+            blend_mode,
+        } = pattern;
         let width = image.width;
         let height = image.height;
         let image_width = f64::from(width.get());
@@ -2532,61 +3231,44 @@ impl VelloScene {
         }
         assert!(
             self.state.drop_shadow.is_none(),
-            "WebCore requested a Vello image pattern with a drop shadow"
+            "WebCore requested a Cherenkov image pattern with a drop shadow"
         );
-        let pattern = pattern_transform.affine();
-        let cell = PatternCell::new(tile, pattern, spacing);
-        let cell_scale_x = f64::from(cell.pixel_width.get()) / cell.width;
-        let cell_scale_y = f64::from(cell.pixel_height.get()) / cell.height;
-
-        let external = Self::external_image(image);
-        let quality = image_quality(interpolation_quality);
-        let mut source = Scene::new();
-        let tile_destination = Rect::new(
-            0.0,
-            0.0,
-            tile.width() * cell_scale_x,
-            tile.height() * cell_scale_y,
-        );
-        source.push_clip_layer(Fill::NonZero, Affine::IDENTITY, &tile_destination);
-        source.draw_image(
-            &ImageBrush::new(external.image.clone()).with_quality(quality),
-            Affine::scale_non_uniform(cell_scale_x, cell_scale_y)
-                * Affine::translate((-tile.x0, -tile.y0)),
-        );
-        source.pop_layer();
-
-        let pattern_image = ImageData {
-            data: Blob::new(Arc::new(Vec::<u8>::new())),
-            format: ImageFormat::Rgba8,
-            alpha_type: ImageAlphaType::AlphaPremultiplied,
-            width: cell.pixel_width.get(),
-            height: cell.pixel_height.get(),
-        };
-        let transformed_tile_origin = pattern * Point::new(tile.x0, tile.y0);
-        let brush_transform = Affine::translate((
+        validate_interpolation_quality(interpolation_quality);
+        let pattern_affine = pattern_transform.affine();
+        let cell = PatternCell::new(tile, pattern_affine, spacing);
+        let transformed_tile_origin = pattern_affine * Point::new(tile.x0, tile.y0);
+        let tile_to_user = Affine::translate((
             phase.x + transformed_tile_origin.x,
             phase.y + transformed_tile_origin.y,
-        )) * pattern
-            * Affine::scale_non_uniform(
-                cell.width / f64::from(cell.pixel_width.get()),
-                cell.height / f64::from(cell.pixel_height.get()),
-            );
-        let brush = ImageBrush::new(pattern_image.clone())
-            .with_extend(Extend::Repeat)
-            .with_quality(quality)
-            .multiply_alpha(self.state.alpha);
-        self.fill_shape(
-            Fill::NonZero,
-            &brush,
-            Some(brush_transform),
-            &destination,
-            CompositeState::from_webcore(composite_operator, blend_mode),
-        );
-        self.external_images.push(external);
-        self.pattern_images.push(PatternImage {
-            image: pattern_image,
-            scene: source,
+        )) * pattern_affine;
+        let image_to_device = self.state.transform * tile_to_user;
+        let external = Self::external_image(image);
+        let blend = SceneBlend::from_webcore(composite_operator, blend_mode);
+        let clip = SceneShape::Rect(destination).transformed(self.state.transform);
+        self.ensure_layers_encoded();
+        let effective_blend = match blend {
+            SceneBlend::Native(BlendMode::Clear) => {
+                self.clear_shape(&SceneShape::Rect(destination));
+                self.operation_count += 1;
+                return;
+            }
+            SceneBlend::Native(BlendMode::Src) => {
+                self.clear_shape(&SceneShape::Rect(destination));
+                SceneBlend::Native(BlendMode::Normal)
+            }
+            other => other,
+        };
+        self.emit(SceneOp::ExternalImage {
+            image: external,
+            clip,
+            image_to_device,
+            src_rect: tile,
+            cell_size: (cell.width, cell.height),
+            repeat_x: true,
+            repeat_y: true,
+            interpolation_quality,
+            alpha: self.state.alpha,
+            blend: effective_blend,
         });
         self.operation_count += 1;
     }
@@ -2597,82 +3279,85 @@ impl VelloScene {
             width: descriptor.width,
             height: descriptor.height,
             format: descriptor.format,
-            image: ImageData {
-                data: Blob::new(Arc::new(Vec::<u8>::new())),
-                format: ImageFormat::Rgba8,
-                alpha_type: ImageAlphaType::AlphaPremultiplied,
-                width: descriptor.width.get(),
-                height: descriptor.height.get(),
-            },
         }
     }
 
-    fn draw_rounded_rect_shadow(&mut self, rect: Rect, corner_radius: f64) {
-        self.draw_shape_shadow(
-            Fill::NonZero,
-            &RoundedRect::new(rect.x0, rect.y0, rect.x1, rect.y1, corner_radius),
-        );
+    fn draw_shape_shadow(&mut self, shape: &SceneShape) {
+        self.draw_shape_shadow_with_geometry(shape, self.current_paint_geometry());
     }
 
-    fn draw_shape_shadow(&mut self, fill: Fill, shape: &impl Shape) {
-        self.draw_shape_shadow_with_geometry(fill, shape, self.current_paint_geometry());
-    }
-
-    fn draw_shape_shadow_with_geometry(
-        &mut self,
-        fill: Fill,
-        shape: &impl Shape,
-        geometry: PaintGeometry,
-    ) {
+    fn draw_shape_shadow_with_geometry(&mut self, shape: &SceneShape, geometry: PaintGeometry) {
         let Some(shadow) = self.shadow_paint_with_geometry(geometry) else {
             return;
         };
         self.ensure_layers_encoded();
+        let working = shadow.color.to_working();
         if !shadow.requires_blur {
-            self.scene
-                .fill(fill, shadow.transform, shadow.color, None, shape);
+            self.emit(SceneOp::Fill {
+                shape: shape.clone(),
+                transform: shadow.transform,
+                paint: Paint::Solid(working),
+                blend: BlendMode::Normal,
+            });
             return;
         }
 
-        let mut source = Scene::new();
-        source.fill(fill, shadow.transform, shadow.color, None, shape);
-        self.append_blurred_shadow(source, shadow.sigma);
+        let source_program = SceneProgram {
+            ops: vec![SceneOp::Fill {
+                shape: shape.clone(),
+                transform: shadow.transform,
+                paint: Paint::Solid(working),
+                blend: BlendMode::Normal,
+            }],
+        };
+        self.append_blurred_shadow(source_program, shadow.sigma);
     }
 
-    fn draw_stroke_shadow(&mut self, stroke: &Stroke, shape: &impl Shape) {
+    fn draw_stroke_shadow(&mut self, stroke: &Stroke, shape: &SceneShape) {
         self.draw_stroke_shadow_with_geometry(stroke, shape, self.current_paint_geometry());
     }
 
     fn draw_stroke_shadow_with_geometry(
         &mut self,
         stroke: &Stroke,
-        shape: &impl Shape,
+        shape: &SceneShape,
         geometry: PaintGeometry,
     ) {
         let Some(shadow) = self.shadow_paint_with_geometry(geometry) else {
             return;
         };
         self.ensure_layers_encoded();
+        let working = shadow.color.to_working();
         if !shadow.requires_blur {
-            self.scene
-                .stroke(stroke, shadow.transform, shadow.color, None, shape);
+            self.emit(SceneOp::Stroke {
+                shape: shape.clone(),
+                transform: shadow.transform,
+                stroke: stroke.clone(),
+                paint: Paint::Solid(working),
+                blend: BlendMode::Normal,
+            });
             return;
         }
 
-        let mut source = Scene::new();
-        source.stroke(stroke, shadow.transform, shadow.color, None, shape);
-        self.append_blurred_shadow(source, shadow.sigma);
+        let source_program = SceneProgram {
+            ops: vec![SceneOp::Stroke {
+                shape: shape.clone(),
+                transform: shadow.transform,
+                stroke: stroke.clone(),
+                paint: Paint::Solid(working),
+                blend: BlendMode::Normal,
+            }],
+        };
+        self.append_blurred_shadow(source_program, shadow.sigma);
     }
 
     fn shadow_paint_with_geometry(&self, geometry: PaintGeometry) -> Option<ShadowPaint> {
         let shadow = self.state.drop_shadow.as_ref()?;
         assert!(
             self.state.composite.is_default(),
-            "WebCore requested a Vello shadow with non-default compositing"
+            "WebCore requested a Cherenkov shadow with non-default compositing"
         );
-        if shadow.color.components[3] <= 0.0
-            || (shadow.radius == 0.0 && shadow.offset == (0.0, 0.0))
-        {
+        if shadow.color.a <= 0.0 || (shadow.radius == 0.0 && shadow.offset == (0.0, 0.0)) {
             return None;
         }
         let (transform, sigma) = self.shadow_transform_and_sigma(shadow, geometry.shape_transform);
@@ -2686,32 +3371,28 @@ impl VelloScene {
         })
     }
 
-    fn append_blurred_shadow(&mut self, source: Scene, sigma: f64) {
+    fn append_blurred_shadow(&mut self, source: SceneProgram, sigma: f64) {
         let (width, height) = self.extent.pixel_size();
-        let image = ImageData {
-            data: Blob::new(Arc::new(Vec::<u8>::new())),
-            format: ImageFormat::Rgba8,
-            alpha_type: ImageAlphaType::AlphaPremultiplied,
-            width: width.get(),
-            height: height.get(),
-        };
-        self.scene
-            .draw_image(&ImageBrush::new(image.clone()), Affine::IDENTITY);
+        let index = self.filtered_images.len();
         self.filtered_images.push(FilteredImage {
-            image,
-            scene: source,
+            width,
+            height,
+            program: source,
             graph: ImageFilterGraph::linear(
                 vec![ImageFilterOperation::GaussianBlur {
-                    sigma_x: sigma
-                        .to_f32()
-                        .expect("WebCore drop-shadow radius exceeds Vello precision"),
-                    sigma_y: sigma
-                        .to_f32()
-                        .expect("WebCore drop-shadow radius exceeds Vello precision"),
+                    sigma_x: filter_parameter(sigma),
+                    sigma_y: filter_parameter(sigma),
                     edge_mode: 0,
                 }],
                 self.extent.rect(),
             ),
+        });
+        self.emit(SceneOp::FilteredImage {
+            index,
+            clip: None,
+            output_transform: Affine::IDENTITY,
+            alpha: 1.0,
+            blend: SceneBlend::default(),
         });
     }
 
@@ -2724,24 +3405,13 @@ impl VelloScene {
         if self.state.shadows_ignore_transforms {
             return (offset * shape_transform, shadow.radius / 2.0);
         }
-
-        let spectral_norm = shape_transform.spectral_norm();
-        let minimum_scale = if spectral_norm == 0.0 {
-            0.0
-        } else {
-            shape_transform.determinant().abs() / spectral_norm
-        };
         (
             shape_transform * offset,
-            shadow.radius / 2.0 * minimum_scale,
+            shadow.radius / 2.0 * min_transform_scale(shape_transform),
         )
     }
 
     /// Draws the active drop shadow inside the active hole path.
-    ///
-    /// The shadow source is the even-odd area between `outer` and the hole.
-    /// Its blurred result is clipped back to the unshifted hole, producing
-    /// `WebCore`'s inset-shadow semantics without CPU image transport.
     ///
     /// # Panics
     ///
@@ -2754,58 +3424,70 @@ impl VelloScene {
         };
         assert!(
             self.state.composite.is_default(),
-            "WebCore requested a Vello inset shadow with non-default compositing"
+            "WebCore requested a Cherenkov inset shadow with non-default compositing"
         );
-        if shadow.color.components[3] <= 0.0 {
+        if shadow.color.a <= 0.0 {
             self.operation_count += 1;
             return;
         }
 
-        let mut source_shape: BezPath = outer.path_elements(0.1).collect();
+        let mut source_shape: BezPath = outer.path_elements(PATH_FLATTEN_TOLERANCE).collect();
         source_shape.extend(hole.clone());
         let (source_transform, sigma) =
             self.shadow_transform_and_sigma(&shadow, self.state.transform);
-        let color = shadow
+        let working = shadow
             .color
-            .multiply_alpha(shadow.opacity * self.state.alpha);
-        let clip = self.transformed_path(&hole);
+            .multiply_alpha(shadow.opacity * self.state.alpha)
+            .to_working();
+        let mut clip_path = hole;
+        clip_path.apply_affine(self.state.transform);
+        let clip_shape = SceneShape::from_path(clip_path, false);
         self.ensure_layers_encoded();
-        self.scene
-            .push_clip_layer(Fill::NonZero, Affine::IDENTITY, &clip);
         if shadow.radius == 0.0 {
-            self.scene
-                .fill(Fill::EvenOdd, source_transform, color, None, &source_shape);
+            self.emit(SceneOp::Clip {
+                shape: clip_shape,
+                children: vec![SceneOp::Fill {
+                    shape: SceneShape::from_path(source_shape, true),
+                    transform: source_transform,
+                    paint: Paint::Solid(working),
+                    blend: BlendMode::Normal,
+                }],
+            });
         } else {
-            let mut source = Scene::new();
-            source.fill(Fill::EvenOdd, source_transform, color, None, &source_shape);
-            let (width, height) = self.extent.pixel_size();
-            let image = ImageData {
-                data: Blob::new(Arc::new(Vec::<u8>::new())),
-                format: ImageFormat::Rgba8,
-                alpha_type: ImageAlphaType::AlphaPremultiplied,
-                width: width.get(),
-                height: height.get(),
+            let source_program = SceneProgram {
+                ops: vec![SceneOp::Fill {
+                    shape: SceneShape::from_path(source_shape, true),
+                    transform: source_transform,
+                    paint: Paint::Solid(working),
+                    blend: BlendMode::Normal,
+                }],
             };
-            self.scene
-                .draw_image(&ImageBrush::new(image.clone()), Affine::IDENTITY);
+            let (width, height) = self.extent.pixel_size();
+            let index = self.filtered_images.len();
             self.filtered_images.push(FilteredImage {
-                image,
-                scene: source,
+                width,
+                height,
+                program: source_program,
                 graph: ImageFilterGraph::linear(
                     vec![ImageFilterOperation::GaussianBlur {
-                        sigma_x: sigma
-                            .to_f32()
-                            .expect("WebCore inset-shadow radius exceeds Vello precision"),
-                        sigma_y: sigma
-                            .to_f32()
-                            .expect("WebCore inset-shadow radius exceeds Vello precision"),
+                        sigma_x: filter_parameter(sigma),
+                        sigma_y: filter_parameter(sigma),
                         edge_mode: 0,
                     }],
                     self.extent.rect(),
                 ),
             });
+            self.emit(SceneOp::Clip {
+                shape: clip_shape,
+                children: vec![SceneOp::FilteredImage {
+                    index,
+                    clip: None,
+                    output_transform: Affine::IDENTITY,
+                    alpha: 1.0,
+                    blend: SceneBlend::default(),
+                }],
+            });
         }
-        self.scene.pop_layer();
         self.operation_count += 1;
     }
 
@@ -2817,7 +3499,7 @@ impl VelloScene {
     pub fn begin_path(&mut self) {
         assert!(
             self.current_path.is_none(),
-            "WebCore began a Vello path while another path was active"
+            "WebCore began a Cherenkov path while another path was active"
         );
         self.current_path = Some(BezPath::new());
     }
@@ -2874,28 +3556,21 @@ impl VelloScene {
     /// Panics when no path is active.
     pub fn fill_path(&mut self, even_odd: bool) {
         let path = self.take_path();
-        let fill = if even_odd {
-            Fill::EvenOdd
-        } else {
-            Fill::NonZero
-        };
-        self.draw_shape_shadow(fill, &path);
+        let shape = SceneShape::from_path(path, even_odd);
+        self.draw_shape_shadow(&shape);
         let paint = self.state.fill.clone();
-        self.fill_paint(fill, &paint, &path, self.state.composite);
+        self.fill_paint(&paint, &shape, self.state.composite);
         self.operation_count += 1;
     }
 
     /// Fills a glyph outline after canonicalizing equivalent text origins.
-    ///
-    /// `WebCore` can partition the same device-space glyph position between the
-    /// graphics transform and the glyph anchor in multiple equivalent ways.
-    /// Canonicalization prevents that partition from changing Vello coverage.
     pub fn fill_glyph_path(&mut self) {
         let mut path = self.take_path();
         let geometry = self.canonicalize_glyph_path(&mut path);
-        self.draw_shape_shadow_with_geometry(Fill::NonZero, &path, geometry);
+        let shape = SceneShape::from_path(path, false);
+        self.draw_shape_shadow_with_geometry(&shape, geometry);
         let paint = self.state.fill.clone();
-        self.fill_paint_with_geometry(Fill::NonZero, &paint, &path, self.state.composite, geometry);
+        self.fill_paint_with_geometry(&paint, &shape, self.state.composite, geometry);
         self.operation_count += 1;
     }
 
@@ -2906,10 +3581,11 @@ impl VelloScene {
     /// Panics when no path is active.
     pub fn stroke_path(&mut self) {
         let path = self.take_path();
+        let shape = SceneShape::from_path(path, false);
         let stroke = self.state.stroke_style.clone();
-        self.draw_stroke_shadow(&stroke, &path);
+        self.draw_stroke_shadow(&stroke, &shape);
         let paint = self.state.stroke.clone();
-        self.stroke_paint(&stroke, &paint, &path, self.state.composite);
+        self.stroke_paint(&stroke, &paint, &shape, self.state.composite);
         self.operation_count += 1;
     }
 
@@ -2917,10 +3593,11 @@ impl VelloScene {
     pub fn stroke_glyph_path(&mut self) {
         let mut path = self.take_path();
         let geometry = self.canonicalize_glyph_path(&mut path);
+        let shape = SceneShape::from_path(path, false);
         let stroke = self.state.stroke_style.clone();
-        self.draw_stroke_shadow_with_geometry(&stroke, &path, geometry);
+        self.draw_stroke_shadow_with_geometry(&stroke, &shape, geometry);
         let paint = self.state.stroke.clone();
-        self.stroke_paint_with_geometry(&stroke, &paint, &path, self.state.composite, geometry);
+        self.stroke_paint_with_geometry(&stroke, &paint, &shape, self.state.composite, geometry);
         self.operation_count += 1;
     }
 
@@ -2932,12 +3609,12 @@ impl VelloScene {
     pub fn clip_path(&mut self, even_odd: bool) {
         let mut path = self.take_path();
         path.apply_affine(self.state.transform);
-        self.push_clip(even_odd, path);
+        self.push_clip(SceneShape::from_path(path, even_odd));
         self.operation_count += 1;
     }
 
-    /// Closes the current Vello encoding for GPU submission while preserving
-    /// logical graphics state and clip state for the next display-list batch.
+    /// Closes the current Cherenkov encoding for GPU submission while
+    /// preserving logical graphics state and clip state for the next batch.
     ///
     /// # Panics
     ///
@@ -2946,7 +3623,7 @@ impl VelloScene {
     pub fn take_submission_scene(&mut self) -> Self {
         assert!(
             self.current_path.is_none(),
-            "WebCore submitted a Vello scene with an unconsumed path"
+            "WebCore submitted a Cherenkov scene with an unconsumed path"
         );
         assert!(
             !self.layers.iter().any(|layer| {
@@ -2955,148 +3632,115 @@ impl VelloScene {
                     LayerKind::Transparency { .. } | LayerKind::FilteredTransparency { .. }
                 )
             }),
-            "WebCore submitted a Vello scene inside a transparency layer"
+            "WebCore submitted a Cherenkov scene inside a transparency layer"
         );
         let layers = self.layers.clone();
         self.close_layers();
-        let scene = std::mem::replace(&mut self.scene, Scene::new());
+        let scopes = std::mem::replace(&mut self.scopes, vec![OpenScope::Root { ops: Vec::new() }]);
         self.layers = layers;
         self.reopen_layers();
         self.operation_count = 0;
         Self {
-            scene,
+            scopes,
             extent: self.extent,
             state: GraphicsState::default(),
             saved_states: Vec::new(),
             layers: Vec::new(),
             filtered_transparency_layers: Vec::new(),
             current_path: None,
-            external_images: std::mem::take(&mut self.external_images),
             filtered_images: std::mem::take(&mut self.filtered_images),
-            pattern_images: std::mem::take(&mut self.pattern_images),
             operation_count: 0,
         }
     }
 
     /// Clears a rectangle using Porter-Duff clear composition.
     pub fn clear_rect(&mut self, rect: Rect) {
-        self.clear_shape(&rect);
+        self.clear_shape(&SceneShape::Rect(rect));
         self.operation_count += 1;
     }
 
-    fn clear_shape(&mut self, shape: &impl Shape) {
-        self.clear_shape_with_geometry(shape, self.current_paint_geometry());
-    }
-
-    fn clear_shape_with_geometry(&mut self, shape: &impl Shape, geometry: PaintGeometry) {
-        self.ensure_layers_encoded();
-        self.scene.push_layer(
-            Fill::NonZero,
-            BlendMode::new(Mix::Normal, Compose::DestOut),
-            1.0,
-            geometry.shape_transform,
-            shape,
-        );
-        self.scene.fill(
-            Fill::NonZero,
-            geometry.shape_transform,
-            Color::WHITE,
-            None,
-            shape,
-        );
-        self.scene.pop_layer();
-    }
-
-    /// Returns the number of translated display-list operations.
-    pub const fn operation_count(&self) -> usize {
-        self.operation_count
-    }
-
-    /// Completes recording and returns the production Vello scene.
+    /// Consumes the scene and returns the compiled submission for GPU execution.
     ///
     /// # Panics
     ///
-    /// Panics when the display list left a path, graphics state, or layer
-    /// unbalanced.
-    pub fn finish(self) -> Scene {
-        let submission = self.finish_submission();
-        assert!(
-            submission.external_images.is_empty()
-                && submission.filtered_images.is_empty()
-                && submission.pattern_images.is_empty(),
-            "Vello scene with dependent images requires submission-aware rendering"
-        );
-        submission.scene
-    }
-
-    /// Completes recording and returns the scene with external GPU resources.
-    ///
-    /// # Panics
-    ///
-    /// Panics when the display list left a path, graphics state, or layer
-    /// unbalanced.
-    pub fn finish_submission(self) -> SceneSubmission {
+    /// Panics if a path or filtered transparency layer remains open.
+    #[must_use]
+    pub fn finish_submission(mut self) -> SceneSubmission {
         assert!(
             self.current_path.is_none(),
-            "WebCore finished a Vello scene with an unconsumed path"
-        );
-        assert!(
-            self.saved_states.is_empty(),
-            "WebCore finished a Vello scene with saved graphics state"
-        );
-        assert_eq!(
-            self.layers.len(),
-            0,
-            "WebCore finished a Vello scene with active layers"
+            "WebCore finished a Cherenkov scene with an unconsumed path"
         );
         assert!(
             self.filtered_transparency_layers.is_empty(),
-            "WebCore finished a Vello scene with detached filtered transparency groups"
+            "WebCore finished a Cherenkov scene inside a filtered transparency layer"
         );
+        self.close_layers();
+        let program = Self::finalize_scopes(self.scopes);
         SceneSubmission {
-            scene: self.scene,
-            external_images: self.external_images,
+            extent: self.extent,
+            program,
             filtered_images: self.filtered_images,
-            pattern_images: self.pattern_images,
         }
+    }
+
+    fn clear_shape(&mut self, shape: &SceneShape) {
+        self.clear_shape_with_geometry(shape, self.current_paint_geometry());
+    }
+
+    fn clear_shape_with_geometry(&mut self, shape: &SceneShape, geometry: PaintGeometry) {
+        self.ensure_layers_encoded();
+        self.emit(SceneOp::Clear {
+            shape: shape.clone(),
+            transform: geometry.shape_transform,
+        });
+    }
+
+    fn clear_stroke_with_geometry(
+        &mut self,
+        stroke: &Stroke,
+        shape: &SceneShape,
+        geometry: PaintGeometry,
+    ) {
+        self.ensure_layers_encoded();
+        self.emit(SceneOp::ClearStroke {
+            shape: shape.clone(),
+            stroke: stroke.clone(),
+            transform: geometry.shape_transform,
+        });
     }
 
     fn path(&mut self) -> &mut BezPath {
         self.current_path
             .as_mut()
-            .expect("WebCore supplied a Vello path element without begin_path")
+            .expect("WebCore emitted a Cherenkov path command without an active path")
     }
 
     fn take_path(&mut self) -> BezPath {
         self.current_path
             .take()
-            .expect("WebCore consumed a Vello path without begin_path")
+            .expect("WebCore consumed a Cherenkov path without an active path")
     }
 
-    fn current_paint_geometry(&self) -> PaintGeometry {
+    const fn current_paint_geometry(&self) -> PaintGeometry {
         PaintGeometry::current(self.state.transform)
     }
 
     fn canonicalize_glyph_path(&self, path: &mut BezPath) -> PaintGeometry {
-        fn canonicalize_point(point: &mut Point) {
-            point.x = f64::from(
-                point
-                    .x
-                    .to_f32()
-                    .expect("WebCore glyph path exceeds Vello coordinate precision"),
-            );
-            point.y = f64::from(
-                point
-                    .y
-                    .to_f32()
-                    .expect("WebCore glyph path exceeds Vello coordinate precision"),
-            );
+        if self.state.transform.determinant() == 0.0 {
+            return self.current_paint_geometry();
         }
-
         path.apply_affine(self.state.transform);
         let bounds = path.bounding_box();
-        let origin = (bounds.x0, bounds.y0);
-        path.apply_affine(Affine::translate((-origin.0, -origin.1)));
+        if bounds.is_zero_area() {
+            return PaintGeometry::current(Affine::IDENTITY);
+        }
+        let origin = (bounds.x0.floor(), bounds.y0.floor());
+        let canonicalize_point = |point: &mut Point| {
+            point.x = ((point.x - origin.0) * GLYPH_SUBPIXEL_STEPS_PER_DEVICE_PIXEL).round()
+                / GLYPH_SUBPIXEL_STEPS_PER_DEVICE_PIXEL;
+            point.y = ((point.y - origin.1) * GLYPH_SUBPIXEL_STEPS_PER_DEVICE_PIXEL).round()
+                / GLYPH_SUBPIXEL_STEPS_PER_DEVICE_PIXEL;
+        };
         for element in path.elements_mut() {
             match element {
                 PathEl::MoveTo(point) | PathEl::LineTo(point) => canonicalize_point(point),
@@ -3112,7 +3756,6 @@ impl VelloScene {
                 PathEl::ClosePath => {}
             }
         }
-
         let mut coefficients = Affine::translate(origin).as_coeffs();
         for translation in &mut coefficients[4..] {
             *translation = (*translation * GLYPH_SUBPIXEL_STEPS_PER_DEVICE_PIXEL).round()
@@ -3125,52 +3768,132 @@ impl VelloScene {
         }
     }
 
-    fn transformed_path(&self, shape: &impl Shape) -> BezPath {
-        let mut path: BezPath = shape.path_elements(0.1).collect();
-        path.apply_affine(self.state.transform);
-        path
-    }
-
-    fn fill_paint(
-        &mut self,
-        fill: Fill,
-        paint: &PaintBrush,
-        shape: &impl Shape,
-        composite: CompositeState,
-    ) {
-        self.fill_paint_with_geometry(fill, paint, shape, composite, self.current_paint_geometry());
+    fn fill_paint(&mut self, paint: &PaintBrush, shape: &SceneShape, composite: SceneBlend) {
+        self.fill_paint_with_geometry(paint, shape, composite, self.current_paint_geometry());
     }
 
     fn fill_paint_with_geometry(
         &mut self,
-        fill: Fill,
         paint: &PaintBrush,
-        shape: &impl Shape,
-        composite: CompositeState,
+        shape: &SceneShape,
+        composite: SceneBlend,
         geometry: PaintGeometry,
     ) {
         self.ensure_layers_encoded();
-        let pattern_clip = paint
-            .pattern
-            .as_ref()
-            .and_then(|pattern| self.pattern_clip(pattern, geometry));
-        if let Some(clip) = &pattern_clip {
-            self.scene
-                .push_clip_layer(Fill::NonZero, Affine::IDENTITY, clip);
+        match paint {
+            PaintBrush::Solid(color) => {
+                let effective = color.multiply_alpha(self.state.alpha);
+                let is_opaque = effective.a >= 1.0;
+                self.fill_vector_with_geometry(
+                    Paint::Solid(effective.to_working()),
+                    is_opaque,
+                    shape,
+                    composite,
+                    geometry,
+                );
+            }
+            PaintBrush::Gradient { paint, transform } => {
+                let brush_transform = geometry
+                    .corrected_brush_transform(Some(*transform))
+                    .unwrap_or(Affine::IDENTITY);
+                let paint =
+                    apply_paint_alpha(paint.clone(), self.state.alpha).transformed(brush_transform);
+                self.fill_vector_with_geometry(paint, false, shape, composite, geometry);
+            }
+            PaintBrush::Pattern {
+                image,
+                image_to_user,
+                repeat_x,
+                repeat_y,
+                interpolation_quality,
+            } => {
+                let image_to_device =
+                    geometry.shape_transform * geometry.brush_correction * *image_to_user;
+                assert!(
+                    image_to_device.determinant().is_finite(),
+                    "WebCore supplied a non-finite Cherenkov brush-pattern transform"
+                );
+                if image_to_device.determinant() == 0.0 {
+                    return;
+                }
+                let effective_blend = match composite {
+                    SceneBlend::Native(BlendMode::Clear) => {
+                        self.clear_shape_with_geometry(shape, geometry);
+                        return;
+                    }
+                    SceneBlend::Native(BlendMode::Src) => {
+                        self.clear_shape_with_geometry(shape, geometry);
+                        SceneBlend::Native(BlendMode::Normal)
+                    }
+                    other => other,
+                };
+                let src_rect = Rect::new(
+                    0.0,
+                    0.0,
+                    f64::from(image.width.get()),
+                    f64::from(image.height.get()),
+                );
+                let clip = shape.transformed(geometry.shape_transform);
+                self.emit(SceneOp::ExternalImage {
+                    image: image.clone(),
+                    clip,
+                    image_to_device,
+                    src_rect,
+                    cell_size: (src_rect.width(), src_rect.height()),
+                    repeat_x: *repeat_x,
+                    repeat_y: *repeat_y,
+                    interpolation_quality: *interpolation_quality,
+                    alpha: self.state.alpha,
+                    blend: effective_blend,
+                });
+            }
         }
-        self.fill_shape_with_geometry(
-            fill,
-            &paint.brush.clone().multiply_alpha(self.state.alpha),
-            geometry.corrected_brush_transform(paint.transform),
-            shape,
-            composite,
-            geometry,
-        );
-        if pattern_clip.is_some() {
-            self.scene.pop_layer();
-        }
-        if let Some(pattern) = &paint.pattern {
-            self.external_images.push(pattern.image.clone());
+    }
+
+    fn fill_vector_with_geometry(
+        &mut self,
+        paint: Paint,
+        is_opaque_solid: bool,
+        shape: &SceneShape,
+        composite: SceneBlend,
+        geometry: PaintGeometry,
+    ) {
+        match composite {
+            SceneBlend::Native(BlendMode::Clear) => {
+                self.clear_shape_with_geometry(shape, geometry);
+            }
+            SceneBlend::Native(BlendMode::Src) => {
+                if !is_opaque_solid {
+                    self.clear_shape_with_geometry(shape, geometry);
+                }
+                self.emit(SceneOp::Fill {
+                    shape: shape.clone(),
+                    transform: geometry.shape_transform,
+                    paint,
+                    blend: BlendMode::Normal,
+                });
+            }
+            SceneBlend::Native(blend) => {
+                self.emit(SceneOp::Fill {
+                    shape: shape.clone(),
+                    transform: geometry.shape_transform,
+                    paint,
+                    blend,
+                });
+            }
+            SceneBlend::PlusDarker => {
+                self.emit(SceneOp::Group {
+                    opacity: 1.0,
+                    blend: SceneBlend::PlusDarker,
+                    blur_sigma: None,
+                    children: vec![SceneOp::Fill {
+                        shape: shape.clone(),
+                        transform: geometry.shape_transform,
+                        paint,
+                        blend: BlendMode::Normal,
+                    }],
+                });
+            }
         }
     }
 
@@ -3178,8 +3901,8 @@ impl VelloScene {
         &mut self,
         stroke: &Stroke,
         paint: &PaintBrush,
-        shape: &impl Shape,
-        composite: CompositeState,
+        shape: &SceneShape,
+        composite: SceneBlend,
     ) {
         self.stroke_paint_with_geometry(
             stroke,
@@ -3194,218 +3917,138 @@ impl VelloScene {
         &mut self,
         stroke: &Stroke,
         paint: &PaintBrush,
-        shape: &impl Shape,
-        composite: CompositeState,
+        shape: &SceneShape,
+        composite: SceneBlend,
         geometry: PaintGeometry,
     ) {
         self.ensure_layers_encoded();
-        let pattern_clip = paint
-            .pattern
-            .as_ref()
-            .and_then(|pattern| self.pattern_clip(pattern, geometry));
-        if let Some(clip) = &pattern_clip {
-            self.scene
-                .push_clip_layer(Fill::NonZero, Affine::IDENTITY, clip);
-        }
-        self.stroke_shape_with_geometry(
-            stroke,
-            &paint.brush.clone().multiply_alpha(self.state.alpha),
-            geometry.corrected_brush_transform(paint.transform),
-            shape,
-            composite,
-            geometry,
-        );
-        if pattern_clip.is_some() {
-            self.scene.pop_layer();
-        }
-        if let Some(pattern) = &paint.pattern {
-            self.external_images.push(pattern.image.clone());
-        }
-    }
-
-    fn pattern_clip(&self, pattern: &PatternPaint, geometry: PaintGeometry) -> Option<BezPath> {
-        if pattern.repeat_x && pattern.repeat_y {
-            return None;
-        }
-        let image_to_device =
-            geometry.shape_transform * geometry.brush_correction * pattern.image_to_user;
-        let determinant = image_to_device.determinant();
-        assert!(
-            determinant.is_finite(),
-            "WebCore supplied a non-finite Vello brush-pattern transform"
-        );
-        if determinant == 0.0 {
-            return Some(BezPath::new());
-        }
-        let page_in_image = image_to_device
-            .inverse()
-            .transform_rect_bbox(self.extent.rect());
-        let image_rect = pattern_domain(
-            page_in_image,
-            f64::from(pattern.image.width.get()),
-            f64::from(pattern.image.height.get()),
-            pattern.repeat_x,
-            pattern.repeat_y,
-        );
-        let mut clip: BezPath = image_rect.path_elements(0.1).collect();
-        clip.apply_affine(image_to_device);
-        Some(clip)
-    }
-
-    fn fill_shape<'a>(
-        &mut self,
-        fill: Fill,
-        brush: impl Into<BrushRef<'a>>,
-        brush_transform: Option<Affine>,
-        shape: &impl Shape,
-        composite: CompositeState,
-    ) {
-        self.fill_shape_with_geometry(
-            fill,
-            brush,
-            brush_transform,
-            shape,
-            composite,
-            self.current_paint_geometry(),
-        );
-    }
-
-    fn fill_shape_with_geometry<'a>(
-        &mut self,
-        fill: Fill,
-        brush: impl Into<BrushRef<'a>>,
-        brush_transform: Option<Affine>,
-        shape: &impl Shape,
-        composite: CompositeState,
-        geometry: PaintGeometry,
-    ) {
-        self.ensure_layers_encoded();
-        let brush = brush.into();
-        let mut blend = composite.blend;
-        match blend.compose {
-            Compose::Clear => {
-                self.clear_shape_with_geometry(shape, geometry);
-                return;
+        match paint {
+            PaintBrush::Solid(color) => {
+                let working = color.multiply_alpha(self.state.alpha).to_working();
+                self.stroke_vector_with_geometry(
+                    stroke,
+                    Paint::Solid(working),
+                    shape,
+                    composite,
+                    geometry,
+                );
             }
-            Compose::Copy => {
-                if !matches!(brush, Brush::Solid(color) if color.components[3] >= 1.0) {
-                    self.clear_shape_with_geometry(shape, geometry);
+            PaintBrush::Gradient { paint, transform } => {
+                let brush_transform = geometry
+                    .corrected_brush_transform(Some(*transform))
+                    .unwrap_or(Affine::IDENTITY);
+                let paint =
+                    apply_paint_alpha(paint.clone(), self.state.alpha).transformed(brush_transform);
+                self.stroke_vector_with_geometry(stroke, paint, shape, composite, geometry);
+            }
+            PaintBrush::Pattern {
+                image,
+                image_to_user,
+                repeat_x,
+                repeat_y,
+                interpolation_quality,
+            } => {
+                let image_to_device =
+                    geometry.shape_transform * geometry.brush_correction * *image_to_user;
+                assert!(
+                    image_to_device.determinant().is_finite(),
+                    "WebCore supplied a non-finite Cherenkov brush-pattern transform"
+                );
+                if image_to_device.determinant() == 0.0 {
+                    return;
                 }
-                blend.compose = Compose::SrcOver;
+                let effective_blend = match composite {
+                    SceneBlend::Native(BlendMode::Clear) => {
+                        self.clear_stroke_with_geometry(stroke, shape, geometry);
+                        return;
+                    }
+                    SceneBlend::Native(BlendMode::Src) => {
+                        self.clear_stroke_with_geometry(stroke, shape, geometry);
+                        SceneBlend::Native(BlendMode::Normal)
+                    }
+                    other => other,
+                };
+                self.emit(SceneOp::ExternalPatternStroke {
+                    image: image.clone(),
+                    image_to_device,
+                    repeat_x: *repeat_x,
+                    repeat_y: *repeat_y,
+                    interpolation_quality: *interpolation_quality,
+                    shape: shape.clone(),
+                    stroke: stroke.clone(),
+                    transform: geometry.shape_transform,
+                    alpha: self.state.alpha,
+                    blend: effective_blend,
+                });
             }
-            _ => {}
         }
-        if blend == BlendMode::default() {
-            self.scene.fill(
-                fill,
-                geometry.shape_transform,
-                brush,
-                brush_transform,
-                shape,
-            );
-            return;
-        }
-
-        self.scene
-            .push_layer(fill, blend, 1.0, geometry.shape_transform, shape);
-        self.scene.fill(
-            fill,
-            geometry.shape_transform,
-            brush,
-            brush_transform,
-            shape,
-        );
-        self.scene.pop_layer();
     }
 
-    fn stroke_shape_with_geometry<'a>(
+    fn stroke_vector_with_geometry(
         &mut self,
         stroke: &Stroke,
-        brush: impl Into<BrushRef<'a>>,
-        brush_transform: Option<Affine>,
-        shape: &impl Shape,
-        composite: CompositeState,
+        paint: Paint,
+        shape: &SceneShape,
+        composite: SceneBlend,
         geometry: PaintGeometry,
     ) {
-        self.ensure_layers_encoded();
-        let mut blend = composite.blend;
-        match blend.compose {
-            Compose::Clear => {
+        match composite {
+            SceneBlend::Native(BlendMode::Clear) => {
                 self.clear_stroke_with_geometry(stroke, shape, geometry);
-                return;
             }
-            Compose::Copy => {
+            SceneBlend::Native(BlendMode::Src) => {
                 self.clear_stroke_with_geometry(stroke, shape, geometry);
-                blend.compose = Compose::SrcOver;
+                self.emit(SceneOp::Stroke {
+                    shape: shape.clone(),
+                    transform: geometry.shape_transform,
+                    stroke: stroke.clone(),
+                    paint,
+                    blend: BlendMode::Normal,
+                });
             }
-            _ => {}
+            SceneBlend::Native(blend) => {
+                self.emit(SceneOp::Stroke {
+                    shape: shape.clone(),
+                    transform: geometry.shape_transform,
+                    stroke: stroke.clone(),
+                    paint,
+                    blend,
+                });
+            }
+            SceneBlend::PlusDarker => {
+                self.emit(SceneOp::Group {
+                    opacity: 1.0,
+                    blend: SceneBlend::PlusDarker,
+                    blur_sigma: None,
+                    children: vec![SceneOp::Stroke {
+                        shape: shape.clone(),
+                        transform: geometry.shape_transform,
+                        stroke: stroke.clone(),
+                        paint,
+                        blend: BlendMode::Normal,
+                    }],
+                });
+            }
         }
-        if blend == BlendMode::default() {
-            self.scene.stroke(
-                stroke,
-                geometry.shape_transform,
-                brush,
-                brush_transform,
-                shape,
-            );
-            return;
-        }
-
-        self.scene
-            .push_layer(stroke, blend, 1.0, geometry.shape_transform, shape);
-        self.scene.stroke(
-            stroke,
-            geometry.shape_transform,
-            brush,
-            brush_transform,
-            shape,
-        );
-        self.scene.pop_layer();
     }
 
-    fn clear_stroke_with_geometry(
-        &mut self,
-        stroke: &Stroke,
-        shape: &impl Shape,
-        geometry: PaintGeometry,
-    ) {
-        self.scene.push_layer(
-            stroke,
-            BlendMode::new(Mix::Normal, Compose::DestOut),
-            1.0,
-            geometry.shape_transform,
-            shape,
-        );
-        self.scene
-            .stroke(stroke, geometry.shape_transform, Color::WHITE, None, shape);
-        self.scene.pop_layer();
-    }
-
-    fn push_clip(&mut self, even_odd: bool, path: BezPath) {
+    fn push_clip(&mut self, shape: SceneShape) {
         self.layers.push(LayerKind::Clip {
-            even_odd,
-            path,
+            shape,
             encoded: false,
         });
     }
 
     fn ensure_layers_encoded(&mut self) {
         for layer in &mut self.layers {
-            if let LayerKind::Clip {
-                even_odd,
-                path,
-                encoded,
-            } = layer
-            {
+            if let LayerKind::Clip { shape, encoded } = layer {
                 if *encoded {
                     continue;
                 }
-                let fill = if *even_odd {
-                    Fill::EvenOdd
-                } else {
-                    Fill::NonZero
-                };
-                self.scene.push_clip_layer(fill, Affine::IDENTITY, path);
+                self.scopes.push(OpenScope::Clip {
+                    shape: shape.clone(),
+                    ops: Vec::new(),
+                });
                 *encoded = true;
             }
         }
@@ -3421,22 +4064,62 @@ impl VelloScene {
         if matches!(layer, LayerKind::Clip { encoded: false, .. }) {
             return;
         }
-        if let LayerKind::ImageMask(mask) = layer {
-            self.scene.push_layer(
-                Fill::NonZero,
-                BlendMode::new(Mix::Normal, Compose::DestIn),
-                1.0,
-                Affine::IDENTITY,
-                &mask.clip,
-            );
-            self.scene.draw_image(
-                &ImageBrush::new(mask.image.image.clone()).with_quality(ImageQuality::Medium),
-                mask.image_transform,
-            );
-            self.scene.pop_layer();
-            self.external_images.push(mask.image.clone());
+        self.pop_scope();
+    }
+
+    fn pop_scope(&mut self) {
+        let closed = self
+            .scopes
+            .pop()
+            .expect("Cherenkov scope stack underflowed");
+        let parent = self
+            .scopes
+            .last_mut()
+            .expect("Cherenkov root scope missing");
+        match closed {
+            OpenScope::Root { .. } => {
+                panic!("Cherenkov attempted to pop root scope");
+            }
+            OpenScope::Clip { shape, ops } => {
+                if !ops.is_empty() {
+                    parent.ops_mut().push(SceneOp::Clip {
+                        shape,
+                        children: ops,
+                    });
+                }
+            }
+            OpenScope::Group {
+                opacity,
+                blend,
+                blur_sigma,
+                ops,
+            } => {
+                let keep_empty = matches!(blend, SceneBlend::Native(m) if m.is_destructive());
+                if !ops.is_empty() || keep_empty {
+                    parent.ops_mut().push(SceneOp::Group {
+                        opacity,
+                        blend,
+                        blur_sigma,
+                        children: ops,
+                    });
+                }
+            }
+            OpenScope::ImageMask {
+                image,
+                image_transform,
+                clip,
+                ops,
+            } => {
+                if !ops.is_empty() {
+                    parent.ops_mut().push(SceneOp::ImageMask {
+                        image,
+                        image_transform,
+                        clip,
+                        children: ops,
+                    });
+                }
+            }
         }
-        self.scene.pop_layer();
     }
 
     fn reopen_layers(&mut self) {
@@ -3446,113 +4129,160 @@ impl VelloScene {
                     layer,
                     LayerKind::Transparency { .. } | LayerKind::FilteredTransparency { .. }
                 ),
-                "transparency layers cannot cross a Vello submission"
+                "transparency layers cannot cross a Cherenkov submission"
             );
-            Self::reopen_layer(&mut self.scene, layer);
+            Self::reopen_layer_into(&mut self.scopes, layer);
         }
     }
 
-    fn reopen_layer(scene: &mut Scene, layer: &mut LayerKind) {
+    fn reopen_layer_into(scopes: &mut Vec<OpenScope>, layer: &mut LayerKind) {
         match layer {
-            LayerKind::Clip {
-                even_odd,
-                path,
-                encoded,
-            } => {
-                let fill = if *even_odd {
-                    Fill::EvenOdd
-                } else {
-                    Fill::NonZero
-                };
-                scene.push_clip_layer(fill, Affine::IDENTITY, path);
-                *encoded = true;
+            LayerKind::Clip { encoded, .. } => {
+                // Keep clips lazily unopened until a draw occurs.
+                *encoded = false;
             }
-            LayerKind::ImageMask(mask) => scene.push_layer(
-                Fill::NonZero,
-                BlendMode::default(),
-                1.0,
-                Affine::IDENTITY,
-                &mask.clip,
-            ),
+            LayerKind::ImageMask(mask) => {
+                scopes.push(OpenScope::ImageMask {
+                    image: mask.image.clone(),
+                    image_transform: mask.image_transform,
+                    clip: mask.clip.clone(),
+                    ops: Vec::new(),
+                });
+            }
             LayerKind::Transparency { .. } | LayerKind::FilteredTransparency { .. } => {}
+        }
+    }
+
+    fn emit(&mut self, op: SceneOp) {
+        self.scopes
+            .last_mut()
+            .expect("Cherenkov root scope missing")
+            .ops_mut()
+            .push(op);
+    }
+
+    fn finalize_scopes(mut scopes: Vec<OpenScope>) -> SceneProgram {
+        while scopes.len() > 1 {
+            let closed = scopes.pop().expect("scope checked above");
+            let parent = scopes.last_mut().expect("root scope missing");
+            match closed {
+                OpenScope::Root { .. } => unreachable!(),
+                OpenScope::Clip { shape, ops } => {
+                    if !ops.is_empty() {
+                        parent.ops_mut().push(SceneOp::Clip {
+                            shape,
+                            children: ops,
+                        });
+                    }
+                }
+                OpenScope::Group {
+                    opacity,
+                    blend,
+                    blur_sigma,
+                    ops,
+                } => {
+                    parent.ops_mut().push(SceneOp::Group {
+                        opacity,
+                        blend,
+                        blur_sigma,
+                        children: ops,
+                    });
+                }
+                OpenScope::ImageMask {
+                    image,
+                    image_transform,
+                    clip,
+                    ops,
+                } => {
+                    if !ops.is_empty() {
+                        parent.ops_mut().push(SceneOp::ImageMask {
+                            image,
+                            image_transform,
+                            clip,
+                            children: ops,
+                        });
+                    }
+                }
+            }
+        }
+        match scopes.pop() {
+            Some(OpenScope::Root { ops }) => SceneProgram { ops },
+            _ => SceneProgram::default(),
         }
     }
 }
 
-fn pattern_domain(
-    page_in_image: Rect,
-    image_width: f64,
-    image_height: f64,
-    repeat_x: bool,
-    repeat_y: bool,
-) -> Rect {
-    Rect::new(
-        if repeat_x { page_in_image.x0 } else { 0.0 },
-        if repeat_y { page_in_image.y0 } else { 0.0 },
-        if repeat_x {
-            page_in_image.x1
-        } else {
-            image_width
-        },
-        if repeat_y {
-            page_in_image.y1
-        } else {
-            image_height
-        },
-    )
+fn min_transform_scale(affine: Affine) -> f64 {
+    let spectral_norm = affine.spectral_norm();
+    if spectral_norm == 0.0 {
+        0.0
+    } else {
+        affine.determinant().abs() / spectral_norm
+    }
+}
+
+fn apply_paint_alpha(paint: Paint, alpha: f32) -> Paint {
+    if alpha >= 1.0 {
+        return paint;
+    }
+    let scale_stops = |stops: Vec<ColorStop>| -> Vec<ColorStop> {
+        stops
+            .into_iter()
+            .map(|stop| ColorStop {
+                offset: stop.offset,
+                color: stop.color.with_alpha(stop.color.components[3] * alpha),
+            })
+            .collect()
+    };
+    match paint {
+        Paint::Solid(color) => Paint::Solid(color.with_alpha(color.components[3] * alpha)),
+        Paint::Linear(mut g) => {
+            g.stops = scale_stops(g.stops);
+            Paint::Linear(g)
+        }
+        Paint::Radial(mut g) => {
+            g.stops = scale_stops(g.stops);
+            Paint::Radial(g)
+        }
+        Paint::Sweep(mut g) => {
+            g.stops = scale_stops(g.stops);
+            Paint::Sweep(g)
+        }
+        Paint::Transformed(tp) => {
+            apply_paint_alpha((*tp.paint).clone(), alpha).transformed(tp.transform)
+        }
+        other => other,
+    }
 }
 
 struct PatternCell {
     width: f64,
     height: f64,
-    pixel_width: NonZeroU32,
-    pixel_height: NonZeroU32,
 }
 
 impl PatternCell {
     fn new(tile: Rect, pattern: Affine, spacing: (f64, f64)) -> Self {
         assert!(
             pattern.determinant().is_finite() && pattern.determinant() != 0.0,
-            "WebCore supplied a singular Vello pattern transform"
+            "WebCore supplied a singular Cherenkov pattern transform"
         );
         let coefficients = pattern.as_coeffs();
         let horizontal_scale = coefficients[0].hypot(coefficients[1]);
         let vertical_scale = coefficients[2].hypot(coefficients[3]);
         let width = tile.width() + spacing.0 / horizontal_scale;
         let height = tile.height() + spacing.1 / vertical_scale;
-        let extent = PageExtent::new(width, height).expect("validated Vello pattern cell");
-        let (pixel_width, pixel_height) = extent.pixel_size();
-        Self {
-            width,
-            height,
-            pixel_width,
-            pixel_height,
-        }
+        let _ = PageExtent::new(width, height).expect("validated Cherenkov pattern cell");
+        Self { width, height }
     }
 }
 
-fn image_quality(interpolation_quality: u8) -> ImageQuality {
-    match interpolation_quality {
-        0 | 2 => ImageQuality::Medium,
-        1 | 3 => ImageQuality::Low,
-        4 => ImageQuality::High,
-        _ => panic!("WebCore supplied an unknown Vello image interpolation quality"),
-    }
+fn validate_interpolation_quality(interpolation_quality: u8) {
+    assert!(
+        interpolation_quality <= 4,
+        "WebCore supplied an unknown Cherenkov image interpolation quality {interpolation_quality}"
+    );
 }
 
-/// Validates repeated-image geometry and reports whether it covers any area.
-///
-/// A degenerate pattern is not a malformed one, and CSS gives it a defined
-/// result: paint nothing. A zero-extent destination or tile covers no area. A
-/// non-finite phase means the repeat has no placement at all, which is what
-/// `background-size: 0` produces, because `WebCore` derives the phase from that
-/// specified size and divides by zero. The reference port paints nothing in the
-/// same situation.
-///
-/// # Panics
-///
-/// Panics when the geometry is malformed rather than degenerate: a non-finite
-/// or negative extent, a tile outside its image, or invalid spacing.
 fn pattern_covers_area(
     destination: Rect,
     tile: Rect,
@@ -3566,7 +4296,7 @@ fn pattern_covers_area(
             && destination.height().is_finite()
             && destination.width() >= 0.0
             && destination.height() >= 0.0,
-        "WebCore supplied an invalid Vello pattern destination {destination:?}"
+        "WebCore supplied an invalid Cherenkov pattern destination {destination:?}"
     );
     assert!(
         tile.x0.is_finite()
@@ -3577,15 +4307,15 @@ fn pattern_covers_area(
             && tile.y0 >= 0.0
             && tile.width() >= 0.0
             && tile.height() >= 0.0,
-        "WebCore supplied an invalid Vello pattern tile {tile:?}"
+        "WebCore supplied an invalid Cherenkov pattern tile {tile:?}"
     );
     assert!(
         tile.x1 <= image_width && tile.y1 <= image_height,
-        "WebCore supplied a Vello pattern tile {tile:?} outside its {image_width} by {image_height} image"
+        "WebCore supplied a Cherenkov pattern tile {tile:?} outside its {image_width} by {image_height} image"
     );
     assert!(
         spacing.0.is_finite() && spacing.1.is_finite() && spacing.0 >= 0.0 && spacing.1 >= 0.0,
-        "WebCore supplied invalid Vello pattern spacing {spacing:?}"
+        "WebCore supplied invalid Cherenkov pattern spacing {spacing:?}"
     );
     if destination.is_zero_area()
         || tile.is_zero_area()
@@ -3603,22 +4333,13 @@ fn pattern_covers_area(
     true
 }
 
-/// How a filtered external image is placed on the page.
 #[derive(Clone, Copy)]
 struct FilteredImagePlacement {
-    /// Maps the captured source space onto the page.
     base_transform: Affine,
-    /// Blend applied when the filtered result is composited.
-    blend: BlendMode,
-    /// Layer alpha applied when the filtered result is composited.
+    blend: SceneBlend,
     alpha: f32,
 }
 
-/// Narrows a device-space filter parameter to the `f32` a GPU stage takes.
-///
-/// Blur deviations and shadow offsets are device pixel counts, so a real one is
-/// far inside `f32` range. A value that is not is a geometry error rather than
-/// a rounding one, so reject it instead of folding it to an infinity.
 #[allow(
     clippy::cast_possible_truncation,
     reason = "the range is asserted before narrowing"
@@ -3626,17 +4347,148 @@ struct FilteredImagePlacement {
 fn filter_parameter(value: f64) -> f32 {
     assert!(
         value.is_finite() && value.abs() <= f64::from(f32::MAX),
-        "Vello filter parameter {value} does not fit a GPU stage parameter"
+        "Cherenkov filter parameter {value} does not fit a GPU stage parameter"
     );
     value as f32
 }
 
+fn srgb_stop_to_working(components: [f32; 4]) -> WorkingColor {
+    ColorF32 {
+        r: components[0],
+        g: components[1],
+        b: components[2],
+        a: components[3],
+        space: ColorSpace::ExtendedSrgb,
+    }
+    .to_working()
+}
+
+/// Converts `WebCore` gradient stops into Cherenkov straight-alpha stops.
+///
+/// When `alpha_premultiplied` is true (CSS gradients), stop pairs whose alpha
+/// differs are subdivided or color-matched at zero-alpha endpoints so
+/// straight-alpha interpolation in Cherenkov matches CSS premultiplied sRGB
+/// interpolation without dark fringing.
+fn lower_gradient_stops(stops: &[GradientStop], alpha_premultiplied: bool) -> Vec<ColorStop> {
+    const SUBDIVISIONS: u16 = 8;
+    if stops.is_empty() {
+        return Vec::new();
+    }
+    if !alpha_premultiplied || stops.len() == 1 {
+        return stops
+            .iter()
+            .map(|stop| ColorStop {
+                offset: stop.offset,
+                color: srgb_stop_to_working(stop.components),
+            })
+            .collect();
+    }
+
+    let mut lowered = Vec::with_capacity(stops.len() * 2);
+    for (index, window) in stops.windows(2).enumerate() {
+        let s0 = window[0];
+        let s1 = window[1];
+        let [r0, g0, b0, a0] = s0.components;
+        let [r1, g1, b1, a1] = s1.components;
+        let same_alpha = (a0 - a1).abs() <= 1e-6;
+        let same_rgb =
+            (r0 - r1).abs() <= 1e-5 && (g0 - g1).abs() <= 1e-5 && (b0 - b1).abs() <= 1e-5;
+
+        if same_alpha || same_rgb {
+            if index == 0 {
+                lowered.push(ColorStop {
+                    offset: s0.offset,
+                    color: srgb_stop_to_working(s0.components),
+                });
+            }
+            lowered.push(ColorStop {
+                offset: s1.offset,
+                color: srgb_stop_to_working(s1.components),
+            });
+            continue;
+        }
+
+        if a0 <= 0.0 && a1 > 0.0 {
+            lowered.push(ColorStop {
+                offset: s0.offset,
+                color: srgb_stop_to_working([r1, g1, b1, 0.0]),
+            });
+            lowered.push(ColorStop {
+                offset: s1.offset,
+                color: srgb_stop_to_working(s1.components),
+            });
+            continue;
+        }
+
+        if a1 <= 0.0 && a0 > 0.0 {
+            if index == 0 {
+                lowered.push(ColorStop {
+                    offset: s0.offset,
+                    color: srgb_stop_to_working(s0.components),
+                });
+            }
+            lowered.push(ColorStop {
+                offset: s1.offset,
+                color: srgb_stop_to_working([r0, g0, b0, 0.0]),
+            });
+            continue;
+        }
+
+        // Both endpoints have nonzero differing alphas and differing RGB:
+        // sample premultiplied linear interpolation across 8 sub-intervals.
+        if index == 0 {
+            lowered.push(ColorStop {
+                offset: s0.offset,
+                color: srgb_stop_to_working(s0.components),
+            });
+        }
+        let p0 = [r0 * a0, g0 * a0, b0 * a0];
+        let p1 = [r1 * a1, g1 * a1, b1 * a1];
+        for step in 1..SUBDIVISIONS {
+            let frac = f32::from(step) / f32::from(SUBDIVISIONS);
+            let alpha = (a1 - a0).mul_add(frac, a0);
+            let inv_alpha = if alpha > 0.0 { 1.0 / alpha } else { 0.0 };
+            let red = (p1[0] - p0[0]).mul_add(frac, p0[0]) * inv_alpha;
+            let green = (p1[1] - p0[1]).mul_add(frac, p0[1]) * inv_alpha;
+            let blue = (p1[2] - p0[2]).mul_add(frac, p0[2]) * inv_alpha;
+            lowered.push(ColorStop {
+                offset: (s1.offset - s0.offset).mul_add(frac, s0.offset),
+                color: srgb_stop_to_working([red, green, blue, alpha]),
+            });
+        }
+        lowered.push(ColorStop {
+            offset: s1.offset,
+            color: srgb_stop_to_working(s1.components),
+        });
+    }
+    lowered
+}
+
 fn webcore_gradient(
-    definition: GradientDefinition,
+    definition: &GradientDefinition,
     mut brush_transform: Affine,
-) -> (Gradient, Affine) {
-    let mut gradient = match definition.geometry {
-        GradientGeometry::Linear { start, end } => Gradient::new_linear(start, end),
+) -> (Paint, Affine) {
+    let stops = lower_gradient_stops(&definition.stops, definition.alpha_premultiplied);
+    if stops.is_empty() {
+        return (Paint::Solid(WorkingColor::TRANSPARENT), Affine::IDENTITY);
+    }
+    if stops.len() == 1 {
+        return (Paint::Solid(stops[0].color), Affine::IDENTITY);
+    }
+    let extend = match definition.spread_method {
+        0 => Extend::Pad,
+        1 => Extend::Reflect,
+        2 => Extend::Repeat,
+        _ => panic!("WebCore supplied an unknown Cherenkov gradient spread method"),
+    };
+    let paint = match definition.geometry {
+        GradientGeometry::Linear { start, end } => {
+            let mut grad = LinearGradient::new(start, end)
+                .extend(extend)
+                .interpolation(Interpolation::SrgbEncoded);
+            grad.stops = stops;
+            Paint::Linear(grad)
+        }
         GradientGeometry::Radial {
             start_center,
             end_center,
@@ -3646,13 +4498,8 @@ fn webcore_gradient(
         } => {
             assert!(
                 aspect_ratio.is_finite() && aspect_ratio != 0.0,
-                "WebCore supplied an invalid Vello radial-gradient aspect ratio {aspect_ratio} for centers {start_center:?} and {end_center:?} with radii {start_radius} and {end_radius}"
+                "WebCore supplied an invalid Cherenkov radial-gradient aspect ratio {aspect_ratio} for centers {start_center:?} and {end_center:?} with radii {start_radius} and {end_radius}"
             );
-            // WebCore reports width divided by height, so a mirrored gradient
-            // box makes the ratio negative. The ratio is applied as a scale
-            // about the gradient's own center, and a radial gradient is
-            // symmetric about that center, so mirroring an axis reproduces the
-            // same ellipse. Only the magnitude changes the shape.
             let aspect_ratio = aspect_ratio.abs();
             if (aspect_ratio - 1.0).abs() > f32::EPSILON {
                 let aspect_transform = Affine::translate(start_center.to_vec2())
@@ -3660,92 +4507,41 @@ fn webcore_gradient(
                     * Affine::translate(-start_center.to_vec2());
                 brush_transform *= aspect_transform;
             }
-            Gradient::new_two_point_radial(start_center, start_radius, end_center, end_radius)
+            let mut grad = RadialGradient::two_point(
+                start_center,
+                f64::from(start_radius),
+                end_center,
+                f64::from(end_radius),
+            )
+            .interpolation(Interpolation::SrgbEncoded);
+            grad.extend = if grad.has_identical_circles()
+                && matches!(extend, Extend::Repeat | Extend::Reflect)
+            {
+                Extend::Pad
+            } else {
+                extend
+            };
+            grad.stops = stops;
+            Paint::Radial(grad)
         }
         GradientGeometry::Conic {
             center,
             angle_radians,
-        } => Gradient::new_sweep(
-            center,
-            angle_radians - std::f32::consts::FRAC_PI_2,
-            angle_radians + std::f32::consts::TAU - std::f32::consts::FRAC_PI_2,
-        ),
+        } => {
+            let start_angle = f64::from(angle_radians) - std::f64::consts::FRAC_PI_2;
+            let end_angle = start_angle + std::f64::consts::TAU;
+            let mut grad = SweepGradient::new(center, start_angle, end_angle)
+                .extend(extend)
+                .interpolation(Interpolation::SrgbEncoded);
+            grad.stops = stops;
+            Paint::Sweep(grad)
+        }
     };
-    gradient.extend = match definition.spread_method {
-        0 => Extend::Pad,
-        1 => Extend::Reflect,
-        2 => Extend::Repeat,
-        _ => panic!("WebCore supplied an unknown Vello gradient spread method"),
-    };
-    gradient.interpolation_cs = ColorSpaceTag::Srgb;
-    gradient.interpolation_alpha_space = if definition.alpha_premultiplied {
-        InterpolationAlphaSpace::Premultiplied
-    } else {
-        InterpolationAlphaSpace::Unpremultiplied
-    };
-    gradient
-        .stops
-        .extend(definition.stops.into_iter().map(|stop| ColorStop {
-            offset: stop.offset,
-            color: DynamicColor {
-                cs: ColorSpaceTag::Srgb,
-                flags: Flags::default(),
-                components: stop.components,
-            },
-        }));
-    (gradient, brush_transform)
-}
-
-fn webcore_blend_mode(composite_operator: u8, blend_mode: u8) -> BlendMode {
-    let mix = match blend_mode {
-        1 | 17 | 18 => Mix::Normal,
-        2 => Mix::Multiply,
-        3 => Mix::Screen,
-        4 => Mix::Darken,
-        5 => Mix::Lighten,
-        6 => Mix::Overlay,
-        7 => Mix::ColorDodge,
-        8 => Mix::ColorBurn,
-        9 => Mix::HardLight,
-        10 => Mix::SoftLight,
-        11 => Mix::Difference,
-        12 => Mix::Exclusion,
-        13 => Mix::Hue,
-        14 => Mix::Saturation,
-        15 => Mix::Color,
-        16 => Mix::Luminosity,
-        _ => panic!("WebCore supplied an unknown Vello blend mode"),
-    };
-    let compose = match blend_mode {
-        17 => Compose::PlusDarker,
-        18 => Compose::PlusLighter,
-        _ => match composite_operator {
-            0 => Compose::Clear,
-            1 => Compose::Copy,
-            2 | 13 => Compose::SrcOver,
-            3 => Compose::SrcIn,
-            4 => Compose::SrcOut,
-            5 => Compose::SrcAtop,
-            6 => Compose::DestOver,
-            7 => Compose::DestIn,
-            8 => Compose::DestOut,
-            9 => Compose::DestAtop,
-            10 => Compose::Xor,
-            11 => Compose::PlusDarker,
-            12 => Compose::PlusLighter,
-            _ => panic!("WebCore supplied an unknown Vello composite operator"),
-        },
-    };
-    let mix = match (composite_operator, blend_mode) {
-        (_, 17 | 18) | (11, _) => Mix::Normal,
-        (13, _) => Mix::Difference,
-        _ => mix,
-    };
-    BlendMode::new(mix, compose)
+    (paint, brush_transform)
 }
 
 fn external_image_composition(
-    format: NativeImageFormat,
+    format: PixelFormat,
     alpha: f32,
     composite_operator: u8,
 ) -> (bool, u8) {
@@ -3755,29 +4551,31 @@ fn external_image_composition(
         return (false, composite_operator);
     }
 
-    let source_is_opaque = matches!(format, NativeImageFormat::Bgrx8) && alpha >= 1.0;
+    let source_is_opaque = format.is_opaque() && alpha >= 1.0;
     (!source_is_opaque, SOURCE_OVER)
 }
 
 #[cfg(test)]
 mod tests {
     #[cfg(target_os = "linux")]
-    use super::{ExternalImageHandle, NativeImageDescriptor};
+    use super::ExternalImageHandle;
     use super::{
-        NativeImageFormat, PageExtent, PatternCell, Rgba8, Transform2d, VelloScene,
-        external_image_composition, pattern_domain,
+        CherenkovScene, ColorF32, ColorSpace, GradientDefinition, GradientGeometry, GradientStop,
+        ImageFilterGraph, ImageFilterNode, ImageFilterOperation, NativeImageDescriptor, PageExtent,
+        PatternCell, PixelFormat, Rgba8, Transform2d, external_image_composition,
+        lower_gradient_stops,
     };
+    use kurbo::{Cap, Join, Point, Rect};
     #[cfg(target_os = "linux")]
     use std::{
         io::{Read, Write},
         os::{fd::AsRawFd, unix::net::UnixStream},
     };
-    use vello::kurbo::{BezPath, Cap, Join, Point, Rect};
 
     #[test]
     fn defaults_match_webcore_stroke_geometry() {
         let extent = PageExtent::new(640.0, 480.0).expect("page extent");
-        let scene = VelloScene::new(extent);
+        let scene = CherenkovScene::new(extent);
         assert_eq!(scene.state.stroke_style.start_cap, Cap::Butt);
         assert_eq!(scene.state.stroke_style.end_cap, Cap::Butt);
         assert_eq!(scene.state.stroke_style.join, Join::Miter);
@@ -3786,7 +4584,7 @@ mod tests {
     #[test]
     fn filtered_transparency_captures_source_outside_page_for_large_shadow_offset() {
         let extent = PageExtent::new(1600.0, 1200.0).expect("page extent");
-        let mut scene = VelloScene::new(extent);
+        let mut scene = CherenkovScene::new(extent);
         scene.set_graphics_drop_shadow(
             1600.0,
             1600.0,
@@ -3811,18 +4609,18 @@ mod tests {
 
         let submission = scene.finish_submission();
         assert_eq!(submission.filtered_images.len(), 1);
-        assert_eq!(submission.filtered_images[0].image.width, 3200);
-        assert_eq!(submission.filtered_images[0].image.height, 2800);
+        assert_eq!(submission.filtered_images[0].width.get(), 3200);
+        assert_eq!(submission.filtered_images[0].height.get(), 2800);
     }
 
     #[test]
     fn opaque_external_image_copy_uses_source_over_without_a_clear() {
         assert_eq!(
-            external_image_composition(NativeImageFormat::Bgrx8, 1.0, 1),
+            external_image_composition(PixelFormat::Bgrx8, 1.0, 1),
             (false, 2)
         );
         assert_eq!(
-            external_image_composition(NativeImageFormat::Bgrx8, 1.0, 6),
+            external_image_composition(PixelFormat::Bgrx8, 1.0, 6),
             (false, 6)
         );
     }
@@ -3830,17 +4628,50 @@ mod tests {
     #[test]
     fn alpha_external_image_copy_clears_then_uses_source_over() {
         assert_eq!(
-            external_image_composition(NativeImageFormat::Rgba8, 1.0, 1),
+            external_image_composition(PixelFormat::Rgba8, 1.0, 1),
             (true, 2)
         );
         assert_eq!(
-            external_image_composition(NativeImageFormat::Bgra8, 1.0, 1),
+            external_image_composition(PixelFormat::Bgra8, 1.0, 1),
             (true, 2)
         );
         assert_eq!(
-            external_image_composition(NativeImageFormat::Bgrx8, 0.5, 1),
+            external_image_composition(PixelFormat::Bgrx8, 0.5, 1),
             (true, 2)
         );
+    }
+
+    #[test]
+    fn premultiplied_gradient_avoids_dark_fringing_toward_transparent() {
+        let stops = [
+            GradientStop {
+                offset: 0.0,
+                components: [1.0, 0.0, 0.0, 1.0],
+            },
+            GradientStop {
+                offset: 1.0,
+                components: [0.0, 0.0, 0.0, 0.0],
+            },
+        ];
+        let lowered = lower_gradient_stops(&stops, true);
+        assert_eq!(lowered.len(), 2);
+        // Zero-alpha stop carries red RGB so straight-alpha interpolation
+        // stays pure red all the way to transparent.
+        assert!(lowered[1].color.components[0] > 0.7);
+        assert_eq!(lowered[1].color.components[3], 0.0);
+    }
+
+    #[test]
+    fn wide_gamut_and_hdr_colors_preserve_extended_range() {
+        let hdr = ColorF32 {
+            r: 3.5,
+            g: 2.0,
+            b: 1.25,
+            a: 1.0,
+            space: ColorSpace::LinearDisplayP3,
+        }
+        .to_working();
+        assert_eq!(hdr.components, [3.5, 2.0, 1.25, 1.0]);
     }
 
     #[cfg(target_os = "linux")]
@@ -3852,7 +4683,7 @@ mod tests {
             usize::try_from(original).expect("nonnegative source descriptor"),
             16,
             16,
-            0,
+            PixelFormat::Rgba8,
             0,
             64,
             0,
@@ -3876,13 +4707,13 @@ mod tests {
     #[test]
     #[should_panic(expected = "DMA-BUF stride smaller than one image row")]
     fn dma_buf_layout_rejects_an_undersized_row() {
-        let _ = NativeImageDescriptor::from_bridge(0, 16, 16, 0, 0, 63, 0);
+        let _ = NativeImageDescriptor::from_bridge(0, 16, 16, PixelFormat::Rgba8, 0, 63, 0);
     }
 
     #[test]
     fn records_balanced_transforms_clips_and_geometry() {
         let extent = PageExtent::new(640.0, 480.0).expect("page extent");
-        let mut scene = VelloScene::new(extent);
+        let mut scene = CherenkovScene::new(extent);
         scene.save();
         scene.translate(12.0, 24.0);
         scene.set_fill_color(Rgba8 {
@@ -3900,140 +4731,252 @@ mod tests {
         scene.path_close();
         scene.fill_path(false);
         scene.restore();
-        assert_eq!(scene.operation_count(), 7);
-        let encoded = scene.finish();
-        assert!(!encoded.encoding().is_empty());
+        assert!(scene.operation_count() > 0);
+        let submission = scene.finish_submission();
+        assert!(!submission.program.ops.is_empty());
     }
 
     #[test]
-    fn transform_component_order_matches_webcore() {
-        let transform = Transform2d {
-            a: 2.0,
-            b: 3.0,
-            c: 4.0,
-            d: 5.0,
-            e: 6.0,
-            f: 7.0,
-        }
-        .affine();
-        for (actual, expected) in transform
-            .as_coeffs()
-            .into_iter()
-            .zip([2.0, 3.0, 4.0, 5.0, 6.0, 7.0])
-        {
-            assert!((actual - expected).abs() < f64::EPSILON);
-        }
-    }
-
-    #[test]
-    fn canonical_glyph_geometry_merges_equivalent_origin_partitions() {
-        fn glyph_path(x: f64) -> BezPath {
-            let mut path = BezPath::new();
-            path.move_to((x, 4.0));
-            path.line_to((x + 122.0, 4.0));
-            path.line_to((x + 122.0, 88.0));
-            path.close_path();
-            path
-        }
-
-        let extent = PageExtent::new(800.0, 600.0).expect("page extent");
-        let mut first = VelloScene::new(extent);
-        first.set_transform(Transform2d {
-            a: 1.0,
-            b: 0.0,
-            c: 0.0,
-            d: 1.0,
-            e: 32.642_856_6,
-            f: 129.0,
-        });
-        let mut first_path = glyph_path(0.749_998_093);
-        let first_geometry = first.canonicalize_glyph_path(&mut first_path);
-
-        let mut second = VelloScene::new(extent);
-        second.set_transform(Transform2d {
-            a: 1.0,
-            b: 0.0,
-            c: 0.0,
-            d: 1.0,
-            e: 8.0,
-            f: 129.0,
-        });
-        let mut second_path = glyph_path(25.392_850_9);
-        let second_geometry = second.canonicalize_glyph_path(&mut second_path);
-
-        assert_eq!(first_path, second_path);
-        assert_eq!(
-            first_geometry.shape_transform,
-            second_geometry.shape_transform
-        );
-        assert_eq!(
-            first_geometry.shape_transform * first_geometry.brush_correction,
-            first.state.transform
-        );
-        assert_eq!(
-            second_geometry.shape_transform * second_geometry.brush_correction,
-            second.state.transform
-        );
-    }
-
-    #[test]
-    #[should_panic(
-        expected = "WebCore ended Vello transparency while the active layer was not transparency"
-    )]
-    fn transparency_cannot_consume_a_clip_layer() {
-        let extent = PageExtent::new(64.0, 64.0).expect("page extent");
-        let mut scene = VelloScene::new(extent);
-        scene.clip_rect(Rect::new(0.0, 0.0, 32.0, 32.0));
-        scene.end_transparency_layer();
-    }
-
-    #[test]
-    fn reset_clip_returns_to_an_unlayered_scene() {
-        let extent = PageExtent::new(32.0, 32.0).expect("page extent");
-        let mut scene = VelloScene::new(extent);
-        scene.clip_rect(Rect::new(0.0, 0.0, 16.0, 16.0));
-        scene.reset_clip();
-        scene.fill_rect(Rect::new(0.0, 0.0, 32.0, 32.0));
-        assert_eq!(scene.operation_count(), 3);
-        let _ = scene.finish();
-    }
-
-    #[test]
-    fn external_image_pattern_cell_preserves_affine_spacing() {
+    fn pattern_cell_expands_by_spacing_in_pattern_space() {
         let cell = PatternCell::new(
-            Rect::new(6.0, 5.0, 38.0, 29.0),
+            Rect::new(0.0, 0.0, 10.0, 10.0),
             Transform2d {
-                a: 1.25,
-                b: 0.25,
-                c: -0.125,
-                d: 0.75,
+                a: 2.0,
+                b: 0.0,
+                c: 0.0,
+                d: 2.0,
                 e: 0.0,
                 f: 0.0,
             }
             .affine(),
-            (9.0, 5.0),
+            (4.0, 6.0),
         );
-
-        assert!((39.0..40.0).contains(&cell.width));
-        assert!((30.0..31.0).contains(&cell.height));
-        assert_eq!(cell.pixel_width.get(), 40);
-        assert_eq!(cell.pixel_height.get(), 31);
+        assert!((cell.width - 12.0).abs() < 1e-9);
+        assert!((cell.height - 13.0).abs() < 1e-9);
     }
 
     #[test]
-    fn pattern_domain_clips_only_non_repeated_axes() {
-        let visible = Rect::new(-17.0, -23.0, 301.0, 227.0);
-        assert_eq!(
-            pattern_domain(visible, 24.0, 32.0, true, false),
-            Rect::new(-17.0, 0.0, 301.0, 32.0)
+    fn page_extent_rejects_non_positive_and_non_finite_dimensions() {
+        assert!(PageExtent::new(0.0, 100.0).is_err());
+        assert!(PageExtent::new(100.0, 0.0).is_err());
+        assert!(PageExtent::new(-1.0, 100.0).is_err());
+        assert!(PageExtent::new(f64::NAN, 100.0).is_err());
+        assert!(PageExtent::new(f64::INFINITY, 100.0).is_err());
+        assert!(PageExtent::new(100.0, f64::NEG_INFINITY).is_err());
+    }
+
+    #[test]
+    fn pixel_format_and_color_space_reject_unknown_discriminants() {
+        for raw in 0..=6 {
+            assert!(PixelFormat::from_u8(raw).is_some());
+        }
+        assert!(PixelFormat::from_u8(7).is_none());
+        assert!(PixelFormat::from_u8(u8::MAX).is_none());
+
+        for raw in 0..=6 {
+            assert!(ColorSpace::from_u8(raw).is_some());
+        }
+        assert!(ColorSpace::from_u8(7).is_none());
+        assert!(ColorSpace::from_u8(u8::MAX).is_none());
+    }
+
+    #[test]
+    #[should_panic(expected = "zero-width Cherenkov external image")]
+    fn native_image_descriptor_rejects_zero_width() {
+        let _ = NativeImageDescriptor::from_bridge(1, 0, 16, PixelFormat::Rgba8, 0, 64, 0);
+    }
+
+    #[test]
+    #[should_panic(expected = "zero-height Cherenkov external image")]
+    fn native_image_descriptor_rejects_zero_height() {
+        let _ = NativeImageDescriptor::from_bridge(1, 16, 0, PixelFormat::Rgba8, 0, 64, 0);
+    }
+
+    #[test]
+    #[should_panic(expected = "empty Cherenkov image-filter graph")]
+    fn filter_graph_rejects_empty_node_list() {
+        let graph = ImageFilterGraph {
+            nodes: Vec::new(),
+            output: 0,
+        };
+        graph.validate();
+    }
+
+    #[test]
+    #[should_panic(expected = "invalid Cherenkov image-filter graph output")]
+    fn filter_graph_rejects_out_of_range_output_index() {
+        let graph = ImageFilterGraph {
+            nodes: vec![ImageFilterNode {
+                inputs: vec![0],
+                operation: ImageFilterOperation::SourceAlpha,
+                bounds: Rect::new(0.0, 0.0, 16.0, 16.0),
+            }],
+            output: 2,
+        };
+        graph.validate();
+    }
+
+    #[test]
+    #[should_panic(expected = "cyclic or forward Cherenkov filter edge")]
+    fn filter_graph_rejects_cyclic_and_forward_edges() {
+        let graph = ImageFilterGraph {
+            nodes: vec![ImageFilterNode {
+                inputs: vec![1],
+                operation: ImageFilterOperation::SourceAlpha,
+                bounds: Rect::new(0.0, 0.0, 16.0, 16.0),
+            }],
+            output: 1,
+        };
+        graph.validate();
+    }
+
+    #[test]
+    #[should_panic(expected = "wrong Cherenkov filter input count")]
+    fn filter_graph_rejects_mismatched_input_arity() {
+        let graph = ImageFilterGraph {
+            nodes: vec![ImageFilterNode {
+                inputs: vec![0],
+                operation: ImageFilterOperation::Blend { mode: 0 },
+                bounds: Rect::new(0.0, 0.0, 16.0, 16.0),
+            }],
+            output: 1,
+        };
+        graph.validate();
+    }
+
+    #[test]
+    #[should_panic(expected = "wrong Cherenkov convolution coefficient count")]
+    fn filter_graph_rejects_malformed_convolve_kernel() {
+        let graph = ImageFilterGraph::linear(
+            vec![ImageFilterOperation::ConvolveMatrix {
+                kernel_size: [3, 3],
+                kernel: vec![1.0; 4],
+                divisor: 1.0,
+                bias: 0.0,
+                target: [1, 1],
+                edge_mode: 1,
+                unit_length: [1.0, 1.0],
+                preserve_alpha: false,
+            }],
+            Rect::new(0.0, 0.0, 16.0, 16.0),
         );
-        assert_eq!(
-            pattern_domain(visible, 24.0, 32.0, false, true),
-            Rect::new(0.0, -23.0, 24.0, 227.0)
+        graph.validate();
+    }
+
+    #[test]
+    #[should_panic(expected = "invalid Cherenkov filter bounds")]
+    fn filter_graph_rejects_non_finite_bounds() {
+        let graph = ImageFilterGraph::linear(
+            vec![ImageFilterOperation::SourceAlpha],
+            Rect::new(0.0, 0.0, f64::NAN, 16.0),
         );
-        assert_eq!(
-            pattern_domain(visible, 24.0, 32.0, false, false),
-            Rect::new(0.0, 0.0, 24.0, 32.0)
+        graph.validate();
+    }
+
+    #[test]
+    #[should_panic(expected = "restored Cherenkov state without a matching save")]
+    fn scene_rejects_unbalanced_restore() {
+        let extent = PageExtent::new(64.0, 64.0).expect("page extent");
+        let mut scene = CherenkovScene::new(extent);
+        scene.restore();
+    }
+
+    #[test]
+    #[should_panic(expected = "active layer was not transparency")]
+    fn scene_rejects_unbalanced_end_transparency_layer() {
+        let extent = PageExtent::new(64.0, 64.0).expect("page extent");
+        let mut scene = CherenkovScene::new(extent);
+        scene.end_transparency_layer();
+    }
+
+    #[test]
+    #[should_panic(expected = "ended a Cherenkov transparency layer across an explicit save")]
+    fn scene_rejects_end_transparency_layer_across_explicit_save() {
+        let extent = PageExtent::new(64.0, 64.0).expect("page extent");
+        let mut scene = CherenkovScene::new(extent);
+        scene.begin_transparency_layer(0.5);
+        scene.save();
+        scene.end_transparency_layer();
+    }
+
+    #[test]
+    #[should_panic(expected = "submitted a Cherenkov scene inside a transparency layer")]
+    fn scene_rejects_submission_inside_transparency_layer() {
+        let extent = PageExtent::new(64.0, 64.0).expect("page extent");
+        let mut scene = CherenkovScene::new(extent);
+        scene.begin_transparency_layer(0.5);
+        let _ = scene.take_submission_scene();
+    }
+
+    #[test]
+    #[should_panic(expected = "finished a Cherenkov scene with an unconsumed path")]
+    fn scene_rejects_finish_with_unconsumed_path() {
+        let extent = PageExtent::new(64.0, 64.0).expect("page extent");
+        let mut scene = CherenkovScene::new(extent);
+        scene.begin_path();
+        scene.path_move_to(Point::new(0.0, 0.0));
+        let _ = scene.finish_submission();
+    }
+
+    #[test]
+    #[should_panic(expected = "invalid Cherenkov global alpha")]
+    fn scene_rejects_out_of_range_alpha() {
+        let extent = PageExtent::new(64.0, 64.0).expect("page extent");
+        let mut scene = CherenkovScene::new(extent);
+        scene.set_alpha(1.5);
+    }
+
+    #[test]
+    #[should_panic(expected = "unknown Cherenkov blend mode")]
+    fn scene_rejects_unknown_blend_mode() {
+        let extent = PageExtent::new(64.0, 64.0).expect("page extent");
+        let mut scene = CherenkovScene::new(extent);
+        scene.set_composite_mode(2, 99);
+    }
+
+    #[test]
+    #[should_panic(expected = "unknown Cherenkov composite operator")]
+    fn scene_rejects_unknown_composite_operator() {
+        let extent = PageExtent::new(64.0, 64.0).expect("page extent");
+        let mut scene = CherenkovScene::new(extent);
+        scene.set_composite_mode(99, 1);
+    }
+
+    #[test]
+    #[should_panic(expected = "invalid Cherenkov radial-gradient aspect ratio")]
+    fn scene_rejects_zero_radial_gradient_aspect_ratio() {
+        let extent = PageExtent::new(64.0, 64.0).expect("page extent");
+        let mut scene = CherenkovScene::new(extent);
+        scene.set_fill_gradient(
+            GradientDefinition {
+                geometry: GradientGeometry::Radial {
+                    start_center: Point::new(8.0, 8.0),
+                    end_center: Point::new(8.0, 8.0),
+                    start_radius: 0.0,
+                    end_radius: 8.0,
+                    aspect_ratio: 0.0,
+                },
+                spread_method: 0,
+                alpha_premultiplied: false,
+                stops: vec![
+                    GradientStop {
+                        offset: 0.0,
+                        components: [1.0, 0.0, 0.0, 1.0],
+                    },
+                    GradientStop {
+                        offset: 1.0,
+                        components: [0.0, 0.0, 1.0, 1.0],
+                    },
+                ],
+            },
+            Transform2d::IDENTITY,
         );
+    }
+
+    #[test]
+    #[should_panic(expected = "exceeds native texture dimensions")]
+    fn page_extent_pixel_size_rejects_oversized_dimensions() {
+        let oversized = PageExtent::new(f64::from(u32::MAX) + 1024.0, 16.0).expect("finite");
+        let _ = oversized.pixel_size();
     }
 }

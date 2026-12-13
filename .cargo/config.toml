@@ -1,5 +1,5 @@
-[build]
-rustc-wrapper = "sccache"
-
 [env]
-MONEL_WATERKIT_ROOT = { value = "../waterui/kit", relative = true }
+MONEL_WATERKIT_ROOT = { value = "../waterkit", relative = true }
+MONEL_WATERUI_ROOT = { value = "../waterui", relative = true }
+# Cherenkov's Apple Metal shader precompilation requires macOS 26 APIs.
+MACOSX_DEPLOYMENT_TARGET = "26.0"

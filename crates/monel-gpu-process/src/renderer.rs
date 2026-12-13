@@ -1,18 +1,11 @@
-//! GPU-only Vello page rasterization.
+//! GPU-only Cherenkov page texture and readback abstractions.
 
-use std::{
-    num::{NonZeroU32, NonZeroUsize},
-    sync::Arc,
-};
+use std::num::NonZeroU32;
 
-use vello::{
-    AaConfig, AaSupport, RenderParams, Renderer, RendererOptions, Scene,
-    kurbo::Affine,
-    peniko::{Blob, Color, ImageAlphaType, ImageData, ImageFormat, color::palette},
-};
+pub use kurbo::{Affine, BezPath, Point, Rect, RoundedRect, RoundedRectRadii, Vec2};
 
 /// Nonempty physical texture dimensions.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct RenderSize {
     /// Width in physical pixels.
     pub width: NonZeroU32,
@@ -20,7 +13,7 @@ pub struct RenderSize {
     pub height: NonZeroU32,
 }
 
-/// A texture created with the exact usage and format Vello requires.
+/// A GPU texture rendered or imported by the Monel Cherenkov backend.
 pub struct PageTexture {
     texture: wgpu::Texture,
     view: wgpu::TextureView,
@@ -30,21 +23,38 @@ pub struct PageTexture {
 impl PageTexture {
     /// Allocates an RGBA8 GPU render target. No CPU image transport is
     /// involved.
+    #[must_use]
     pub fn new(device: &wgpu::Device, size: RenderSize, label: Option<&str>) -> Self {
         Self::new_with_format(device, size, label, wgpu::TextureFormat::Rgba8Unorm)
     }
 
+    /// Allocates a BGRA8 GPU render target for native surface tests.
     #[cfg(test)]
+    #[must_use]
     pub(crate) fn new_bgra(device: &wgpu::Device, size: RenderSize, label: Option<&str>) -> Self {
         Self::new_with_format(device, size, label, wgpu::TextureFormat::Bgra8Unorm)
     }
 
-    fn new_with_format(
+    /// Allocates a GPU render target with an explicit `wgpu::TextureFormat`.
+    #[must_use]
+    pub fn new_with_format(
         device: &wgpu::Device,
         size: RenderSize,
         label: Option<&str>,
         format: wgpu::TextureFormat,
     ) -> Self {
+        let mut usage = wgpu::TextureUsages::RENDER_ATTACHMENT
+            | wgpu::TextureUsages::TEXTURE_BINDING
+            | wgpu::TextureUsages::COPY_SRC
+            | wgpu::TextureUsages::COPY_DST;
+        if matches!(
+            format,
+            wgpu::TextureFormat::Rgba8Unorm
+                | wgpu::TextureFormat::Bgra8Unorm
+                | wgpu::TextureFormat::Rgba16Float
+        ) {
+            usage |= wgpu::TextureUsages::STORAGE_BINDING;
+        }
         let texture = device.create_texture(&wgpu::TextureDescriptor {
             label,
             size: wgpu::Extent3d {
@@ -56,10 +66,9 @@ impl PageTexture {
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
             format,
-            usage: wgpu::TextureUsages::STORAGE_BINDING
-                | wgpu::TextureUsages::TEXTURE_BINDING
-                | wgpu::TextureUsages::COPY_SRC,
+            usage,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
         Self {
@@ -70,6 +79,7 @@ impl PageTexture {
     }
 
     /// Wraps a platform texture imported into the same wgpu device.
+    #[must_use]
     pub fn from_imported(texture: wgpu::Texture, size: RenderSize) -> Self {
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
         Self {
@@ -80,196 +90,50 @@ impl PageTexture {
     }
 
     /// Returns the GPU texture for native external-frame export.
+    #[must_use]
     pub const fn texture(&self) -> &wgpu::Texture {
         &self.texture
     }
 
-    /// Transfers the owned GPU texture into a retained Vello image override.
-    pub(crate) fn into_texture(self) -> wgpu::Texture {
-        self.texture
+    /// Returns the default 2D texture view.
+    #[must_use]
+    pub const fn view(&self) -> &wgpu::TextureView {
+        &self.view
+    }
+
+    /// Returns the underlying `wgpu::TextureFormat`.
+    #[must_use]
+    pub fn format(&self) -> wgpu::TextureFormat {
+        self.texture.format()
     }
 
     /// Returns the physical dimensions.
+    #[must_use]
     pub const fn size(&self) -> RenderSize {
         self.size
     }
 }
 
-/// Production page rasterizer. Construction always selects Vello's GPU
-/// pipeline; a CPU renderer is not present.
-pub struct PageRenderer {
-    renderer: Renderer,
-}
-
-impl PageRenderer {
-    /// Compiles the Vello 16-sample antialiasing pipeline for an existing shared
-    /// Monel device.
-    ///
-    /// # Errors
-    ///
-    /// Returns Vello's exact shader or device initialization error.
-    pub fn new(device: &wgpu::Device) -> Result<Self, vello::Error> {
-        let renderer = Renderer::new(
-            device,
-            RendererOptions {
-                use_cpu: false,
-                antialiasing_support: AaSupport {
-                    area: false,
-                    msaa8: false,
-                    msaa16: true,
-                },
-                num_init_threads: NonZeroUsize::new(1),
-                pipeline_cache: None,
-            },
-        )?;
-        Ok(Self { renderer })
-    }
-
-    /// Encodes and submits one Vello page scene to a GPU texture.
-    ///
-    /// # Errors
-    ///
-    /// Returns Vello's exact GPU recording or submission error.
-    pub fn render(
-        &mut self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        scene: &Scene,
-        target: &PageTexture,
-        base_color: Color,
-    ) -> Result<(), vello::Error> {
-        let size = target.size();
-        self.renderer.render_to_texture(
-            device,
-            queue,
-            scene,
-            &target.view,
-            &RenderParams {
-                base_color,
-                width: size.width.get(),
-                height: size.height.get(),
-                antialiasing_method: AaConfig::Msaa16,
-            },
-        )
-    }
-
-    /// Renders a scene over pixels captured from the current render target.
-    ///
-    /// The previous texture is registered only for this submission, so the
-    /// renderer never retains frame-sized history between submissions.
-    ///
-    /// # Errors
-    ///
-    /// Returns Vello's exact GPU recording or submission error.
-    ///
-    /// # Panics
-    ///
-    /// Panics if Vello already associates the unique previous-frame image
-    /// identity with a texture, or if it loses that association during the
-    /// render submission.
-    pub fn render_over_texture(
-        &mut self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        scene: &Scene,
-        target: &PageTexture,
-        previous_texture: wgpu::Texture,
-        base_color: Color,
-    ) -> Result<(), vello::Error> {
-        let previous_image = ImageData {
-            data: Blob::new(Arc::new(Vec::<u8>::new())),
-            format: ImageFormat::Rgba8,
-            alpha_type: ImageAlphaType::AlphaPremultiplied,
-            width: previous_texture.width(),
-            height: previous_texture.height(),
-        };
-        let replaced_texture = self.renderer.override_image(
-            &previous_image,
-            Some(wgpu::TexelCopyTextureInfoBase {
-                texture: previous_texture,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            }),
-        );
-        assert!(
-            replaced_texture.is_none(),
-            "Vello previous-frame image identity was already registered"
-        );
-        let mut composed = Scene::new();
-        composed.draw_image(&previous_image, Affine::IDENTITY);
-        composed.append(scene, None);
-        let result = self.render(device, queue, &composed, target, base_color);
-        assert!(
-            self.renderer
-                .override_image(&previous_image, None)
-                .is_some(),
-            "Vello previous-frame image identity was not registered"
-        );
-        result
-    }
-
-    /// Binds a GPU texture to the image resource identity encoded in a scene.
-    ///
-    /// # Panics
-    ///
-    /// Panics when the resource identity already has an active override.
-    pub fn override_image(&mut self, image: &ImageData, texture: wgpu::Texture) {
-        assert!(
-            self.renderer
-                .override_image(
-                    image,
-                    Some(wgpu::TexelCopyTextureInfoBase {
-                        texture,
-                        mip_level: 0,
-                        origin: wgpu::Origin3d::ZERO,
-                        aspect: wgpu::TextureAspect::All,
-                    }),
-                )
-                .is_none(),
-            "Vello external image resource was already overridden"
-        );
-    }
-
-    /// Removes a GPU texture override after its scene submission.
-    ///
-    /// # Panics
-    ///
-    /// Panics when the resource identity has no active override.
-    pub fn clear_image_override(&mut self, image: &ImageData) {
-        assert!(
-            self.renderer.override_image(image, None).is_some(),
-            "Vello external image resource had no active override"
-        );
-    }
-
-    /// Opaque white page background matching ordinary `WebCore` documents.
-    pub const fn default_page_color() -> Color {
-        palette::css::WHITE
-    }
-}
-
-#[cfg(test)]
-pub(crate) fn readback_rgba8(
+fn readback_bytes(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
     target: &PageTexture,
+    bytes_per_pixel: u32,
 ) -> Vec<u8> {
-    const BYTES_PER_PIXEL: u32 = 4;
     let size = target.size();
     let width = size.width.get();
     let height = size.height.get();
-    let unpadded_bytes_per_row = width * BYTES_PER_PIXEL;
+    let unpadded_bytes_per_row = width * bytes_per_pixel;
     let padded_bytes_per_row = unpadded_bytes_per_row.div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT)
         * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
     let buffer = device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("Monel Vello test readback"),
+        label: Some("Monel Cherenkov readback"),
         size: u64::from(padded_bytes_per_row) * u64::from(height),
         usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
         mapped_at_creation: false,
     });
     let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-        label: Some("Monel Vello test readback encoder"),
+        label: Some("Monel Cherenkov readback encoder"),
     });
     encoder.copy_texture_to_buffer(
         wgpu::TexelCopyTextureInfo {
@@ -298,17 +162,19 @@ pub(crate) fn readback_rgba8(
     slice.map_async(wgpu::MapMode::Read, move |result| {
         sender
             .send(result)
-            .expect("Monel Vello readback receiver dropped");
+            .expect("Monel Cherenkov readback receiver dropped");
     });
     device
         .poll(wgpu::PollType::wait_indefinitely())
-        .expect("Monel Vello GPU completion");
+        .expect("Monel Cherenkov GPU completion");
     receiver
         .recv()
-        .expect("Monel Vello readback callback dropped")
-        .expect("Monel Vello readback mapping");
-    let mapped = slice.get_mapped_range();
-    let mut pixels = vec![0_u8; (width * height * BYTES_PER_PIXEL) as usize];
+        .expect("Monel Cherenkov readback callback dropped")
+        .expect("Monel Cherenkov readback mapping");
+    let mapped = slice
+        .get_mapped_range()
+        .expect("Monel Cherenkov readback mapped range");
+    let mut pixels = vec![0_u8; (width * height * bytes_per_pixel) as usize];
     for row in 0..height as usize {
         let source_start = row * padded_bytes_per_row as usize;
         let source_end = source_start + unpadded_bytes_per_row as usize;
@@ -322,36 +188,148 @@ pub(crate) fn readback_rgba8(
     pixels
 }
 
+/// Reads back an 8-bit 4-channel texture (`Rgba8Unorm` or `Bgra8Unorm`) into
+/// tightly packed bytes.
+///
+/// # Panics
+///
+/// Panics if GPU readback fails.
+#[must_use]
+pub fn readback_rgba8(device: &wgpu::Device, queue: &wgpu::Queue, target: &PageTexture) -> Vec<u8> {
+    readback_bytes(device, queue, target, 4)
+}
+
+/// Reads back an `Rgba16Float` texture into unpacked `[f32; 4]` pixels.
+///
+/// # Panics
+///
+/// Panics if `target` is not `Rgba16Float` or GPU readback fails.
+#[must_use]
+pub fn readback_rgba16f(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    target: &PageTexture,
+) -> Vec<[f32; 4]> {
+    assert_eq!(
+        target.format(),
+        wgpu::TextureFormat::Rgba16Float,
+        "readback_rgba16f requires an Rgba16Float texture"
+    );
+    let raw = readback_bytes(device, queue, target, 8);
+    raw.as_chunks::<8>()
+        .0
+        .iter()
+        .map(|chunk| {
+            [
+                f16_bits_to_f32(u16::from_le_bytes([chunk[0], chunk[1]])),
+                f16_bits_to_f32(u16::from_le_bytes([chunk[2], chunk[3]])),
+                f16_bits_to_f32(u16::from_le_bytes([chunk[4], chunk[5]])),
+                f16_bits_to_f32(u16::from_le_bytes([chunk[6], chunk[7]])),
+            ]
+        })
+        .collect()
+}
+
+/// Reads back an `Rgb10a2Unorm` texture into unpacked `[r10, g10, b10, a2]`
+/// integer channels (`0..=1023` for RGB, `0..=3` for alpha).
+///
+/// # Panics
+///
+/// Panics if `target` is not `Rgb10a2Unorm` or GPU readback fails.
+#[must_use]
+pub fn readback_rgb10a2(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    target: &PageTexture,
+) -> Vec<[u16; 4]> {
+    assert_eq!(
+        target.format(),
+        wgpu::TextureFormat::Rgb10a2Unorm,
+        "readback_rgb10a2 requires an Rgb10a2Unorm texture"
+    );
+    let raw = readback_bytes(device, queue, target, 4);
+    raw.as_chunks::<4>()
+        .0
+        .iter()
+        .map(|chunk| {
+            let packed = u32::from_le_bytes(*chunk);
+            let r = (packed & 0x3FF) as u16;
+            let g = ((packed >> 10) & 0x3FF) as u16;
+            let b = ((packed >> 20) & 0x3FF) as u16;
+            let a = ((packed >> 30) & 0x3) as u16;
+            [r, g, b, a]
+        })
+        .collect()
+}
+
+fn f16_bits_to_f32(bits: u16) -> f32 {
+    let sign = u32::from(bits >> 15) << 31;
+    let exp = u32::from((bits >> 10) & 0x1F);
+    let mant = u32::from(bits & 0x3FF);
+    let f32_bits = if exp == 0 {
+        if mant == 0 {
+            sign
+        } else {
+            let mut m = mant;
+            let mut e = 127_u32 - 14;
+            while (m & 0x400) == 0 {
+                m <<= 1;
+                e -= 1;
+            }
+            m &= 0x3FF;
+            sign | (e << 23) | (m << 13)
+        }
+    } else if exp == 31 {
+        sign | (0xFF << 23) | (mant << 13)
+    } else {
+        let e = exp + (127 - 15);
+        sign | (e << 23) | (mant << 13)
+    };
+    f32::from_bits(f32_bits)
+}
+
 #[cfg(test)]
 mod tests {
-    use std::{num::NonZeroU32, sync::Arc};
+    use std::num::NonZeroU32;
 
-    use super::{PageRenderer, PageTexture, RenderSize, readback_rgba8};
-    use crate::scene::{PageExtent, Rgba8, Transform2d, VelloScene};
-    use vello::{
-        Scene,
-        kurbo::{Affine, Point, Rect},
-        peniko::{
-            BlendMode, Blob, Color, Compose, Fill, ImageAlphaType, ImageBrush, ImageData,
-            ImageFormat, Mix,
-        },
+    use kurbo::{Point, Rect};
+
+    use super::{PageTexture, RenderSize, readback_rgba8};
+    use crate::{
+        runtime::RenderRuntime,
+        scene::{CherenkovScene, PageExtent, PixelFormat, Rgba8, Transform2d},
     };
 
     #[test]
     fn renders_a_scene_through_the_real_gpu_pipeline() {
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
-        let adapter =
-            pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
-                .expect("Monel Vello test requires a GPU adapter");
-        let (device, queue) =
-            pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
-                .expect("Monel Vello test requires a GPU device");
+        let mut runtime = RenderRuntime::new().expect("Monel Cherenkov render runtime");
         let size = RenderSize {
             width: NonZeroU32::new(1024).expect("nonzero width"),
             height: NonZeroU32::new(1024).expect("nonzero height"),
         };
         let extent = PageExtent::new(1024.0, 1024.0).expect("page extent");
-        let mut scene = VelloScene::new(extent);
+        let target = PageTexture::new(runtime.device(), size, Some("Monel Cherenkov test target"));
+
+        let mut base = CherenkovScene::new(extent);
+        base.fill_rect_with_color(
+            Rect::new(0.0, 0.0, 1024.0, 1024.0),
+            Rgba8 {
+                red: 0,
+                green: 0,
+                blue: 0,
+                alpha: 255,
+            },
+        );
+        runtime
+            .render(
+                &base.finish_submission(),
+                &target,
+                PixelFormat::Rgba8,
+                false,
+            )
+            .expect("initial Cherenkov GPU render");
+
+        let mut scene = CherenkovScene::new(extent);
         scene.scale(2.0, 2.0);
         scene.clip_rect(Rect::new(0.0, 0.0, 512.0, 512.0));
         scene.clip_rect(Rect::new(0.0, 0.0, 512.0, 512.0));
@@ -395,30 +373,11 @@ mod tests {
         scene.fill_rect(Rect::new(750.0, 750.0, 850.0, 850.0));
         scene.set_composite_mode(8, 1);
         scene.fill_rect(Rect::new(775.0, 775.0, 825.0, 825.0));
-        let scene = scene.take_submission_scene().finish();
-        let target = PageTexture::new(&device, size, Some("Monel Vello test target"));
-        let mut renderer = PageRenderer::new(&device).expect("Vello renderer");
-        let previous = PageTexture::new(&device, size, Some("Monel Vello previous target"));
-        renderer
-            .render(
-                &device,
-                &queue,
-                &vello::Scene::new(),
-                &previous,
-                vello::peniko::color::palette::css::BLACK,
-            )
-            .expect("initial Vello GPU render");
-        renderer
-            .render_over_texture(
-                &device,
-                &queue,
-                &scene,
-                &target,
-                previous.texture,
-                vello::peniko::color::palette::css::BLACK,
-            )
-            .expect("Vello GPU render");
-        let pixels = readback_rgba8(&device, &queue, &target);
+        let submission = scene.take_submission_scene().finish_submission();
+        runtime
+            .render(&submission, &target, PixelFormat::Rgba8, true)
+            .expect("Cherenkov GPU render");
+        let pixels = readback_rgba8(runtime.device(), runtime.queue(), &target);
         let center = (400 * 1024 + 600) * 4;
         assert_eq!(&pixels[center..center + 4], &[255, 255, 255, 255]);
         let outside = (400 * 1024 + 100) * 4;
@@ -428,7 +387,7 @@ mod tests {
                 let red = pixels[(400 * 1024 + x) * 4];
                 red > 0 && red < 255
             }),
-            "Vello path edge was not 16-sample antialiased"
+            "Cherenkov path edge was not antialiased"
         );
         let red = (725 * 1024 + 725) * 4;
         assert_eq!(&pixels[red..red + 4], &[255, 0, 0, 255]);
@@ -436,74 +395,5 @@ mod tests {
         assert_eq!(&pixels[multiplied..multiplied + 4], &[0, 0, 0, 255]);
         let removed = (800 * 1024 + 800) * 4;
         assert_eq!(&pixels[removed..removed + 4], &[0, 0, 0, 0]);
-    }
-
-    #[test]
-    fn image_mask_composition_uses_source_alpha() {
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
-        let adapter =
-            pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
-                .expect("Monel Vello test requires a GPU adapter");
-        let (device, queue) =
-            pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
-                .expect("Monel Vello test requires a GPU device");
-        let size = RenderSize {
-            width: NonZeroU32::new(64).expect("nonzero width"),
-            height: NonZeroU32::new(64).expect("nonzero height"),
-        };
-        let target = PageTexture::new(&device, size, Some("Monel image-mask test target"));
-        let bounds = Rect::new(0.0, 0.0, 64.0, 64.0);
-        let mask = ImageData {
-            data: Blob::new(Arc::new(vec![255, 255, 255, 255, 0, 0, 0, 0])),
-            format: ImageFormat::Rgba8,
-            alpha_type: ImageAlphaType::AlphaPremultiplied,
-            width: 2,
-            height: 1,
-        };
-        let mut scene = Scene::new();
-        scene.push_layer(
-            Fill::NonZero,
-            BlendMode::default(),
-            1.0,
-            Affine::IDENTITY,
-            &bounds,
-        );
-        scene.fill(
-            Fill::NonZero,
-            Affine::IDENTITY,
-            Color::from_rgba8(255, 0, 0, 255),
-            None,
-            &bounds,
-        );
-        scene.push_layer(
-            Fill::NonZero,
-            BlendMode::new(Mix::Normal, Compose::DestIn),
-            1.0,
-            Affine::IDENTITY,
-            &bounds,
-        );
-        scene.draw_image(
-            &ImageBrush::new(mask),
-            Affine::scale_non_uniform(32.0, 64.0),
-        );
-        scene.pop_layer();
-        scene.pop_layer();
-
-        let mut renderer = PageRenderer::new(&device).expect("Vello renderer");
-        renderer
-            .render(
-                &device,
-                &queue,
-                &scene,
-                &target,
-                Color::from_rgba8(0, 0, 0, 0),
-            )
-            .expect("masked Vello render");
-        let pixels = readback_rgba8(&device, &queue, &target);
-        let opaque = &pixels[(32 * 64 + 16) * 4..][..4];
-        assert_eq!(&opaque[..3], &[255, 0, 0]);
-        assert!(opaque[3] >= 240);
-        let transparent = &pixels[(32 * 64 + 48) * 4..][..4];
-        assert!(transparent.iter().all(|component| *component <= 8));
     }
 }

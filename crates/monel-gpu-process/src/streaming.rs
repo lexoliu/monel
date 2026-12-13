@@ -1,0 +1,3474 @@
+//! Streaming media, MSE byte-stream ingestion, and `WaterKit`-to-`Cherenkov`
+//! video playback pipeline owned by the Monel `GPUProcess`.
+//!
+//! Architectural invariants enforced by this module:
+//! - No independent HTTP or TLS client exists here. Media initialization and
+//!   segment bytes arrive strictly through bounded typed byte-stream channels
+//!   ([`MediaByteSink`] / [`MediaByteSource`]) fed by `monel-network`
+//!   (`Hyper` + `rustls`), preserving `WebKit` cookie, cache, credential, and
+//!   origin policy.
+//! - Codec backend selection is fixed at compile time via [`MediaFormat`] and
+//!   [`MediaDecoder`]: H.264 and H.265 remain strictly platform-hardware-only
+//!   with typed errors on missing hardware support, while AV1 uses the
+//!   supported `WaterKit` desktop software decode path.
+//! - Decoded frames upload through [`SharedDeviceFrameUploader`] directly onto
+//!   the single shared `wgpu::Device` owned by [`PageCompositor`] and are
+//!   presented zero-copy onto a retained [`CompositorLayerId`] with zero
+//!   post-upload CPU readback.
+
+use std::collections::VecDeque;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError, TrySendError};
+use std::time::{Duration, Instant};
+
+use cherenkov::FrameRate;
+use cherenkov_gpu::interop::{
+    ChromaSiting, FrameColor, Primaries, RgbAlpha, Transfer, YuvMatrix, YuvRange,
+};
+use thiserror::Error;
+use tracing::{debug, info, trace, warn};
+use waterkit_audio::StreamingAudioControl;
+use waterkit_codec::{CicpColor, CodecError, CodecType, DecodePacket, DecodedFrame, GpuFrame};
+use waterkit_video::container::{
+    CmafChunkDemuxer, CmafInitialization, Codec, EncodedSample, TimedMetadata, TrackInfo, TrackKind,
+};
+use waterkit_video::{
+    ColorPrimaries, ColorRange, MatrixCoefficients, TransferFunction, VideoColorInfo, VideoError,
+};
+
+use crate::compositor::{
+    CompositorError, CompositorLayerId, CompositorTransaction, PageCompositor, RevokeProcessReport,
+    WebContentProcessId,
+};
+use crate::{MediaDecoder, MediaFormat, SharedDeviceFrameUploader};
+
+/// Mandatory upper bound on audio/video presentation drift (`100 ms`).
+pub const MAX_AV_SYNC_DRIFT: Duration = Duration::from_millis(100);
+
+/// Maximum supported forward playback rate multiplier.
+pub const MAX_PLAYBACK_RATE: f64 = 16.0;
+
+/// Default bounded byte capacity for [`MseSourceBuffer`] (32 MiB).
+pub const DEFAULT_MSE_MAX_BYTES: usize = 32 * 1024 * 1024;
+
+/// Default maximum number of buffered coded frames in [`MseSourceBuffer`].
+pub const DEFAULT_MSE_MAX_CODED_FRAMES: usize = 4096;
+
+/// Default maximum number of retained timed metadata (`emsg`) entries in
+/// [`MseSourceBuffer`].
+pub const DEFAULT_MSE_MAX_TIMED_METADATA: usize = 256;
+
+/// Default maximum number of uploaded GPU frames queued ahead of presentation.
+pub const DEFAULT_MAX_DECODED_GPU_FRAMES: usize = 16;
+
+/// Adjacency tolerance used when merging buffered [`TimeRange`] intervals.
+const TIME_RANGE_MERGE_TOLERANCE: Duration = Duration::from_millis(2);
+
+/// Errors returned by streaming ingestion, MSE buffering, synchronization,
+/// decoding, and compositor presentation.
+#[derive(Debug, Error)]
+pub enum StreamingError {
+    /// A configuration or method parameter violated its domain invariants.
+    #[error("invalid streaming media parameter: {0}")]
+    InvalidParameter(&'static str),
+    /// A requested playback rate was non-finite, non-positive, or out of range.
+    #[error("invalid playback rate {0}: must be finite and in (0.0, {MAX_PLAYBACK_RATE}]")]
+    InvalidPlaybackRate(f64),
+    /// The bounded byte-stream channel rejected a chunk due to backpressure.
+    #[error(
+        "media byte channel backpressure: queued {queued_bytes} + incoming {incoming_bytes} exceeds limit {max_bytes}"
+    )]
+    ChannelBackpressure {
+        /// Bytes currently queued in the channel.
+        queued_bytes: usize,
+        /// Incoming chunk byte length.
+        incoming_bytes: usize,
+        /// Configured byte capacity of the channel.
+        max_bytes: usize,
+    },
+    /// The peer end of a bounded byte-stream channel disconnected.
+    #[error("media byte channel closed")]
+    ChannelClosed,
+    /// Appending bytes would exceed [`MseSourceBuffer`] memory or frame limits
+    /// even after evicting already-played frames.
+    #[error(
+        "MSE source buffer quota exceeded: current {current_bytes} + incoming {incoming_bytes} > max {max_bytes}"
+    )]
+    QuotaExceeded {
+        /// Bytes currently retained in the buffer.
+        current_bytes: usize,
+        /// Incoming payload byte length.
+        incoming_bytes: usize,
+        /// Configured maximum byte capacity.
+        max_bytes: usize,
+    },
+    /// The bounded decoded GPU frame queue is full.
+    #[error("decoded GPU frame queue full: {queued_frames}/{max_frames}")]
+    FrameQueueFull {
+        /// Frames currently queued.
+        queued_frames: usize,
+        /// Configured queue limit.
+        max_frames: usize,
+    },
+    /// Media segment bytes arrived before an initialization segment (`ftyp`/`moov`).
+    #[error("CMAF media segment arrived before initialization segment")]
+    MissingInitializationSegment,
+    /// A parsed initialization segment contained no video track.
+    #[error("initialization segment contains no video track")]
+    MissingVideoTrack,
+    /// The container video track codec did not match the pipeline's compile-time
+    /// [`MediaFormat`] policy.
+    #[error("container video codec {found:?} does not match pipeline format {expected}")]
+    CodecMismatch {
+        /// Compile-time format name required by the pipeline.
+        expected: &'static str,
+        /// Codec declared by the container track.
+        found: Codec,
+    },
+    /// Decoding was requested before a decoder was opened or initialized.
+    #[error("video decoder is not initialized")]
+    DecoderNotInitialized,
+    /// The owning `WebContent` process was revoked due to a crash or teardown.
+    #[error("streaming pipeline owner process {0} has been revoked")]
+    ProcessRevoked(WebContentProcessId),
+    /// `WaterKit` container inspection or demuxing failed.
+    #[error("video container error: {0}")]
+    Container(#[from] VideoError),
+    /// `WaterKit` codec initialization or decoding failed.
+    #[error("video codec error: {0}")]
+    Codec(#[from] CodecError),
+    /// `PageCompositor` transaction or layer update failed.
+    #[error("compositor error: {0}")]
+    Compositor(#[from] CompositorError),
+}
+
+/// One typed byte chunk delivered from `monel-network` into the `GPUProcess`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MediaByteChunk {
+    /// Raw container or segment bytes.
+    pub bytes: Vec<u8>,
+    /// Marks a timeline discontinuity (for example, after a seek or splice).
+    pub discontinuity: bool,
+    /// Signals end-of-stream after `bytes` are processed.
+    pub end_of_stream: bool,
+}
+
+impl MediaByteChunk {
+    /// Creates a standard contiguous media byte chunk.
+    pub const fn new(bytes: Vec<u8>) -> Self {
+        Self {
+            bytes,
+            discontinuity: false,
+            end_of_stream: false,
+        }
+    }
+
+    /// Creates a media byte chunk starting a timeline discontinuity.
+    pub const fn with_discontinuity(bytes: Vec<u8>) -> Self {
+        Self {
+            bytes,
+            discontinuity: true,
+            end_of_stream: false,
+        }
+    }
+
+    /// Creates an end-of-stream marker chunk carrying no payload bytes.
+    pub const fn end_of_stream() -> Self {
+        Self {
+            bytes: Vec::new(),
+            discontinuity: false,
+            end_of_stream: true,
+        }
+    }
+}
+
+/// Capacity bounds for a [`MediaByteSink`] / [`MediaByteSource`] channel pair.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MediaByteChannelConfig {
+    /// Maximum number of queued chunks in the channel.
+    pub max_chunks: usize,
+    /// Maximum total bytes queued across all pending chunks.
+    pub max_buffered_bytes: usize,
+}
+
+impl MediaByteChannelConfig {
+    /// Creates a validated channel capacity configuration.
+    pub const fn new(max_chunks: usize, max_buffered_bytes: usize) -> Self {
+        Self {
+            max_chunks,
+            max_buffered_bytes,
+        }
+    }
+
+    const fn validate(self) -> Result<(), StreamingError> {
+        if self.max_chunks == 0 {
+            return Err(StreamingError::InvalidParameter(
+                "max_chunks must be greater than zero",
+            ));
+        }
+        if self.max_buffered_bytes == 0 {
+            return Err(StreamingError::InvalidParameter(
+                "max_buffered_bytes must be greater than zero",
+            ));
+        }
+        Ok(())
+    }
+}
+
+impl Default for MediaByteChannelConfig {
+    fn default() -> Self {
+        Self {
+            max_chunks: 64,
+            max_buffered_bytes: 8 * 1024 * 1024,
+        }
+    }
+}
+
+#[derive(Debug)]
+struct MediaByteChannelState {
+    queued_bytes: AtomicUsize,
+    end_of_stream: AtomicBool,
+    max_buffered_bytes: usize,
+}
+
+/// Producer end of a bounded media byte stream fed by `monel-network`.
+#[derive(Debug, Clone)]
+pub struct MediaByteSink {
+    sender: SyncSender<MediaByteChunk>,
+    state: Arc<MediaByteChannelState>,
+}
+
+/// Consumer end of a bounded media byte stream owned by `GPUProcess`.
+#[derive(Debug)]
+pub struct MediaByteSource {
+    receiver: Receiver<MediaByteChunk>,
+    state: Arc<MediaByteChannelState>,
+}
+
+/// Creates a bounded typed byte-stream channel between `monel-network` and the
+/// `GPUProcess` media pipeline.
+///
+/// # Errors
+///
+/// Returns [`StreamingError::InvalidParameter`] if either capacity limit is
+/// zero.
+pub fn media_byte_channel(
+    config: MediaByteChannelConfig,
+) -> Result<(MediaByteSink, MediaByteSource), StreamingError> {
+    config.validate()?;
+    let (sender, receiver) = mpsc::sync_channel(config.max_chunks);
+    let state = Arc::new(MediaByteChannelState {
+        queued_bytes: AtomicUsize::new(0),
+        end_of_stream: AtomicBool::new(false),
+        max_buffered_bytes: config.max_buffered_bytes,
+    });
+    Ok((
+        MediaByteSink {
+            sender,
+            state: Arc::clone(&state),
+        },
+        MediaByteSource { receiver, state },
+    ))
+}
+
+impl MediaByteSink {
+    /// Attempts to enqueue raw media bytes without blocking.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StreamingError::ChannelBackpressure`] if either the chunk or
+    /// byte limit would be exceeded, or [`StreamingError::ChannelClosed`] if
+    /// the consumer was dropped.
+    pub fn try_send_bytes(&self, bytes: Vec<u8>) -> Result<(), StreamingError> {
+        self.try_send_chunk(MediaByteChunk::new(bytes))
+    }
+
+    /// Attempts to enqueue a typed [`MediaByteChunk`] without blocking.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StreamingError::ChannelBackpressure`] if the channel is full
+    /// or byte budget would be exceeded, or [`StreamingError::ChannelClosed`]
+    /// if the consumer was dropped.
+    pub fn try_send_chunk(&self, chunk: MediaByteChunk) -> Result<(), StreamingError> {
+        let incoming = chunk.bytes.len();
+        let mut current = self.state.queued_bytes.load(Ordering::Acquire);
+        loop {
+            let Some(next) = current.checked_add(incoming) else {
+                return Err(StreamingError::ChannelBackpressure {
+                    queued_bytes: current,
+                    incoming_bytes: incoming,
+                    max_bytes: self.state.max_buffered_bytes,
+                });
+            };
+            if next > self.state.max_buffered_bytes {
+                return Err(StreamingError::ChannelBackpressure {
+                    queued_bytes: current,
+                    incoming_bytes: incoming,
+                    max_bytes: self.state.max_buffered_bytes,
+                });
+            }
+            match self.state.queued_bytes.compare_exchange_weak(
+                current,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => break,
+                Err(observed) => current = observed,
+            }
+        }
+
+        match self.sender.try_send(chunk) {
+            Ok(()) => Ok(()),
+            Err(TrySendError::Full(_)) => {
+                self.state
+                    .queued_bytes
+                    .fetch_sub(incoming, Ordering::AcqRel);
+                Err(StreamingError::ChannelBackpressure {
+                    queued_bytes: self.state.queued_bytes.load(Ordering::Acquire),
+                    incoming_bytes: incoming,
+                    max_bytes: self.state.max_buffered_bytes,
+                })
+            }
+            Err(TrySendError::Disconnected(_)) => {
+                self.state
+                    .queued_bytes
+                    .fetch_sub(incoming, Ordering::AcqRel);
+                Err(StreamingError::ChannelClosed)
+            }
+        }
+    }
+
+    /// Signals end-of-stream to the consumer.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StreamingError::ChannelBackpressure`] or
+    /// [`StreamingError::ChannelClosed`] if the end-of-stream marker cannot be
+    /// delivered.
+    pub fn finish(&self) -> Result<(), StreamingError> {
+        self.try_send_chunk(MediaByteChunk::end_of_stream())
+    }
+
+    /// Returns the number of bytes currently queued in the channel.
+    pub fn queued_bytes(&self) -> usize {
+        self.state.queued_bytes.load(Ordering::Acquire)
+    }
+
+    /// Returns the configured byte budget of the channel.
+    pub fn max_buffered_bytes(&self) -> usize {
+        self.state.max_buffered_bytes
+    }
+}
+
+impl MediaByteSource {
+    /// Polls the next queued media byte chunk without blocking.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StreamingError::ChannelClosed`] when the producer has
+    /// disconnected and no further chunks remain.
+    pub fn try_recv(&self) -> Result<Option<MediaByteChunk>, StreamingError> {
+        match self.receiver.try_recv() {
+            Ok(chunk) => {
+                self.state
+                    .queued_bytes
+                    .fetch_sub(chunk.bytes.len(), Ordering::AcqRel);
+                if chunk.end_of_stream {
+                    self.state.end_of_stream.store(true, Ordering::Release);
+                }
+                Ok(Some(chunk))
+            }
+            Err(TryRecvError::Empty) => Ok(None),
+            Err(TryRecvError::Disconnected) => Err(StreamingError::ChannelClosed),
+        }
+    }
+
+    /// Returns the number of bytes currently queued in the channel.
+    pub fn queued_bytes(&self) -> usize {
+        self.state.queued_bytes.load(Ordering::Acquire)
+    }
+
+    /// Returns whether an end-of-stream marker has been observed.
+    pub fn is_end_of_stream(&self) -> bool {
+        self.state.end_of_stream.load(Ordering::Acquire)
+    }
+}
+
+/// Half-open media timeline range `[start, end)` represented in buffered media
+/// reports.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TimeRange {
+    /// Inclusive start timestamp.
+    pub start: Duration,
+    /// Exclusive end timestamp.
+    pub end: Duration,
+}
+
+impl TimeRange {
+    /// Creates a validated time range with `start <= end`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StreamingError::InvalidParameter`] if `end < start`.
+    pub const fn new(start: Duration, end: Duration) -> Result<Self, StreamingError> {
+        if end.as_nanos() < start.as_nanos() {
+            return Err(StreamingError::InvalidParameter(
+                "time range end must be greater than or equal to start",
+            ));
+        }
+        Ok(Self { start, end })
+    }
+
+    /// Returns the covered duration `end - start`.
+    pub const fn duration(self) -> Duration {
+        self.end.saturating_sub(self.start)
+    }
+
+    /// Returns `true` when `timestamp` lies within `[start, end]`.
+    pub fn contains(self, timestamp: Duration) -> bool {
+        timestamp >= self.start && timestamp <= self.end
+    }
+}
+
+/// MSE append mode determining how incoming segment timestamps map onto the
+/// presentation timeline.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum MseAppendMode {
+    /// Segments carry explicit container timestamps (`tfdt` / `trun`).
+    #[default]
+    Segments,
+    /// Segments are concatenated contiguously from the current sequence cursor.
+    Sequence,
+}
+
+/// Configuration bounds for [`MseSourceBuffer`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MseBufferConfig {
+    /// Hard upper bound on total buffered bytes (pending container bytes plus
+    /// demuxed sample payloads).
+    pub max_bytes: usize,
+    /// Hard upper bound on total retained coded frames across tracks.
+    pub max_coded_frames: usize,
+    /// Hard upper bound on retained timed metadata (`emsg`) entries; oldest
+    /// entries are evicted FIFO to prevent unbounded live-stream growth.
+    pub max_timed_metadata: usize,
+    /// Target fill ratio in `(0.0, 1.0]` used during memory-pressure eviction.
+    pub eviction_target_ratio: f64,
+    /// MSE append mode.
+    pub append_mode: MseAppendMode,
+    /// Presentation timestamp offset added to demuxed sample timestamps.
+    pub timestamp_offset: Duration,
+}
+
+impl MseBufferConfig {
+    /// Creates a bounded MSE buffer configuration with explicit byte and coded
+    /// frame ceilings.
+    pub const fn with_limits(max_bytes: usize, max_coded_frames: usize) -> Self {
+        Self {
+            max_bytes,
+            max_coded_frames,
+            max_timed_metadata: DEFAULT_MSE_MAX_TIMED_METADATA,
+            eviction_target_ratio: 0.75,
+            append_mode: MseAppendMode::Segments,
+            timestamp_offset: Duration::ZERO,
+        }
+    }
+
+    fn validate(self) -> Result<(), StreamingError> {
+        if self.max_bytes == 0 {
+            return Err(StreamingError::InvalidParameter(
+                "MSE max_bytes must be greater than zero",
+            ));
+        }
+        if self.max_coded_frames == 0 {
+            return Err(StreamingError::InvalidParameter(
+                "MSE max_coded_frames must be greater than zero",
+            ));
+        }
+        if self.max_timed_metadata == 0 {
+            return Err(StreamingError::InvalidParameter(
+                "MSE max_timed_metadata must be greater than zero",
+            ));
+        }
+        if !self.eviction_target_ratio.is_finite()
+            || self.eviction_target_ratio <= 0.0
+            || self.eviction_target_ratio > 1.0
+        {
+            return Err(StreamingError::InvalidParameter(
+                "MSE eviction_target_ratio must be finite and within (0.0, 1.0]",
+            ));
+        }
+        Ok(())
+    }
+}
+
+impl Default for MseBufferConfig {
+    fn default() -> Self {
+        Self::with_limits(DEFAULT_MSE_MAX_BYTES, DEFAULT_MSE_MAX_CODED_FRAMES)
+    }
+}
+
+/// Summary of coded frames evicted from [`MseSourceBuffer`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct EvictionReport {
+    /// Number of coded video frames evicted.
+    pub removed_video_frames: usize,
+    /// Number of coded audio frames evicted.
+    pub removed_audio_frames: usize,
+    /// Total payload bytes freed.
+    pub freed_bytes: usize,
+}
+
+impl EvictionReport {
+    fn accumulate(&mut self, other: Self) {
+        self.removed_video_frames = self
+            .removed_video_frames
+            .saturating_add(other.removed_video_frames);
+        self.removed_audio_frames = self
+            .removed_audio_frames
+            .saturating_add(other.removed_audio_frames);
+        self.freed_bytes = self.freed_bytes.saturating_add(other.freed_bytes);
+    }
+}
+
+/// Summary returned after appending container bytes to [`MseSourceBuffer`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct AppendReport {
+    /// Number of tracks discovered if an initialization segment was parsed.
+    pub initialized_tracks: usize,
+    /// Number of coded video samples demuxed from the appended bytes.
+    pub demuxed_video_samples: usize,
+    /// Number of coded audio samples demuxed from the appended bytes.
+    pub demuxed_audio_samples: usize,
+    /// Number of timed metadata messages (`emsg`) extracted.
+    pub demuxed_metadata: usize,
+    /// Eviction performed automatically to keep memory within configured limits.
+    pub eviction: EvictionReport,
+}
+
+impl AppendReport {
+    fn accumulate(&mut self, other: Self) {
+        if other.initialized_tracks > 0 {
+            self.initialized_tracks = other.initialized_tracks;
+        }
+        self.demuxed_video_samples = self
+            .demuxed_video_samples
+            .saturating_add(other.demuxed_video_samples);
+        self.demuxed_audio_samples = self
+            .demuxed_audio_samples
+            .saturating_add(other.demuxed_audio_samples);
+        self.demuxed_metadata = self.demuxed_metadata.saturating_add(other.demuxed_metadata);
+        self.eviction.accumulate(other.eviction);
+    }
+}
+
+#[derive(Debug, Clone)]
+struct BufferedSample {
+    pts: Duration,
+    duration: Duration,
+    is_keyframe: bool,
+    sample: EncodedSample,
+}
+
+impl BufferedSample {
+    fn end_time(&self) -> Duration {
+        self.pts.saturating_add(self.duration)
+    }
+
+    fn payload_bytes(&self) -> usize {
+        self.sample.data().len()
+    }
+}
+
+/// Bounded-memory MSE-style media segment buffer backed by `WaterKit`'s
+/// `CmafInitialization` and `CmafChunkDemuxer`.
+#[derive(Debug)]
+pub struct MseSourceBuffer {
+    config: MseBufferConfig,
+    initialization: Option<CmafInitialization>,
+    chunk_demuxer: Option<CmafChunkDemuxer>,
+    pending_stream: Vec<u8>,
+    pending_discontinuity: bool,
+    video_samples: Vec<BufferedSample>,
+    audio_samples: Vec<BufferedSample>,
+    video_cursor: usize,
+    audio_cursor: usize,
+    timed_metadata: Vec<TimedMetadata>,
+    buffered_ranges: Vec<TimeRange>,
+    buffered_bytes: usize,
+    playback_position_hint: Duration,
+    video_sequence_cursor: Duration,
+    audio_sequence_cursor: Duration,
+}
+
+impl MseSourceBuffer {
+    /// Creates an empty bounded [`MseSourceBuffer`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StreamingError::InvalidParameter`] when `config` contains zero
+    /// or non-finite bounds.
+    pub fn new(config: MseBufferConfig) -> Result<Self, StreamingError> {
+        config.validate()?;
+        Ok(Self {
+            config,
+            initialization: None,
+            chunk_demuxer: None,
+            pending_stream: Vec::new(),
+            pending_discontinuity: false,
+            video_samples: Vec::new(),
+            audio_samples: Vec::new(),
+            video_cursor: 0,
+            audio_cursor: 0,
+            timed_metadata: Vec::new(),
+            buffered_ranges: Vec::new(),
+            buffered_bytes: 0,
+            playback_position_hint: Duration::ZERO,
+            video_sequence_cursor: Duration::ZERO,
+            audio_sequence_cursor: Duration::ZERO,
+        })
+    }
+
+    /// Parses and installs a CMAF/fMP4 initialization segment (`ftyp` + `moov`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StreamingError::Container`] if the initialization segment is
+    /// malformed or declares no supported tracks, or
+    /// [`StreamingError::QuotaExceeded`] if the segment exceeds `max_bytes`.
+    pub fn append_init_segment(&mut self, data: &[u8]) -> Result<Vec<TrackInfo>, StreamingError> {
+        if data.len() > self.config.max_bytes {
+            return Err(StreamingError::QuotaExceeded {
+                current_bytes: self.buffered_bytes,
+                incoming_bytes: data.len(),
+                max_bytes: self.config.max_bytes,
+            });
+        }
+        let initialization = CmafInitialization::parse(data)?;
+        let tracks = initialization.tracks().to_vec();
+        self.chunk_demuxer = Some(CmafChunkDemuxer::new(initialization.clone()));
+        self.initialization = Some(initialization);
+        debug!(
+            track_count = tracks.len(),
+            "parsed CMAF initialization segment in MseSourceBuffer"
+        );
+        Ok(tracks)
+    }
+
+    /// Appends arbitrary ISO BMFF initialization or chunked CMAF media bytes
+    /// into the buffer, enforcing strict bounded-memory capacity before
+    /// retaining bytes.
+    ///
+    /// Complete initialization segments (`ftyp` + `moov`) and complete media
+    /// fragments (`moof` + `mdat`) are demuxed immediately via `WaterKit`'s
+    /// container parser. Incomplete trailing bytes stay queued until the next
+    /// chunk arrives or [`Self::abort`] is called.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StreamingError::QuotaExceeded`] when memory limits cannot be
+    /// satisfied even after evicting already-played frames,
+    /// [`StreamingError::MissingInitializationSegment`] when media fragments
+    /// precede initialization, or [`StreamingError::Container`] on malformed
+    /// ISO BMFF data.
+    pub fn append_buffer(
+        &mut self,
+        data: &[u8],
+        discontinuity: bool,
+    ) -> Result<AppendReport, StreamingError> {
+        let mut report = AppendReport::default();
+        if data.is_empty() {
+            self.pending_discontinuity |= discontinuity;
+            return Ok(report);
+        }
+
+        report
+            .eviction
+            .accumulate(self.ensure_byte_capacity(data.len())?);
+        self.pending_discontinuity |= discontinuity;
+        self.pending_stream.extend_from_slice(data);
+        self.buffered_bytes = self.buffered_bytes.saturating_add(data.len());
+
+        self.drain_pending_stream(&mut report)?;
+        Ok(report)
+    }
+
+    /// Drains all currently available chunks from a [`MediaByteSource`] fed by
+    /// `monel-network` into this MSE buffer.
+    ///
+    /// # Errors
+    ///
+    /// Propagates byte-channel closure, quota, or container errors.
+    pub fn ingest_from_source(
+        &mut self,
+        source: &MediaByteSource,
+    ) -> Result<AppendReport, StreamingError> {
+        let mut total = AppendReport::default();
+        while let Some(chunk) = source.try_recv()? {
+            if !chunk.bytes.is_empty() || chunk.discontinuity {
+                let step = self.append_buffer(&chunk.bytes, chunk.discontinuity)?;
+                total.accumulate(step);
+            }
+            if chunk.end_of_stream {
+                break;
+            }
+        }
+        Ok(total)
+    }
+
+    /// Directly appends one demuxed video sample while enforcing buffer quotas
+    /// and updating buffered time ranges.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StreamingError::QuotaExceeded`] or [`StreamingError::Container`]
+    /// if the sample cannot be represented or exceeds buffer limits.
+    pub fn push_video_sample(
+        &mut self,
+        sample: EncodedSample,
+    ) -> Result<EvictionReport, StreamingError> {
+        let eviction = self.ensure_batch_sample_capacity(1, sample.data().len())?;
+        let buffered = self.wrap_sample(sample, true)?;
+        let bytes = buffered.payload_bytes();
+        self.video_samples.push(buffered);
+        self.buffered_bytes = self.buffered_bytes.saturating_add(bytes);
+        self.rebuild_buffered_ranges();
+        Ok(eviction)
+    }
+
+    /// Directly appends one demuxed audio sample while enforcing buffer quotas
+    /// and updating buffered time ranges.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StreamingError::QuotaExceeded`] or [`StreamingError::Container`]
+    /// if the sample cannot be represented or exceeds buffer limits.
+    pub fn push_audio_sample(
+        &mut self,
+        sample: EncodedSample,
+    ) -> Result<EvictionReport, StreamingError> {
+        let eviction = self.ensure_batch_sample_capacity(1, sample.data().len())?;
+        let buffered = self.wrap_sample(sample, false)?;
+        let bytes = buffered.payload_bytes();
+        self.audio_samples.push(buffered);
+        self.buffered_bytes = self.buffered_bytes.saturating_add(bytes);
+        self.rebuild_buffered_ranges();
+        Ok(eviction)
+    }
+
+    /// Updates the current playback position hint used to identify already-played
+    /// frames eligible for automatic eviction under memory pressure.
+    pub const fn set_playback_position_hint(&mut self, position: Duration) {
+        self.playback_position_hint = position;
+    }
+
+    /// Evicts all coded frames whose presentation interval ends at or before
+    /// `cutoff`.
+    pub fn evict_before(&mut self, cutoff: Duration) -> EvictionReport {
+        let mut report = EvictionReport::default();
+
+        let (removed_video, freed_video) =
+            evict_samples_before(&mut self.video_samples, &mut self.video_cursor, cutoff);
+        report.removed_video_frames = removed_video;
+        report.freed_bytes = report.freed_bytes.saturating_add(freed_video);
+
+        let (removed_audio, freed_audio) =
+            evict_samples_before(&mut self.audio_samples, &mut self.audio_cursor, cutoff);
+        report.removed_audio_frames = removed_audio;
+        report.freed_bytes = report.freed_bytes.saturating_add(freed_audio);
+
+        self.timed_metadata
+            .retain(|meta| meta.presentation_time().saturating_add(meta.duration()) > cutoff);
+
+        self.buffered_bytes = self.buffered_bytes.saturating_sub(report.freed_bytes);
+        if report.removed_video_frames > 0 || report.removed_audio_frames > 0 {
+            self.rebuild_buffered_ranges();
+            debug!(
+                removed_video = report.removed_video_frames,
+                removed_audio = report.removed_audio_frames,
+                freed_bytes = report.freed_bytes,
+                remaining_bytes = self.buffered_bytes,
+                "evicted played frames from MseSourceBuffer"
+            );
+        }
+        report
+    }
+
+    /// Evicts buffered frames under memory pressure until `buffered_bytes` drops
+    /// to or below `target_bytes`, evicting already-played frames strictly
+    /// before `protected_position` first before touching future unplayed frames.
+    pub fn evict_for_memory_pressure(
+        &mut self,
+        protected_position: Duration,
+        target_bytes: usize,
+    ) -> EvictionReport {
+        let mut report = EvictionReport::default();
+        if self.buffered_bytes <= target_bytes {
+            return report;
+        }
+
+        // Phase 1: evict already-played frames strictly before `protected_position`.
+        let played_eviction = self.evict_before(protected_position);
+        report.accumulate(played_eviction);
+        if self.buffered_bytes <= target_bytes {
+            return report;
+        }
+
+        // Phase 2: evict furthest-future frames from the tail so active playback
+        // around `protected_position` stays intact.
+        while self.buffered_bytes > target_bytes {
+            let can_drop_video = self.video_samples.len() > self.video_cursor.saturating_add(1)
+                && self
+                    .video_samples
+                    .last()
+                    .is_some_and(|sample| sample.pts > protected_position);
+            if can_drop_video && let Some(removed) = self.video_samples.pop() {
+                let bytes = removed.payload_bytes();
+                self.buffered_bytes = self.buffered_bytes.saturating_sub(bytes);
+                report.removed_video_frames = report.removed_video_frames.saturating_add(1);
+                report.freed_bytes = report.freed_bytes.saturating_add(bytes);
+                continue;
+            }
+            let can_drop_audio = self.audio_samples.len() > self.audio_cursor.saturating_add(1)
+                && self
+                    .audio_samples
+                    .last()
+                    .is_some_and(|sample| sample.pts > protected_position);
+            if can_drop_audio && let Some(removed) = self.audio_samples.pop() {
+                let bytes = removed.payload_bytes();
+                self.buffered_bytes = self.buffered_bytes.saturating_sub(bytes);
+                report.removed_audio_frames = report.removed_audio_frames.saturating_add(1);
+                report.freed_bytes = report.freed_bytes.saturating_add(bytes);
+                continue;
+            }
+            break;
+        }
+
+        if report.removed_video_frames > 0 || report.removed_audio_frames > 0 {
+            self.rebuild_buffered_ranges();
+        }
+        report
+    }
+
+    /// Removes buffered frames overlapping `[start, end)` (MSE `SourceBuffer.remove`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StreamingError::InvalidParameter`] if `end < start`.
+    pub fn remove_range(
+        &mut self,
+        start: Duration,
+        end: Duration,
+    ) -> Result<EvictionReport, StreamingError> {
+        let _ = TimeRange::new(start, end)?;
+        let mut report = EvictionReport::default();
+
+        let (removed_video, freed_video) =
+            remove_samples_in_range(&mut self.video_samples, &mut self.video_cursor, start, end);
+        report.removed_video_frames = removed_video;
+        report.freed_bytes = report.freed_bytes.saturating_add(freed_video);
+
+        let (removed_audio, freed_audio) =
+            remove_samples_in_range(&mut self.audio_samples, &mut self.audio_cursor, start, end);
+        report.removed_audio_frames = removed_audio;
+        report.freed_bytes = report.freed_bytes.saturating_add(freed_audio);
+
+        self.buffered_bytes = self.buffered_bytes.saturating_sub(report.freed_bytes);
+        if report.removed_video_frames > 0 || report.removed_audio_frames > 0 {
+            self.rebuild_buffered_ranges();
+        }
+        Ok(report)
+    }
+
+    /// Discards any incomplete trailing parser bytes and resets the incremental
+    /// chunk demuxer while preserving parsed initialization metadata and already
+    /// buffered coded frames (MSE `SourceBuffer.abort`).
+    pub fn abort(&mut self) {
+        let discarded = self.pending_stream.len();
+        self.pending_stream.clear();
+        self.pending_discontinuity = false;
+        self.buffered_bytes = self.buffered_bytes.saturating_sub(discarded);
+        self.chunk_demuxer = self.initialization.clone().map(CmafChunkDemuxer::new);
+        debug!(
+            discarded_bytes = discarded,
+            "aborted MseSourceBuffer append parser"
+        );
+    }
+
+    /// Discards all buffered frames, timed metadata, and partial parser bytes.
+    pub fn clear(&mut self) {
+        self.pending_stream.clear();
+        self.pending_discontinuity = false;
+        self.video_samples.clear();
+        self.audio_samples.clear();
+        self.video_cursor = 0;
+        self.audio_cursor = 0;
+        self.timed_metadata.clear();
+        self.buffered_ranges.clear();
+        self.buffered_bytes = 0;
+        self.video_sequence_cursor = Duration::ZERO;
+        self.audio_sequence_cursor = Duration::ZERO;
+        self.chunk_demuxer = self.initialization.clone().map(CmafChunkDemuxer::new);
+    }
+
+    /// Repositions the sample read cursors to the nearest keyframe at or before
+    /// `target` so decoding can resume cleanly after a seek.
+    ///
+    /// Returns the presentation timestamp of the selected keyframe when buffered
+    /// video covers `target`, or `None` when no buffered video samples exist.
+    pub fn seek_to(&mut self, target: Duration) -> Option<Duration> {
+        self.abort();
+        self.playback_position_hint = target;
+
+        let audio_index = self
+            .audio_samples
+            .iter()
+            .position(|sample| sample.end_time() > target)
+            .unwrap_or(self.audio_samples.len());
+        self.audio_cursor = audio_index;
+
+        if self.video_samples.is_empty() {
+            self.video_cursor = 0;
+            return None;
+        }
+
+        // Find the last video sample whose PTS is <= target, then walk backward
+        // to the nearest random-access keyframe.
+        let candidate = self
+            .video_samples
+            .iter()
+            .rposition(|sample| sample.pts <= target)
+            .unwrap_or(0);
+
+        let keyframe_index = (0..=candidate)
+            .rev()
+            .find(|&index| self.video_samples[index].is_keyframe)
+            .unwrap_or(0);
+
+        self.video_cursor = keyframe_index;
+        Some(self.video_samples[keyframe_index].pts)
+    }
+
+    /// Advances the video read cursor and returns the next coded video sample
+    /// together with its effective MSE presentation timestamp (reflecting
+    /// `timestamp_offset` and `MseAppendMode::Sequence` when configured).
+    ///
+    /// Cloning [`EncodedSample`] shares its underlying `Bytes` payload without
+    /// copying compressed frame data, while retaining the sample in the MSE
+    /// buffer for backwards seeking until evicted.
+    pub fn next_video_sample_with_pts(&mut self) -> Option<(EncodedSample, Duration)> {
+        let entry = self.video_samples.get(self.video_cursor)?;
+        self.video_cursor = self.video_cursor.saturating_add(1);
+        Some((entry.sample.clone(), entry.pts))
+    }
+
+    /// Advances the video read cursor and returns the next coded video sample.
+    ///
+    /// Cloning [`EncodedSample`] shares its underlying `Bytes` payload without
+    /// copying compressed frame data, while retaining the sample in the MSE
+    /// buffer for backwards seeking until evicted.
+    pub fn next_video_sample(&mut self) -> Option<EncodedSample> {
+        self.next_video_sample_with_pts().map(|(sample, _)| sample)
+    }
+
+    /// Peeks at the next unread coded video sample without advancing the cursor.
+    pub fn peek_next_video_sample(&self) -> Option<&EncodedSample> {
+        self.video_samples
+            .get(self.video_cursor)
+            .map(|entry| &entry.sample)
+    }
+
+    /// Advances the audio read cursor and returns the next coded audio sample
+    /// together with its effective MSE presentation timestamp.
+    pub fn next_audio_sample_with_pts(&mut self) -> Option<(EncodedSample, Duration)> {
+        let entry = self.audio_samples.get(self.audio_cursor)?;
+        self.audio_cursor = self.audio_cursor.saturating_add(1);
+        Some((entry.sample.clone(), entry.pts))
+    }
+
+    /// Advances the audio read cursor and returns the next coded audio sample.
+    pub fn next_audio_sample(&mut self) -> Option<EncodedSample> {
+        self.next_audio_sample_with_pts().map(|(sample, _)| sample)
+    }
+
+    /// Returns the coalesced, sorted buffered media [`TimeRange`] intervals.
+    pub fn buffered_ranges(&self) -> &[TimeRange] {
+        &self.buffered_ranges
+    }
+
+    /// Returns total bytes currently held by pending parser data and buffered
+    /// coded samples.
+    pub const fn buffered_bytes(&self) -> usize {
+        self.buffered_bytes
+    }
+
+    /// Returns the configured hard memory ceiling in bytes.
+    pub const fn max_bytes(&self) -> usize {
+        self.config.max_bytes
+    }
+
+    /// Returns the total number of retained coded video samples.
+    pub const fn video_sample_count(&self) -> usize {
+        self.video_samples.len()
+    }
+
+    /// Returns the total number of retained coded audio samples.
+    pub const fn audio_sample_count(&self) -> usize {
+        self.audio_samples.len()
+    }
+
+    /// Returns the number of unread coded video samples ahead of the read cursor.
+    pub const fn remaining_video_samples(&self) -> usize {
+        self.video_samples.len().saturating_sub(self.video_cursor)
+    }
+
+    /// Returns whether a CMAF initialization segment has been parsed.
+    pub const fn is_initialized(&self) -> bool {
+        self.initialization.is_some()
+    }
+
+    /// Returns all tracks declared by the latest parsed initialization segment.
+    pub fn tracks(&self) -> &[TrackInfo] {
+        self.initialization
+            .as_ref()
+            .map_or(&[], CmafInitialization::tracks)
+    }
+
+    /// Returns the primary video track from the parsed initialization segment.
+    pub fn video_track(&self) -> Option<&TrackInfo> {
+        self.tracks()
+            .iter()
+            .find(|track| track.kind() == TrackKind::Video)
+    }
+
+    /// Returns the primary audio track from the parsed initialization segment.
+    pub fn audio_track(&self) -> Option<&TrackInfo> {
+        self.tracks()
+            .iter()
+            .find(|track| track.kind() == TrackKind::Audio)
+    }
+
+    /// Returns timed metadata (`emsg`) extracted from appended CMAF segments.
+    pub fn timed_metadata(&self) -> &[TimedMetadata] {
+        &self.timed_metadata
+    }
+
+    fn ensure_byte_capacity(
+        &mut self,
+        incoming_bytes: usize,
+    ) -> Result<EvictionReport, StreamingError> {
+        let mut eviction = EvictionReport::default();
+        if self.buffered_bytes.saturating_add(incoming_bytes) <= self.config.max_bytes {
+            return Ok(eviction);
+        }
+
+        let target = self
+            .eviction_target_bytes()
+            .min(self.config.max_bytes.saturating_sub(incoming_bytes));
+        eviction.accumulate(self.evict_before(self.playback_position_hint));
+        if self.buffered_bytes.saturating_add(incoming_bytes) > self.config.max_bytes {
+            // Also evict already-consumed video/audio samples strictly behind the cursor.
+            eviction.accumulate(self.evict_consumed_samples(target));
+        }
+
+        if self.buffered_bytes.saturating_add(incoming_bytes) > self.config.max_bytes {
+            return Err(StreamingError::QuotaExceeded {
+                current_bytes: self.buffered_bytes,
+                incoming_bytes,
+                max_bytes: self.config.max_bytes,
+            });
+        }
+        Ok(eviction)
+    }
+
+    fn ensure_batch_sample_capacity(
+        &mut self,
+        incoming_frames: usize,
+        incoming_bytes: usize,
+    ) -> Result<EvictionReport, StreamingError> {
+        let mut eviction = self.ensure_byte_capacity(incoming_bytes)?;
+        let total_frames = self
+            .video_samples
+            .len()
+            .saturating_add(self.audio_samples.len());
+        if total_frames.saturating_add(incoming_frames) > self.config.max_coded_frames {
+            eviction.accumulate(self.evict_before(self.playback_position_hint));
+            let after_evict = self
+                .video_samples
+                .len()
+                .saturating_add(self.audio_samples.len());
+            if after_evict.saturating_add(incoming_frames) > self.config.max_coded_frames {
+                eviction.accumulate(self.evict_consumed_samples(0));
+            }
+            let final_frames = self
+                .video_samples
+                .len()
+                .saturating_add(self.audio_samples.len());
+            if final_frames.saturating_add(incoming_frames) > self.config.max_coded_frames {
+                return Err(StreamingError::QuotaExceeded {
+                    current_bytes: self.buffered_bytes,
+                    incoming_bytes,
+                    max_bytes: self.config.max_bytes,
+                });
+            }
+        }
+        Ok(eviction)
+    }
+
+    fn push_timed_metadata(&mut self, metadata: Vec<TimedMetadata>) {
+        if metadata.is_empty() {
+            return;
+        }
+        self.timed_metadata.extend(metadata);
+        if self.timed_metadata.len() > self.config.max_timed_metadata {
+            let excess = self
+                .timed_metadata
+                .len()
+                .saturating_sub(self.config.max_timed_metadata);
+            self.timed_metadata.drain(..excess);
+        }
+    }
+
+    fn evict_consumed_samples(&mut self, target_bytes: usize) -> EvictionReport {
+        let mut report = EvictionReport::default();
+        if self.video_cursor > 0 && self.buffered_bytes > target_bytes {
+            let drained: Vec<BufferedSample> =
+                self.video_samples.drain(..self.video_cursor).collect();
+            let freed: usize = drained.iter().map(BufferedSample::payload_bytes).sum();
+            report.removed_video_frames = drained.len();
+            report.freed_bytes = report.freed_bytes.saturating_add(freed);
+            self.video_cursor = 0;
+            self.buffered_bytes = self.buffered_bytes.saturating_sub(freed);
+        }
+        if self.audio_cursor > 0 && self.buffered_bytes > target_bytes {
+            let drained: Vec<BufferedSample> =
+                self.audio_samples.drain(..self.audio_cursor).collect();
+            let freed: usize = drained.iter().map(BufferedSample::payload_bytes).sum();
+            report.removed_audio_frames = drained.len();
+            report.freed_bytes = report.freed_bytes.saturating_add(freed);
+            self.audio_cursor = 0;
+            self.buffered_bytes = self.buffered_bytes.saturating_sub(freed);
+        }
+        if report.removed_video_frames > 0 || report.removed_audio_frames > 0 {
+            self.rebuild_buffered_ranges();
+        }
+        report
+    }
+
+    #[allow(
+        clippy::cast_precision_loss,
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss
+    )]
+    fn eviction_target_bytes(&self) -> usize {
+        let target = (self.config.max_bytes as f64 * self.config.eviction_target_ratio).floor();
+        (target as usize).min(self.config.max_bytes)
+    }
+
+    fn drain_pending_stream(&mut self, report: &mut AppendReport) -> Result<(), StreamingError> {
+        while let Some(action) = classify_next_isobmff_unit(&self.pending_stream)? {
+            match action {
+                IsobmffUnit::Skip(length) => {
+                    self.consume_pending_prefix(length);
+                }
+                IsobmffUnit::Initialization(length) => {
+                    let init_bytes: Vec<u8> = self.pending_stream.drain(..length).collect();
+                    self.buffered_bytes = self.buffered_bytes.saturating_sub(length);
+                    let tracks = self.append_init_segment(&init_bytes)?;
+                    report.initialized_tracks = tracks.len();
+                }
+                IsobmffUnit::MediaChunk(length) => {
+                    if self.chunk_demuxer.is_none() {
+                        return Err(StreamingError::MissingInitializationSegment);
+                    }
+                    let chunk_bytes: Vec<u8> = self.pending_stream.drain(..length).collect();
+                    self.buffered_bytes = self.buffered_bytes.saturating_sub(length);
+                    let discontinuity = std::mem::take(&mut self.pending_discontinuity);
+                    let demuxed = self
+                        .chunk_demuxer
+                        .as_mut()
+                        .ok_or(StreamingError::MissingInitializationSegment)?
+                        .feed(&chunk_bytes, discontinuity)?;
+                    let (samples, metadata) = demuxed.into_parts();
+                    let track_kinds: Vec<(u32, TrackKind)> = self
+                        .tracks()
+                        .iter()
+                        .map(|track| (track.id().get(), track.kind()))
+                        .collect();
+
+                    // Classify all samples in the fragment and validate capacity
+                    // for the entire fragment atomically before mutating state.
+                    let mut staged: Vec<(TrackKind, EncodedSample)> =
+                        Vec::with_capacity(samples.len());
+                    let mut total_payload_bytes = 0_usize;
+                    for sample in samples {
+                        let kind = track_kinds.iter().find_map(|&(id, kind)| {
+                            (id == sample.track_id().get()).then_some(kind)
+                        });
+                        if let Some(kind @ (TrackKind::Video | TrackKind::Audio)) = kind {
+                            total_payload_bytes =
+                                total_payload_bytes.saturating_add(sample.data().len());
+                            staged.push((kind, sample));
+                        }
+                    }
+
+                    let batch_eviction =
+                        self.ensure_batch_sample_capacity(staged.len(), total_payload_bytes)?;
+                    report.eviction.accumulate(batch_eviction);
+
+                    report.demuxed_metadata =
+                        report.demuxed_metadata.saturating_add(metadata.len());
+                    self.push_timed_metadata(metadata);
+
+                    let mut inserted_any = false;
+                    for (kind, sample) in staged {
+                        match kind {
+                            TrackKind::Video => {
+                                let buffered = self.wrap_sample(sample, true)?;
+                                let bytes = buffered.payload_bytes();
+                                self.video_samples.push(buffered);
+                                self.buffered_bytes = self.buffered_bytes.saturating_add(bytes);
+                                report.demuxed_video_samples =
+                                    report.demuxed_video_samples.saturating_add(1);
+                                inserted_any = true;
+                            }
+                            TrackKind::Audio => {
+                                let buffered = self.wrap_sample(sample, false)?;
+                                let bytes = buffered.payload_bytes();
+                                self.audio_samples.push(buffered);
+                                self.buffered_bytes = self.buffered_bytes.saturating_add(bytes);
+                                report.demuxed_audio_samples =
+                                    report.demuxed_audio_samples.saturating_add(1);
+                                inserted_any = true;
+                            }
+                            TrackKind::Subtitle | TrackKind::Metadata => {}
+                        }
+                    }
+                    if inserted_any {
+                        self.rebuild_buffered_ranges();
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn consume_pending_prefix(&mut self, length: usize) {
+        self.pending_stream.drain(..length);
+        self.buffered_bytes = self.buffered_bytes.saturating_sub(length);
+    }
+
+    fn assign_sample_pts(
+        &mut self,
+        raw_pts: Duration,
+        duration: Duration,
+        is_video: bool,
+    ) -> Duration {
+        match self.config.append_mode {
+            MseAppendMode::Segments => raw_pts.saturating_add(self.config.timestamp_offset),
+            MseAppendMode::Sequence => {
+                let cursor = if is_video {
+                    &mut self.video_sequence_cursor
+                } else {
+                    &mut self.audio_sequence_cursor
+                };
+                let assigned = cursor.saturating_add(self.config.timestamp_offset);
+                *cursor = cursor.saturating_add(duration);
+                assigned
+            }
+        }
+    }
+
+    fn wrap_sample(
+        &mut self,
+        sample: EncodedSample,
+        is_video: bool,
+    ) -> Result<BufferedSample, StreamingError> {
+        let raw_pts = sample.presentation_time().to_duration()?;
+        let duration = sample.duration().to_duration()?;
+        let is_keyframe = sample.is_keyframe();
+        let pts = self.assign_sample_pts(raw_pts, duration, is_video);
+        Ok(BufferedSample {
+            pts,
+            duration,
+            is_keyframe,
+            sample,
+        })
+    }
+
+    fn rebuild_buffered_ranges(&mut self) {
+        let source = if self.video_samples.is_empty() {
+            &self.audio_samples
+        } else {
+            &self.video_samples
+        };
+        if source.is_empty() {
+            self.buffered_ranges.clear();
+            return;
+        }
+
+        let mut intervals: Vec<TimeRange> = source
+            .iter()
+            .map(|sample| TimeRange {
+                start: sample.pts,
+                end: sample.end_time(),
+            })
+            .collect();
+        intervals.sort_by_key(|range| (range.start, range.end));
+
+        let mut merged: Vec<TimeRange> = Vec::with_capacity(intervals.len());
+        for range in intervals {
+            if let Some(last) = merged.last_mut()
+                && range.start <= last.end.saturating_add(TIME_RANGE_MERGE_TOLERANCE)
+            {
+                if range.end > last.end {
+                    last.end = range.end;
+                }
+                continue;
+            }
+            merged.push(range);
+        }
+        self.buffered_ranges = merged;
+    }
+}
+
+enum IsobmffUnit {
+    Skip(usize),
+    Initialization(usize),
+    MediaChunk(usize),
+}
+
+fn inspect_isobmff_box(data: &[u8]) -> Result<Option<(usize, [u8; 4])>, StreamingError> {
+    if data.len() < 8 {
+        return Ok(None);
+    }
+    let size32 = u32::from_be_bytes([data[0], data[1], data[2], data[3]]);
+    let kind = [data[4], data[5], data[6], data[7]];
+    let (header_len, box_len) = match size32 {
+        0 => {
+            return Err(StreamingError::Container(VideoError::Unsupported(
+                String::from("streaming ISO BMFF top-level boxes require explicit sizes"),
+            )));
+        }
+        1 => {
+            if data.len() < 16 {
+                return Ok(None);
+            }
+            let extended = u64::from_be_bytes([
+                data[8], data[9], data[10], data[11], data[12], data[13], data[14], data[15],
+            ]);
+            let len = usize::try_from(extended).map_err(|_| {
+                StreamingError::Container(VideoError::Container(String::from(
+                    "ISO BMFF extended box size exceeds usize",
+                )))
+            })?;
+            (16_usize, len)
+        }
+        compact => (8_usize, compact as usize),
+    };
+    if box_len < header_len {
+        return Err(StreamingError::Container(VideoError::Container(format!(
+            "ISO BMFF box {:?} has invalid size {box_len} smaller than header {header_len}",
+            String::from_utf8_lossy(&kind)
+        ))));
+    }
+    if data.len() < box_len {
+        return Ok(None);
+    }
+    Ok(Some((box_len, kind)))
+}
+
+fn classify_next_isobmff_unit(data: &[u8]) -> Result<Option<IsobmffUnit>, StreamingError> {
+    let Some((first_len, first_kind)) = inspect_isobmff_box(data)? else {
+        return Ok(None);
+    };
+
+    match &first_kind {
+        b"free" | b"skip" | b"mfra" | b"sidx" => Ok(Some(IsobmffUnit::Skip(first_len))),
+        b"moov" => Ok(Some(IsobmffUnit::Initialization(first_len))),
+        b"ftyp" => {
+            let mut offset = first_len;
+            while offset < data.len() {
+                let Some((box_len, kind)) = inspect_isobmff_box(&data[offset..])? else {
+                    return Ok(None);
+                };
+                offset = offset.checked_add(box_len).ok_or_else(|| {
+                    StreamingError::Container(VideoError::Container(String::from(
+                        "ISO BMFF initialization box offset overflow",
+                    )))
+                })?;
+                if &kind == b"moov" {
+                    return Ok(Some(IsobmffUnit::Initialization(offset)));
+                }
+                if !matches!(&kind, b"free" | b"skip" | b"pssh" | b"pdin" | b"meta") {
+                    return Err(StreamingError::Container(VideoError::Container(format!(
+                        "unexpected box {:?} between ftyp and moov",
+                        String::from_utf8_lossy(&kind)
+                    ))));
+                }
+            }
+            Ok(None)
+        }
+        b"styp" | b"emsg" | b"prft" | b"moof" => {
+            let mut offset = 0_usize;
+            let mut saw_moof = false;
+            while offset < data.len() {
+                let Some((box_len, kind)) = inspect_isobmff_box(&data[offset..])? else {
+                    return Ok(None);
+                };
+                offset = offset.checked_add(box_len).ok_or_else(|| {
+                    StreamingError::Container(VideoError::Container(String::from(
+                        "ISO BMFF media chunk offset overflow",
+                    )))
+                })?;
+                if &kind == b"moof" {
+                    saw_moof = true;
+                } else if &kind == b"mdat" && saw_moof {
+                    return Ok(Some(IsobmffUnit::MediaChunk(offset)));
+                }
+            }
+            Ok(None)
+        }
+        other => Err(StreamingError::Container(VideoError::Container(format!(
+            "unrecognized top-level ISO BMFF box {:?}",
+            String::from_utf8_lossy(other)
+        )))),
+    }
+}
+
+fn evict_samples_before(
+    samples: &mut Vec<BufferedSample>,
+    cursor: &mut usize,
+    cutoff: Duration,
+) -> (usize, usize) {
+    let mut removed = 0_usize;
+    let mut freed = 0_usize;
+    let mut index = 0_usize;
+    let mut new_cursor = *cursor;
+
+    samples.retain(|sample| {
+        let should_evict = sample.end_time() <= cutoff;
+        if should_evict {
+            removed = removed.saturating_add(1);
+            freed = freed.saturating_add(sample.payload_bytes());
+            if index < *cursor {
+                new_cursor = new_cursor.saturating_sub(1);
+            }
+        }
+        index = index.saturating_add(1);
+        !should_evict
+    });
+
+    *cursor = new_cursor.min(samples.len());
+    (removed, freed)
+}
+
+fn remove_samples_in_range(
+    samples: &mut Vec<BufferedSample>,
+    cursor: &mut usize,
+    start: Duration,
+    end: Duration,
+) -> (usize, usize) {
+    let mut removed = 0_usize;
+    let mut freed = 0_usize;
+    let mut index = 0_usize;
+    let mut new_cursor = *cursor;
+
+    samples.retain(|sample| {
+        let overlaps = sample.end_time() > start && sample.pts < end;
+        if overlaps {
+            removed = removed.saturating_add(1);
+            freed = freed.saturating_add(sample.payload_bytes());
+            if index < *cursor {
+                new_cursor = new_cursor.saturating_sub(1);
+            }
+        }
+        index = index.saturating_add(1);
+        !overlaps
+    });
+
+    *cursor = new_cursor.min(samples.len());
+    (removed, freed)
+}
+
+/// Playback lifecycle state of [`MediaClock`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlaybackLifecycle {
+    /// Clock is paused and retains its current media position.
+    Paused,
+    /// Clock is actively advancing at `playback_rate`.
+    Playing,
+    /// Clock is suspended (e.g. tab backgrounded or OS audio interruption) and
+    /// remembers whether to resume playing upon [`MediaClock::resume`].
+    Suspended {
+        /// Whether playback was active before suspension.
+        resume_playing: bool,
+    },
+    /// Clock has stopped and reset to zero.
+    Stopped,
+}
+
+/// Time progression mode for [`MediaClock`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ClockMode {
+    /// Advances automatically against monotonic `Instant::now()` while playing.
+    #[default]
+    MonotonicWallClock,
+    /// Advances strictly through explicit [`MediaClock::advance`] calls,
+    /// isolating frame-stepped playback and deterministic tests from host
+    /// wall-clock jitter.
+    Manual,
+}
+
+/// Monotonic playback clock supporting play, pause, seek, validated playback
+/// rate changes, suspension, and deterministic advancement.
+#[derive(Debug, Clone)]
+pub struct MediaClock {
+    mode: ClockMode,
+    lifecycle: PlaybackLifecycle,
+    anchor_media_time: Duration,
+    anchor_instant: Instant,
+    playback_rate: f64,
+    seek_generation: u64,
+}
+
+impl MediaClock {
+    /// Creates a paused media clock in [`ClockMode::MonotonicWallClock`] mode
+    /// anchored at `Duration::ZERO`.
+    pub fn new() -> Self {
+        Self::new_at(Instant::now())
+    }
+
+    /// Creates a paused media clock in [`ClockMode::Manual`] mode anchored at
+    /// `Duration::ZERO`.
+    pub fn manual() -> Self {
+        Self {
+            mode: ClockMode::Manual,
+            ..Self::new_at(Instant::now())
+        }
+    }
+
+    /// Creates a paused media clock anchored at an explicit monotonic `Instant`.
+    pub const fn new_at(now: Instant) -> Self {
+        Self {
+            mode: ClockMode::MonotonicWallClock,
+            lifecycle: PlaybackLifecycle::Paused,
+            anchor_media_time: Duration::ZERO,
+            anchor_instant: now,
+            playback_rate: 1.0,
+            seek_generation: 0,
+        }
+    }
+
+    /// Returns the clock's [`ClockMode`].
+    pub const fn mode(&self) -> ClockMode {
+        self.mode
+    }
+
+    /// Starts or resumes playback at `Instant::now()`.
+    pub fn play(&mut self) {
+        self.play_at(Instant::now());
+    }
+
+    /// Starts or resumes playback at an explicit monotonic `Instant`.
+    pub fn play_at(&mut self, now: Instant) {
+        match self.lifecycle {
+            PlaybackLifecycle::Playing => {}
+            PlaybackLifecycle::Paused | PlaybackLifecycle::Stopped => {
+                self.anchor_instant = now;
+                self.lifecycle = PlaybackLifecycle::Playing;
+            }
+            PlaybackLifecycle::Suspended { .. } => {
+                self.lifecycle = PlaybackLifecycle::Suspended {
+                    resume_playing: true,
+                };
+            }
+        }
+    }
+
+    /// Pauses playback at `Instant::now()`, freezing the media position.
+    pub fn pause(&mut self) {
+        self.pause_at(Instant::now());
+    }
+
+    /// Pauses playback at an explicit monotonic `Instant`.
+    pub fn pause_at(&mut self, now: Instant) {
+        match self.lifecycle {
+            PlaybackLifecycle::Playing => {
+                self.anchor_media_time = self.position_at(now);
+                self.anchor_instant = now;
+                self.lifecycle = PlaybackLifecycle::Paused;
+            }
+            PlaybackLifecycle::Suspended { .. } => {
+                self.lifecycle = PlaybackLifecycle::Suspended {
+                    resume_playing: false,
+                };
+            }
+            PlaybackLifecycle::Paused | PlaybackLifecycle::Stopped => {}
+        }
+    }
+
+    /// Suspends playback (e.g. during backgrounding or interruption), freezing
+    /// media time and remembering whether playback was active.
+    pub fn suspend(&mut self) {
+        self.suspend_at(Instant::now());
+    }
+
+    /// Suspends playback at an explicit monotonic `Instant`.
+    pub fn suspend_at(&mut self, now: Instant) {
+        match self.lifecycle {
+            PlaybackLifecycle::Playing => {
+                self.anchor_media_time = self.position_at(now);
+                self.anchor_instant = now;
+                self.lifecycle = PlaybackLifecycle::Suspended {
+                    resume_playing: true,
+                };
+            }
+            PlaybackLifecycle::Paused => {
+                self.anchor_instant = now;
+                self.lifecycle = PlaybackLifecycle::Suspended {
+                    resume_playing: false,
+                };
+            }
+            PlaybackLifecycle::Suspended { .. } | PlaybackLifecycle::Stopped => {}
+        }
+    }
+
+    /// Resumes playback from a suspended state without jumping over the
+    /// suspended wall-clock interval.
+    pub fn resume(&mut self) {
+        self.resume_at(Instant::now());
+    }
+
+    /// Resumes playback from a suspended state at an explicit monotonic `Instant`.
+    pub const fn resume_at(&mut self, now: Instant) {
+        if let PlaybackLifecycle::Suspended { resume_playing } = self.lifecycle {
+            self.anchor_instant = now;
+            self.lifecycle = if resume_playing {
+                PlaybackLifecycle::Playing
+            } else {
+                PlaybackLifecycle::Paused
+            };
+        }
+    }
+
+    /// Jumps the media timeline immediately to `target` without altering
+    /// playing vs. paused state.
+    pub fn seek(&mut self, target: Duration) {
+        self.seek_at(target, Instant::now());
+    }
+
+    /// Jumps the media timeline immediately to `target` at an explicit `Instant`.
+    pub const fn seek_at(&mut self, target: Duration, now: Instant) {
+        self.anchor_media_time = target;
+        self.anchor_instant = now;
+        self.seek_generation = self.seek_generation.wrapping_add(1);
+        if matches!(self.lifecycle, PlaybackLifecycle::Stopped) {
+            self.lifecycle = PlaybackLifecycle::Paused;
+        }
+    }
+
+    /// Updates the playback rate multiplier, rejecting non-finite, non-positive,
+    /// or excessive rates.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StreamingError::InvalidPlaybackRate`] if `rate` is `NaN`,
+    /// infinite, `<= 0.0`, or `> MAX_PLAYBACK_RATE`.
+    pub fn set_playback_rate(&mut self, rate: f64) -> Result<(), StreamingError> {
+        self.set_playback_rate_at(rate, Instant::now())
+    }
+
+    /// Updates the playback rate multiplier at an explicit monotonic `Instant`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StreamingError::InvalidPlaybackRate`] if `rate` is invalid.
+    pub fn set_playback_rate_at(&mut self, rate: f64, now: Instant) -> Result<(), StreamingError> {
+        if !rate.is_finite() || rate <= 0.0 || rate > MAX_PLAYBACK_RATE {
+            return Err(StreamingError::InvalidPlaybackRate(rate));
+        }
+        if matches!(self.lifecycle, PlaybackLifecycle::Playing) {
+            self.anchor_media_time = self.position_at(now);
+            self.anchor_instant = now;
+        }
+        self.playback_rate = rate;
+        Ok(())
+    }
+
+    /// Stops playback and resets the media clock to zero.
+    pub fn stop(&mut self) {
+        self.lifecycle = PlaybackLifecycle::Stopped;
+        self.anchor_media_time = Duration::ZERO;
+        self.anchor_instant = Instant::now();
+    }
+
+    /// Deterministically advances the clock by `wall_delta` scaled by
+    /// `playback_rate` when playing, returning the updated media position.
+    ///
+    /// When paused, suspended, or stopped, the media position remains frozen.
+    pub fn advance(&mut self, wall_delta: Duration) -> Duration {
+        let now = Instant::now();
+        if matches!(self.lifecycle, PlaybackLifecycle::Playing) {
+            let scaled = scale_duration_f64(wall_delta, self.playback_rate);
+            self.anchor_media_time = self.anchor_media_time.saturating_add(scaled);
+        }
+        self.anchor_instant = now;
+        self.anchor_media_time
+    }
+
+    /// Reanchors the media clock position to an authoritative audio clock
+    /// position without incrementing `seek_generation`.
+    pub const fn reanchor_to_audio(&mut self, audio_pts: Duration, now: Instant) {
+        self.anchor_media_time = audio_pts;
+        self.anchor_instant = now;
+    }
+
+    /// Returns the current media playback position at `Instant::now()`.
+    pub fn position(&self) -> Duration {
+        self.position_at(Instant::now())
+    }
+
+    /// Returns the media playback position at an explicit monotonic `Instant`.
+    pub fn position_at(&self, now: Instant) -> Duration {
+        if self.mode == ClockMode::Manual || !matches!(self.lifecycle, PlaybackLifecycle::Playing) {
+            return self.anchor_media_time;
+        }
+        let elapsed = now.saturating_duration_since(self.anchor_instant);
+        self.anchor_media_time
+            .saturating_add(scale_duration_f64(elapsed, self.playback_rate))
+    }
+
+    /// Returns the active playback rate multiplier.
+    pub const fn playback_rate(&self) -> f64 {
+        self.playback_rate
+    }
+
+    /// Returns the current [`PlaybackLifecycle`] state.
+    pub const fn lifecycle(&self) -> PlaybackLifecycle {
+        self.lifecycle
+    }
+
+    /// Returns `true` when the clock is actively advancing.
+    pub const fn is_playing(&self) -> bool {
+        matches!(self.lifecycle, PlaybackLifecycle::Playing)
+    }
+
+    /// Returns `true` when the clock is suspended.
+    pub const fn is_suspended(&self) -> bool {
+        matches!(self.lifecycle, PlaybackLifecycle::Suspended { .. })
+    }
+
+    /// Returns the monotonically wrapping seek generation counter.
+    pub const fn seek_generation(&self) -> u64 {
+        self.seek_generation
+    }
+}
+
+impl Default for MediaClock {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[allow(
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss
+)]
+fn scale_duration_f64(duration: Duration, rate: f64) -> Duration {
+    if duration.is_zero() || !rate.is_finite() || rate <= 0.0 {
+        return Duration::ZERO;
+    }
+    let scaled_nanos = (duration.as_nanos() as f64) * rate;
+    if !scaled_nanos.is_finite() || scaled_nanos <= 0.0 {
+        return Duration::ZERO;
+    }
+    if scaled_nanos >= u64::MAX as f64 {
+        return Duration::from_nanos(u64::MAX);
+    }
+    Duration::from_nanos(scaled_nanos.round() as u64)
+}
+
+/// Signed audio/video synchronization drift (`video_pts - reference_pts`).
+///
+/// Positive values mean video is ahead of the audio/media clock; negative
+/// values mean video is late behind the audio/media clock.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SignedDrift {
+    delta_nanos: i128,
+}
+
+impl SignedDrift {
+    /// Zero drift.
+    pub const ZERO: Self = Self { delta_nanos: 0 };
+
+    /// Computes signed drift `video_pts - reference_pts`.
+    pub fn from_pts(video_pts: Duration, reference_pts: Duration) -> Self {
+        let video = i128::try_from(video_pts.as_nanos()).unwrap_or(i128::MAX);
+        let reference = i128::try_from(reference_pts.as_nanos()).unwrap_or(i128::MAX);
+        Self {
+            delta_nanos: video.saturating_sub(reference),
+        }
+    }
+
+    /// Returns signed drift in nanoseconds (`video_pts - reference_pts`).
+    pub const fn delta_nanos(self) -> i128 {
+        self.delta_nanos
+    }
+
+    /// Returns the unsigned magnitude `|video_pts - reference_pts|`.
+    pub fn abs_duration(self) -> Duration {
+        let magnitude = self.delta_nanos.unsigned_abs();
+        let nanos = u64::try_from(magnitude).unwrap_or(u64::MAX);
+        Duration::from_nanos(nanos)
+    }
+
+    /// Returns signed drift in milliseconds for structured tracing and metrics.
+    #[allow(clippy::cast_precision_loss)]
+    pub fn as_millis_f64(self) -> f64 {
+        (self.delta_nanos as f64) / 1_000_000.0
+    }
+
+    /// Returns `true` when video is behind the reference clock.
+    pub const fn is_late(self) -> bool {
+        self.delta_nanos < 0
+    }
+
+    /// Returns `true` when video is ahead of the reference clock.
+    pub const fn is_early(self) -> bool {
+        self.delta_nanos > 0
+    }
+
+    /// Returns `true` when `|drift| < budget`.
+    pub fn within_budget(self, budget: Duration) -> bool {
+        self.abs_duration() < budget
+    }
+}
+
+/// Threshold configuration for [`AudioVideoSync`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AvSyncConfig {
+    /// Strict upper bound on acceptable `|video_pts - audio_pts|` (must be
+    /// `<= MAX_AV_SYNC_DRIFT`, i.e., `100 ms`).
+    pub max_drift: Duration,
+    /// Lateness threshold beyond which stale video frames are dropped to
+    /// recover A/V sync before approaching `max_drift`.
+    pub drop_threshold: Duration,
+    /// Earliness threshold beyond which a frame is held until the clock catches
+    /// up.
+    pub hold_threshold: Duration,
+    /// Drift threshold at which the video media clock reanchors to the audio
+    /// master clock.
+    pub resync_threshold: Duration,
+}
+
+impl AvSyncConfig {
+    fn validate(self) -> Result<(), StreamingError> {
+        if self.max_drift.is_zero() || self.max_drift > MAX_AV_SYNC_DRIFT {
+            return Err(StreamingError::InvalidParameter(
+                "AV sync max_drift must be non-zero and <= 100ms",
+            ));
+        }
+        if self.drop_threshold.is_zero() || self.drop_threshold >= self.max_drift {
+            return Err(StreamingError::InvalidParameter(
+                "AV sync drop_threshold must be non-zero and < max_drift",
+            ));
+        }
+        if self.hold_threshold.is_zero() || self.hold_threshold >= self.max_drift {
+            return Err(StreamingError::InvalidParameter(
+                "AV sync hold_threshold must be non-zero and < max_drift",
+            ));
+        }
+        if self.resync_threshold.is_zero() || self.resync_threshold >= self.max_drift {
+            return Err(StreamingError::InvalidParameter(
+                "AV sync resync_threshold must be non-zero and < max_drift",
+            ));
+        }
+        Ok(())
+    }
+}
+
+impl Default for AvSyncConfig {
+    fn default() -> Self {
+        Self {
+            max_drift: MAX_AV_SYNC_DRIFT,
+            drop_threshold: Duration::from_millis(40),
+            hold_threshold: Duration::from_millis(15),
+            resync_threshold: Duration::from_millis(50),
+        }
+    }
+}
+
+/// Scheduling decision emitted by [`AudioVideoSync::evaluate_frame`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FramePresentationDecision {
+    /// Frame is within the active presentation window and should be presented.
+    Present {
+        /// Signed drift at presentation time.
+        drift: SignedDrift,
+    },
+    /// Frame is too early; keep the previous frame on screen for `wait`.
+    Hold {
+        /// Recommended delay until the frame enters the presentation window.
+        wait: Duration,
+        /// Signed positive drift (`video_pts - reference_pts`).
+        drift: SignedDrift,
+    },
+    /// Frame is too late behind the audio/media clock and should be dropped.
+    Drop {
+        /// Signed negative drift (`video_pts - reference_pts`).
+        drift: SignedDrift,
+    },
+}
+
+/// Cumulative audio/video synchronization telemetry.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct AvSyncMetrics {
+    /// Last presented video frame PTS.
+    pub last_video_pts: Option<Duration>,
+    /// Last observed audio master clock PTS.
+    pub last_audio_pts: Option<Duration>,
+    /// Signed drift measured on the most recent presented frame.
+    pub last_drift: SignedDrift,
+    /// Maximum absolute drift observed on any presented frame.
+    pub max_observed_abs_drift: Duration,
+    /// Total frames presented through the synchronizer.
+    pub presented_frames: u64,
+    /// Total late video frames dropped to preserve A/V sync.
+    pub dropped_frames: u64,
+    /// Total hold decisions returned for early frames.
+    pub held_decisions: u64,
+    /// Total times the video clock reanchored to the audio master clock.
+    pub resync_count: u64,
+}
+
+/// Audio/video clock drift tracker and frame-presentation scheduler maintaining
+/// `|video_pts - audio_pts| < 100 ms`.
+#[derive(Debug)]
+pub struct AudioVideoSync {
+    config: AvSyncConfig,
+    audio_control: Option<StreamingAudioControl>,
+    audio_clock_pts: Option<Duration>,
+    metrics: AvSyncMetrics,
+}
+
+impl AudioVideoSync {
+    /// Creates an [`AudioVideoSync`] scheduler with validated thresholds.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StreamingError::InvalidParameter`] if any threshold violates
+    /// the `< 100 ms` drift budget.
+    pub fn new(config: AvSyncConfig) -> Result<Self, StreamingError> {
+        config.validate()?;
+        Ok(Self {
+            config,
+            audio_control: None,
+            audio_clock_pts: None,
+            metrics: AvSyncMetrics::default(),
+        })
+    }
+
+    /// Binds a live `WaterKit` [`StreamingAudioControl`] handle so audio
+    /// hardware playback position acts as the master clock.
+    pub fn attach_audio_control(&mut self, control: StreamingAudioControl) {
+        self.audio_clock_pts = Some(control.position());
+        self.audio_control = Some(control);
+    }
+
+    /// Detaches any live `WaterKit` [`StreamingAudioControl`] handle.
+    pub fn detach_audio_control(&mut self) {
+        self.audio_control = None;
+    }
+
+    /// Updates the tracked audio master clock position and reanchors `clock`
+    /// whenever drift exceeds `resync_threshold`, keeping video tightly locked
+    /// within `max_drift` (`< 100 ms`).
+    pub fn update_audio_clock(&mut self, audio_pts: Duration, clock: &mut MediaClock) {
+        self.update_audio_clock_at(audio_pts, clock, Instant::now());
+    }
+
+    /// Updates the audio master clock at an explicit monotonic `Instant`.
+    pub fn update_audio_clock_at(
+        &mut self,
+        audio_pts: Duration,
+        clock: &mut MediaClock,
+        now: Instant,
+    ) {
+        self.audio_clock_pts = Some(audio_pts);
+        self.metrics.last_audio_pts = Some(audio_pts);
+
+        let video_clock_pts = clock.position_at(now);
+        let clock_drift = SignedDrift::from_pts(video_clock_pts, audio_pts);
+        if clock_drift.abs_duration() >= self.config.resync_threshold {
+            clock.reanchor_to_audio(audio_pts, now);
+            self.metrics.resync_count = self.metrics.resync_count.saturating_add(1);
+            debug!(
+                audio_pts_ms = audio_pts.as_secs_f64() * 1000.0,
+                previous_clock_ms = video_clock_pts.as_secs_f64() * 1000.0,
+                drift_ms = clock_drift.as_millis_f64(),
+                resync_count = self.metrics.resync_count,
+                "reanchored media clock to audio master clock"
+            );
+        }
+    }
+
+    /// Resets transient audio tracking state after a seek to `target`.
+    pub fn on_seek(&mut self, target: Duration) {
+        if self.audio_clock_pts.is_some() {
+            self.audio_clock_pts = Some(target);
+            self.metrics.last_audio_pts = Some(target);
+        }
+        if let Some(control) = &self.audio_control
+            && let Err(error) = control.reset_to(target)
+        {
+            warn!(error = %error, "failed to reset attached WaterKit audio clock on seek");
+        }
+    }
+
+    /// Clears any tracked external audio clock observation (for example, when
+    /// the audio track reaches end-of-stream ahead of video).
+    pub const fn clear_audio_clock(&mut self) {
+        self.audio_clock_pts = None;
+    }
+
+    /// Returns the authoritative reference media time (preferring an actively
+    /// advancing attached `WaterKit` audio output clock, falling back to
+    /// `clock.position()` which is kept synced via [`Self::update_audio_clock`]).
+    pub fn reference_time(&self, clock: &MediaClock) -> Duration {
+        self.reference_time_at(clock, Instant::now())
+    }
+
+    /// Returns the authoritative reference media time at an explicit `Instant`.
+    ///
+    /// When no live [`StreamingAudioControl`] is attached, [`Self::update_audio_clock_at`]
+    /// reanchors `clock` whenever audio drift exceeds `resync_threshold`. Reading
+    /// `clock.position_at(now)` here ensures that if audio stops arriving (e.g.,
+    /// the audio track ends before video), playback continues monotonically rather
+    /// than snapping backward to a stale `audio_clock_pts`.
+    pub fn reference_time_at(&self, clock: &MediaClock, now: Instant) -> Duration {
+        if let Some(control) = &self.audio_control
+            && !control.is_paused()
+            && !control.buffered_duration().is_zero()
+        {
+            return control.position();
+        }
+        clock.position_at(now)
+    }
+
+    /// Decides whether a video frame at `video_pts` should be presented, held,
+    /// or dropped relative to `reference_pts`.
+    pub fn evaluate_frame(
+        &mut self,
+        video_pts: Duration,
+        reference_pts: Duration,
+    ) -> FramePresentationDecision {
+        let drift = SignedDrift::from_pts(video_pts, reference_pts);
+        if drift.is_early() && drift.abs_duration() > self.config.hold_threshold {
+            self.metrics.held_decisions = self.metrics.held_decisions.saturating_add(1);
+            return FramePresentationDecision::Hold {
+                wait: drift.abs_duration(),
+                drift,
+            };
+        }
+        if drift.is_late() && drift.abs_duration() > self.config.drop_threshold {
+            self.metrics.dropped_frames = self.metrics.dropped_frames.saturating_add(1);
+            return FramePresentationDecision::Drop { drift };
+        }
+        FramePresentationDecision::Present { drift }
+    }
+
+    /// Records a presented frame against `reference_pts` and updates drift
+    /// metrics.
+    pub fn record_presented(
+        &mut self,
+        video_pts: Duration,
+        reference_pts: Duration,
+    ) -> SignedDrift {
+        let drift = SignedDrift::from_pts(video_pts, reference_pts);
+        let abs_drift = drift.abs_duration();
+        self.metrics.last_video_pts = Some(video_pts);
+        self.metrics.last_drift = drift;
+        if abs_drift > self.metrics.max_observed_abs_drift {
+            self.metrics.max_observed_abs_drift = abs_drift;
+        }
+        self.metrics.presented_frames = self.metrics.presented_frames.saturating_add(1);
+        drift
+    }
+
+    /// Returns accumulated synchronization metrics.
+    pub const fn metrics(&self) -> &AvSyncMetrics {
+        &self.metrics
+    }
+
+    /// Returns the active synchronization threshold configuration.
+    pub const fn config(&self) -> AvSyncConfig {
+        self.config
+    }
+}
+
+impl Default for AudioVideoSync {
+    fn default() -> Self {
+        Self::new(AvSyncConfig::default()).expect("default AvSyncConfig is always valid")
+    }
+}
+
+/// Converts `WaterKit` container [`VideoColorInfo`] into `Cherenkov`'s
+/// [`FrameColor`] descriptor.
+pub const fn frame_color_from_video_info(info: VideoColorInfo) -> FrameColor {
+    let matrix = match info.matrix {
+        MatrixCoefficients::Bt601 => YuvMatrix::Bt601,
+        MatrixCoefficients::Bt709 => YuvMatrix::Bt709,
+        MatrixCoefficients::Bt2020NonConstantLuminance
+        | MatrixCoefficients::Bt2020ConstantLuminance => YuvMatrix::Bt2020,
+    };
+    let range = match info.range {
+        ColorRange::Limited => YuvRange::Video,
+        ColorRange::Full => YuvRange::Full,
+    };
+    let primaries = match info.primaries {
+        ColorPrimaries::Bt601 | ColorPrimaries::Bt709 => Primaries::Bt709,
+        ColorPrimaries::DisplayP3 => Primaries::DisplayP3,
+        ColorPrimaries::Bt2020 => Primaries::Bt2020,
+    };
+    let transfer = match info.transfer {
+        TransferFunction::Sdr => Transfer::Bt709,
+        TransferFunction::Pq => Transfer::Pq,
+        TransferFunction::Hlg => Transfer::Hlg,
+    };
+    let hlg_peak = match transfer {
+        Transfer::Hlg => 1000.0,
+        _ => 0.0,
+    };
+    FrameColor {
+        matrix,
+        range,
+        chroma_siting: ChromaSiting::LEFT,
+        primaries,
+        transfer,
+        reference_white: 203.0,
+        hlg_peak,
+    }
+}
+
+/// Converts bitstream [`CicpColor`] metadata into `Cherenkov`'s [`FrameColor`].
+pub const fn frame_color_from_cicp(cicp: CicpColor) -> FrameColor {
+    let primaries = match cicp.primaries {
+        9 => Primaries::Bt2020,
+        12 => Primaries::DisplayP3,
+        _ => Primaries::Bt709,
+    };
+    let transfer = match cicp.transfer {
+        8 => Transfer::Linear,
+        13 => Transfer::Srgb,
+        16 => Transfer::Pq,
+        18 => Transfer::Hlg,
+        _ => Transfer::Bt709,
+    };
+    let matrix = match cicp.matrix {
+        5 | 6 => YuvMatrix::Bt601,
+        9 | 10 => YuvMatrix::Bt2020,
+        _ => YuvMatrix::Bt709,
+    };
+    let range = if cicp.full_range {
+        YuvRange::Full
+    } else {
+        YuvRange::Video
+    };
+    let hlg_peak = match transfer {
+        Transfer::Hlg => 1000.0,
+        _ => 0.0,
+    };
+    FrameColor {
+        matrix,
+        range,
+        chroma_siting: ChromaSiting::LEFT,
+        primaries,
+        transfer,
+        reference_white: 203.0,
+        hlg_peak,
+    }
+}
+
+/// Configuration for [`StreamingVideoPipeline`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct StreamingVideoConfig {
+    /// Owning `WebContent` process for crash-isolation revocation.
+    pub owner_process: WebContentProcessId,
+    /// Retained `PageCompositor` layer receiving zero-copy video frames.
+    pub video_layer_id: CompositorLayerId,
+    /// Optional parent layer (`None` attaches directly to the root surface).
+    pub parent_layer_id: Option<CompositorLayerId>,
+    /// Bounded-memory configuration for [`MseSourceBuffer`].
+    pub buffer_config: MseBufferConfig,
+    /// Audio/video clock synchronization policy.
+    pub av_sync_config: AvSyncConfig,
+    /// Maximum uploaded GPU frames queued ahead of presentation.
+    pub max_decoded_frames: usize,
+    /// Optional source cadence hint forwarded to `Cherenkov`'s frame producer.
+    pub source_rate: Option<FrameRate>,
+    /// Default color description used when container and bitstream omit CICP.
+    pub default_color: FrameColor,
+    /// Playback clock progression mode (`MonotonicWallClock` by default).
+    pub clock_mode: ClockMode,
+}
+
+impl StreamingVideoConfig {
+    /// Creates a streaming video pipeline configuration with sensible bounded
+    /// defaults for `owner_process` and `video_layer_id`.
+    pub fn new(owner_process: WebContentProcessId, video_layer_id: CompositorLayerId) -> Self {
+        Self {
+            owner_process,
+            video_layer_id,
+            parent_layer_id: None,
+            buffer_config: MseBufferConfig::default(),
+            av_sync_config: AvSyncConfig::default(),
+            max_decoded_frames: DEFAULT_MAX_DECODED_GPU_FRAMES,
+            source_rate: Some(FrameRate::fixed(30.0)),
+            default_color: FrameColor::BT709_VIDEO,
+            clock_mode: ClockMode::MonotonicWallClock,
+        }
+    }
+
+    /// Overrides the playback [`ClockMode`].
+    #[must_use]
+    pub const fn with_clock_mode(mut self, clock_mode: ClockMode) -> Self {
+        self.clock_mode = clock_mode;
+        self
+    }
+
+    fn validate(&self) -> Result<(), StreamingError> {
+        self.buffer_config.validate()?;
+        self.av_sync_config.validate()?;
+        if self.max_decoded_frames == 0 {
+            return Err(StreamingError::InvalidParameter(
+                "max_decoded_frames must be greater than zero",
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Outcome of one [`StreamingVideoPipeline::present_due_frame`] step.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PresentOutcome {
+    /// A new GPU frame was committed zero-copy to `PageCompositor`.
+    Presented {
+        /// Presentation timestamp of the frame committed to the video layer.
+        pts: Duration,
+        /// Signed drift (`video_pts - reference_pts`) recorded at presentation.
+        drift: SignedDrift,
+    },
+    /// The next queued frame is ahead of the clock and was held for later.
+    Held {
+        /// Presentation timestamp of the held frame.
+        next_pts: Duration,
+        /// Time remaining before the frame enters the presentation window.
+        wait: Duration,
+        /// Signed positive drift.
+        drift: SignedDrift,
+    },
+    /// Playback is paused, suspended, or stopped, so the current frame remains
+    /// frozen on screen.
+    Frozen {
+        /// Presentation timestamp of the currently displayed frozen frame.
+        pts: Option<Duration>,
+    },
+    /// No decoded GPU frame is currently queued.
+    Idle,
+}
+
+/// Structured runtime metrics emitted and tracked by [`StreamingVideoPipeline`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StreamingMetrics {
+    /// Compile-time codec name (`h264`, `h265`, or `av1`).
+    pub codec_name: &'static str,
+    /// Compile-time backend policy (`platform-hardware-only` or
+    /// `waterkit-desktop-software`).
+    pub backend_policy: &'static str,
+    /// Total frames yielded by the `WaterKit` decoder.
+    pub decoded_frames: u64,
+    /// Total frames uploaded via [`SharedDeviceFrameUploader`] into the shared
+    /// `wgpu::Device`.
+    pub uploaded_gpu_frames: u64,
+    /// Total frames committed zero-copy to `PageCompositor`.
+    pub presented_frames: u64,
+    /// Total late video frames dropped to maintain A/V sync.
+    pub dropped_frames: u64,
+    /// Total presentation polls where the next frame was held as early.
+    pub held_frames: u64,
+    /// Total seek operations executed.
+    pub seek_count: u64,
+    /// Presentation timestamp of the last frame committed to `PageCompositor`.
+    pub last_presented_pts: Option<Duration>,
+    /// Signed drift of the last presented frame.
+    pub last_drift: SignedDrift,
+    /// Maximum absolute A/V drift observed across all presented frames.
+    pub max_observed_abs_drift: Duration,
+}
+
+impl StreamingMetrics {
+    const fn new(codec_name: &'static str, backend_policy: &'static str) -> Self {
+        Self {
+            codec_name,
+            backend_policy,
+            decoded_frames: 0,
+            uploaded_gpu_frames: 0,
+            presented_frames: 0,
+            dropped_frames: 0,
+            held_frames: 0,
+            seek_count: 0,
+            last_presented_pts: None,
+            last_drift: SignedDrift::ZERO,
+            max_observed_abs_drift: Duration::ZERO,
+        }
+    }
+}
+
+enum QueuedGpuPayload {
+    Yuv(GpuFrame),
+    Rgb {
+        texture: wgpu::Texture,
+        alpha: RgbAlpha,
+    },
+}
+
+struct QueuedGpuFrame {
+    pts: Duration,
+    color: FrameColor,
+    payload: QueuedGpuPayload,
+}
+
+/// End-to-end streaming video playback pipeline combining [`MseSourceBuffer`],
+/// `WaterKit` container demuxing, [`MediaDecoder<Format>`],
+/// [`SharedDeviceFrameUploader`], [`MediaClock`], [`AudioVideoSync`], and
+/// zero-copy [`PageCompositor`] presentation on the single shared `wgpu::Device`.
+pub struct StreamingVideoPipeline<Format: MediaFormat> {
+    owner_process: WebContentProcessId,
+    video_layer_id: CompositorLayerId,
+    layer_attached: bool,
+    revoked: bool,
+    decoder: Option<MediaDecoder<Format>>,
+    uploader: SharedDeviceFrameUploader,
+    source_buffer: MseSourceBuffer,
+    clock: MediaClock,
+    av_sync: AudioVideoSync,
+    frame_color: FrameColor,
+    source_rate: Option<FrameRate>,
+    max_decoded_frames: usize,
+    decoded_queue: VecDeque<QueuedGpuFrame>,
+    overflow_decoded_frames: VecDeque<DecodedFrame>,
+    force_present_after_seek: bool,
+    metrics: StreamingMetrics,
+}
+
+impl<Format: MediaFormat> std::fmt::Debug for StreamingVideoPipeline<Format> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StreamingVideoPipeline")
+            .field("codec", &Format::NAME)
+            .field("backend_policy", &Format::BACKEND_POLICY)
+            .field("owner_process", &self.owner_process)
+            .field("video_layer_id", &self.video_layer_id)
+            .field("revoked", &self.revoked)
+            .field("queued_frames", &self.decoded_queue.len())
+            .field("metrics", &self.metrics)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<Format: MediaFormat> StreamingVideoPipeline<Format> {
+    /// Creates a new [`StreamingVideoPipeline`] and creates its retained video
+    /// layer in `compositor`.
+    ///
+    /// The `WaterKit` decoder opens either when an initialization segment is
+    /// appended or when [`Self::open_decoder`] is called.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StreamingError::InvalidParameter`] or
+    /// [`StreamingError::Compositor`] if configuration or layer creation fails.
+    pub fn new(
+        config: StreamingVideoConfig,
+        compositor: &PageCompositor,
+    ) -> Result<Self, StreamingError> {
+        config.validate()?;
+        let source_buffer = MseSourceBuffer::new(config.buffer_config)?;
+        let av_sync = AudioVideoSync::new(config.av_sync_config)?;
+
+        let mut tx = CompositorTransaction::new();
+        tx.create_layer(
+            config.video_layer_id,
+            config.owner_process,
+            config.parent_layer_id,
+        );
+        compositor.commit(tx)?;
+
+        info!(
+            codec = Format::NAME,
+            backend_policy = Format::BACKEND_POLICY,
+            owner_process = %config.owner_process,
+            video_layer = %config.video_layer_id,
+            max_mse_bytes = config.buffer_config.max_bytes,
+            "created StreamingVideoPipeline on shared PageCompositor device"
+        );
+
+        let clock = match config.clock_mode {
+            ClockMode::MonotonicWallClock => MediaClock::new(),
+            ClockMode::Manual => MediaClock::manual(),
+        };
+
+        Ok(Self {
+            owner_process: config.owner_process,
+            video_layer_id: config.video_layer_id,
+            layer_attached: true,
+            revoked: false,
+            decoder: None,
+            uploader: SharedDeviceFrameUploader::new(),
+            source_buffer,
+            clock,
+            av_sync,
+            frame_color: config.default_color,
+            source_rate: config.source_rate,
+            max_decoded_frames: config.max_decoded_frames,
+            decoded_queue: VecDeque::with_capacity(config.max_decoded_frames.min(32)),
+            overflow_decoded_frames: VecDeque::new(),
+            force_present_after_seek: false,
+            metrics: StreamingMetrics::new(Format::NAME, Format::BACKEND_POLICY),
+        })
+    }
+
+    /// Creates a [`StreamingVideoPipeline`] and eagerly opens
+    /// [`MediaDecoder<Format>`].
+    ///
+    /// For [`crate::H264`] and [`crate::H265`], missing hardware decoder
+    /// support fails immediately with [`StreamingError::Codec`] without ever
+    /// substituting a software decoder or leaking a compositor layer.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StreamingError::Codec`] if the exact `WaterKit` backend for
+    /// `Format` cannot be initialized, or [`StreamingError::Compositor`] /
+    /// [`StreamingError::InvalidParameter`] on setup failure.
+    pub fn with_decoder(
+        config: StreamingVideoConfig,
+        compositor: &PageCompositor,
+        codec_config: Option<&[u8]>,
+        width: u32,
+        height: u32,
+    ) -> Result<Self, StreamingError> {
+        config.validate()?;
+        if width == 0 || height == 0 {
+            return Err(StreamingError::InvalidParameter(
+                "video decoder width and height must be non-zero",
+            ));
+        }
+        // Open decoder BEFORE creating the compositor layer so a hardware
+        // codec initialization failure leaves the compositor untouched.
+        let decoder = MediaDecoder::<Format>::new(codec_config, width, height)?;
+        let mut pipeline = Self::new(config, compositor)?;
+        pipeline.decoder = Some(decoder);
+        Ok(pipeline)
+    }
+
+    /// Opens or replaces the `WaterKit` [`MediaDecoder<Format>`] for this
+    /// pipeline using the compile-time backend policy of `Format`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StreamingError::ProcessRevoked`],
+    /// [`StreamingError::InvalidParameter`], or [`StreamingError::Codec`].
+    pub fn open_decoder(
+        &mut self,
+        codec_config: Option<&[u8]>,
+        width: u32,
+        height: u32,
+    ) -> Result<(), StreamingError> {
+        self.ensure_live()?;
+        if width == 0 || height == 0 {
+            return Err(StreamingError::InvalidParameter(
+                "video decoder width and height must be non-zero",
+            ));
+        }
+        let decoder = MediaDecoder::<Format>::new(codec_config, width, height)?;
+        self.decoder = Some(decoder);
+        Ok(())
+    }
+
+    /// Attaches a live `WaterKit` [`StreamingAudioControl`] handle to drive
+    /// master audio clock synchronization.
+    pub fn attach_audio_control(&mut self, control: StreamingAudioControl) {
+        self.av_sync.attach_audio_control(control);
+    }
+
+    /// Parses a CMAF/fMP4 initialization segment, validates its video track
+    /// codec against `Format::CODEC`, updates color metadata, and opens
+    /// [`MediaDecoder<Format>`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StreamingError::ProcessRevoked`],
+    /// [`StreamingError::MissingVideoTrack`], [`StreamingError::CodecMismatch`],
+    /// [`StreamingError::Container`], or [`StreamingError::Codec`].
+    pub fn append_init_segment(&mut self, bytes: &[u8]) -> Result<Vec<TrackInfo>, StreamingError> {
+        self.ensure_live()?;
+        let tracks = self.source_buffer.append_init_segment(bytes)?;
+        self.configure_decoder_from_tracks()?;
+        Ok(tracks)
+    }
+
+    /// Appends ISO BMFF initialization or chunked CMAF media bytes into the
+    /// bounded [`MseSourceBuffer`].
+    ///
+    /// If an initialization segment is parsed during this append, the video
+    /// track codec is validated against `Format` and [`MediaDecoder<Format>`]
+    /// is initialized automatically.
+    ///
+    /// # Errors
+    ///
+    /// Propagates quota, container, codec mismatch, codec init, or revocation
+    /// errors.
+    pub fn append_media_bytes(
+        &mut self,
+        bytes: &[u8],
+        discontinuity: bool,
+    ) -> Result<AppendReport, StreamingError> {
+        self.ensure_live()?;
+        let report = self.source_buffer.append_buffer(bytes, discontinuity)?;
+        if report.initialized_tracks > 0 {
+            self.configure_decoder_from_tracks()?;
+        }
+        Ok(report)
+    }
+
+    /// Drains pending typed byte chunks from a [`MediaByteSource`] fed by
+    /// `monel-network` into this pipeline's [`MseSourceBuffer`].
+    ///
+    /// # Errors
+    ///
+    /// Propagates channel, quota, container, codec mismatch, or revocation
+    /// errors.
+    pub fn ingest_byte_source(
+        &mut self,
+        source: &MediaByteSource,
+    ) -> Result<AppendReport, StreamingError> {
+        self.ensure_live()?;
+        let report = self.source_buffer.ingest_from_source(source)?;
+        if report.initialized_tracks > 0 {
+            self.configure_decoder_from_tracks()?;
+        }
+        Ok(report)
+    }
+
+    /// Decodes up to `max_samples` buffered video samples from
+    /// [`MseSourceBuffer`] via [`MediaDecoder<Format>`] and uploads each
+    /// decoded frame directly onto `compositor`'s shared `wgpu::Device`.
+    ///
+    /// Any previously burst-decoded frames held in `overflow_decoded_frames`
+    /// are uploaded first before advancing [`MseSourceBuffer`]'s read cursor.
+    ///
+    /// Returns the number of decoded GPU frames newly enqueued.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StreamingError::ProcessRevoked`],
+    /// [`StreamingError::DecoderNotInitialized`], [`StreamingError::Codec`],
+    /// [`StreamingError::Container`], or [`StreamingError::FrameQueueFull`].
+    pub fn decode_buffered_samples(
+        &mut self,
+        compositor: &PageCompositor,
+        max_samples: usize,
+    ) -> Result<usize, StreamingError> {
+        self.ensure_live()?;
+        if self.decoder.is_none() {
+            return Err(StreamingError::DecoderNotInitialized);
+        }
+
+        let mut decoded_count = self.flush_overflow_frames(compositor)?;
+        for _ in 0..max_samples {
+            if self.decoded_queue.len() >= self.max_decoded_frames
+                || !self.overflow_decoded_frames.is_empty()
+            {
+                break;
+            }
+            let Some((sample, effective_pts)) = self.source_buffer.next_video_sample_with_pts()
+            else {
+                break;
+            };
+            let packet = DecodePacket::new(sample.data().as_ref(), effective_pts);
+            decoded_count = decoded_count.saturating_add(self.decode_packet(packet, compositor)?);
+        }
+        Ok(decoded_count)
+    }
+
+    /// Uploads any burst-decoded frames that exceeded `max_decoded_frames` on a
+    /// previous [`Self::decode_packet`] call as queue capacity frees up.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StreamingError::ProcessRevoked`] or
+    /// [`StreamingError::FrameQueueFull`].
+    pub fn flush_overflow_frames(
+        &mut self,
+        compositor: &PageCompositor,
+    ) -> Result<usize, StreamingError> {
+        self.ensure_live()?;
+        let mut uploaded = 0_usize;
+        while self.decoded_queue.len() < self.max_decoded_frames {
+            let Some(frame) = self.overflow_decoded_frames.pop_front() else {
+                break;
+            };
+            let _ = self.upload_and_enqueue_frame(frame, compositor)?;
+            uploaded = uploaded.saturating_add(1);
+        }
+        Ok(uploaded)
+    }
+
+    /// Returns the number of burst-decoded CPU frames awaiting GPU queue room.
+    pub fn overflow_frame_count(&self) -> usize {
+        self.overflow_decoded_frames.len()
+    }
+
+    /// Decodes one compressed access unit through [`MediaDecoder<Format>`] and
+    /// uploads yielded frames directly onto `compositor`'s shared
+    /// `wgpu::Device` via [`SharedDeviceFrameUploader`].
+    ///
+    /// If a single packet yields a multi-frame burst (for example, reordered
+    /// B-frames) exceeding the remaining GPU queue capacity, excess decoded
+    /// frames are retained in order and uploaded on subsequent
+    /// [`Self::flush_overflow_frames`] / [`Self::decode_buffered_samples`]
+    /// calls rather than being dropped.
+    ///
+    /// Returns the number of decoded GPU frames newly enqueued.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StreamingError::ProcessRevoked`],
+    /// [`StreamingError::DecoderNotInitialized`], [`StreamingError::Codec`], or
+    /// [`StreamingError::FrameQueueFull`].
+    pub fn decode_packet(
+        &mut self,
+        packet: DecodePacket<'_>,
+        compositor: &PageCompositor,
+    ) -> Result<usize, StreamingError> {
+        self.ensure_live()?;
+        if self.decoded_queue.len() >= self.max_decoded_frames {
+            return Err(StreamingError::FrameQueueFull {
+                queued_frames: self.decoded_queue.len(),
+                max_frames: self.max_decoded_frames,
+            });
+        }
+        let decoder = self
+            .decoder
+            .as_mut()
+            .ok_or(StreamingError::DecoderNotInitialized)?;
+
+        let mut frames = Vec::new();
+        for item in decoder.decode(packet) {
+            frames.push(item?);
+        }
+
+        let mut uploaded = 0_usize;
+        for frame in frames {
+            self.metrics.decoded_frames = self.metrics.decoded_frames.saturating_add(1);
+            if self.decoded_queue.len() < self.max_decoded_frames {
+                let _ = self.upload_and_enqueue_frame(frame, compositor)?;
+                uploaded = uploaded.saturating_add(1);
+            } else {
+                self.overflow_decoded_frames.push_back(frame);
+            }
+        }
+        Ok(uploaded)
+    }
+
+    /// Uploads a single `WaterKit` [`DecodedFrame`] onto `compositor`'s shared
+    /// `wgpu::Device` via [`SharedDeviceFrameUploader`] and enqueues it for
+    /// clock-synchronized presentation.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StreamingError::ProcessRevoked`] or
+    /// [`StreamingError::FrameQueueFull`].
+    pub fn upload_and_enqueue_frame(
+        &mut self,
+        frame: DecodedFrame,
+        compositor: &PageCompositor,
+    ) -> Result<Duration, StreamingError> {
+        self.ensure_live()?;
+        if self.decoded_queue.len() >= self.max_decoded_frames {
+            return Err(StreamingError::FrameQueueFull {
+                queued_frames: self.decoded_queue.len(),
+                max_frames: self.max_decoded_frames,
+            });
+        }
+
+        let color = frame
+            .color()
+            .map_or(self.frame_color, frame_color_from_cicp);
+        let pts = frame.timestamp();
+        let gpu_frame = self
+            .uploader
+            .upload(frame, compositor.device(), compositor.queue());
+        self.metrics.uploaded_gpu_frames = self.metrics.uploaded_gpu_frames.saturating_add(1);
+        self.enqueue_gpu_frame(gpu_frame, Some(color))?;
+        Ok(pts)
+    }
+
+    /// Enqueues a `WaterKit` [`GpuFrame`] already resident on the shared
+    /// `wgpu::Device` for zero-copy YUV presentation.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StreamingError::ProcessRevoked`] or
+    /// [`StreamingError::FrameQueueFull`].
+    pub fn enqueue_gpu_frame(
+        &mut self,
+        frame: GpuFrame,
+        color: Option<FrameColor>,
+    ) -> Result<(), StreamingError> {
+        self.ensure_live()?;
+        if self.decoded_queue.len() >= self.max_decoded_frames {
+            return Err(StreamingError::FrameQueueFull {
+                queued_frames: self.decoded_queue.len(),
+                max_frames: self.max_decoded_frames,
+            });
+        }
+
+        let pts = frame.timestamp();
+        let resolved_color = color.unwrap_or(self.frame_color);
+        self.decoded_queue.push_back(QueuedGpuFrame {
+            pts,
+            color: resolved_color,
+            payload: QueuedGpuPayload::Yuv(frame),
+        });
+        Ok(())
+    }
+
+    /// Enqueues an externally produced RGB(A) `wgpu::Texture` resident on the
+    /// shared `wgpu::Device` for zero-copy RGB presentation.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StreamingError::ProcessRevoked`] or
+    /// [`StreamingError::FrameQueueFull`].
+    pub fn enqueue_rgb_frame(
+        &mut self,
+        pts: Duration,
+        texture: wgpu::Texture,
+        alpha: RgbAlpha,
+        color: FrameColor,
+    ) -> Result<(), StreamingError> {
+        self.ensure_live()?;
+        if self.decoded_queue.len() >= self.max_decoded_frames {
+            return Err(StreamingError::FrameQueueFull {
+                queued_frames: self.decoded_queue.len(),
+                max_frames: self.max_decoded_frames,
+            });
+        }
+
+        self.decoded_queue.push_back(QueuedGpuFrame {
+            pts,
+            color,
+            payload: QueuedGpuPayload::Rgb { texture, alpha },
+        });
+        Ok(())
+    }
+
+    /// Starts or resumes playback.
+    pub fn play(&mut self) {
+        self.clock.play();
+    }
+
+    /// Pauses playback, freezing the currently presented video frame.
+    pub fn pause(&mut self) {
+        self.clock.pause();
+    }
+
+    /// Suspends playback (preserving whether playback should resume on
+    /// [`Self::resume`]).
+    pub fn suspend(&mut self) {
+        self.clock.suspend();
+    }
+
+    /// Resumes playback from a suspended state without skipping over suspended
+    /// wall-clock time.
+    pub fn resume(&mut self) {
+        self.clock.resume();
+    }
+
+    /// Seeks playback to `target`, reanchoring [`MediaClock`], updating
+    /// [`AudioVideoSync`], and repositioning [`MseSourceBuffer`] to the nearest
+    /// keyframe at or before `target`.
+    pub fn seek(&mut self, target: Duration) {
+        self.clock.seek(target);
+        self.av_sync.on_seek(target);
+        self.metrics.seek_count = self.metrics.seek_count.saturating_add(1);
+        self.force_present_after_seek = true;
+
+        self.overflow_decoded_frames.clear();
+        if self.source_buffer.video_sample_count() > 0 {
+            let _ = self.source_buffer.seek_to(target);
+            self.decoded_queue.clear();
+        } else {
+            // Direct-frame mode: retain frames at or covering `target`.
+            while self.decoded_queue.len() > 1
+                && self
+                    .decoded_queue
+                    .get(1)
+                    .is_some_and(|next| next.pts <= target)
+            {
+                let _ = self.decoded_queue.pop_front();
+            }
+        }
+
+        debug!(
+            codec = Format::NAME,
+            target_ms = target.as_secs_f64() * 1000.0,
+            seek_count = self.metrics.seek_count,
+            "seeked StreamingVideoPipeline"
+        );
+    }
+
+    /// Sets the playback rate multiplier, rejecting non-finite or non-positive
+    /// rates cleanly.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StreamingError::InvalidPlaybackRate`] if `rate` is invalid.
+    pub fn set_playback_rate(&mut self, rate: f64) -> Result<(), StreamingError> {
+        self.clock.set_playback_rate(rate)
+    }
+
+    /// Feeds an observed audio-clock timestamp into [`AudioVideoSync`] and
+    /// synchronizes [`MediaClock`] when needed.
+    pub fn update_audio_clock(&mut self, audio_pts: Duration) {
+        self.av_sync.update_audio_clock(audio_pts, &mut self.clock);
+    }
+
+    /// Deterministically advances [`MediaClock`] by `wall_delta` scaled by the
+    /// active playback rate (no-op when paused, suspended, or stopped).
+    pub fn advance_clock(&mut self, wall_delta: Duration) -> Duration {
+        let position = self.clock.advance(wall_delta);
+        self.source_buffer.set_playback_position_hint(position);
+        position
+    }
+
+    /// Evaluates queued GPU frames against the active playback / audio clock
+    /// and commits the due frame zero-copy onto [`PageCompositor`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StreamingError::ProcessRevoked`] or
+    /// [`StreamingError::Compositor`].
+    pub fn present_due_frame(
+        &mut self,
+        compositor: &PageCompositor,
+    ) -> Result<PresentOutcome, StreamingError> {
+        self.ensure_live()?;
+        let reference_pts = self.av_sync.reference_time(&self.clock);
+        self.source_buffer.set_playback_position_hint(reference_pts);
+
+        if self.force_present_after_seek {
+            return self.present_seek_target_frame(compositor, reference_pts);
+        }
+
+        if !self.clock.is_playing() {
+            return Ok(PresentOutcome::Frozen {
+                pts: self.metrics.last_presented_pts,
+            });
+        }
+
+        loop {
+            let Some(head_pts) = self.decoded_queue.front().map(|frame| frame.pts) else {
+                return Ok(PresentOutcome::Idle);
+            };
+
+            // If multiple frames are already due (e.g. high playback rate or
+            // burst catch-up), skip superseded older frames so presentation
+            // tracks the active clock cleanly.
+            let next_is_already_due = self
+                .decoded_queue
+                .get(1)
+                .is_some_and(|next| next.pts <= reference_pts);
+            if next_is_already_due && head_pts < reference_pts {
+                let _ = self.decoded_queue.pop_front();
+                self.metrics.dropped_frames = self.metrics.dropped_frames.saturating_add(1);
+                trace!(
+                    codec = Format::NAME,
+                    dropped_pts_ms = head_pts.as_secs_f64() * 1000.0,
+                    reference_pts_ms = reference_pts.as_secs_f64() * 1000.0,
+                    "dropped superseded video frame to track playback clock"
+                );
+                continue;
+            }
+
+            match self.av_sync.evaluate_frame(head_pts, reference_pts) {
+                FramePresentationDecision::Hold { wait, drift } => {
+                    self.metrics.held_frames = self.metrics.held_frames.saturating_add(1);
+                    return Ok(PresentOutcome::Held {
+                        next_pts: head_pts,
+                        wait,
+                        drift,
+                    });
+                }
+                FramePresentationDecision::Drop { drift } => {
+                    // Only drop the very last frame if another frame exists to
+                    // replace it; otherwise present it once rather than leaving
+                    // the video layer stale forever.
+                    if self.decoded_queue.len() > 1 {
+                        let _ = self.decoded_queue.pop_front();
+                        self.metrics.dropped_frames = self.metrics.dropped_frames.saturating_add(1);
+                        debug!(
+                            codec = Format::NAME,
+                            dropped_pts_ms = head_pts.as_secs_f64() * 1000.0,
+                            drift_ms = drift.as_millis_f64(),
+                            "dropped late video frame to maintain <100ms AV sync"
+                        );
+                        continue;
+                    }
+                    let Some(frame) = self.decoded_queue.pop_front() else {
+                        return Ok(PresentOutcome::Idle);
+                    };
+                    return self.commit_gpu_frame(compositor, frame, reference_pts);
+                }
+                FramePresentationDecision::Present { .. } => {
+                    let Some(frame) = self.decoded_queue.pop_front() else {
+                        return Ok(PresentOutcome::Idle);
+                    };
+                    return self.commit_gpu_frame(compositor, frame, reference_pts);
+                }
+            }
+        }
+    }
+
+    /// Advances the media clock deterministically by `wall_delta` and presents
+    /// any due GPU frame to `compositor`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StreamingError::ProcessRevoked`] or
+    /// [`StreamingError::Compositor`].
+    pub fn step_and_present(
+        &mut self,
+        compositor: &PageCompositor,
+        wall_delta: Duration,
+    ) -> Result<PresentOutcome, StreamingError> {
+        self.ensure_live()?;
+        let _ = self.advance_clock(wall_delta);
+        self.present_due_frame(compositor)
+    }
+
+    /// Handles a crashed `WebContent` process by revoking this pipeline's
+    /// decoder, buffers, GPU frames, and `PageCompositor` layers when
+    /// `crashed_process` matches `self.owner_process`.
+    ///
+    /// Processes owned by a different [`WebContentProcessId`] are untouched and
+    /// return `Ok(None)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StreamingError::Compositor`] if `PageCompositor::revoke_process`
+    /// fails.
+    pub fn revoke_process(
+        &mut self,
+        compositor: &PageCompositor,
+        crashed_process: WebContentProcessId,
+    ) -> Result<Option<RevokeProcessReport>, StreamingError> {
+        if crashed_process != self.owner_process {
+            return Ok(None);
+        }
+
+        self.revoked = true;
+        self.clock.stop();
+        self.decoder = None;
+        self.decoded_queue.clear();
+        self.overflow_decoded_frames.clear();
+        self.source_buffer.clear();
+        self.av_sync.detach_audio_control();
+
+        let report = compositor.revoke_process(crashed_process)?;
+        self.layer_attached = false;
+
+        warn!(
+            codec = Format::NAME,
+            backend_policy = Format::BACKEND_POLICY,
+            process = %crashed_process,
+            removed_layers = report.removed_layers,
+            retired_frame_producers = report.retired_frame_producers,
+            "revoked StreamingVideoPipeline after WebContent process crash"
+        );
+        Ok(Some(report))
+    }
+
+    /// Cleanly shuts down the pipeline, releasing its decoder, MSE buffers,
+    /// queued GPU frames, and retained `PageCompositor` video layer.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StreamingError::Compositor`] if removing the retained video
+    /// layer fails.
+    pub fn shutdown(mut self, compositor: &PageCompositor) -> Result<(), StreamingError> {
+        self.clock.stop();
+        self.decoder = None;
+        self.decoded_queue.clear();
+        self.overflow_decoded_frames.clear();
+        self.source_buffer.clear();
+        self.av_sync.detach_audio_control();
+        self.revoked = true;
+
+        if self.layer_attached {
+            let mut tx = CompositorTransaction::new();
+            tx.remove_layer(self.video_layer_id);
+            compositor.commit(tx)?;
+            self.layer_attached = false;
+        }
+
+        info!(
+            codec = Format::NAME,
+            backend_policy = Format::BACKEND_POLICY,
+            presented_frames = self.metrics.presented_frames,
+            dropped_frames = self.metrics.dropped_frames,
+            max_abs_drift_ms = self.metrics.max_observed_abs_drift.as_secs_f64() * 1000.0,
+            "shut down StreamingVideoPipeline"
+        );
+        Ok(())
+    }
+
+    /// Returns the owning `WebContent` process ID.
+    pub const fn owner_process(&self) -> WebContentProcessId {
+        self.owner_process
+    }
+
+    /// Returns the retained `PageCompositor` video layer ID.
+    pub const fn video_layer_id(&self) -> CompositorLayerId {
+        self.video_layer_id
+    }
+
+    /// Returns `true` after [`Self::revoke_process`] or [`Self::shutdown`].
+    pub const fn is_revoked(&self) -> bool {
+        self.revoked
+    }
+
+    /// Returns the compile-time codec name (`h264`, `h265`, or `av1`).
+    pub const fn codec_name(&self) -> &'static str {
+        Format::NAME
+    }
+
+    /// Returns the compile-time codec backend policy.
+    pub const fn backend_policy(&self) -> &'static str {
+        Format::BACKEND_POLICY
+    }
+
+    /// Returns an immutable reference to the pipeline's [`MediaClock`].
+    pub const fn clock(&self) -> &MediaClock {
+        &self.clock
+    }
+
+    /// Returns an immutable reference to the pipeline's [`AudioVideoSync`].
+    pub const fn av_sync(&self) -> &AudioVideoSync {
+        &self.av_sync
+    }
+
+    /// Returns an immutable reference to the pipeline's [`MseSourceBuffer`].
+    pub const fn source_buffer(&self) -> &MseSourceBuffer {
+        &self.source_buffer
+    }
+
+    /// Returns a mutable reference to the pipeline's [`MseSourceBuffer`].
+    pub const fn source_buffer_mut(&mut self) -> &mut MseSourceBuffer {
+        &mut self.source_buffer
+    }
+
+    /// Returns the number of uploaded GPU frames awaiting presentation.
+    pub fn queued_frame_count(&self) -> usize {
+        self.decoded_queue.len()
+    }
+
+    /// Returns current structured playback and A/V sync metrics.
+    pub const fn metrics(&self) -> &StreamingMetrics {
+        &self.metrics
+    }
+
+    fn ensure_live(&self) -> Result<(), StreamingError> {
+        if self.revoked {
+            return Err(StreamingError::ProcessRevoked(self.owner_process));
+        }
+        Ok(())
+    }
+
+    fn configure_decoder_from_tracks(&mut self) -> Result<(), StreamingError> {
+        let track = self
+            .source_buffer
+            .video_track()
+            .ok_or(StreamingError::MissingVideoTrack)?
+            .clone();
+
+        if !codec_matches_format(track.codec(), Format::CODEC) {
+            return Err(StreamingError::CodecMismatch {
+                expected: Format::NAME,
+                found: track.codec(),
+            });
+        }
+
+        if let Some(color_info) = track.video_color_info() {
+            self.frame_color = frame_color_from_video_info(color_info);
+        }
+
+        let dimensions = track.video_dimensions().ok_or_else(|| {
+            StreamingError::Container(VideoError::Container(String::from(
+                "video track in initialization segment has no coded dimensions",
+            )))
+        })?;
+        let config_bytes = track.decoder_configuration();
+        let codec_config = if config_bytes.is_empty() {
+            None
+        } else {
+            Some(config_bytes)
+        };
+        let decoder = MediaDecoder::<Format>::new(
+            codec_config,
+            dimensions.width.get(),
+            dimensions.height.get(),
+        )?;
+        self.decoder = Some(decoder);
+
+        info!(
+            codec = Format::NAME,
+            backend_policy = Format::BACKEND_POLICY,
+            width = dimensions.width.get(),
+            height = dimensions.height.get(),
+            timescale = track.timescale().get(),
+            "initialized StreamingVideoPipeline decoder from CMAF track"
+        );
+        Ok(())
+    }
+
+    fn present_seek_target_frame(
+        &mut self,
+        compositor: &PageCompositor,
+        target: Duration,
+    ) -> Result<PresentOutcome, StreamingError> {
+        if self.decoded_queue.is_empty() {
+            return Ok(PresentOutcome::Idle);
+        }
+
+        // Drop pre-roll frames strictly older than a newer frame that is still
+        // at or before `target`.
+        while self.decoded_queue.len() > 1
+            && self
+                .decoded_queue
+                .get(1)
+                .is_some_and(|next| next.pts <= target)
+        {
+            let _ = self.decoded_queue.pop_front();
+        }
+
+        // If the head frame is still strictly before `target` and a frame at
+        // `target` hasn't been decoded yet, wait for more decoded frames if
+        // unread samples remain in the MSE buffer.
+        if self
+            .decoded_queue
+            .front()
+            .is_some_and(|head| head.pts < target)
+            && self.decoded_queue.len() == 1
+            && self.source_buffer.remaining_video_samples() > 0
+        {
+            return Ok(PresentOutcome::Idle);
+        }
+
+        let Some(frame) = self.decoded_queue.pop_front() else {
+            return Ok(PresentOutcome::Idle);
+        };
+        self.force_present_after_seek = false;
+        self.commit_gpu_frame(compositor, frame, target)
+    }
+
+    fn commit_gpu_frame(
+        &mut self,
+        compositor: &PageCompositor,
+        frame: QueuedGpuFrame,
+        reference_pts: Duration,
+    ) -> Result<PresentOutcome, StreamingError> {
+        let pts = frame.pts;
+        let mut tx = CompositorTransaction::new();
+        match frame.payload {
+            QueuedGpuPayload::Yuv(gpu_frame) => {
+                tx.attach_external_yuv_frame(
+                    self.video_layer_id,
+                    gpu_frame.y_texture().clone(),
+                    gpu_frame.uv_texture().clone(),
+                    frame.color,
+                    self.source_rate,
+                );
+            }
+            QueuedGpuPayload::Rgb { texture, alpha } => {
+                tx.attach_external_rgb_frame(self.video_layer_id, texture, alpha, frame.color);
+            }
+        }
+        compositor.commit(tx)?;
+
+        let drift = self.av_sync.record_presented(pts, reference_pts);
+        self.metrics.presented_frames = self.metrics.presented_frames.saturating_add(1);
+        self.metrics.last_presented_pts = Some(pts);
+        self.metrics.last_drift = drift;
+        if drift.abs_duration() > self.metrics.max_observed_abs_drift {
+            self.metrics.max_observed_abs_drift = drift.abs_duration();
+        }
+
+        trace!(
+            codec = Format::NAME,
+            backend_policy = Format::BACKEND_POLICY,
+            layer = %self.video_layer_id,
+            pts_ms = pts.as_secs_f64() * 1000.0,
+            drift_ms = drift.as_millis_f64(),
+            presented_frames = self.metrics.presented_frames,
+            dropped_frames = self.metrics.dropped_frames,
+            "presented zero-copy video frame to PageCompositor"
+        );
+
+        Ok(PresentOutcome::Presented { pts, drift })
+    }
+}
+
+const fn codec_matches_format(container_codec: Codec, format_codec: CodecType) -> bool {
+    matches!(
+        (container_codec, format_codec),
+        (Codec::H264, CodecType::H264)
+            | (Codec::H265, CodecType::H265)
+            | (Codec::Av1, CodecType::Av1)
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn media_clock_rejects_invalid_playback_rates() {
+        let mut clock = MediaClock::new();
+        assert!(matches!(
+            clock.set_playback_rate(0.0),
+            Err(StreamingError::InvalidPlaybackRate(_))
+        ));
+        assert!(matches!(
+            clock.set_playback_rate(-1.0),
+            Err(StreamingError::InvalidPlaybackRate(_))
+        ));
+        assert!(matches!(
+            clock.set_playback_rate(f64::NAN),
+            Err(StreamingError::InvalidPlaybackRate(_))
+        ));
+        assert!(matches!(
+            clock.set_playback_rate(f64::INFINITY),
+            Err(StreamingError::InvalidPlaybackRate(_))
+        ));
+        assert!(matches!(
+            clock.set_playback_rate(MAX_PLAYBACK_RATE + 1.0),
+            Err(StreamingError::InvalidPlaybackRate(_))
+        ));
+        assert!(clock.set_playback_rate(2.0).is_ok());
+    }
+
+    #[test]
+    fn media_clock_play_pause_seek_rate_and_suspend_resume() {
+        let mut clock = MediaClock::manual();
+        assert_eq!(clock.position(), Duration::ZERO);
+
+        // Paused does not advance.
+        assert_eq!(clock.advance(Duration::from_millis(50)), Duration::ZERO);
+
+        // Playing at 1.0x advances linearly.
+        clock.play();
+        assert_eq!(
+            clock.advance(Duration::from_millis(100)),
+            Duration::from_millis(100)
+        );
+
+        // Playing at 2.0x advances 2x.
+        clock.set_playback_rate(2.0).expect("2.0x rate is valid");
+        assert_eq!(
+            clock.advance(Duration::from_millis(100)),
+            Duration::from_millis(300)
+        );
+
+        // Pause freezes position.
+        clock.pause();
+        assert_eq!(
+            clock.advance(Duration::from_millis(200)),
+            Duration::from_millis(300)
+        );
+
+        // Seek jumps cleanly.
+        clock.seek(Duration::from_millis(1250));
+        assert_eq!(clock.position(), Duration::from_millis(1250));
+        assert!(!clock.is_playing());
+
+        // Suspend while playing freezes and restores playing on resume.
+        clock.play();
+        clock.suspend();
+        assert!(clock.is_suspended());
+        assert_eq!(
+            clock.advance(Duration::from_millis(500)),
+            Duration::from_millis(1250)
+        );
+        clock.resume();
+        assert!(clock.is_playing());
+        assert_eq!(
+            clock.advance(Duration::from_millis(50)),
+            Duration::from_millis(1350)
+        );
+
+        // Wall-clock mode advances monotonically against explicit Instants.
+        let t0 = Instant::now();
+        let mut wall = MediaClock::new_at(t0);
+        wall.play_at(t0);
+        wall.set_playback_rate_at(2.0, t0).expect("2x rate");
+        assert_eq!(
+            wall.position_at(t0 + Duration::from_millis(100)),
+            Duration::from_millis(200)
+        );
+        wall.suspend_at(t0 + Duration::from_millis(100));
+        assert_eq!(
+            wall.position_at(t0 + Duration::from_millis(500)),
+            Duration::from_millis(200)
+        );
+        wall.resume_at(t0 + Duration::from_millis(500));
+        assert_eq!(
+            wall.position_at(t0 + Duration::from_millis(550)),
+            Duration::from_millis(300)
+        );
+    }
+
+    #[test]
+    fn av_sync_decisions_and_drift_metrics() {
+        let mut sync = AudioVideoSync::default();
+        let audio = Duration::from_millis(500);
+
+        // On-time frame -> Present
+        assert!(matches!(
+            sync.evaluate_frame(Duration::from_millis(505), audio),
+            FramePresentationDecision::Present { drift } if drift.within_budget(MAX_AV_SYNC_DRIFT)
+        ));
+
+        // Early frame (> 15ms ahead) -> Hold
+        assert!(matches!(
+            sync.evaluate_frame(Duration::from_millis(540), audio),
+            FramePresentationDecision::Hold { wait, .. } if wait == Duration::from_millis(40)
+        ));
+
+        // Late frame (> 40ms behind) -> Drop
+        assert!(matches!(
+            sync.evaluate_frame(Duration::from_millis(430), audio),
+            FramePresentationDecision::Drop { drift } if drift.is_late()
+        ));
+
+        assert_eq!(sync.metrics().held_decisions, 1);
+        assert_eq!(sync.metrics().dropped_frames, 1);
+    }
+
+    #[test]
+    fn bounded_media_byte_channel_enforces_backpressure() {
+        let (sink, source) =
+            media_byte_channel(MediaByteChannelConfig::new(2, 16)).expect("valid channel config");
+        sink.try_send_bytes(vec![1; 10]).expect("first chunk fits");
+        assert_eq!(sink.queued_bytes(), 10);
+
+        // Exceeds byte budget (10 + 10 > 16)
+        assert!(matches!(
+            sink.try_send_bytes(vec![2; 10]),
+            Err(StreamingError::ChannelBackpressure { .. })
+        ));
+        assert_eq!(sink.queued_bytes(), 10);
+
+        // Draining frees byte budget
+        let chunk = source
+            .try_recv()
+            .expect("channel open")
+            .expect("chunk queued");
+        assert_eq!(chunk.bytes.len(), 10);
+        assert_eq!(sink.queued_bytes(), 0);
+        sink.try_send_bytes(vec![3; 16]).expect("full budget fits");
+        sink.finish().expect("eos fits within chunk limit");
+        let _ = source.try_recv().expect("second chunk");
+        let eos = source.try_recv().expect("eos").expect("eos present");
+        assert!(eos.end_of_stream);
+        assert!(source.is_end_of_stream());
+    }
+
+    #[test]
+    fn mse_sequence_mode_uses_independent_video_and_audio_cursors() {
+        let mut config = MseBufferConfig::with_limits(4096, 32);
+        config.append_mode = MseAppendMode::Sequence;
+        config.timestamp_offset = Duration::from_millis(500);
+        let mut buffer = MseSourceBuffer::new(config).expect("valid config");
+
+        // Interleaved video (33ms) and audio (20ms) samples advance independent
+        // per-track cursors instead of sharing one cursor and doubling timeline length.
+        let v0 = buffer.assign_sample_pts(Duration::ZERO, Duration::from_millis(33), true);
+        let a0 = buffer.assign_sample_pts(Duration::ZERO, Duration::from_millis(20), false);
+        let v1 = buffer.assign_sample_pts(Duration::ZERO, Duration::from_millis(33), true);
+        let a1 = buffer.assign_sample_pts(Duration::ZERO, Duration::from_millis(20), false);
+
+        assert_eq!(v0, Duration::from_millis(500));
+        assert_eq!(v1, Duration::from_millis(533));
+        assert_eq!(a0, Duration::from_millis(500));
+        assert_eq!(a1, Duration::from_millis(520));
+    }
+
+    #[test]
+    fn mse_timed_metadata_is_bounded_and_evicts_with_cutoff() {
+        let mut config = MseBufferConfig::with_limits(4096, 32);
+        config.max_timed_metadata = 3;
+        let mut buffer = MseSourceBuffer::new(config).expect("valid config");
+
+        let make_meta = |id: u32, pts_ms: u64| {
+            TimedMetadata::new(
+                "urn:monel:test",
+                "cue",
+                id,
+                Duration::from_millis(pts_ms),
+                Duration::from_millis(50),
+                vec![u8::try_from(id).unwrap_or(0); 4],
+            )
+        };
+
+        buffer.push_timed_metadata(vec![
+            make_meta(1, 0),
+            make_meta(2, 100),
+            make_meta(3, 200),
+            make_meta(4, 300),
+            make_meta(5, 400),
+        ]);
+        // Bound retains only the 3 newest entries (IDs 3, 4, 5).
+        assert_eq!(buffer.timed_metadata().len(), 3);
+        assert_eq!(buffer.timed_metadata()[0].id(), 3);
+        assert_eq!(buffer.timed_metadata()[2].id(), 5);
+
+        // Evicting before 360ms removes entries ending at <= 360ms (IDs 3 and 4).
+        let _ = buffer.evict_before(Duration::from_millis(360));
+        assert_eq!(buffer.timed_metadata().len(), 1);
+        assert_eq!(buffer.timed_metadata()[0].id(), 5);
+    }
+
+    #[test]
+    fn av_sync_does_not_snap_backward_when_audio_stops_arriving() {
+        let mut clock = MediaClock::manual();
+        let mut sync = AudioVideoSync::default();
+        clock.play();
+
+        // Audio clock arrives up to 200ms and reanchors clock cleanly.
+        sync.update_audio_clock(Duration::from_millis(200), &mut clock);
+        assert_eq!(sync.reference_time(&clock), Duration::from_millis(200));
+
+        // Audio ends at 200ms and stops sending updates while video continues
+        // advancing well past `resync_threshold` (50ms). Reference time must keep
+        // advancing monotonically instead of snapping backward to stale 200ms.
+        let _ = clock.advance(Duration::from_millis(120));
+        assert_eq!(sync.reference_time(&clock), Duration::from_millis(320));
+        let _ = clock.advance(Duration::from_millis(100));
+        assert_eq!(sync.reference_time(&clock), Duration::from_millis(420));
+    }
+}

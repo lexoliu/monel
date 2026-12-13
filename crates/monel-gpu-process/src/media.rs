@@ -4,7 +4,7 @@ use std::marker::PhantomData;
 
 use waterkit_codec::{
     CodecError, CodecType, DecodePacket, DecodeStream, DecodedFrame, DecodedFrameUploader, Decoder,
-    GpuFrame,
+    DecoderConfig, GpuFrame,
 };
 
 mod format {
@@ -56,6 +56,7 @@ impl MediaFormat for Av1 {
 }
 
 /// A decoder whose codec and backend policy are fixed by its Rust type.
+#[derive(Debug)]
 pub struct MediaDecoder<Format: MediaFormat> {
     decoder: Decoder,
     format: PhantomData<fn() -> Format>,
@@ -79,7 +80,11 @@ impl<Format: MediaFormat> MediaDecoder<Format> {
             height,
             "creating WaterKit decoder"
         );
-        let decoder = Decoder::new(Format::CODEC, configuration, width, height)?;
+        let mut config = DecoderConfig::new(Format::CODEC, width, height);
+        if let Some(codec_config) = configuration {
+            config = config.codec_config(codec_config);
+        }
+        let decoder = Decoder::open(config)?;
         Ok(Self {
             decoder,
             format: PhantomData,
@@ -94,8 +99,8 @@ impl<Format: MediaFormat> MediaDecoder<Format> {
 
 /// Uploads `WaterKit` decoded frames into the caller-owned Monel wgpu device.
 ///
-/// This type cannot create a second device, so Vello and media necessarily use
-/// the same `wgpu` type and device contract.
+/// This type cannot create a second device, so Cherenkov and media necessarily
+/// use the same `wgpu` type and device contract.
 #[derive(Default)]
 pub struct SharedDeviceFrameUploader {
     uploader: DecodedFrameUploader,
@@ -117,5 +122,37 @@ impl SharedDeviceFrameUploader {
         queue: &wgpu::Queue,
     ) -> GpuFrame {
         self.uploader.upload(frame, device, queue)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn av1_decoder_opens_via_decoder_config() {
+        let decoder = MediaDecoder::<Av1>::new(None, 64, 64);
+        assert!(
+            decoder.is_ok(),
+            "AV1 software decoder should open: {decoder:?}"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn h264_and_h265_have_no_software_fallback_on_linux() {
+        assert!(matches!(
+            MediaDecoder::<H264>::new(Some(&[1, 2, 3]), 1920, 1080),
+            Err(CodecError::Unsupported(_))
+        ));
+        assert!(matches!(
+            MediaDecoder::<H265>::new(Some(&[1, 2, 3]), 1920, 1080),
+            Err(CodecError::Unsupported(_))
+        ));
+    }
+
+    #[test]
+    fn uploader_constructs_without_gpu_device() {
+        let _uploader = SharedDeviceFrameUploader::new();
     }
 }

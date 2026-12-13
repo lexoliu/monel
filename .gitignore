@@ -1,8 +1,14 @@
 /build/
+/build-webkit-linux/
 /target/
+/test-results/
+/third_party/speedometer-3.1/
 compile_commands.json
 .DS_Store
 third_party/**/.cargo-ok
 third_party/**/.cargo_vcs_info.json
 third_party/**/.github/
 third_party/**/.gitignore
+
+__pycache__/
+*.pyc

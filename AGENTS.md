@@ -22,12 +22,13 @@
 ## Architecture
 
 - Linux, Windows, macOS, and Android are day-one targets. iOS is excluded.
-- Use Hyper and rustls as the only production HTTP and TLS stack.
-- Use Vello and wgpu as the only production page renderer.
+- Use Zenwave (Hyper, rustls, HTTP/3, WebTransport) and Skyzen as the only production network stack, with zero native-tls or curl-backend.
+- Use Cherenkov and wgpu as the only production page renderer.
 - Integrate WaterKit directly for media and platform capabilities. Do not add a Monel-to-WaterKit wrapper crate.
 - H.264 and H.265 are hardware-codec-only. Do not add software decoding for these codecs.
 - Select platform implementations at compile time through traits and associated types. Do not expose runtime platform enums or untyped native handles.
 - Preserve the WebKit multi-process architecture and add the isolated engine process required by the memory-safety boundary.
+- Use Clang for all C and C++ compilation across local builds and CI (with LLD on Linux). Do not build WebKit or the CXX bridge with GCC.
 
 ## Implementation Discipline
 

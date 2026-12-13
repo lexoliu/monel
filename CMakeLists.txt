@@ -30,7 +30,7 @@ target_compile_definitions(
     INTERFACE
         WTF_PLATFORM_MONEL=1
         USE_HYPER=1
-        USE_VELLO=1
+        USE_CHERENKOV=1
 )
 target_link_libraries(MonelPortContract INTERFACE MonelRustBridge)
 

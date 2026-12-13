@@ -22,5 +22,8 @@ waterkit-regional.workspace = true
 waterkit-share.workspace = true
 waterkit-system.workspace = true
 
+[dev-dependencies]
+pollster.workspace = true
+
 [lints]
 workspace = true
