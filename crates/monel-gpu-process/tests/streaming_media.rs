@@ -12,6 +12,8 @@ use std::time::Duration;
 use cherenkov::kurbo::Rect;
 use cherenkov::{Draw, FrameRate, Picture, Readback, WorkingColor};
 use cherenkov_gpu::interop::{FrameColor, RgbAlpha, SharedDevice};
+#[cfg(target_os = "linux")]
+use monel_gpu_process::H265;
 use monel_gpu_process::compositor::{
     CompositorConfig, CompositorLayerId, CompositorTransaction, PageCompositor, WebContentProcessId,
 };
@@ -20,8 +22,10 @@ use monel_gpu_process::streaming::{
     MseAppendMode, MseBufferConfig, MseSourceBuffer, PresentOutcome, StreamingError,
     StreamingVideoConfig, StreamingVideoPipeline, media_byte_channel,
 };
-use monel_gpu_process::{Av1, H264, H265};
-use waterkit_codec::{CodecError, DecodePacket};
+use monel_gpu_process::{Av1, H264};
+#[cfg(target_os = "linux")]
+use waterkit_codec::CodecError;
+use waterkit_codec::DecodePacket;
 use waterkit_video::container::Codec;
 
 /// Self-contained 6-frame 64x64 30fps BT.709 AV1 CMAF/fMP4 byte stream
