@@ -297,5 +297,25 @@ int main()
     }
 #endif
 
+    // Verify WaterKit-backed MediaPlayerBridge CXX ABI and hardware-only H.264/H.265 policy.
+    assert(monel::media_supports_type("video/mp4", "av01.0.04M.08") == 2);
+    assert(monel::media_supports_type("video/mp4", "") == 1);
+    assert(monel::media_supports_type("video/webm", "vp9") == 0);
+#if defined(__linux__)
+    assert(monel::media_supports_type("video/mp4", "avc1.64001f") == 0);
+    assert(monel::media_supports_type("video/mp4", "hvc1.1.6.L93.B0") == 0);
+#endif
+    auto mediaPlayer = monel::new_media_player_bridge();
+    const auto mediaSnap = mediaPlayer->tick_and_state();
+    assert(mediaSnap.ready_state == 0);
+    assert(mediaSnap.paused);
+    assert(!mediaSnap.ended);
+    assert(!mediaSnap.has_video);
+    assert(mediaSnap.frame_sequence == 0);
+    std::array<std::uint8_t, 16> smallBgra {};
+    const auto emptyCopy = mediaPlayer->copy_current_frame_bgra(
+        rust::Slice<std::uint8_t>(smallBgra.data(), smallBgra.size()));
+    assert(!emptyCopy.copied);
+
     return 0;
 }

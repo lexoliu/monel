@@ -17,10 +17,14 @@ use monel_gpu_process::H265;
 use monel_gpu_process::compositor::{
     CompositorConfig, CompositorLayerId, CompositorTransaction, PageCompositor, WebContentProcessId,
 };
+#[cfg(target_os = "linux")]
+use monel_gpu_process::streaming::MEDIA_SUPPORTS_NOT;
 use monel_gpu_process::streaming::{
-    AvSyncConfig, ClockMode, FramePresentationDecision, MAX_AV_SYNC_DRIFT, MediaByteChannelConfig,
-    MseAppendMode, MseBufferConfig, MseSourceBuffer, PresentOutcome, StreamingError,
-    StreamingVideoConfig, StreamingVideoPipeline, media_byte_channel,
+    AvSyncConfig, ClockMode, FramePresentationDecision, MAX_AV_SYNC_DRIFT, MEDIA_SUPPORTS_MAYBE,
+    MEDIA_SUPPORTS_PROBABLY, MediaByteChannelConfig, MediaPlayerSession, MseAppendMode,
+    MseBufferConfig, MseSourceBuffer, PresentOutcome, READY_STATE_HAVE_CURRENT_DATA,
+    READY_STATE_HAVE_ENOUGH_DATA, StreamingError, StreamingVideoConfig, StreamingVideoPipeline,
+    media_byte_channel, probe_media_type_support,
 };
 use monel_gpu_process::{Av1, H264};
 #[cfg(target_os = "linux")]
@@ -963,4 +967,206 @@ fn mse_sequence_offset_and_tight_gpu_queue_regression_on_tesla_t4() {
     assert_eq!(tiny_buf.video_sample_count(), 2);
 
     pipeline.shutdown(&compositor).expect("clean shutdown");
+}
+
+fn bgra_pixel(bgra: &[u8], width: u32, x: u32, y: u32) -> [u8; 4] {
+    let offset = usize::try_from((y * width + x) * 4).expect("bgra offset fits usize");
+    [
+        bgra[offset],
+        bgra[offset + 1],
+        bgra[offset + 2],
+        bgra[offset + 3],
+    ]
+}
+
+fn assert_expected_bgra_frame(bgra: &[u8], frame_index: usize) {
+    let bg = bgra_pixel(bgra, 64, 2, 2);
+    assert_eq!(bg[3], 255, "frame {frame_index} alpha must be opaque");
+    match frame_index {
+        0 => assert!(
+            bg[2] > 200 && bg[1] < 40 && bg[0] < 40,
+            "frame 0 BGRA should be red, got {bg:?}"
+        ),
+        1 => assert!(
+            bg[1] > 200 && bg[2] < 80 && bg[0] < 40,
+            "frame 1 BGRA should be green, got {bg:?}"
+        ),
+        2 => assert!(
+            bg[0] > 200 && bg[2] < 40 && bg[1] < 40,
+            "frame 2 BGRA should be blue, got {bg:?}"
+        ),
+        3 => assert!(
+            bg[2] > 200 && bg[1] > 200 && bg[0] < 60,
+            "frame 3 BGRA should be yellow, got {bg:?}"
+        ),
+        4 => assert!(
+            bg[1] > 200 && bg[0] > 200 && bg[2] < 60,
+            "frame 4 BGRA should be cyan, got {bg:?}"
+        ),
+        5 => assert!(
+            bg[2] > 200 && bg[0] > 200 && bg[1] < 60,
+            "frame 5 BGRA should be magenta, got {bg:?}"
+        ),
+        other => panic!("unexpected frame index {other}"),
+    }
+    let white_centers = [8_u32, 18, 28, 38, 48, 56];
+    let white = bgra_pixel(bgra, 64, white_centers[frame_index], 32);
+    assert!(
+        white[0] > 220 && white[1] > 220 && white[2] > 220 && white[3] == 255,
+        "frame {frame_index} moving white bar at x={} should be bright white, got {white:?}",
+        white_centers[frame_index]
+    );
+}
+
+#[test]
+fn media_player_session_cmaf_mse_moving_bgra_frames_and_controls() {
+    assert_eq!(
+        probe_media_type_support("video/mp4", "av01.0.04M.08"),
+        MEDIA_SUPPORTS_PROBABLY
+    );
+    assert_eq!(
+        probe_media_type_support("video/mp4", ""),
+        MEDIA_SUPPORTS_MAYBE
+    );
+    #[cfg(target_os = "linux")]
+    {
+        assert_eq!(
+            probe_media_type_support("video/mp4", "avc1.64001f"),
+            MEDIA_SUPPORTS_NOT
+        );
+        assert_eq!(
+            probe_media_type_support("video/mp4", "hvc1.1.6.L93.B0"),
+            MEDIA_SUPPORTS_NOT
+        );
+    }
+
+    let mut session = MediaPlayerSession::with_clock_mode(ClockMode::Manual);
+    for chunk in AV1_CMAF_6_FRAMES.chunks(73) {
+        let outcome = session.append_bytes(1, chunk);
+        assert!(outcome.ok, "chunk append failed: {}", outcome.error_message);
+    }
+    session.end_of_stream();
+
+    let snap0 = session.tick_and_state();
+    assert!(snap0.has_video);
+    assert_eq!(snap0.width, 64);
+    assert_eq!(snap0.height, 64);
+    assert!(snap0.ready_state >= READY_STATE_HAVE_CURRENT_DATA);
+    assert_eq!(session.buffered_ranges().len(), 1);
+    assert_eq!(session.buffered_ranges_for_track(1).len(), 1);
+
+    // Verify all 6 moving intermediate BGRA frames advance cleanly.
+    let mut bgra = vec![0_u8; 64 * 64 * 4];
+    let mut last_seq = 0_u64;
+    session.play();
+    for frame_index in 0..6 {
+        if frame_index > 0 {
+            let _ = session.advance_manual_clock(Duration::from_millis(34));
+        }
+        let snap = session.tick_and_state();
+        assert!(
+            snap.frame_sequence > last_seq,
+            "frame {frame_index} must advance frame_sequence ({} -> {})",
+            last_seq,
+            snap.frame_sequence
+        );
+        last_seq = snap.frame_sequence;
+        let copy = session.copy_current_frame_bgra(&mut bgra);
+        assert!(copy.copied);
+        assert_eq!(copy.width, 64);
+        assert_eq!(copy.height, 64);
+        assert_expected_bgra_frame(&bgra, frame_index);
+    }
+
+    // Advancing past duration triggers ended state.
+    let _ = session.advance_manual_clock(Duration::from_millis(200));
+    let ended_snap = session.tick_and_state();
+    assert!(ended_snap.ended);
+    assert!(ended_snap.paused);
+    assert_eq!(ended_snap.ready_state, READY_STATE_HAVE_ENOUGH_DATA);
+
+    // Seeking back to frame 3 (Yellow at 100ms) updates BGRA frame immediately.
+    session.seek(0.101);
+    let seek_snap = session.tick_and_state();
+    assert!(!seek_snap.ended);
+    assert!(seek_snap.frame_sequence > last_seq);
+    let copy = session.copy_current_frame_bgra(&mut bgra);
+    assert!(copy.copied);
+    assert_expected_bgra_frame(&bgra, 3);
+}
+
+#[test]
+fn media_player_session_progressive_mp4_demux_and_bgra_frames() {
+    // Repackage the 6 real AV1 keyframes into a progressive (non-fragmented)
+    // MP4 using WaterKit's VideoWriter so we exercise the ProgressiveTrackReader
+    // path end-to-end without any external binaries.
+    let mut source_buf =
+        MseSourceBuffer::new(MseBufferConfig::default()).expect("create MSE buffer");
+    let _ = source_buf
+        .append_buffer(AV1_CMAF_6_FRAMES, false)
+        .expect("parse AV1 CMAF");
+    let track = source_buf
+        .video_track()
+        .expect("video track present")
+        .clone();
+    let config_bytes = track.decoder_configuration();
+    // Strip 8-byte `av1C` box header if present (VideoWriter emits its own `av1C` header).
+    let raw_av1c = if config_bytes.len() >= 8 && &config_bytes[4..8] == b"av1C" {
+        config_bytes[8..].to_vec()
+    } else {
+        config_bytes.to_vec()
+    };
+
+    let temp_path = std::env::temp_dir().join(format!(
+        "monel-test-progressive-av1-{}.mp4",
+        std::process::id()
+    ));
+    let mut writer = waterkit_video::VideoWriter::new(
+        &temp_path,
+        64,
+        64,
+        30,
+        waterkit_video::MuxerCodecType::Av1,
+        waterkit_video::VideoColorInfo::default(),
+    )
+    .expect("create progressive MP4 VideoWriter");
+    writer.set_codec_config(raw_av1c);
+    while let Some(sample) = source_buf.next_video_sample() {
+        writer
+            .write_sample(sample.data().as_ref(), sample.is_keyframe())
+            .expect("write AV1 sample");
+    }
+    writer.finish().expect("finish progressive MP4");
+    let progressive_bytes = std::fs::read(&temp_path).expect("read progressive MP4");
+    let _ = std::fs::remove_file(&temp_path);
+
+    // Feed progressive MP4 bytes in chunks into MediaPlayerSession (track 0).
+    let mut session = MediaPlayerSession::with_clock_mode(ClockMode::Manual);
+    for chunk in progressive_bytes.chunks(256) {
+        let outcome = session.append_bytes(0, chunk);
+        assert!(
+            outcome.ok,
+            "progressive append failed: {}",
+            outcome.error_message
+        );
+    }
+    session.end_of_stream();
+
+    let snap = session.tick_and_state();
+    assert!(snap.has_video);
+    assert_eq!(snap.width, 64);
+    assert_eq!(snap.height, 64);
+    assert!(snap.duration_s >= 0.19 && snap.duration_s <= 0.25);
+
+    let mut bgra = vec![0_u8; 64 * 64 * 4];
+    session.play();
+    for frame_index in 0..6 {
+        if frame_index > 0 {
+            let _ = session.advance_manual_clock(Duration::from_millis(34));
+        }
+        let _ = session.tick_and_state();
+        let copy = session.copy_current_frame_bgra(&mut bgra);
+        assert!(copy.copied);
+        assert_expected_bgra_frame(&bgra, frame_index);
+    }
 }

@@ -134,9 +134,11 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Darwin")
             "${MONEL_SECURITY_FRAMEWORK}"
     )
 elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    find_library(MONEL_ASOUND_LIBRARY asound REQUIRED)
     target_link_libraries(
         MonelRustRuntime
         PRIVATE
+            "${MONEL_ASOUND_LIBRARY}"
             dl
             pthread
             m

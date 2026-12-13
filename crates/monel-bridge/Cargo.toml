@@ -19,7 +19,7 @@ http-range-header.workspace = true
 kurbo.workspace = true
 mime-sniffer.workspace = true
 mime_guess.workspace = true
-monel-gpu-process = { workspace = true, features = ["rendering"] }
+monel-gpu-process = { workspace = true, features = ["rendering", "media"] }
 monel-network.workspace = true
 tokio.workspace = true
 tracing.workspace = true
