@@ -21,7 +21,12 @@ use hyper::{HeaderMap, Request, Uri, Version, header};
 use lru::LruCache;
 use rustls::{ClientConfig, RootCertStore};
 use thiserror::Error;
-use tokio::{net::lookup_host, runtime::Handle, sync::Mutex as AsyncMutex, task::JoinHandle};
+use tokio::{
+    net::lookup_host,
+    runtime::Handle,
+    sync::Mutex as AsyncMutex,
+    task::{JoinHandle, JoinSet},
+};
 use tokio_util::sync::CancellationToken;
 
 use crate::{
@@ -817,51 +822,77 @@ impl Http3Session {
                 format!("DNS returned no addresses for {host}:{udp_port}"),
             )));
         }
+        self.dial_addrs(host, addrs).await
+    }
 
+    async fn dial_addrs(
+        &self,
+        host: &str,
+        addrs: Vec<SocketAddr>,
+    ) -> Result<PooledH3Connection, Http3Error> {
+        // Race all resolved IPv4/IPv6 addresses concurrently (Happy Eyeballs)
+        // so an unreachable or blackholed address family (e.g. ::1 when a
+        // server listens only on 127.0.0.1) never blocks the QUIC handshake
+        // until the connect timeout expires.
+        let mut attempts: JoinSet<Result<quinn::Connection, Http3Error>> = JoinSet::new();
         let mut last_error: Option<Http3Error> = None;
+
         for addr in addrs {
             let endpoint = if addr.is_ipv6() {
                 match &self.endpoint_v6 {
-                    Some(ep) => ep,
+                    Some(ep) => ep.clone(),
                     None => continue,
                 }
             } else {
-                &self.endpoint_v4
+                self.endpoint_v4.clone()
             };
-            let connecting =
-                match endpoint.connect_with(self.quic_client_config.clone(), addr, host) {
-                    Ok(connecting) => connecting,
-                    Err(error) => {
-                        last_error = Some(Http3Error::QuicConnect(error));
-                        continue;
-                    }
-                };
-            match connecting.await {
-                Ok(connection) => {
-                    let (mut driver, sender) =
-                        h3::client::new(h3_quinn::Connection::new(connection)).await?;
-                    let closed = Arc::new(AtomicBool::new(false));
-                    let closed_flag = Arc::clone(&closed);
-                    let _driver = self.runtime.spawn(async move {
-                        let reason =
-                            futures_util::future::poll_fn(|cx| driver.poll_close(cx)).await;
-                        closed_flag.store(true, Ordering::Release);
-                        tracing::debug!(?reason, "HTTP/3 connection driver terminated");
-                    });
-                    return Ok(PooledH3Connection { sender, closed });
+            let client_config = self.quic_client_config.clone();
+            let server_name = host.to_owned();
+            attempts.spawn(async move {
+                let connecting = endpoint
+                    .connect_with(client_config, addr, &server_name)
+                    .map_err(Http3Error::QuicConnect)?;
+                connecting.await.map_err(Http3Error::QuicConnection)
+            });
+        }
+
+        let mut winning_connection: Option<quinn::Connection> = None;
+        while let Some(joined) = attempts.join_next().await {
+            match joined {
+                Ok(Ok(connection)) => {
+                    winning_connection = Some(connection);
+                    attempts.abort_all();
+                    break;
                 }
-                Err(error) => {
-                    last_error = Some(Http3Error::QuicConnection(error));
+                Ok(Err(error)) => {
+                    last_error = Some(error);
+                }
+                Err(join_error) => {
+                    last_error = Some(Http3Error::Resolve(std::io::Error::other(
+                        join_error.to_string(),
+                    )));
                 }
             }
         }
 
-        Err(last_error.unwrap_or_else(|| {
-            Http3Error::Resolve(std::io::Error::new(
-                std::io::ErrorKind::NotConnected,
-                "no reachable QUIC address",
-            ))
-        }))
+        let Some(connection) = winning_connection else {
+            return Err(last_error.unwrap_or_else(|| {
+                Http3Error::Resolve(std::io::Error::new(
+                    std::io::ErrorKind::NotConnected,
+                    "no reachable QUIC address",
+                ))
+            }));
+        };
+
+        let (mut driver, sender) = h3::client::new(h3_quinn::Connection::new(connection)).await?;
+        let closed = Arc::new(AtomicBool::new(false));
+        let closed_flag = Arc::clone(&closed);
+        let _driver = self.runtime.spawn(async move {
+            let reason = futures_util::future::poll_fn(|cx| driver.poll_close(cx)).await;
+            closed_flag.store(true, Ordering::Release);
+            tracing::debug!(?reason, "HTTP/3 connection driver terminated");
+        });
+        Ok(PooledH3Connection { sender, closed })
     }
 
     /// Sends an HTTP/3 request over an already-established `SendRequest` handle,
@@ -2004,5 +2035,32 @@ mod tests {
         );
         assert_eq!(collect_network_response(task).await, b"from-h2");
         drop(blackhole_udp);
+    }
+
+    #[tokio::test]
+    async fn http3_dial_addrs_races_past_unreachable_first_address() {
+        let pki = LoopbackPki::generate();
+        let server = LoopbackH3Server::start(&pki);
+        let blackhole =
+            std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind blackhole UDP");
+        let blackhole_addr = blackhole.local_addr().expect("blackhole addr");
+        let live_addr = SocketAddr::from((Ipv4Addr::LOCALHOST, server.port));
+
+        let session = Http3Session::with_extra_roots_pem(
+            &tokio::runtime::Handle::current(),
+            &pki.ca_pem,
+            Duration::from_millis(500),
+        )
+        .expect("Http3Session");
+
+        let connected = tokio::time::timeout(
+            Duration::from_secs(1),
+            session.dial_addrs("localhost", vec![blackhole_addr, live_addr]),
+        )
+        .await
+        .expect("Happy Eyeballs dial did not stall behind blackhole")
+        .expect("live address won QUIC race");
+        assert!(!connected.is_closed());
+        drop(blackhole);
     }
 }

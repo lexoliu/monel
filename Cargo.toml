@@ -101,7 +101,6 @@ monel-gpu-process = { path = "crates/monel-gpu-process", default-features = fals
 monel-network = { path = "crates/monel-network" }
 monel-platform = { path = "crates/monel-platform" }
 monel-process = { path = "crates/monel-process" }
-monel-ui-process = { path = "crates/monel-ui-process" }
 monel-android = { path = "platforms/monel-android" }
 monel-linux = { path = "platforms/monel-linux" }
 monel-macos = { path = "platforms/monel-macos" }
