@@ -1,7 +1,10 @@
-//! Hyper and rustls production transport for the `WebKit` `NetworkProcess`.
+//! Zenwave, Hyper, QUIC/HTTP/3, WebTransport, and rustls production transport
+//! for the `WebKit` `NetworkProcess`.
 
 pub mod hsts;
+pub mod http3;
 pub mod websocket;
+pub mod webtransport;
 
 use std::{
     convert::Infallible,
@@ -10,7 +13,9 @@ use std::{
     num::NonZeroU64,
     path::PathBuf,
     pin::Pin,
+    sync::Arc,
     task::{Context, Poll},
+    time::Duration,
 };
 
 use async_stream::stream;
@@ -33,7 +38,16 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 
-use crate::hsts::{HstsError, HstsRequestPolicy, HstsService};
+use crate::{
+    hsts::{HstsError, HstsRequestPolicy, HstsService},
+    http3::{
+        AltSvcCache, AltSvcOrigin, Http3Error, Http3ResponseStream, Http3Session,
+        ensure_rustls_provider, parse_pem_certificates,
+    },
+    webtransport::{
+        WebTransportConfig, WebTransportError, WebTransportLimits, WebTransportSession,
+    },
+};
 
 /// Error type accepted by every streaming upload body.
 pub type RequestBodyError = Box<dyn StdError + Send + Sync>;
@@ -231,6 +245,12 @@ pub enum NetworkError {
     /// HSTS policy could not be loaded, stored, or applied.
     #[error("HSTS processing failed: {0}")]
     Hsts(#[from] HstsError),
+    /// HTTP/3 or QUIC transport failed.
+    #[error("HTTP/3 transport failed: {0}")]
+    Http3(#[from] Http3Error),
+    /// WebTransport session failed.
+    #[error("WebTransport failed: {0}")]
+    WebTransport(#[from] WebTransportError),
 }
 
 /// Nonzero task identity supplied by `WebKit`'s `NetworkProcess`.
@@ -268,9 +288,14 @@ pub struct Receiving {
     response: Box<ReceivingResponse>,
 }
 
+enum ReceivingBody {
+    Hyper(Incoming),
+    Http3(Http3ResponseStream),
+}
+
 struct ReceivingResponse {
     metadata: NetworkResponseMetadata,
-    body: Incoming,
+    body: ReceivingBody,
 }
 
 /// Response body and trailers completed normally.
@@ -352,6 +377,16 @@ pub enum NetworkPreconnectResult {
 }
 
 impl NetworkTaskCancellation {
+    pub(crate) const fn new(
+        identifier: NetworkTaskIdentifier,
+        cancellation: CancellationToken,
+    ) -> Self {
+        Self {
+            identifier,
+            cancellation,
+        }
+    }
+
     /// Returns the task that this decision controls.
     pub const fn identifier(&self) -> NetworkTaskIdentifier {
         self.identifier
@@ -375,6 +410,20 @@ pub struct NetworkResponseMetadata {
 }
 
 impl NetworkResponseMetadata {
+    pub(crate) const fn new(
+        status: StatusCode,
+        version: Version,
+        headers: HeaderMap,
+        expected_content_length: Option<u64>,
+    ) -> Self {
+        Self {
+            status,
+            version,
+            headers,
+            expected_content_length,
+        }
+    }
+
     /// Returns the observed HTTP response status.
     pub const fn status(&self) -> StatusCode {
         self.status
@@ -480,21 +529,24 @@ fn failed_start(
     }
 }
 
-/// The single production HTTP and TLS session used by `NetworkProcess`.
+/// The single production HTTP/1.1, HTTP/2, HTTP/3, WebTransport, and TLS
+/// session used by `NetworkProcess`.
 #[derive(Clone)]
 pub struct NetworkSessionHyper {
     client: HttpsClient,
     hsts: HstsService,
+    http3: Http3Session,
 }
 
 impl NetworkSessionHyper {
-    /// Constructs a session using rustls, native trust roots, HTTP/1.1, and
-    /// HTTP/2. No alternative HTTP or TLS backend is installed.
+    /// Constructs a session using rustls, native trust roots, HTTP/1.1,
+    /// HTTP/2, HTTP/3 (QUIC), and WebTransport. No alternative HTTP or TLS
+    /// backend is installed.
     ///
     /// # Errors
     ///
-    /// Returns [`NetworkError::NativeTrust`] when system trust roots cannot be
-    /// loaded.
+    /// Returns [`NetworkError::NativeTrust`] or [`NetworkError::Http3`] when
+    /// system trust roots or QUIC cannot be initialized.
     pub fn new() -> Result<Self, NetworkError> {
         Self::with_hsts_storage(&tokio::runtime::Handle::current(), None)
     }
@@ -504,12 +556,13 @@ impl NetworkSessionHyper {
     ///
     /// # Errors
     ///
-    /// Returns [`NetworkError::NativeTrust`] when system trust roots cannot be
-    /// loaded.
+    /// Returns [`NetworkError::NativeTrust`] or [`NetworkError::Http3`] when
+    /// system trust roots or QUIC cannot be initialized.
     pub fn with_hsts_storage(
         runtime: &tokio::runtime::Handle,
         storage_directory: Option<PathBuf>,
     ) -> Result<Self, NetworkError> {
+        ensure_rustls_provider();
         let provider = rustls::crypto::aws_lc_rs::default_provider();
         let connector = HttpsConnectorBuilder::new()
             .with_provider_and_native_roots(provider)?
@@ -518,10 +571,90 @@ impl NetworkSessionHyper {
             .enable_http2()
             .build();
         let client = Client::builder(TokioExecutor::new()).build(connector);
+        let http3 = Http3Session::new(runtime)?;
         Ok(Self {
             client,
             hsts: HstsService::new(runtime, storage_directory),
+            http3,
         })
+    }
+
+    /// Constructs a session trusting additional PEM-encoded CA certificates on
+    /// both HTTP/1.1/HTTP/2 and HTTP/3/WebTransport paths.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`NetworkError`] when trust roots, PEM certificates, or QUIC
+    /// transport setup fails.
+    pub fn with_extra_roots_pem(
+        runtime: &tokio::runtime::Handle,
+        storage_directory: Option<PathBuf>,
+        pem: &[u8],
+        quic_connect_timeout: Duration,
+    ) -> Result<Self, NetworkError> {
+        ensure_rustls_provider();
+        let loaded = rustls_native_certs::load_native_certs();
+        let mut roots = rustls::RootCertStore::empty();
+        let _ = roots.add_parsable_certificates(loaded.certs);
+        let extra = parse_pem_certificates(pem)?;
+        let (added, _) = roots.add_parsable_certificates(extra);
+        if added == 0 {
+            return Err(NetworkError::Http3(Http3Error::InvalidCertificate(
+                "PEM input contained no valid X.509 certificates".to_owned(),
+            )));
+        }
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let tls_config = rustls::ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .map_err(|error| NetworkError::Http3(Http3Error::QuicConfig(error.to_string())))?
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        let connector = HttpsConnectorBuilder::new()
+            .with_tls_config(tls_config)
+            .https_or_http()
+            .enable_http1()
+            .enable_http2()
+            .build();
+        let client = Client::builder(TokioExecutor::new()).build(connector);
+        let http3 = Http3Session::with_extra_roots_pem(runtime, pem, quic_connect_timeout)?;
+        Ok(Self {
+            client,
+            hsts: HstsService::new(runtime, storage_directory),
+            http3,
+        })
+    }
+
+    /// Returns the session's shared HTTP/3 (QUIC) transport and connection pool.
+    pub const fn http3(&self) -> &Http3Session {
+        &self.http3
+    }
+
+    /// Returns the session's bounded LRU `Alt-Svc` cache.
+    pub const fn alt_svc(&self) -> &AltSvcCache {
+        self.http3.alt_svc()
+    }
+
+    /// Establishes a WebTransport session sharing this session's trust store
+    /// and proxy policy.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`WebTransportError`] on cancellation, invalid URI, TLS/QUIC
+    /// failure, or Extended CONNECT rejection.
+    pub async fn webtransport(
+        &self,
+        uri: &str,
+        config: WebTransportConfig,
+        cancellation: CancellationToken,
+    ) -> Result<WebTransportSession, WebTransportError> {
+        WebTransportSession::connect_with_transport(
+            uri,
+            self.http3.zenwave_transport(),
+            config,
+            WebTransportLimits::default(),
+            cancellation,
+        )
+        .await
     }
 
     /// Creates one typed request task and its single consuming cancellation
@@ -709,6 +842,25 @@ impl NetworkDataTaskHyper<Created> {
                 },
             });
         }
+        let mut request = request;
+        if let Some((origin, udp_port)) = select_http3_target(&session, &request_uri, &request) {
+            match try_start_http3(
+                &session,
+                identifier,
+                &cancellation,
+                &request_uri,
+                hsts_policy,
+                &origin,
+                udp_port,
+                request,
+            )
+            .await
+            {
+                Http3Attempt::Finished(result) => return result,
+                Http3Attempt::Fallback(fallback_request) => request = fallback_request,
+            }
+        }
+
         let response = tokio::select! {
             biased;
             () = cancellation.cancelled() => {
@@ -729,6 +881,12 @@ impl NetworkDataTaskHyper<Created> {
                 hsts_result.map_err(|error| {
                     failed_start(identifier, cancellation.clone(), NetworkError::Hsts(error))
                 })?;
+                if let Some(origin) = AltSvcOrigin::from_uri(&request_uri) {
+                    session
+                        .http3
+                        .alt_svc()
+                        .observe_headers(&origin, &parts.headers);
+                }
                 let expected_content_length = body.size_hint().exact();
                 Ok(NetworkTaskStart::Receiving(NetworkDataTaskHyper {
                     identifier,
@@ -741,12 +899,121 @@ impl NetworkDataTaskHyper<Created> {
                                 headers: parts.headers,
                                 expected_content_length,
                             },
-                            body,
+                            body: ReceivingBody::Hyper(body),
                         }),
                     },
                 }))
             }
             Err(error) => Err(failed_start(identifier, cancellation, error)),
+        }
+    }
+}
+
+enum Http3Attempt {
+    Finished(Result<NetworkTaskStart, NetworkTaskFailure>),
+    Fallback(Request<RequestBody>),
+}
+
+fn select_http3_target(
+    session: &NetworkSessionHyper,
+    request_uri: &Uri,
+    request: &Request<RequestBody>,
+) -> Option<(AltSvcOrigin, u16)> {
+    let origin = AltSvcOrigin::from_uri(request_uri)?;
+    let udp_port = if request.version() == Version::HTTP_3 {
+        session
+            .http3
+            .alt_svc()
+            .lookup(&origin)
+            .map_or_else(|| origin.port(), |endpoint| endpoint.port)
+    } else {
+        session.http3.alt_svc().lookup(&origin)?.port
+    };
+    Some((origin, udp_port))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn try_start_http3(
+    session: &NetworkSessionHyper,
+    identifier: NetworkTaskIdentifier,
+    cancellation: &CancellationToken,
+    request_uri: &Uri,
+    hsts_policy: HstsRequestPolicy,
+    origin: &AltSvcOrigin,
+    udp_port: u16,
+    mut request: Request<RequestBody>,
+) -> Http3Attempt {
+    let sender = match session
+        .http3
+        .connect_origin(origin.host(), udp_port, cancellation)
+        .await
+    {
+        Ok(Some(sender)) => sender,
+        Ok(None) => {
+            return Http3Attempt::Finished(Ok(cancelled_start(identifier, cancellation.clone())));
+        }
+        Err(error) => {
+            tracing::debug!(
+                task = %identifier.get(),
+                host = %origin.host(),
+                udp_port,
+                %error,
+                "QUIC handshake failed before headers; falling back to HTTP/2 or HTTP/1.1"
+            );
+            session.http3.alt_svc().record_failure(origin);
+            if request.version() == Version::HTTP_3 {
+                *request.version_mut() = Version::HTTP_11;
+            }
+            return Http3Attempt::Fallback(request);
+        }
+    };
+
+    match session
+        .http3
+        .send_on_connection(sender, request, cancellation)
+        .await
+    {
+        Ok(Some((metadata, stream))) => {
+            let hsts_result = tokio::select! {
+                biased;
+                () = cancellation.cancelled() => {
+                    return Http3Attempt::Finished(Ok(cancelled_start(
+                        identifier,
+                        cancellation.clone(),
+                    )));
+                }
+                result = session.hsts.observe_secure_response(
+                    request_uri,
+                    metadata.headers(),
+                    hsts_policy,
+                ) => result,
+            };
+            if let Err(error) = hsts_result {
+                return Http3Attempt::Finished(Err(failed_start(
+                    identifier,
+                    cancellation.clone(),
+                    NetworkError::Hsts(error),
+                )));
+            }
+            Http3Attempt::Finished(Ok(NetworkTaskStart::Receiving(NetworkDataTaskHyper {
+                identifier,
+                cancellation: cancellation.clone(),
+                state: Receiving {
+                    response: Box::new(ReceivingResponse {
+                        metadata,
+                        body: ReceivingBody::Http3(stream),
+                    }),
+                },
+            })))
+        }
+        Ok(None) => Http3Attempt::Finished(Ok(cancelled_start(identifier, cancellation.clone()))),
+        Err(error) => {
+            session.http3.alt_svc().record_failure(origin);
+            Http3Attempt::Finished(Err(failed_start(
+                identifier,
+                cancellation.clone(),
+                NetworkError::Http3(error),
+            )))
         }
     }
 }
@@ -770,41 +1037,84 @@ impl NetworkDataTaskHyper<Receiving> {
         } = self;
         let Receiving { response } = state;
         let ReceivingResponse { metadata, mut body } = *response;
-        let frame = tokio::select! {
-            biased;
-            () = cancellation.cancelled() => {
-                return Ok(NetworkTaskProgress::Cancelled(NetworkDataTaskHyper {
-                    identifier,
-                    cancellation,
-                    state: Cancelled,
-                }));
+        match &mut body {
+            ReceivingBody::Hyper(incoming) => {
+                let frame = tokio::select! {
+                    biased;
+                    () = cancellation.cancelled() => {
+                        return Ok(NetworkTaskProgress::Cancelled(NetworkDataTaskHyper {
+                            identifier,
+                            cancellation,
+                            state: Cancelled,
+                        }));
+                    }
+                    frame = incoming.frame() => frame,
+                };
+                match frame {
+                    Some(Ok(frame)) => Ok(NetworkTaskProgress::Frame(
+                        split_response_frame(frame),
+                        NetworkDataTaskHyper {
+                            identifier,
+                            cancellation,
+                            state: Receiving {
+                                response: Box::new(ReceivingResponse { metadata, body }),
+                            },
+                        },
+                    )),
+                    Some(Err(error)) => Err(NetworkTaskFailure {
+                        error: NetworkError::Body(error),
+                        task: NetworkDataTaskHyper {
+                            identifier,
+                            cancellation,
+                            state: Failed,
+                        },
+                    }),
+                    None => Ok(NetworkTaskProgress::Completed(NetworkDataTaskHyper {
+                        identifier,
+                        cancellation,
+                        state: Completed,
+                    })),
+                }
             }
-            frame = body.frame() => frame,
-        };
-        match frame {
-            Some(Ok(frame)) => Ok(NetworkTaskProgress::Frame(
-                split_response_frame(frame),
-                NetworkDataTaskHyper {
-                    identifier,
-                    cancellation,
-                    state: Receiving {
-                        response: Box::new(ReceivingResponse { metadata, body }),
-                    },
-                },
-            )),
-            Some(Err(error)) => Err(NetworkTaskFailure {
-                error: NetworkError::Body(error),
-                task: NetworkDataTaskHyper {
-                    identifier,
-                    cancellation,
-                    state: Failed,
-                },
-            }),
-            None => Ok(NetworkTaskProgress::Completed(NetworkDataTaskHyper {
-                identifier,
-                cancellation,
-                state: Completed,
-            })),
+            ReceivingBody::Http3(stream) => {
+                let frame = tokio::select! {
+                    biased;
+                    () = cancellation.cancelled() => {
+                        stream.cancel();
+                        return Ok(NetworkTaskProgress::Cancelled(NetworkDataTaskHyper {
+                            identifier,
+                            cancellation,
+                            state: Cancelled,
+                        }));
+                    }
+                    frame = stream.next_frame() => frame,
+                };
+                match frame {
+                    Ok(Some(frame)) => Ok(NetworkTaskProgress::Frame(
+                        frame,
+                        NetworkDataTaskHyper {
+                            identifier,
+                            cancellation,
+                            state: Receiving {
+                                response: Box::new(ReceivingResponse { metadata, body }),
+                            },
+                        },
+                    )),
+                    Ok(None) => Ok(NetworkTaskProgress::Completed(NetworkDataTaskHyper {
+                        identifier,
+                        cancellation,
+                        state: Completed,
+                    })),
+                    Err(error) => Err(NetworkTaskFailure {
+                        error: NetworkError::Http3(error),
+                        task: NetworkDataTaskHyper {
+                            identifier,
+                            cancellation,
+                            state: Failed,
+                        },
+                    }),
+                }
+            }
         }
     }
 }
