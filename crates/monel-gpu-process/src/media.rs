@@ -95,6 +95,34 @@ impl<Format: MediaFormat> MediaDecoder<Format> {
     pub fn decode(&mut self, packet: DecodePacket<'_>) -> DecodeStream {
         self.decoder.decode(packet)
     }
+
+    /// Signals end of stream and yields every delayed decoder output frame.
+    ///
+    /// Reopen the decoder before submitting more packets after draining.
+    pub fn drain(&mut self) -> DecodeStream {
+        self.decoder.drain()
+    }
+}
+
+/// Probes whether `Format`'s exact `WaterKit` backend is available on this
+/// platform without ever substituting a software fallback for hardware-only
+/// codecs (`H264`, `H265`).
+pub fn probe_codec_available<Format: MediaFormat>() -> bool {
+    match MediaDecoder::<Format>::new(None, 64, 64) {
+        Ok(_) => true,
+        Err(CodecError::Unsupported(_)) => false,
+        Err(_) => {
+            // Hardware backends on Apple/Windows/Android may require codec
+            // configuration bytes (`avcC`/`hvcC`) to open a live session,
+            // returning `InitializationFailed` rather than `Unsupported`.
+            matches!(Format::CODEC, CodecType::H264 | CodecType::H265)
+                && cfg!(any(
+                    target_vendor = "apple",
+                    target_os = "windows",
+                    target_os = "android"
+                ))
+        }
+    }
 }
 
 /// Uploads `WaterKit` decoded frames into the caller-owned Monel wgpu device.

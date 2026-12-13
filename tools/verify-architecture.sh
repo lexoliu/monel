@@ -3,56 +3,89 @@ set -eu
 
 repository_root=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
 
-verify_git_pin() {
+if rg -n '\.\./water(kit|ui)' \
+    "$repository_root/Cargo.toml" \
+    "$repository_root/crates" \
+    "$repository_root/platforms" \
+    "$repository_root/.cargo"; then
+    echo "Relative sibling paths ../waterkit or ../waterui are forbidden in manifests" >&2
+    exit 1
+fi
+
+verify_cargo_git_pin() {
     pin_name=$1
     pin_file=$2
-    expected_rel=$3
+    pkg_pattern=$3
 
     if [ ! -f "$pin_file" ]; then
         echo "Missing pin lock file: $pin_file" >&2
         exit 1
     fi
 
+    pin_repo=$(sed -n 's/^repository=//p' "$pin_file")
     pin_source=$(sed -n 's/^source=//p' "$pin_file")
     pin_commit=$(sed -n 's/^commit=//p' "$pin_file")
 
-    if [ "$pin_source" != "$expected_rel" ]; then
-        echo "$pin_name lock file source '$pin_source' does not match expected '$expected_rel'" >&2
+    if [ "$pin_source" != "git" ]; then
+        echo "$pin_name lock file source '$pin_source' does not match expected 'git'" >&2
         exit 1
     fi
 
-    if [ -z "$pin_commit" ]; then
-        echo "$pin_name lock file $pin_file is missing commit=" >&2
+    if [ -z "$pin_repo" ] || [ -z "$pin_commit" ]; then
+        echo "$pin_name lock file $pin_file is missing repository= or commit=" >&2
         exit 1
     fi
 
-    if [ ! -d "$repository_root/$expected_rel" ]; then
-        echo "$pin_name checkout missing at $repository_root/$expected_rel" >&2
+    if ! rg -q "git = \"$pin_repo\", rev = \"$pin_commit\"" "$repository_root/Cargo.toml"; then
+        echo "$repository_root/Cargo.toml does not pin $pin_repo at rev = $pin_commit" >&2
         exit 1
     fi
 
-    pin_root=$(CDPATH='' cd -- "$repository_root/$expected_rel" && pwd)
-    pin_head=$(git -C "$pin_root" rev-parse HEAD)
-
-    if [ "$pin_head" != "$pin_commit" ]; then
-        echo "$pin_name HEAD $pin_head does not match pin $pin_commit" >&2
+    pin_repo_base=${pin_repo%.git}
+    bad_locks=$(
+        awk -v pat="$pkg_pattern" -v repo="$pin_repo_base" -v rev="$pin_commit" '
+            function check_pkg() {
+                if (name != "" && name ~ pat) {
+                    expected1 = "git+" repo ".git?rev=" rev "#" rev
+                    expected2 = "git+" repo "?rev=" rev "#" rev
+                    if (src != expected1 && src != expected2) {
+                        print name " -> " (src == "" ? "<no-git-source>" : src)
+                    }
+                }
+            }
+            /^\[\[package\]\]/ { check_pkg(); name=""; src=""; next }
+            /^name = "/ {
+                line=$0; sub(/^name = "/, "", line); sub(/".*$/, "", line); name=line; next
+            }
+            /^source = "/ {
+                line=$0; sub(/^source = "/, "", line); sub(/".*$/, "", line); src=line; next
+            }
+            END { check_pkg() }
+        ' "$repository_root/Cargo.lock"
+    )
+    if [ -n "$bad_locks" ]; then
+        echo "$pin_name Cargo.lock entries do not match $pin_repo @ $pin_commit:" >&2
+        echo "$bad_locks" >&2
         exit 1
     fi
 
-    if ! git -C "$pin_root" diff --quiet --ignore-submodules -- ||
-        ! git -C "$pin_root" diff --cached --quiet --ignore-submodules --; then
-        echo "$pin_name has tracked changes; the pinned dependency must be exact" >&2
-        exit 1
-    fi
-
-    if [ -n "$(git -C "$pin_root" status --porcelain --untracked-files=normal)" ]; then
-        echo "$pin_name has untracked source state; the pinned dependency must be exact" >&2
+    matched_locks=$(
+        awk -v pat="$pkg_pattern" '
+            /^name = "/ {
+                line=$0; sub(/^name = "/, "", line); sub(/".*$/, "", line);
+                if (line ~ pat) count++
+            }
+            END { print count+0 }
+        ' "$repository_root/Cargo.lock"
+    )
+    if [ "$matched_locks" -eq 0 ]; then
+        echo "$pin_name packages matching /$pkg_pattern/ are missing from Cargo.lock" >&2
         exit 1
     fi
 }
 
-verify_git_pin "WaterKit" "$repository_root/pins/WaterKit.lock" "../waterkit"
-verify_git_pin "WaterUI" "$repository_root/pins/WaterUI.lock" "../waterui"
+verify_cargo_git_pin "WaterKit" "$repository_root/pins/WaterKit.lock" "^waterkit-"
+verify_cargo_git_pin "WaterUI" "$repository_root/pins/WaterUI.lock" "^(cherenkov|filtrate)"
 
 if LC_ALL=C grep -n '[^ -~	]' "$repository_root/docs/research-and-roadmap.md"; then
     echo "The implementation plan contains non-ASCII text" >&2
@@ -160,7 +193,7 @@ check_target_trees() {
     check_gpu_tree "$target" "media" --no-default-features --features media
     check_gpu_tree "$target" "all-features" --all-features
 
-    isolated_tree=$(cargo tree --offline -p monel -p monel-network -p monel-ui-process --all-features --target "$target" --prefix none)
+    isolated_tree=$(cargo tree --offline -p monel -p monel-browser -p monel-network -p monel-ui-process --all-features --target "$target" --prefix none)
     if echo "$isolated_tree" | grep -E "$forbidden_tree_pattern"; then
         echo "Isolated embedder/network/UI crates contain a forbidden crate on $target" >&2
         exit 1

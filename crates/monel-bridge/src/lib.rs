@@ -1,6 +1,9 @@
 //! CXX boundary shared by `WebKit` C++ and Monel Rust services.
 
 mod local_file;
+mod media_bridge;
+
+use media_bridge::{MediaPlayerBridge, media_supports_type, new_media_player_bridge};
 
 use std::{collections::VecDeque, num::NonZeroU64, path::PathBuf};
 
@@ -372,12 +375,63 @@ mod ffi {
         value: u64,
     }
 
+    /// Half-open buffered media time range in seconds `[start_s, end_s]`.
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    struct MediaTimeRange {
+        start_s: f64,
+        end_s: f64,
+    }
+
+    /// Result of appending container bytes into a progressive or MSE track buffer.
+    #[allow(clippy::struct_excessive_bools)]
+    #[derive(Debug)]
+    struct MediaAppendResult {
+        ok: bool,
+        quota_exceeded: bool,
+        initialized: bool,
+        has_video: bool,
+        has_audio: bool,
+        width: u32,
+        height: u32,
+        duration_s: f64,
+        ready_state: u8,
+        error_message: String,
+    }
+
+    /// Instantaneous playback snapshot returned by `tick_and_state()`.
+    #[allow(clippy::struct_excessive_bools)]
+    #[derive(Debug)]
+    struct MediaPlayerSnapshot {
+        current_time_s: f64,
+        duration_s: f64,
+        width: u32,
+        height: u32,
+        ready_state: u8,
+        paused: bool,
+        ended: bool,
+        has_video: bool,
+        has_audio: bool,
+        frame_sequence: u64,
+        error_message: String,
+    }
+
+    /// Result of copying the active decoded video frame into a BGRA8 buffer.
+    #[derive(Debug, Clone, Copy)]
+    struct MediaFrameCopyResult {
+        width: u32,
+        height: u32,
+        pts_seconds: f64,
+        frame_sequence: u64,
+        copied: bool,
+    }
+
     extern "Rust" {
         type NetworkSessionBridge;
         type NetworkTaskBridge;
         type WebSocketTaskBridge;
         type SceneBridge;
         type RendererBridge;
+        type MediaPlayerBridge;
 
         fn rust_abi_version() -> u32;
         fn source_pins() -> SourcePins;
@@ -578,6 +632,37 @@ mod ffi {
         #[cfg(target_os = "macos")]
         fn signal_metal_frame_completion(self: &mut RendererBridge) -> MetalFrameCompletion;
         fn convert_external_image_to_luminance_mask(self: &mut RendererBridge, image: NativeImage);
+
+        fn media_supports_type(mime: &str, codecs: &str) -> u8;
+        #[allow(clippy::unnecessary_box_returns)]
+        fn new_media_player_bridge() -> Box<MediaPlayerBridge>;
+        fn append_bytes(
+            self: &mut MediaPlayerBridge,
+            track_id: u32,
+            data: &[u8],
+        ) -> MediaAppendResult;
+        fn set_timestamp_offset(self: &mut MediaPlayerBridge, track_id: u32, offset_s: f64);
+        fn set_duration(self: &mut MediaPlayerBridge, duration_s: f64);
+        fn remove_range(self: &mut MediaPlayerBridge, track_id: u32, start_s: f64, end_s: f64);
+        fn abort_buffer(self: &mut MediaPlayerBridge, track_id: u32);
+        fn end_of_stream(self: &mut MediaPlayerBridge);
+        fn reset(self: &mut MediaPlayerBridge);
+        fn play(self: &mut MediaPlayerBridge);
+        fn pause(self: &mut MediaPlayerBridge);
+        fn set_rate(self: &mut MediaPlayerBridge, rate: f64);
+        fn seek(self: &mut MediaPlayerBridge, seconds: f64);
+        fn set_volume(self: &mut MediaPlayerBridge, volume: f64);
+        fn set_muted(self: &mut MediaPlayerBridge, muted: bool);
+        fn tick_and_state(self: &mut MediaPlayerBridge) -> MediaPlayerSnapshot;
+        fn buffered_ranges(self: &MediaPlayerBridge) -> Vec<MediaTimeRange>;
+        fn buffered_ranges_for_track(
+            self: &MediaPlayerBridge,
+            track_id: u32,
+        ) -> Vec<MediaTimeRange>;
+        fn copy_current_frame_bgra(
+            self: &mut MediaPlayerBridge,
+            out_bgra: &mut [u8],
+        ) -> MediaFrameCopyResult;
     }
 }
 

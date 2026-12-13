@@ -4,6 +4,7 @@ members = [
     "crates/monel",
     "crates/monel-acceptance",
     "crates/monel-bridge",
+    "crates/monel-browser",
     "crates/monel-frame",
     "crates/monel-gpu-process",
     "crates/monel-network",
@@ -15,6 +16,7 @@ members = [
     "platforms/monel-macos",
     "platforms/monel-windows",
 ]
+default-members = ["crates/monel-browser"]
 
 [workspace.package]
 version = "0.1.0"
@@ -33,14 +35,14 @@ brotli = "=9.1.5"
 bytes = "=1.12.1"
 bytemuck = { version = "1.23", features = ["derive"] }
 core-foundation = "=0.10.1"
-cherenkov = { path = "../waterui/graphics/cherenkov" }
-cherenkov-gpu = { path = "../waterui/graphics/cherenkov/gpu" }
-cherenkov-record = { path = "../waterui/graphics/cherenkov/record" }
+cherenkov = { git = "https://github.com/water-rs/waterui.git", rev = "bc77b188903a5e2dc8182942c4c2eaecbcdca273" }
+cherenkov-gpu = { git = "https://github.com/water-rs/waterui.git", rev = "bc77b188903a5e2dc8182942c4c2eaecbcdca273" }
+cherenkov-record = { git = "https://github.com/water-rs/waterui.git", rev = "bc77b188903a5e2dc8182942c4c2eaecbcdca273" }
 clap = { version = "=4.6.4", features = ["derive"] }
 color = "0.3.3"
 cxx = "=1.0.198"
-filtrate = { path = "../waterui/graphics/filtrate" }
-filtrate-core = { path = "../waterui/graphics/filtrate/core" }
+filtrate = { git = "https://github.com/water-rs/waterui.git", rev = "bc77b188903a5e2dc8182942c4c2eaecbcdca273" }
+filtrate-core = { git = "https://github.com/water-rs/waterui.git", rev = "bc77b188903a5e2dc8182942c4c2eaecbcdca273" }
 flate2 = { version = "=1.1.9", default-features = false, features = ["rust_backend"] }
 futures-util = "=0.3.34"
 http-body-util = "=0.1.5"
@@ -109,21 +111,21 @@ monel-linux = { path = "platforms/monel-linux" }
 monel-macos = { path = "platforms/monel-macos" }
 monel-windows = { path = "platforms/monel-windows" }
 
-waterkit-audio = { path = "../waterkit/multimedia/audio", default-features = false, features = ["recording", "streaming", "media-session"] }
-waterkit-camera = { path = "../waterkit/device/camera" }
-waterkit-clipboard = { path = "../waterkit/platform/clipboard" }
-waterkit-codec = { path = "../waterkit/multimedia/codec", default-features = false, features = ["gpu", "software-decode"] }
-waterkit-dialog = { path = "../waterkit/sharing/dialog" }
-waterkit-fs = { path = "../waterkit/platform/fs" }
-waterkit-location = { path = "../waterkit/device/location" }
-waterkit-notification = { path = "../waterkit/sharing/notification" }
-waterkit-passkey = { path = "../waterkit/identity/passkey" }
-waterkit-permission = { path = "../waterkit/platform/permission" }
-waterkit-regional = { path = "../waterkit/platform/regional" }
-waterkit-screen = { path = "../waterkit/platform/screen" }
-waterkit-share = { path = "../waterkit/sharing/share" }
-waterkit-system = { path = "../waterkit/platform/system" }
-waterkit-video = { path = "../waterkit/multimedia/video", default-features = false, features = ["container", "processing"] }
+waterkit-audio = { git = "https://github.com/water-rs/waterkit.git", rev = "b22028a48b2dbfe58cb9e956d8243cc6df25a04a", default-features = false, features = ["recording", "streaming", "media-session"] }
+waterkit-camera = { git = "https://github.com/water-rs/waterkit.git", rev = "b22028a48b2dbfe58cb9e956d8243cc6df25a04a" }
+waterkit-clipboard = { git = "https://github.com/water-rs/waterkit.git", rev = "b22028a48b2dbfe58cb9e956d8243cc6df25a04a" }
+waterkit-codec = { git = "https://github.com/water-rs/waterkit.git", rev = "b22028a48b2dbfe58cb9e956d8243cc6df25a04a", default-features = false, features = ["gpu", "software-decode"] }
+waterkit-dialog = { git = "https://github.com/water-rs/waterkit.git", rev = "b22028a48b2dbfe58cb9e956d8243cc6df25a04a" }
+waterkit-fs = { git = "https://github.com/water-rs/waterkit.git", rev = "b22028a48b2dbfe58cb9e956d8243cc6df25a04a" }
+waterkit-location = { git = "https://github.com/water-rs/waterkit.git", rev = "b22028a48b2dbfe58cb9e956d8243cc6df25a04a" }
+waterkit-notification = { git = "https://github.com/water-rs/waterkit.git", rev = "b22028a48b2dbfe58cb9e956d8243cc6df25a04a" }
+waterkit-passkey = { git = "https://github.com/water-rs/waterkit.git", rev = "b22028a48b2dbfe58cb9e956d8243cc6df25a04a" }
+waterkit-permission = { git = "https://github.com/water-rs/waterkit.git", rev = "b22028a48b2dbfe58cb9e956d8243cc6df25a04a" }
+waterkit-regional = { git = "https://github.com/water-rs/waterkit.git", rev = "b22028a48b2dbfe58cb9e956d8243cc6df25a04a" }
+waterkit-screen = { git = "https://github.com/water-rs/waterkit.git", rev = "b22028a48b2dbfe58cb9e956d8243cc6df25a04a" }
+waterkit-share = { git = "https://github.com/water-rs/waterkit.git", rev = "b22028a48b2dbfe58cb9e956d8243cc6df25a04a" }
+waterkit-system = { git = "https://github.com/water-rs/waterkit.git", rev = "b22028a48b2dbfe58cb9e956d8243cc6df25a04a" }
+waterkit-video = { git = "https://github.com/water-rs/waterkit.git", rev = "b22028a48b2dbfe58cb9e956d8243cc6df25a04a", default-features = false, features = ["container", "processing"] }
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"

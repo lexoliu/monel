@@ -121,12 +121,13 @@ Two invariants remain fixed across both models:
 
 ## WaterKit and WaterUI Integration Boundary
 
-The authoritative WaterKit source is `../waterkit`, recorded in
-`pins/WaterKit.lock`. The authoritative WaterUI source for `cherenkov`,
-`cherenkov-record`, `cherenkov-gpu`, and `filtrate` is `../waterui`, recorded
-in `pins/WaterUI.lock`. Both lock files are enforced by
-`tools/verify-architecture.sh` and are the only places those revisions are
-written.
+The authoritative WaterKit source is the pinned Cargo git revision of
+`https://github.com/water-rs/waterkit.git` recorded in `pins/WaterKit.lock`.
+The authoritative WaterUI source for `cherenkov`, `cherenkov-record`,
+`cherenkov-gpu`, and `filtrate` is the pinned Cargo git revision of
+`https://github.com/water-rs/waterui.git` recorded in `pins/WaterUI.lock`.
+Both lock files are enforced by `tools/verify-architecture.sh` and are the only
+places those revisions are written.
 
 - Pin WaterKit as a reproducible Monel dependency. Do not copy WaterKit source
   into Monel or depend on an unversioned filesystem state.
@@ -584,10 +585,9 @@ A release is accepted only when:
   projections.
 - One expert LLM implements the phases sequentially.
 - Linux, Windows, macOS, and Android are day-one targets.
-- WaterKit from `../waterkit` (`pins/WaterKit.lock`) is the mandatory source for
-  audio, video, capture, and reusable platform capabilities, and WaterUI from
-  `../waterui` (`pins/WaterUI.lock`) is the mandatory source for Cherenkov and
-  Filtrate.
+- WaterKit pinned at `pins/WaterKit.lock` is the mandatory source for audio,
+  video, capture, and reusable platform capabilities, and WaterUI pinned at
+  `pins/WaterUI.lock` is the mandatory source for Cherenkov and Filtrate.
 - Missing reusable capabilities are implemented in WaterKit first and then
   consumed directly by the owning Monel Rust process service.
 - Monel desktop production builds enable the WaterKit codec

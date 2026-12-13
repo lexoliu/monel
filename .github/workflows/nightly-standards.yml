@@ -29,47 +29,23 @@ jobs:
     steps:
       - name: Check out Monel
         uses: actions/checkout@v4
-        with:
-          path: monel
 
       - name: Check out Monel submodules
-        working-directory: monel
         run: git submodule update --init --depth 1 third_party/hstspreload WebKit
 
-      - name: Read sibling repository pins
-        id: pins
-        run: |
-          echo "waterkit=$(sed -n 's/^commit=//p' monel/pins/WaterKit.lock)" >> "$GITHUB_OUTPUT"
-          echo "waterui=$(sed -n 's/^commit=//p' monel/pins/WaterUI.lock)" >> "$GITHUB_OUTPUT"
-
-      - name: Check out WaterKit at pinned revision
-        uses: actions/checkout@v4
-        with:
-          repository: water-rs/waterkit
-          ref: ${{ steps.pins.outputs.waterkit }}
-          path: waterkit
-
-      - name: Check out WaterUI at pinned revision
-        uses: actions/checkout@v4
-        with:
-          repository: water-rs/waterui
-          ref: ${{ steps.pins.outputs.waterui }}
-          path: waterui
-
       - name: Install the pinned stable Rust toolchain
-        working-directory: monel
         run: rustup show active-toolchain || rustup toolchain install
 
       - name: Set up stow
         uses: water-rs/stow@main
         with:
-          workspaces: monel
+          workspaces: .
 
       - name: Cache ccache
         uses: actions/cache@v4
         with:
           path: ${{ env.CCACHE_DIR }}
-          key: nightly-ccache-${{ runner.os }}-${{ hashFiles('monel/WebKit/CMakeLists.txt') }}
+          key: nightly-ccache-${{ runner.os }}-${{ hashFiles('WebKit/CMakeLists.txt') }}
           restore-keys: |
             nightly-ccache-${{ runner.os }}-
 
@@ -125,7 +101,6 @@ jobs:
           ccache -z
 
       - name: Configure and build jsc and MonelLinuxRunner
-        working-directory: monel
         run: |
           cmake -S WebKit -B build-webkit-linux -G Ninja \
             -DPORT=Monel \
@@ -140,7 +115,6 @@ jobs:
           ccache -s
 
       - name: Run ECMAScript Test262 suite
-        working-directory: monel
         run: |
           python3 tools/suites/run_test262.py \
             --jsc build-webkit-linux/bin/jsc \
@@ -148,7 +122,6 @@ jobs:
             --md-out test-results/test262-report.md
 
       - name: Run W3C Web Platform Tests (WPT)
-        working-directory: monel
         run: |
           python3 tools/suites/run_wpt.py \
             --monel-runner build-webkit-linux/bin/MonelLinuxRunner \
@@ -164,8 +137,8 @@ jobs:
         with:
           name: nightly-standards-scorecards
           path: |
-            monel/test-results/test262-report.json
-            monel/test-results/test262-report.md
-            monel/test-results/wpt-report.json
-            monel/test-results/wpt-report.md
+            test-results/test262-report.json
+            test-results/test262-report.md
+            test-results/wpt-report.json
+            test-results/wpt-report.md
           if-no-files-found: warn

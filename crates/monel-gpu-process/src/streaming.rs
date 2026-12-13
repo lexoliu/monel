@@ -16,10 +16,13 @@
 //!   presented zero-copy onto a retained [`CompositorLayerId`] with zero
 //!   post-upload CPU readback.
 
-use std::collections::VecDeque;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::collections::{BTreeMap, VecDeque};
+use std::io::Write as _;
+use std::num::NonZeroU16;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError, TrySendError};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use cherenkov::FrameRate;
@@ -28,10 +31,16 @@ use cherenkov_gpu::interop::{
 };
 use thiserror::Error;
 use tracing::{debug, info, trace, warn};
-use waterkit_audio::StreamingAudioControl;
-use waterkit_codec::{CicpColor, CodecError, CodecType, DecodePacket, DecodedFrame, GpuFrame};
+use waterkit_audio::{
+    AacDecoderConfig, AacPacketDecoder, EncodedAudioPacket, PacketAudioDecoder,
+    StreamingAudioControl, StreamingAudioPlayer,
+};
+use waterkit_codec::{
+    CicpColor, CodecError, CodecType, DecodePacket, DecodedFrame, DecodedPixelLayout, GpuFrame,
+};
 use waterkit_video::container::{
-    CmafChunkDemuxer, CmafInitialization, Codec, EncodedSample, TimedMetadata, TrackInfo, TrackKind,
+    CmafChunkDemuxer, CmafInitialization, Codec, EncodedSample, ProgressiveTrackReader,
+    TimedMetadata, TrackInfo, TrackKind, probe_mp4_color_info,
 };
 use waterkit_video::{
     ColorPrimaries, ColorRange, MatrixCoefficients, TransferFunction, VideoColorInfo, VideoError,
@@ -41,7 +50,9 @@ use crate::compositor::{
     CompositorError, CompositorLayerId, CompositorTransaction, PageCompositor, RevokeProcessReport,
     WebContentProcessId,
 };
-use crate::{MediaDecoder, MediaFormat, SharedDeviceFrameUploader};
+use crate::{
+    Av1, H264, H265, MediaDecoder, MediaFormat, SharedDeviceFrameUploader, probe_codec_available,
+};
 
 /// Mandatory upper bound on audio/video presentation drift (`100 ms`).
 pub const MAX_AV_SYNC_DRIFT: Duration = Duration::from_millis(100);
@@ -763,6 +774,12 @@ impl MseSourceBuffer {
     /// frames eligible for automatic eviction under memory pressure.
     pub const fn set_playback_position_hint(&mut self, position: Duration) {
         self.playback_position_hint = position;
+    }
+
+    /// Updates the MSE presentation timestamp offset added to newly appended
+    /// samples (`SourceBuffer.timestampOffset`).
+    pub const fn set_timestamp_offset(&mut self, offset: Duration) {
+        self.config.timestamp_offset = offset;
     }
 
     /// Evicts all coded frames whose presentation interval ends at or before
@@ -3240,6 +3257,1391 @@ const fn codec_matches_format(container_codec: Codec, format_codec: CodecType) -
             | (Codec::H265, CodecType::H265)
             | (Codec::Av1, CodecType::Av1)
     )
+}
+
+/// `WebCore` `MediaPlayerEnums::SupportsType` ABI values.
+pub const MEDIA_SUPPORTS_NOT: u8 = 0;
+/// `WebCore` `MediaPlayerEnums::SupportsType::MayBeSupported`.
+pub const MEDIA_SUPPORTS_MAYBE: u8 = 1;
+/// `WebCore` `MediaPlayerEnums::SupportsType::IsSupported` (`probably`).
+pub const MEDIA_SUPPORTS_PROBABLY: u8 = 2;
+
+/// `WebCore` `MediaPlayerEnums::ReadyState` ABI values.
+pub const READY_STATE_HAVE_NOTHING: u8 = 0;
+/// `WebCore` `MediaPlayerEnums::ReadyState::HaveMetadata`.
+pub const READY_STATE_HAVE_METADATA: u8 = 1;
+/// `WebCore` `MediaPlayerEnums::ReadyState::HaveCurrentData`.
+pub const READY_STATE_HAVE_CURRENT_DATA: u8 = 2;
+/// `WebCore` `MediaPlayerEnums::ReadyState::HaveFutureData`.
+pub const READY_STATE_HAVE_FUTURE_DATA: u8 = 3;
+/// `WebCore` `MediaPlayerEnums::ReadyState::HaveEnoughData`.
+pub const READY_STATE_HAVE_ENOUGH_DATA: u8 = 4;
+
+const SESSION_DECODE_AHEAD_FRAMES: usize = 6;
+const SESSION_MAX_DECODED_BGRA_FRAMES: usize = 16;
+const SESSION_MAX_PROGRESSIVE_BYTES: usize = 64 * 1024 * 1024;
+
+fn av1_available() -> bool {
+    static AV1: OnceLock<bool> = OnceLock::new();
+    *AV1.get_or_init(probe_codec_available::<Av1>)
+}
+
+fn h264_hw_available() -> bool {
+    static H264_HW: OnceLock<bool> = OnceLock::new();
+    *H264_HW.get_or_init(probe_codec_available::<H264>)
+}
+
+fn h265_hw_available() -> bool {
+    static H265_HW: OnceLock<bool> = OnceLock::new();
+    *H265_HW.get_or_init(probe_codec_available::<H265>)
+}
+
+/// Probes whether Monel's `WaterKit` media engine supports a MIME container and
+/// optional RFC 6381 codec list.
+///
+/// Returns `0` (`NotSupported`), `1` (`MayBeSupported`), or `2`
+/// (`ProbablySupported`). H.264 (`avc1`/`avc3`) and H.265 (`hvc1`/`hev1`) are
+/// reported supported strictly when `WaterKit`'s platform hardware decoder is
+/// available; software H.264/H.265 decoding is never offered.
+pub fn probe_media_type_support(mime: &str, codecs: &str) -> u8 {
+    let trimmed_mime = mime.trim();
+    if trimmed_mime.is_empty() {
+        return MEDIA_SUPPORTS_NOT;
+    }
+
+    let (base_mime, embedded_codecs) = split_mime_and_codecs(trimmed_mime);
+    let normalized_mime = base_mime.to_ascii_lowercase();
+    let is_video_mp4 = matches!(
+        normalized_mime.as_str(),
+        "video/mp4" | "video/quicktime" | "application/mp4"
+    );
+    let is_audio_mp4 = normalized_mime == "audio/mp4";
+    if !is_video_mp4 && !is_audio_mp4 {
+        return MEDIA_SUPPORTS_NOT;
+    }
+
+    let codec_list_raw = if codecs.trim().is_empty() {
+        embedded_codecs.unwrap_or("")
+    } else {
+        codecs.trim()
+    };
+
+    if codec_list_raw.is_empty() {
+        let any_supported = if is_video_mp4 {
+            av1_available() || h264_hw_available() || h265_hw_available()
+        } else {
+            true
+        };
+        return if any_supported {
+            MEDIA_SUPPORTS_MAYBE
+        } else {
+            MEDIA_SUPPORTS_NOT
+        };
+    }
+
+    let mut saw_any_codec = false;
+    for raw_token in codec_list_raw.split(',') {
+        let token = raw_token
+            .trim()
+            .trim_matches(|ch| ch == '"' || ch == '\'')
+            .to_ascii_lowercase();
+        if token.is_empty() {
+            continue;
+        }
+        saw_any_codec = true;
+        let supported = if token == "av1" || token.starts_with("av01") {
+            is_video_mp4 && av1_available()
+        } else if token == "h264" || token.starts_with("avc1") || token.starts_with("avc3") {
+            is_video_mp4 && h264_hw_available()
+        } else if token == "h265"
+            || token == "hevc"
+            || token.starts_with("hvc1")
+            || token.starts_with("hev1")
+        {
+            is_video_mp4 && h265_hw_available()
+        } else {
+            token == "aac" || token == "mp4a" || token.starts_with("mp4a.40")
+        };
+        if !supported {
+            return MEDIA_SUPPORTS_NOT;
+        }
+    }
+
+    if saw_any_codec {
+        MEDIA_SUPPORTS_PROBABLY
+    } else {
+        MEDIA_SUPPORTS_MAYBE
+    }
+}
+
+fn split_mime_and_codecs(mime: &str) -> (&str, Option<&str>) {
+    let mut parts = mime.split(';');
+    let base = parts.next().map_or("", str::trim);
+    for param in parts {
+        let param = param.trim();
+        if let Some((key, value)) = param.split_once('=')
+            && key.trim().eq_ignore_ascii_case("codecs")
+        {
+            let unquoted = value.trim().trim_matches(|ch| ch == '"' || ch == '\'');
+            return (base, Some(unquoted));
+        }
+    }
+    (base, None)
+}
+
+/// Decoded video frame converted to tightly packed opaque `BGRA8` pixels for
+/// `WebCore` `GraphicsContext` painting.
+#[derive(Debug, Clone)]
+pub struct DecodedBgraFrame {
+    /// Coded width in pixels.
+    pub width: u32,
+    /// Coded height in pixels.
+    pub height: u32,
+    /// Presentation timestamp on the media timeline.
+    pub pts: Duration,
+    /// Tightly packed `width * height * 4` bytes in `[B, G, R, A]` order (`A = 255`).
+    pub bgra: Vec<u8>,
+}
+
+/// Converts a `WaterKit` bi-planar `NV12` or `P010` [`DecodedFrame`] into a
+/// tightly packed `BGRA8` frame honoring bitstream CICP or container
+/// [`VideoColorInfo`].
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    clippy::cast_precision_loss,
+    clippy::suboptimal_flops
+)]
+pub fn convert_decoded_frame_to_bgra(
+    frame: &DecodedFrame,
+    fallback_color: VideoColorInfo,
+) -> DecodedBgraFrame {
+    let width = frame.width();
+    let height = frame.height();
+    let layout = frame.pixel_layout();
+    let pts = frame.timestamp();
+
+    let packed_len = layout.packed_len(width, height);
+    let mut biplanar = vec![0_u8; packed_len];
+    let _ = frame.copy_to_buffer(&mut biplanar);
+
+    let (matrix, full_range) = frame.color().map_or(
+        (
+            fallback_color.matrix,
+            matches!(fallback_color.range, ColorRange::Full),
+        ),
+        |cicp| {
+            let m = MatrixCoefficients::from_cicp(cicp.matrix).unwrap_or(fallback_color.matrix);
+            (m, cicp.full_range)
+        },
+    );
+    let (kr, kb): (f32, f32) = match matrix {
+        MatrixCoefficients::Bt601 => (0.299, 0.114),
+        MatrixCoefficients::Bt709 => (0.2126, 0.0722),
+        MatrixCoefficients::Bt2020NonConstantLuminance
+        | MatrixCoefficients::Bt2020ConstantLuminance => (0.2627, 0.0593),
+    };
+    let kg = 1.0 - kr - kb;
+    let r_cr = 2.0 * (1.0 - kr);
+    let b_cb = 2.0 * (1.0 - kb);
+
+    let frame_width = width as usize;
+    let frame_height = height as usize;
+    let uv_width = frame_width.div_ceil(2);
+    let y_row_bytes = layout.bytes_per_row(width);
+    let y_plane_len = y_row_bytes * frame_height;
+    let mut bgra = vec![0_u8; frame_width.saturating_mul(frame_height).saturating_mul(4)];
+
+    for row in 0..frame_height {
+        let uv_row = row / 2;
+        for col in 0..frame_width {
+            let uv_col = col / 2;
+            let (luma_norm, blue_chroma, red_chroma) = match layout {
+                DecodedPixelLayout::Nv12 => {
+                    let y_raw = f32::from(biplanar[row * y_row_bytes + col]);
+                    let uv_idx = y_plane_len + (uv_row * uv_width + uv_col) * 2;
+                    let u_raw = f32::from(biplanar[uv_idx]);
+                    let v_raw = f32::from(biplanar[uv_idx + 1]);
+                    if full_range {
+                        (
+                            y_raw / 255.0,
+                            (u_raw - 128.0) / 255.0,
+                            (v_raw - 128.0) / 255.0,
+                        )
+                    } else {
+                        (
+                            (y_raw - 16.0) / 219.0,
+                            (u_raw - 128.0) / 224.0,
+                            (v_raw - 128.0) / 224.0,
+                        )
+                    }
+                }
+                DecodedPixelLayout::P010 => {
+                    let y_off = row * y_row_bytes + col * 2;
+                    let y_code =
+                        f32::from(u16::from_le_bytes([biplanar[y_off], biplanar[y_off + 1]]) >> 6);
+                    let uv_off = y_plane_len + (uv_row * uv_width + uv_col) * 4;
+                    let u_code = f32::from(
+                        u16::from_le_bytes([biplanar[uv_off], biplanar[uv_off + 1]]) >> 6,
+                    );
+                    let v_code = f32::from(
+                        u16::from_le_bytes([biplanar[uv_off + 2], biplanar[uv_off + 3]]) >> 6,
+                    );
+                    if full_range {
+                        (
+                            y_code / 1023.0,
+                            (u_code - 512.0) / 1023.0,
+                            (v_code - 512.0) / 1023.0,
+                        )
+                    } else {
+                        (
+                            (y_code - 64.0) / 876.0,
+                            (u_code - 512.0) / 896.0,
+                            (v_code - 512.0) / 896.0,
+                        )
+                    }
+                }
+            };
+
+            let red = (luma_norm + r_cr * red_chroma).clamp(0.0, 1.0);
+            let blue = (luma_norm + b_cb * blue_chroma).clamp(0.0, 1.0);
+            let green = ((luma_norm - kr * red - kb * blue) / kg).clamp(0.0, 1.0);
+
+            let out = (row * frame_width + col) * 4;
+            bgra[out] = (blue * 255.0).round() as u8;
+            bgra[out + 1] = (green * 255.0).round() as u8;
+            bgra[out + 2] = (red * 255.0).round() as u8;
+            bgra[out + 3] = 255;
+        }
+    }
+
+    DecodedBgraFrame {
+        width,
+        height,
+        pts,
+        bgra,
+    }
+}
+
+/// Summary returned by [`MediaPlayerSession::append_bytes`].
+#[allow(clippy::struct_excessive_bools)]
+#[derive(Debug, Clone)]
+pub struct MediaSessionAppendOutcome {
+    /// `true` when the append completed without fatal container/codec errors.
+    pub ok: bool,
+    /// `true` when the append was rejected due to bounded-memory quota limits.
+    pub quota_exceeded: bool,
+    /// `true` once container metadata (`moov`) has been parsed.
+    pub initialized: bool,
+    /// Whether a video track is present.
+    pub has_video: bool,
+    /// Whether an audio track is present.
+    pub has_audio: bool,
+    /// Natural video width in pixels (`0` until metadata is known).
+    pub width: u32,
+    /// Natural video height in pixels (`0` until metadata is known).
+    pub height: u32,
+    /// Known duration in seconds (`f64::NAN` if not yet known).
+    pub duration_s: f64,
+    /// Current `WebCore` `ReadyState` (`0..=4`).
+    pub ready_state: u8,
+    /// Diagnostic error string when `!ok`, empty on success.
+    pub error_message: String,
+}
+
+/// Instantaneous snapshot returned by [`MediaPlayerSession::tick_and_state`].
+#[allow(clippy::struct_excessive_bools)]
+#[derive(Debug, Clone)]
+pub struct MediaSessionSnapshot {
+    /// Current playback time in seconds.
+    pub current_time_s: f64,
+    /// Known duration in seconds (`f64::NAN` when unknown).
+    pub duration_s: f64,
+    /// Natural video width in pixels.
+    pub width: u32,
+    /// Natural video height in pixels.
+    pub height: u32,
+    /// Current `WebCore` `ReadyState` (`0..=4`).
+    pub ready_state: u8,
+    /// Whether playback is currently paused.
+    pub paused: bool,
+    /// Whether playback has reached the end of stream.
+    pub ended: bool,
+    /// Whether a video track is active.
+    pub has_video: bool,
+    /// Whether an audio track is active.
+    pub has_audio: bool,
+    /// Monotonic counter incremented every time a new video frame becomes active.
+    pub frame_sequence: u64,
+    /// Sticky diagnostic error message if a fatal media error occurred.
+    pub error_message: String,
+}
+
+/// Result returned by [`MediaPlayerSession::copy_current_frame_bgra`].
+#[derive(Debug, Clone, Copy)]
+pub struct MediaSessionFrameCopy {
+    /// Width of the current video frame in pixels (`0` if none).
+    pub width: u32,
+    /// Height of the current video frame in pixels (`0` if none).
+    pub height: u32,
+    /// Presentation timestamp of the current frame in seconds.
+    pub pts_seconds: f64,
+    /// Monotonic frame sequence number.
+    pub frame_sequence: u64,
+    /// `true` when `out_bgra` was populated with `width * height * 4` BGRA8 bytes.
+    pub copied: bool,
+}
+
+enum ActiveVideoDecoder {
+    Av1(MediaDecoder<Av1>),
+    H264(MediaDecoder<H264>),
+    H265(MediaDecoder<H265>),
+}
+
+impl std::fmt::Debug for ActiveVideoDecoder {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Av1(_) => f.write_str("ActiveVideoDecoder::Av1"),
+            Self::H264(_) => f.write_str("ActiveVideoDecoder::H264"),
+            Self::H265(_) => f.write_str("ActiveVideoDecoder::H265"),
+        }
+    }
+}
+
+impl ActiveVideoDecoder {
+    fn open(
+        codec: Codec,
+        codec_config: Option<&[u8]>,
+        width: u32,
+        height: u32,
+    ) -> Result<Self, StreamingError> {
+        match codec {
+            Codec::Av1 => Ok(Self::Av1(MediaDecoder::<Av1>::new(
+                codec_config,
+                width,
+                height,
+            )?)),
+            Codec::H264 => Ok(Self::H264(MediaDecoder::<H264>::new(
+                codec_config,
+                width,
+                height,
+            )?)),
+            Codec::H265 => Ok(Self::H265(MediaDecoder::<H265>::new(
+                codec_config,
+                width,
+                height,
+            )?)),
+            other => Err(StreamingError::Codec(CodecError::Unsupported(format!(
+                "unsupported video codec {other:?}"
+            )))),
+        }
+    }
+
+    fn decode(&mut self, packet: DecodePacket<'_>) -> waterkit_codec::DecodeStream {
+        match self {
+            Self::Av1(dec) => dec.decode(packet),
+            Self::H264(dec) => dec.decode(packet),
+            Self::H265(dec) => dec.decode(packet),
+        }
+    }
+
+    fn drain(&mut self) -> waterkit_codec::DecodeStream {
+        match self {
+            Self::Av1(dec) => dec.drain(),
+            Self::H264(dec) => dec.drain(),
+            Self::H265(dec) => dec.drain(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TrackIngestMode {
+    Detecting,
+    Cmaf,
+    Progressive,
+}
+
+#[derive(Debug)]
+struct SessionTrackBuffer {
+    mode: TrackIngestMode,
+    mse: MseSourceBuffer,
+    raw_bytes: Vec<u8>,
+    progressive_extracted: bool,
+    video_track: Option<TrackInfo>,
+    audio_track: Option<TrackInfo>,
+    progressive_duration: Option<Duration>,
+    progressive_color: Option<VideoColorInfo>,
+}
+
+impl SessionTrackBuffer {
+    fn new() -> Self {
+        let mse = MseSourceBuffer::new(MseBufferConfig::default())
+            .expect("default MseBufferConfig is valid");
+        Self {
+            mode: TrackIngestMode::Detecting,
+            mse,
+            raw_bytes: Vec::new(),
+            progressive_extracted: false,
+            video_track: None,
+            audio_track: None,
+            progressive_duration: None,
+            progressive_color: None,
+        }
+    }
+
+    fn append(&mut self, data: &[u8]) -> Result<(), StreamingError> {
+        if data.is_empty() {
+            return Ok(());
+        }
+        match self.mode {
+            TrackIngestMode::Cmaf => {
+                let _ = self.mse.append_buffer(data, false)?;
+                self.sync_cmaf_tracks();
+                Ok(())
+            }
+            TrackIngestMode::Progressive => {
+                self.push_progressive_bytes(data)?;
+                self.try_extract_progressive(false)
+            }
+            TrackIngestMode::Detecting => {
+                self.push_progressive_bytes(data)?;
+                match detect_mp4_ingest_mode(&self.raw_bytes)? {
+                    None | Some(TrackIngestMode::Detecting) => Ok(()),
+                    Some(TrackIngestMode::Cmaf) => {
+                        let buffered = std::mem::take(&mut self.raw_bytes);
+                        self.mode = TrackIngestMode::Cmaf;
+                        let _ = self.mse.append_buffer(&buffered, false)?;
+                        self.sync_cmaf_tracks();
+                        Ok(())
+                    }
+                    Some(TrackIngestMode::Progressive) => {
+                        self.mode = TrackIngestMode::Progressive;
+                        self.try_extract_progressive(false)
+                    }
+                }
+            }
+        }
+    }
+
+    fn on_end_of_stream(&mut self) -> Result<(), StreamingError> {
+        if matches!(
+            self.mode,
+            TrackIngestMode::Progressive | TrackIngestMode::Detecting
+        ) && !self.raw_bytes.is_empty()
+            && !self.progressive_extracted
+        {
+            self.mode = TrackIngestMode::Progressive;
+            self.try_extract_progressive(true)?;
+        }
+        Ok(())
+    }
+
+    fn push_progressive_bytes(&mut self, data: &[u8]) -> Result<(), StreamingError> {
+        let next_len = self.raw_bytes.len().saturating_add(data.len());
+        if next_len > SESSION_MAX_PROGRESSIVE_BYTES {
+            return Err(StreamingError::QuotaExceeded {
+                current_bytes: self.raw_bytes.len(),
+                incoming_bytes: data.len(),
+                max_bytes: SESSION_MAX_PROGRESSIVE_BYTES,
+            });
+        }
+        self.raw_bytes.extend_from_slice(data);
+        Ok(())
+    }
+
+    fn sync_cmaf_tracks(&mut self) {
+        if let Some(track) = self.mse.video_track() {
+            self.video_track = Some(track.clone());
+        }
+        if let Some(track) = self.mse.audio_track() {
+            self.audio_track = Some(track.clone());
+        }
+    }
+
+    fn try_extract_progressive(&mut self, force: bool) -> Result<(), StreamingError> {
+        if self.progressive_extracted {
+            return Ok(());
+        }
+        if !force && !has_complete_moov_and_mdat(&self.raw_bytes) {
+            return Ok(());
+        }
+
+        let temp_path = TempMediaFile::create(&self.raw_bytes)?;
+        let mut max_duration = Duration::ZERO;
+        let mut found_any = false;
+
+        if let Ok(mut video_reader) =
+            ProgressiveTrackReader::open(temp_path.path(), TrackKind::Video)
+            && let Some(track) = video_reader.selected_track().cloned()
+        {
+            found_any = true;
+            max_duration = max_duration.max(track.duration());
+            let height_hint = track
+                .info()
+                .video_dimensions()
+                .map(|dims| dims.height.get());
+            if let Ok(color) = probe_mp4_color_info(temp_path.path(), height_hint) {
+                self.progressive_color = Some(color);
+            }
+            self.video_track = Some(track.info().clone());
+            while let Some(sample) = video_reader.read_sample()? {
+                let _ = self.mse.push_video_sample(sample)?;
+            }
+        }
+
+        if let Ok(mut audio_reader) =
+            ProgressiveTrackReader::open(temp_path.path(), TrackKind::Audio)
+            && let Some(track) = audio_reader.selected_track().cloned()
+        {
+            found_any = true;
+            max_duration = max_duration.max(track.duration());
+            self.audio_track = Some(track.info().clone());
+            while let Some(sample) = audio_reader.read_sample()? {
+                let _ = self.mse.push_audio_sample(sample)?;
+            }
+        }
+
+        if !found_any {
+            return Err(StreamingError::Container(VideoError::Container(
+                String::from("progressive MP4 contains no supported video or audio tracks"),
+            )));
+        }
+        self.progressive_duration = Some(max_duration);
+        self.progressive_extracted = true;
+        self.raw_bytes.clear();
+        self.raw_bytes.shrink_to_fit();
+        Ok(())
+    }
+}
+
+struct TempMediaFile {
+    path: PathBuf,
+}
+
+impl TempMediaFile {
+    fn create(bytes: &[u8]) -> Result<Self, StreamingError> {
+        static COUNTER: AtomicU64 = AtomicU64::new(1);
+        let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let pid = std::process::id();
+        let path = std::env::temp_dir().join(format!("monel-progressive-{pid}-{seq}.mp4"));
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .map_err(VideoError::from)?;
+        file.write_all(bytes).map_err(VideoError::from)?;
+        file.flush().map_err(VideoError::from)?;
+        Ok(Self { path })
+    }
+
+    fn path(&self) -> &std::path::Path {
+        &self.path
+    }
+}
+
+impl Drop for TempMediaFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+fn detect_mp4_ingest_mode(data: &[u8]) -> Result<Option<TrackIngestMode>, StreamingError> {
+    let mut offset = 0_usize;
+    while offset < data.len() {
+        let Some((box_len, kind)) = inspect_isobmff_box(&data[offset..])? else {
+            return Ok(None);
+        };
+        if &kind == b"mdat" {
+            // `mdat` before any `moov` is a classic tail-moov progressive MP4.
+            return Ok(Some(TrackIngestMode::Progressive));
+        }
+        if &kind == b"moov" {
+            let moov_end = offset.saturating_add(box_len);
+            if moov_contains_mvex(&data[offset..moov_end]) {
+                return Ok(Some(TrackIngestMode::Cmaf));
+            }
+            return Ok(Some(TrackIngestMode::Progressive));
+        }
+        offset = offset.saturating_add(box_len);
+    }
+    Ok(None)
+}
+
+fn moov_contains_mvex(moov_box: &[u8]) -> bool {
+    if moov_box.len() < 8 {
+        return false;
+    }
+    let size32 = u32::from_be_bytes([moov_box[0], moov_box[1], moov_box[2], moov_box[3]]);
+    let header_len = if size32 == 1 { 16_usize } else { 8_usize };
+    if moov_box.len() < header_len {
+        return false;
+    }
+    let mut offset = header_len;
+    while let Ok(Some((child_len, kind))) = inspect_isobmff_box(&moov_box[offset..]) {
+        if &kind == b"mvex" {
+            return true;
+        }
+        offset = offset.saturating_add(child_len);
+        if offset >= moov_box.len() {
+            break;
+        }
+    }
+    false
+}
+
+fn has_complete_moov_and_mdat(data: &[u8]) -> bool {
+    let mut offset = 0_usize;
+    let mut saw_moov = false;
+    let mut saw_mdat = false;
+    while let Ok(Some((box_len, kind))) = inspect_isobmff_box(&data[offset..]) {
+        if &kind == b"moov" {
+            saw_moov = true;
+        } else if &kind == b"mdat" {
+            saw_mdat = true;
+        }
+        offset = offset.saturating_add(box_len);
+        if saw_moov && saw_mdat {
+            return true;
+        }
+    }
+    false
+}
+
+/// Complete panic-free `WaterKit` playback session backing `WebCore`'s
+/// `MediaPlayerPrivateMonel` and MSE `SourceBufferPrivateMonel` across the CXX
+/// bridge.
+#[allow(clippy::struct_excessive_bools)]
+pub struct MediaPlayerSession {
+    tracks: BTreeMap<u32, SessionTrackBuffer>,
+    video_track_key: Option<u32>,
+    audio_track_key: Option<u32>,
+    video_codec: Option<Codec>,
+    video_config_bytes: Vec<u8>,
+    video_width: u32,
+    video_height: u32,
+    video_color: VideoColorInfo,
+    video_decoder: Option<ActiveVideoDecoder>,
+    video_drained_eos: bool,
+    decoded_frames: VecDeque<DecodedBgraFrame>,
+    current_frame: Option<DecodedBgraFrame>,
+    frame_sequence: u64,
+    audio_decoder: Option<AacPacketDecoder>,
+    audio_player: Option<Box<StreamingAudioPlayer>>,
+    audio_output_attempted: bool,
+    clock: MediaClock,
+    volume: f64,
+    muted: bool,
+    explicit_duration_s: Option<f64>,
+    end_of_stream_signaled: bool,
+    ended: bool,
+    seek_pending: bool,
+    seek_target: Duration,
+    error_message: String,
+}
+
+impl std::fmt::Debug for MediaPlayerSession {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MediaPlayerSession")
+            .field("video_width", &self.video_width)
+            .field("video_height", &self.video_height)
+            .field("video_codec", &self.video_codec)
+            .field("frame_sequence", &self.frame_sequence)
+            .field("ended", &self.ended)
+            .finish_non_exhaustive()
+    }
+}
+
+impl MediaPlayerSession {
+    /// Creates an idle [`MediaPlayerSession`] anchored in wall-clock mode.
+    pub fn new() -> Self {
+        Self::with_clock_mode(ClockMode::MonotonicWallClock)
+    }
+
+    /// Creates an idle [`MediaPlayerSession`] with an explicit [`ClockMode`].
+    pub fn with_clock_mode(clock_mode: ClockMode) -> Self {
+        let clock = match clock_mode {
+            ClockMode::MonotonicWallClock => MediaClock::new(),
+            ClockMode::Manual => MediaClock::manual(),
+        };
+        Self {
+            tracks: BTreeMap::new(),
+            video_track_key: None,
+            audio_track_key: None,
+            video_codec: None,
+            video_config_bytes: Vec::new(),
+            video_width: 0,
+            video_height: 0,
+            video_color: VideoColorInfo::default(),
+            video_decoder: None,
+            video_drained_eos: false,
+            decoded_frames: VecDeque::with_capacity(SESSION_MAX_DECODED_BGRA_FRAMES),
+            current_frame: None,
+            frame_sequence: 0,
+            audio_decoder: None,
+            audio_player: None,
+            audio_output_attempted: false,
+            clock,
+            volume: 1.0,
+            muted: false,
+            explicit_duration_s: None,
+            end_of_stream_signaled: false,
+            ended: false,
+            seek_pending: false,
+            seek_target: Duration::ZERO,
+            error_message: String::new(),
+        }
+    }
+
+    /// Appends container or media-segment bytes into `track_id` (`0` for
+    /// progressive `<video src>`, or a per-`SourceBuffer` ID for MSE).
+    pub fn append_bytes(&mut self, track_id: u32, data: &[u8]) -> MediaSessionAppendOutcome {
+        let append_result = self
+            .tracks
+            .entry(track_id)
+            .or_insert_with(SessionTrackBuffer::new)
+            .append(data);
+
+        match append_result {
+            Ok(()) => {
+                if let Err(err) = self.setup_tracks_from_buffer(track_id) {
+                    return self.append_error_outcome(&err);
+                }
+                if let Err(err) = self.decode_ahead() {
+                    return self.append_error_outcome(&err);
+                }
+                self.pump_audio_ahead();
+                self.ensure_initial_frame();
+                self.append_ok_outcome()
+            }
+            Err(err) => self.append_error_outcome(&err),
+        }
+    }
+
+    /// Updates `SourceBuffer.timestampOffset` for `track_id`.
+    pub fn set_timestamp_offset(&mut self, track_id: u32, offset_s: f64) {
+        if !offset_s.is_finite() || offset_s < 0.0 {
+            return;
+        }
+        let offset = Duration::from_secs_f64(offset_s);
+        self.tracks
+            .entry(track_id)
+            .or_insert_with(SessionTrackBuffer::new)
+            .mse
+            .set_timestamp_offset(offset);
+    }
+
+    /// Sets an explicit MSE presentation duration in seconds.
+    pub fn set_duration(&mut self, duration_s: f64) {
+        if duration_s.is_finite() && duration_s >= 0.0 {
+            self.explicit_duration_s = Some(duration_s);
+        } else {
+            self.explicit_duration_s = None;
+        }
+    }
+
+    /// Removes buffered media in `[start_s, end_s)` from `track_id`.
+    pub fn remove_range(&mut self, track_id: u32, start_s: f64, end_s: f64) {
+        if !start_s.is_finite() || !end_s.is_finite() || start_s < 0.0 || end_s < start_s {
+            return;
+        }
+        if let Some(buffer) = self.tracks.get_mut(&track_id) {
+            let _ = buffer.mse.remove_range(
+                Duration::from_secs_f64(start_s),
+                Duration::from_secs_f64(end_s),
+            );
+        }
+    }
+
+    /// Aborts any partial container append on `track_id` (`SourceBuffer.abort`).
+    pub fn abort_buffer(&mut self, track_id: u32) {
+        if let Some(buffer) = self.tracks.get_mut(&track_id) {
+            buffer.mse.abort();
+        }
+    }
+
+    /// Signals end-of-stream across all tracks, flushing any pending progressive
+    /// MP4 or delayed decoder frames.
+    pub fn end_of_stream(&mut self) {
+        self.end_of_stream_signaled = true;
+        let track_ids: Vec<u32> = self.tracks.keys().copied().collect();
+        for track_id in track_ids {
+            if let Some(buffer) = self.tracks.get_mut(&track_id)
+                && let Err(err) = buffer.on_end_of_stream()
+            {
+                self.error_message = err.to_string();
+                return;
+            }
+            if let Err(err) = self.setup_tracks_from_buffer(track_id) {
+                self.error_message = err.to_string();
+                return;
+            }
+        }
+        if let Err(err) = self.decode_ahead() {
+            self.error_message = err.to_string();
+            return;
+        }
+        self.pump_audio_ahead();
+        self.ensure_initial_frame();
+    }
+
+    /// Resets the entire session cleanly back to an empty initial state.
+    pub fn reset(&mut self) {
+        let mode = self.clock.mode();
+        *self = Self::with_clock_mode(mode);
+    }
+
+    /// Starts or resumes playback.
+    pub fn play(&mut self) {
+        if self.ended {
+            self.seek(0.0);
+        }
+        self.ended = false;
+        self.clock.play();
+        self.ensure_audio_player();
+        if let Some(player) = &self.audio_player {
+            let _ = player.play();
+        }
+    }
+
+    /// Pauses playback, freezing the current frame and audio output.
+    pub fn pause(&mut self) {
+        self.clock.pause();
+        if let Some(player) = &self.audio_player {
+            let _ = player.pause();
+        }
+    }
+
+    /// Sets the playback rate multiplier (ignoring invalid rates cleanly).
+    #[allow(clippy::cast_possible_truncation)]
+    pub fn set_rate(&mut self, rate: f64) {
+        if self.clock.set_playback_rate(rate).is_ok()
+            && let Some(player) = &self.audio_player
+        {
+            let _ = player.set_playback_rate(rate as f32);
+        }
+    }
+
+    /// Seeks cleanly to `seconds`, rewinding track cursors to the nearest
+    /// preceding keyframe and reopening the video decoder.
+    pub fn seek(&mut self, seconds: f64) {
+        if !seconds.is_finite() {
+            return;
+        }
+        let mut clamped = seconds.max(0.0);
+        let duration = self.computed_duration_s();
+        if duration.is_finite() && duration > 0.0 {
+            clamped = clamped.min(duration);
+        }
+        let target = Duration::from_secs_f64(clamped);
+
+        self.ended = false;
+        self.seek_pending = true;
+        self.seek_target = target;
+        self.clock.seek(target);
+
+        for buffer in self.tracks.values_mut() {
+            let _ = buffer.mse.seek_to(target);
+        }
+        self.decoded_frames.clear();
+        self.video_drained_eos = false;
+
+        if let Some(codec) = self.video_codec
+            && self.video_width > 0
+            && self.video_height > 0
+        {
+            let cfg = if self.video_config_bytes.is_empty() {
+                None
+            } else {
+                Some(self.video_config_bytes.as_slice())
+            };
+            match ActiveVideoDecoder::open(codec, cfg, self.video_width, self.video_height) {
+                Ok(dec) => self.video_decoder = Some(dec),
+                Err(err) => {
+                    self.error_message = err.to_string();
+                    self.video_decoder = None;
+                }
+            }
+        }
+
+        if let Some(audio_decoder) = &mut self.audio_decoder {
+            audio_decoder.reset();
+        }
+        if let Some(player) = &self.audio_player {
+            let _ = player.reset_to(target);
+        }
+
+        let _ = self.decode_ahead();
+        self.pump_audio_ahead();
+        self.apply_seek_frame();
+    }
+
+    /// Updates output audio volume in `[0.0, 1.0]`.
+    pub fn set_volume(&mut self, volume: f64) {
+        if !volume.is_finite() {
+            return;
+        }
+        self.volume = volume.clamp(0.0, 1.0);
+        self.sync_audio_gain();
+    }
+
+    /// Updates output mute state.
+    pub fn set_muted(&mut self, muted: bool) {
+        self.muted = muted;
+        self.sync_audio_gain();
+    }
+
+    /// Deterministically advances the clock when in [`ClockMode::Manual`] mode.
+    pub fn advance_manual_clock(&mut self, delta: Duration) -> Duration {
+        self.clock.advance(delta)
+    }
+
+    /// Advances decoding and frame selection against the active playback clock
+    /// and returns an instantaneous [`MediaSessionSnapshot`].
+    pub fn tick_and_state(&mut self) -> MediaSessionSnapshot {
+        if let Err(err) = self.decode_ahead() {
+            self.error_message = err.to_string();
+        }
+        self.pump_audio_ahead();
+
+        if self.seek_pending {
+            self.apply_seek_frame();
+        } else {
+            self.ensure_initial_frame();
+        }
+
+        let now_pts = self.clock.position();
+        if self.clock.is_playing() {
+            while self
+                .decoded_frames
+                .front()
+                .is_some_and(|frame| frame.pts <= now_pts)
+            {
+                if let Some(next_frame) = self.decoded_frames.pop_front() {
+                    self.set_current_frame(next_frame);
+                }
+            }
+
+            let duration_s = self.computed_duration_s();
+            let video_exhausted = self.video_track_key.is_none_or(|key| {
+                self.tracks
+                    .get(&key)
+                    .is_none_or(|buf| buf.mse.remaining_video_samples() == 0)
+            });
+            if self.end_of_stream_signaled
+                && self.decoded_frames.is_empty()
+                && video_exhausted
+                && duration_s.is_finite()
+                && duration_s > 0.0
+                && now_pts.as_secs_f64() >= duration_s
+            {
+                self.clock.seek(Duration::from_secs_f64(duration_s));
+                self.clock.pause();
+                self.ended = true;
+            }
+        }
+
+        MediaSessionSnapshot {
+            current_time_s: self.clock.position().as_secs_f64(),
+            duration_s: self.computed_duration_s(),
+            width: self.video_width,
+            height: self.video_height,
+            ready_state: self.computed_ready_state(),
+            paused: !self.clock.is_playing(),
+            ended: self.ended,
+            has_video: self.video_track_key.is_some(),
+            has_audio: self.audio_track_key.is_some(),
+            frame_sequence: self.frame_sequence,
+            error_message: self.error_message.clone(),
+        }
+    }
+
+    /// Returns player-level buffered [`TimeRange`] intervals.
+    pub fn buffered_ranges(&self) -> Vec<TimeRange> {
+        let non_empty: Vec<&[TimeRange]> = self
+            .tracks
+            .values()
+            .map(|buf| buf.mse.buffered_ranges())
+            .filter(|ranges| !ranges.is_empty())
+            .collect();
+        match non_empty.as_slice() {
+            [] => Vec::new(),
+            [single] => (*single).to_vec(),
+            [first, rest @ ..] => {
+                let mut acc = (*first).to_vec();
+                for other in rest {
+                    acc = intersect_time_ranges(&acc, other);
+                }
+                acc
+            }
+        }
+    }
+
+    /// Returns buffered [`TimeRange`] intervals for a specific `track_id`.
+    pub fn buffered_ranges_for_track(&self, track_id: u32) -> Vec<TimeRange> {
+        self.tracks
+            .get(&track_id)
+            .map_or_else(Vec::new, |buf| buf.mse.buffered_ranges().to_vec())
+    }
+
+    /// Copies the currently active decoded video frame into `out_bgra` as
+    /// tightly packed `width * height * 4` `BGRA8` pixels (`A = 255`).
+    ///
+    /// Returns `copied = false` cleanly without panicking if no frame has been
+    /// decoded yet or if `out_bgra` is smaller than `width * height * 4`.
+    pub fn copy_current_frame_bgra(&mut self, out_bgra: &mut [u8]) -> MediaSessionFrameCopy {
+        let Some(frame) = &self.current_frame else {
+            return MediaSessionFrameCopy {
+                width: self.video_width,
+                height: self.video_height,
+                pts_seconds: 0.0,
+                frame_sequence: self.frame_sequence,
+                copied: false,
+            };
+        };
+
+        let required = frame.bgra.len();
+        if out_bgra.len() < required || required == 0 {
+            return MediaSessionFrameCopy {
+                width: frame.width,
+                height: frame.height,
+                pts_seconds: frame.pts.as_secs_f64(),
+                frame_sequence: self.frame_sequence,
+                copied: false,
+            };
+        }
+
+        out_bgra[..required].copy_from_slice(&frame.bgra);
+        MediaSessionFrameCopy {
+            width: frame.width,
+            height: frame.height,
+            pts_seconds: frame.pts.as_secs_f64(),
+            frame_sequence: self.frame_sequence,
+            copied: true,
+        }
+    }
+
+    fn setup_tracks_from_buffer(&mut self, track_id: u32) -> Result<(), StreamingError> {
+        let Some(buffer) = self.tracks.get(&track_id) else {
+            return Ok(());
+        };
+        let video_track = buffer.video_track.clone();
+        let audio_track = buffer.audio_track.clone();
+        let progressive_color = buffer.progressive_color;
+
+        if let Some(track) = video_track {
+            self.video_track_key = Some(track_id);
+            if let Some(dims) = track.video_dimensions() {
+                self.video_width = dims.width.get();
+                self.video_height = dims.height.get();
+            }
+            if let Some(color) = progressive_color.or_else(|| track.video_color_info()) {
+                self.video_color = color;
+            }
+            let needs_open =
+                self.video_decoder.is_none() || self.video_codec != Some(track.codec());
+            if needs_open && self.video_width > 0 && self.video_height > 0 {
+                let cfg_slice = track.decoder_configuration();
+                let cfg = if cfg_slice.is_empty() {
+                    None
+                } else {
+                    Some(cfg_slice)
+                };
+                let decoder = ActiveVideoDecoder::open(
+                    track.codec(),
+                    cfg,
+                    self.video_width,
+                    self.video_height,
+                )?;
+                self.video_codec = Some(track.codec());
+                self.video_config_bytes = cfg_slice.to_vec();
+                self.video_decoder = Some(decoder);
+                self.video_drained_eos = false;
+            }
+        }
+
+        if let Some(track) = audio_track {
+            self.audio_track_key = Some(track_id);
+            if self.audio_decoder.is_none()
+                && track.codec() == Codec::Aac
+                && let Some(layout) = track.audio_layout()
+                && let Ok(channels) = u16::try_from(layout.channels.get())
+                && let Some(channels_nz) = NonZeroU16::new(channels)
+                && !track.decoder_configuration().is_empty()
+            {
+                let aac_cfg = AacDecoderConfig::new(
+                    track.decoder_configuration().to_vec(),
+                    channels_nz,
+                    layout.sample_rate,
+                );
+                match AacPacketDecoder::new(aac_cfg) {
+                    Ok(dec) => self.audio_decoder = Some(dec),
+                    Err(err) => {
+                        debug!(error = %err, "failed to open WaterKit AAC packet decoder");
+                    }
+                }
+            }
+        }
+
+        Ok(())
+    }
+
+    fn decode_ahead(&mut self) -> Result<(), StreamingError> {
+        let Some(video_key) = self.video_track_key else {
+            return Ok(());
+        };
+        if self.video_decoder.is_none() {
+            return Ok(());
+        }
+
+        let target_queue = if self.seek_pending {
+            SESSION_MAX_DECODED_BGRA_FRAMES
+        } else {
+            SESSION_DECODE_AHEAD_FRAMES
+        };
+
+        while self.decoded_frames.len() < target_queue {
+            let next_sample = self
+                .tracks
+                .get_mut(&video_key)
+                .and_then(|buf| buf.mse.next_video_sample_with_pts());
+            let Some((sample, effective_pts)) = next_sample else {
+                break;
+            };
+            let packet = DecodePacket::new(sample.data().as_ref(), effective_pts);
+            let mut yielded = Vec::new();
+            if let Some(decoder) = self.video_decoder.as_mut() {
+                for item in decoder.decode(packet) {
+                    yielded.push(item?);
+                }
+            }
+            for frame in yielded {
+                let bgra = convert_decoded_frame_to_bgra(&frame, self.video_color);
+                if self.video_width == 0 || self.video_height == 0 {
+                    self.video_width = bgra.width;
+                    self.video_height = bgra.height;
+                }
+                self.decoded_frames.push_back(bgra);
+            }
+        }
+
+        if self.end_of_stream_signaled && !self.video_drained_eos {
+            let remaining = self
+                .tracks
+                .get(&video_key)
+                .map_or(0, |buf| buf.mse.remaining_video_samples());
+            if remaining == 0 {
+                self.video_drained_eos = true;
+                let mut yielded = Vec::new();
+                if let Some(decoder) = self.video_decoder.as_mut() {
+                    for item in decoder.drain() {
+                        yielded.push(item?);
+                    }
+                }
+                for frame in yielded {
+                    let bgra = convert_decoded_frame_to_bgra(&frame, self.video_color);
+                    self.decoded_frames.push_back(bgra);
+                }
+            }
+        }
+
+        Ok(())
+    }
+
+    fn pump_audio_ahead(&mut self) {
+        let Some(audio_key) = self.audio_track_key else {
+            return;
+        };
+        let (Some(decoder), Some(player)) = (&mut self.audio_decoder, &self.audio_player) else {
+            return;
+        };
+        let Some(buffer) = self.tracks.get_mut(&audio_key) else {
+            return;
+        };
+        while player.buffered_duration() < Duration::from_millis(500) {
+            let Some((sample, pts)) = buffer.mse.next_audio_sample_with_pts() else {
+                break;
+            };
+            let duration = sample.duration().to_duration().unwrap_or(Duration::ZERO);
+            let packet = EncodedAudioPacket::new(pts, duration, sample.data().to_vec());
+            match decoder.decode(packet) {
+                Ok(frames) => {
+                    for pcm in frames {
+                        let _ = player.enqueue(pcm);
+                    }
+                }
+                Err(err) => {
+                    debug!(error = %err, "WaterKit AAC audio packet decode failed");
+                    break;
+                }
+            }
+        }
+    }
+
+    fn ensure_audio_player(&mut self) {
+        if self.audio_decoder.is_none() || self.audio_output_attempted {
+            return;
+        }
+        self.audio_output_attempted = true;
+        match StreamingAudioPlayer::new() {
+            Ok(player) => {
+                self.audio_player = Some(Box::new(player));
+                self.sync_audio_gain();
+                self.pump_audio_ahead();
+            }
+            Err(err) => {
+                debug!(
+                    error = %err,
+                    "WaterKit audio output unavailable (headless environment); continuing with MediaClock"
+                );
+            }
+        }
+    }
+
+    #[allow(clippy::cast_possible_truncation)]
+    fn sync_audio_gain(&self) {
+        if let Some(player) = &self.audio_player {
+            let gain = if self.muted { 0.0 } else { self.volume as f32 };
+            let _ = player.set_volume(gain);
+        }
+    }
+
+    fn ensure_initial_frame(&mut self) {
+        if self.current_frame.is_none()
+            && let Some(first) = self.decoded_frames.pop_front()
+        {
+            self.set_current_frame(first);
+        }
+    }
+
+    fn apply_seek_frame(&mut self) {
+        if self.decoded_frames.is_empty() {
+            return;
+        }
+        let target = self.seek_target;
+        while self.decoded_frames.len() > 1
+            && self
+                .decoded_frames
+                .get(1)
+                .is_some_and(|next| next.pts <= target)
+        {
+            let _ = self.decoded_frames.pop_front();
+        }
+        if let Some(frame) = self.decoded_frames.pop_front() {
+            self.set_current_frame(frame);
+            self.seek_pending = false;
+        }
+    }
+
+    fn set_current_frame(&mut self, frame: DecodedBgraFrame) {
+        if frame.width > 0 && frame.height > 0 {
+            self.video_width = frame.width;
+            self.video_height = frame.height;
+        }
+        self.current_frame = Some(frame);
+        self.frame_sequence = self.frame_sequence.saturating_add(1);
+    }
+
+    fn computed_duration_s(&self) -> f64 {
+        if let Some(explicit) = self.explicit_duration_s {
+            return explicit;
+        }
+        let mut max_duration = Duration::ZERO;
+        let mut found = false;
+        for buf in self.tracks.values() {
+            if let Some(prog) = buf.progressive_duration {
+                max_duration = max_duration.max(prog);
+                found = true;
+            }
+            if let Some(last) = buf.mse.buffered_ranges().last() {
+                max_duration = max_duration.max(last.end);
+                found = true;
+            }
+        }
+        if found {
+            max_duration.as_secs_f64()
+        } else {
+            f64::NAN
+        }
+    }
+
+    fn computed_ready_state(&self) -> u8 {
+        let initialized = self.video_track_key.is_some() || self.audio_track_key.is_some();
+        if !initialized {
+            return READY_STATE_HAVE_NOTHING;
+        }
+        if self.video_track_key.is_some() {
+            if self.current_frame.is_none() {
+                return READY_STATE_HAVE_METADATA;
+            }
+            if self.end_of_stream_signaled || self.decoded_frames.len() >= 2 {
+                return READY_STATE_HAVE_ENOUGH_DATA;
+            }
+            if !self.decoded_frames.is_empty() {
+                return READY_STATE_HAVE_FUTURE_DATA;
+            }
+            return READY_STATE_HAVE_CURRENT_DATA;
+        }
+        if self.end_of_stream_signaled {
+            READY_STATE_HAVE_ENOUGH_DATA
+        } else {
+            READY_STATE_HAVE_FUTURE_DATA
+        }
+    }
+
+    fn append_ok_outcome(&self) -> MediaSessionAppendOutcome {
+        MediaSessionAppendOutcome {
+            ok: true,
+            quota_exceeded: false,
+            initialized: self.video_track_key.is_some() || self.audio_track_key.is_some(),
+            has_video: self.video_track_key.is_some(),
+            has_audio: self.audio_track_key.is_some(),
+            width: self.video_width,
+            height: self.video_height,
+            duration_s: self.computed_duration_s(),
+            ready_state: self.computed_ready_state(),
+            error_message: String::new(),
+        }
+    }
+
+    fn append_error_outcome(&mut self, err: &StreamingError) -> MediaSessionAppendOutcome {
+        let quota_exceeded = matches!(err, StreamingError::QuotaExceeded { .. });
+        let msg = err.to_string();
+        if !quota_exceeded {
+            self.error_message.clone_from(&msg);
+        }
+        MediaSessionAppendOutcome {
+            ok: false,
+            quota_exceeded,
+            initialized: self.video_track_key.is_some() || self.audio_track_key.is_some(),
+            has_video: self.video_track_key.is_some(),
+            has_audio: self.audio_track_key.is_some(),
+            width: self.video_width,
+            height: self.video_height,
+            duration_s: self.computed_duration_s(),
+            ready_state: self.computed_ready_state(),
+            error_message: msg,
+        }
+    }
+}
+
+impl Default for MediaPlayerSession {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+fn intersect_time_ranges(lhs: &[TimeRange], rhs: &[TimeRange]) -> Vec<TimeRange> {
+    let mut out = Vec::new();
+    for a in lhs {
+        for b in rhs {
+            let start = a.start.max(b.start);
+            let end = a.end.min(b.end);
+            if start < end {
+                out.push(TimeRange { start, end });
+            }
+        }
+    }
+    out
 }
 
 #[cfg(test)]
