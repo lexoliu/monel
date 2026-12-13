@@ -1,6 +1,8 @@
 //! Cherenkov scene recording for `WebCore` display-list operations.
 
-use std::{num::NonZeroU32, rc::Rc, sync::Arc};
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+use std::sync::Arc;
+use std::{num::NonZeroU32, rc::Rc};
 
 #[cfg(target_os = "linux")]
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};

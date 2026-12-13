@@ -26,7 +26,9 @@ use crate::compositor::{
     CompositorError, CompositorLayerId, CompositorTransaction, PageCompositor, RevokeProcessReport,
     WebContentProcessId,
 };
-use crate::scene::{NativeImageDescriptor, PixelFormat};
+#[cfg(target_os = "linux")]
+use crate::scene::NativeImageDescriptor;
+use crate::scene::PixelFormat;
 
 /// Minimum number of color buffers in a [`SwapChain3D`] (double-buffered).
 pub const MIN_SWAPCHAIN_BUFFERS: u32 = 2;

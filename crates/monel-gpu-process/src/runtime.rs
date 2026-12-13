@@ -3534,7 +3534,6 @@ pub(crate) unsafe fn import_macos_iosurface(
     label: &'static str,
 ) -> Result<wgpu::Texture, RenderRuntimeError> {
     use objc2::rc::Retained;
-    use objc2_io_surface::{IOSurfaceGetHeight, IOSurfaceGetPixelFormat, IOSurfaceGetWidth};
     use objc2_metal::{
         MTLDevice, MTLPixelFormat, MTLStorageMode, MTLTextureDescriptor, MTLTextureType,
         MTLTextureUsage,
@@ -3549,8 +3548,8 @@ pub(crate) unsafe fn import_macos_iosurface(
             height.get(),
         )));
     }
-    let actual_width = IOSurfaceGetWidth(surface);
-    let actual_height = IOSurfaceGetHeight(surface);
+    let actual_width = surface.width();
+    let actual_height = surface.height();
     if actual_width != width.get() as usize || actual_height != height.get() as usize {
         return Err(RenderRuntimeError::ExternalImage(format!(
             "IOSurface dimensions {actual_width}x{actual_height} did not match requested {}x{}",
@@ -3558,7 +3557,7 @@ pub(crate) unsafe fn import_macos_iosurface(
             height.get(),
         )));
     }
-    let actual_pixel_format = IOSurfaceGetPixelFormat(surface);
+    let actual_pixel_format = surface.pixel_format();
     let format_matches = match format {
         PixelFormat::Rgba8 | PixelFormat::Rgba8Unpremultiplied => {
             actual_pixel_format == u32::from_be_bytes(*b"RGBA")
