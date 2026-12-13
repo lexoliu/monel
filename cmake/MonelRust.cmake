@@ -179,22 +179,37 @@ target_include_directories(
 target_link_libraries(MonelRustBridge INTERFACE MonelRustRuntime)
 
 if(CMAKE_SYSTEM_NAME STREQUAL "Darwin")
-    find_library(MONEL_APP_KIT_FRAMEWORK AppKit REQUIRED)
-    find_library(MONEL_CORE_FOUNDATION_FRAMEWORK CoreFoundation REQUIRED)
-    find_library(MONEL_FOUNDATION_FRAMEWORK Foundation REQUIRED)
-    find_library(MONEL_METAL_FRAMEWORK Metal REQUIRED)
-    find_library(MONEL_QUARTZ_CORE_FRAMEWORK QuartzCore REQUIRED)
-    find_library(MONEL_SECURITY_FRAMEWORK Security REQUIRED)
-    target_link_libraries(
-        MonelRustRuntime
-        PRIVATE
-            "${MONEL_APP_KIT_FRAMEWORK}"
-            "${MONEL_CORE_FOUNDATION_FRAMEWORK}"
-            "${MONEL_FOUNDATION_FRAMEWORK}"
-            "${MONEL_METAL_FRAMEWORK}"
-            "${MONEL_QUARTZ_CORE_FRAMEWORK}"
-            "${MONEL_SECURITY_FRAMEWORK}"
+    foreach(monel_darwin_framework
+        Accelerate
+        AppKit
+        AudioToolbox
+        AVFoundation
+        CoreAudio
+        CoreFoundation
+        CoreGraphics
+        CoreMedia
+        CoreVideo
+        Foundation
+        IOSurface
+        MediaPlayer
+        Metal
+        Network
+        QuartzCore
+        Security
+        SystemConfiguration
+        VideoToolbox
     )
+        find_library(
+            "MONEL_DARWIN_FRAMEWORK_${monel_darwin_framework}"
+            "${monel_darwin_framework}"
+            REQUIRED
+        )
+        target_link_libraries(
+            MonelRustRuntime
+            PRIVATE
+                "${MONEL_DARWIN_FRAMEWORK_${monel_darwin_framework}}"
+        )
+    endforeach()
 elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     find_library(MONEL_ASOUND_LIBRARY asound REQUIRED)
     target_link_libraries(
