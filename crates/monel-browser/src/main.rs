@@ -354,6 +354,32 @@ fn detect_stale_stow_cmake_cache_vars_in_contents(contents: &str) -> Vec<&'stati
     vars
 }
 
+fn build_inputs_newer_than(root: &Path, artifact: &Path) -> bool {
+    let Ok(artifact_mtime) = fs::metadata(artifact).and_then(|meta| meta.modified()) else {
+        return true;
+    };
+    let watched_inputs = [
+        root.join("Cargo.toml"),
+        root.join("Cargo.lock"),
+        root.join("cmake").join("MonelRust.cmake"),
+        root.join("cmake").join("MonelCxxBridge.cmake"),
+    ];
+    watched_inputs.iter().any(|input| {
+        fs::metadata(input)
+            .and_then(|meta| meta.modified())
+            .is_ok_and(|mtime| mtime > artifact_mtime)
+    })
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn macos_minibrowser_executable(build_dir: &Path) -> PathBuf {
+    build_dir
+        .join("MiniBrowser.app")
+        .join("Contents")
+        .join("MacOS")
+        .join("MiniBrowser")
+}
+
 fn apply_cmake_rust_toolchain_args(
     cmake: &mut Command,
     rust_toolchain: &str,
@@ -401,6 +427,7 @@ fn launch_platform(root: &Path, cli: &Cli, url: &Url) -> Result<(), String> {
         "WebKitGPUProcess",
     ];
 
+    let runner = bin_dir.join("MonelLinuxRunner");
     let rust_toolchain = read_rust_toolchain_channel(root)?;
     let missing_binary = required_binaries
         .iter()
@@ -411,7 +438,10 @@ fn launch_platform(root: &Path, cli: &Cli, url: &Url) -> Result<(), String> {
         || !build_dir.join("build.ninja").is_file()
         || mismatched_toolchain
         || !stale_stow_vars.is_empty();
-    let needs_build = cli.rebuild || needs_configure || missing_binary;
+    let needs_build = cli.rebuild
+        || needs_configure
+        || missing_binary
+        || build_inputs_newer_than(root, &runner);
 
     if needs_configure {
         let mut cmake = Command::new("cmake");
@@ -499,7 +529,7 @@ fn build_linux_runner_args(cli: &Cli, url: &Url) -> Vec<OsString> {
 #[cfg(target_os = "macos")]
 fn launch_platform(root: &Path, cli: &Cli, url: &Url) -> Result<(), String> {
     let build_dir = root.join("WebKit").join("WebKitBuild").join("Release");
-    let mini_browser = build_dir.join("MiniBrowser.app");
+    let mini_browser_bin = macos_minibrowser_executable(&build_dir);
     let run_script = root
         .join("WebKit")
         .join("Tools")
@@ -520,7 +550,10 @@ fn launch_platform(root: &Path, cli: &Cli, url: &Url) -> Result<(), String> {
         || !build_dir.join("build.ninja").is_file()
         || mismatched_toolchain
         || !stale_stow_vars.is_empty();
-    let needs_build = cli.rebuild || needs_configure || !mini_browser.exists();
+    let needs_build = cli.rebuild
+        || needs_configure
+        || !mini_browser_bin.is_file()
+        || build_inputs_newer_than(root, &mini_browser_bin);
 
     if needs_configure {
         let mut cmake = Command::new("cmake");
@@ -550,6 +583,13 @@ fn launch_platform(root: &Path, cli: &Cli, url: &Url) -> Result<(), String> {
 
     if cli.build_only {
         return Ok(());
+    }
+
+    if !mini_browser_bin.is_file() {
+        return Err(format!(
+            "MiniBrowser executable missing at '{}' after build",
+            mini_browser_bin.display()
+        ));
     }
 
     let mut cmd = Command::new(&run_script);
@@ -788,5 +828,30 @@ CMAKE_CXX_COMPILER_LAUNCHER:STRING=/opt/homebrew/bin/ccache
             detect_stale_stow_cmake_cache_vars_in_contents(clean),
             Vec::<&str>::new()
         );
+    }
+
+    #[test]
+    fn macos_minibrowser_bundle_dir_without_executable_still_requires_build() {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("system clock")
+            .as_nanos();
+        let build_dir = env::temp_dir().join(format!("monel-minibrowser-test-{unique}"));
+        fs::create_dir_all(
+            build_dir
+                .join("MiniBrowser.app")
+                .join("Contents")
+                .join("Resources"),
+        )
+        .expect("create configure-time bundle resources dir");
+
+        let executable = macos_minibrowser_executable(&build_dir);
+        assert!(!executable.is_file());
+
+        fs::create_dir_all(executable.parent().expect("MacOS dir")).expect("create MacOS dir");
+        fs::write(&executable, b"stub").expect("write executable");
+        assert!(executable.is_file());
+
+        let _ = fs::remove_dir_all(&build_dir);
     }
 }
