@@ -3567,8 +3567,8 @@ pub(crate) unsafe fn import_macos_iosurface(
             actual_pixel_format == u32::from_be_bytes(*b"BGRA")
         }
         PixelFormat::Rgb10 | PixelFormat::Rgb10A8 => matches!(
-            actual_pixel_format.to_be_bytes(),
-            *b"l10r" | *b"w30r" | *b"R10k" | *b"b3a8"
+            &actual_pixel_format.to_be_bytes(),
+            b"l10r" | b"w30r" | b"R10k" | b"b3a8"
         ),
         PixelFormat::Rgba16F => actual_pixel_format == u32::from_be_bytes(*b"RGhA"),
     };
