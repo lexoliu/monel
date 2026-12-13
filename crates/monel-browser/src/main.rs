@@ -3,6 +3,7 @@
 use std::env;
 #[cfg(any(target_os = "linux", test))]
 use std::ffi::OsString;
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
@@ -211,6 +212,79 @@ fn preflight_checks(root: &Path) -> Result<(), String> {
     Ok(())
 }
 
+fn read_rust_toolchain_channel(root: &Path) -> Result<String, String> {
+    if let Ok(explicit) = env::var("MONEL_RUST_TOOLCHAIN") {
+        let trimmed = explicit.trim();
+        if !trimmed.is_empty() {
+            return Ok(trimmed.to_owned());
+        }
+    }
+
+    let toolchain_file = root.join("rust-toolchain.toml");
+    let contents = fs::read_to_string(&toolchain_file).map_err(|err| {
+        format!(
+            "Failed to read Rust toolchain pin at '{}': {err}",
+            toolchain_file.display()
+        )
+    })?;
+    parse_rust_toolchain_channel(&contents).ok_or_else(|| {
+        format!(
+            "Could not parse toolchain channel from '{}'",
+            toolchain_file.display()
+        )
+    })
+}
+
+fn parse_rust_toolchain_channel(contents: &str) -> Option<String> {
+    for line in contents.lines() {
+        let trimmed = line.trim();
+        let Some(rest) = trimmed.strip_prefix("channel") else {
+            continue;
+        };
+        let rest = rest.trim_start();
+        let Some(rest) = rest.strip_prefix('=') else {
+            continue;
+        };
+        let rest = rest.trim();
+        if let Some(quoted) = rest.strip_prefix('"')
+            && let Some(end) = quoted.find('"')
+        {
+            let value = quoted[..end].trim();
+            if !value.is_empty() {
+                return Some(value.to_owned());
+            }
+        }
+    }
+    None
+}
+
+fn rust_toolchain_matches_channel(cached: &str, channel: &str) -> bool {
+    cached == channel || cached.starts_with(&format!("{channel}-"))
+}
+
+fn cmake_cache_has_mismatched_rust_toolchain(build_dir: &Path, channel: &str) -> bool {
+    let cache_path = build_dir.join("CMakeCache.txt");
+    let Ok(contents) = fs::read_to_string(cache_path) else {
+        return false;
+    };
+    for line in contents.lines() {
+        if let Some(value) = line.strip_prefix("Rust_TOOLCHAIN:STRING=") {
+            return !rust_toolchain_matches_channel(value.trim(), channel);
+        }
+    }
+    false
+}
+
+fn apply_cmake_rust_toolchain_args(cmake: &mut Command, rust_toolchain: &str) {
+    cmake.args([
+        format!("-DRust_TOOLCHAIN={rust_toolchain}"),
+        "-URust_COMPILER_CACHED".to_owned(),
+        "-URust_CARGO_CACHED".to_owned(),
+        "-UCORROSION_TOOLS_RUSTC".to_owned(),
+        "-UCORROSION_TOOLS_CARGO".to_owned(),
+    ]);
+}
+
 fn run_checked(command: &mut Command, label: &str) -> Result<(), String> {
     info!("Running {label}");
     let status = command
@@ -241,10 +315,13 @@ fn launch_platform(root: &Path, cli: &Cli, url: &Url) -> Result<(), String> {
         "WebKitGPUProcess",
     ];
 
+    let rust_toolchain = read_rust_toolchain_channel(root)?;
     let missing_binary = required_binaries
         .iter()
         .any(|name| !bin_dir.join(name).is_file());
-    let needs_configure = cli.rebuild || !build_dir.join("build.ninja").is_file();
+    let mismatched_toolchain = cmake_cache_has_mismatched_rust_toolchain(&build_dir, &rust_toolchain);
+    let needs_configure =
+        cli.rebuild || !build_dir.join("build.ninja").is_file() || mismatched_toolchain;
     let needs_build = cli.rebuild || needs_configure || missing_binary;
 
     if needs_configure {
@@ -262,6 +339,7 @@ fn launch_platform(root: &Path, cli: &Cli, url: &Url) -> Result<(), String> {
                 "-DCMAKE_BUILD_TYPE=RelWithDebInfo",
                 "-DDEVELOPER_MODE=ON",
             ]);
+        apply_cmake_rust_toolchain_args(&mut cmake, &rust_toolchain);
         if env::var_os("CC").is_none()
             && env::var_os("CXX").is_none()
             && tool_on_path("clang")
@@ -344,7 +422,10 @@ fn launch_platform(root: &Path, cli: &Cli, url: &Url) -> Result<(), String> {
         ));
     }
 
-    let needs_configure = cli.rebuild || !build_dir.join("build.ninja").is_file();
+    let rust_toolchain = read_rust_toolchain_channel(root)?;
+    let mismatched_toolchain = cmake_cache_has_mismatched_rust_toolchain(&build_dir, &rust_toolchain);
+    let needs_configure =
+        cli.rebuild || !build_dir.join("build.ninja").is_file() || mismatched_toolchain;
     let needs_build = cli.rebuild || needs_configure || !mini_browser.exists();
 
     if needs_configure {
@@ -361,6 +442,7 @@ fn launch_platform(root: &Path, cli: &Cli, url: &Url) -> Result<(), String> {
                 "-DPORT=Monel",
                 "-DCMAKE_BUILD_TYPE=RelWithDebInfo",
             ]);
+        apply_cmake_rust_toolchain_args(&mut cmake, &rust_toolchain);
         run_checked(&mut cmake, "CMake configure for macOS WebKit")?;
     }
 
@@ -387,7 +469,6 @@ fn launch_platform(_root: &Path, _cli: &Cli, _url: &Url) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::fs;
     use std::time::{SystemTime, UNIX_EPOCH};
 
     #[test]
@@ -514,5 +595,54 @@ mod tests {
 
         preflight_checks(&root).expect("preflight should pass when WebKit exists");
         let _ = fs::remove_dir_all(&sandbox);
+    }
+
+    #[test]
+    fn rust_toolchain_channel_parsing_and_cache_mismatch_detection() {
+        let parsed = parse_rust_toolchain_channel(
+            "[toolchain]\nchannel = \"stable\"\ncomponents = [\"clippy\"]\n",
+        );
+        assert_eq!(parsed.as_deref(), Some("stable"));
+        assert_eq!(parse_rust_toolchain_channel("[toolchain]\nprofile = \"minimal\"\n"), None);
+
+        assert!(rust_toolchain_matches_channel("stable", "stable"));
+        assert!(rust_toolchain_matches_channel(
+            "stable-aarch64-apple-darwin",
+            "stable"
+        ));
+        assert!(!rust_toolchain_matches_channel(
+            "nightly-2026-07-20-aarch64-apple-darwin",
+            "stable"
+        ));
+
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("system clock")
+            .as_nanos();
+        let build_dir = env::temp_dir().join(format!("monel-cmake-cache-test-{unique}"));
+        fs::create_dir_all(&build_dir).expect("create build dir");
+        assert!(!cmake_cache_has_mismatched_rust_toolchain(
+            &build_dir, "stable"
+        ));
+
+        fs::write(
+            build_dir.join("CMakeCache.txt"),
+            "Rust_TOOLCHAIN:STRING=nightly-2026-07-20-aarch64-apple-darwin\n",
+        )
+        .expect("write stale cache");
+        assert!(cmake_cache_has_mismatched_rust_toolchain(
+            &build_dir, "stable"
+        ));
+
+        fs::write(
+            build_dir.join("CMakeCache.txt"),
+            "Rust_TOOLCHAIN:STRING=stable-aarch64-apple-darwin\n",
+        )
+        .expect("write matching cache");
+        assert!(!cmake_cache_has_mismatched_rust_toolchain(
+            &build_dir, "stable"
+        ));
+
+        let _ = fs::remove_dir_all(&build_dir);
     }
 }
