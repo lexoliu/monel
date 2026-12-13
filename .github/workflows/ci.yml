@@ -63,7 +63,10 @@ jobs:
 
       - name: Install macOS contract-check tools
         if: matrix.platform == 'macos'
-        run: brew install jq ripgrep
+        run: |
+          if ! command -v jq >/dev/null 2>&1 || ! command -v rg >/dev/null 2>&1; then
+            brew install jq ripgrep
+          fi
 
       - name: Install Linux contract-check and system dependencies
         if: matrix.platform == 'linux'
@@ -98,12 +101,13 @@ jobs:
       - name: Verify the architecture contract and embedder binary audit
         run: tools/verify-architecture.sh
 
-      - name: Lint
+      - name: Lint (Linux)
+        if: matrix.platform == 'linux'
         run: cargo clippy --workspace --all-targets -- -D warnings
 
       - name: Test (macOS full workspace)
         if: matrix.platform == 'macos'
-        run: cargo test --workspace
+        run: cargo test --workspace --all-targets
 
       - name: Test (Linux non-GPU crates)
         if: matrix.platform == 'linux'
@@ -118,3 +122,39 @@ jobs:
             -p monel-ui-process \
             -p monel-linux \
             -p monel-acceptance
+
+  macos-lint:
+    name: Rust lint (macos-latest)
+    runs-on: macos-latest
+    timeout-minutes: 15
+    steps:
+      - name: Check out Monel
+        uses: actions/checkout@v4
+
+      - name: Check out the HSTS preload list
+        run: git submodule update --init --depth 1 third_party/hstspreload
+
+      - name: Check out the WebKit submodule (acceptance fixtures only)
+        run: |
+          webkit_sha=$(git rev-parse HEAD:WebKit)
+          webkit_url=$(git config -f .gitmodules submodule.WebKit.url)
+          git init -q WebKit
+          git -C WebKit remote add origin "$webkit_url"
+          git -C WebKit sparse-checkout set --no-cone \
+            /LayoutTests/http/tests/workers/parser-stack-overflow-does-not-crash.html \
+            '/LayoutTests/fast/images/resources/exif-orientation-*.jpg'
+          git -C WebKit fetch --depth=1 --filter=blob:none origin "$webkit_sha"
+          git -C WebKit checkout -q FETCH_HEAD
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Set up stow
+        uses: water-rs/stow@main
+        with:
+          workspaces: .
+
+      - name: Lint (macOS)
+        run: cargo clippy --workspace --all-targets -- -D warnings
