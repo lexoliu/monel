@@ -1,23 +1,22 @@
 #!/usr/bin/env python3
-"""Run W3C Web Platform Tests (WPT) against MonelLinuxRunner and emit scorecards."""
+"""Run W3C Web Platform Tests (WPT) against MonelLinuxRunner using wptserve."""
 
 from __future__ import annotations
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextlib import ExitStack
 from dataclasses import dataclass, field
-import functools
-from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 import json
-import mimetypes
+import logging
+import os
 from pathlib import Path
+import socket
 import subprocess
 import sys
 import tempfile
-import threading
 import time
 from typing import Any
-from urllib.parse import unquote, urlsplit
 
 
 CATEGORY_MAP: dict[str, str] = {
@@ -36,6 +35,14 @@ CATEGORY_MAP: dict[str, str] = {
 
 EXCLUDED_DIRS = {"resources", "support", "tools", "reference", "references"}
 EXCLUDED_SUFFIXES = ("-manual.html", "-manual.https.html", "-ref.html", "-notref.html")
+
+WPT_SUBDOMAINS = {
+    "www",
+    "www1",
+    "www2",
+    "xn--n8j6ds53lwwkrqhv28a",
+    "xn--lve-6lad",
+}
 
 SYNTHETIC_TESTHARNESSREPORT_JS = """(function () {
   if (typeof window.add_completion_callback === "function" && !window.__monelWptHooked) {
@@ -117,53 +124,307 @@ def repo_root() -> Path:
     return Path(__file__).resolve().parents[2]
 
 
-class WptHttpHandler(SimpleHTTPRequestHandler):
-    """Static WPT HTTP handler with synthetic testharnessreport.js support."""
+def _bootstrap_wptserve_imports(wpt_root: Path) -> None:
+    tools_dir = wpt_root / "tools"
+    wptserve_dir = tools_dir / "wptserve"
+    if not wptserve_dir.is_dir():
+        raise FileNotFoundError(f"Bundled wptserve directory not found: {wptserve_dir}")
 
-    extensions_map = {
-        **SimpleHTTPRequestHandler.extensions_map,
-        ".js": "text/javascript; charset=utf-8",
-        ".mjs": "text/javascript; charset=utf-8",
-        ".css": "text/css; charset=utf-8",
-        ".html": "text/html; charset=utf-8",
-        ".htm": "text/html; charset=utf-8",
-        ".svg": "image/svg+xml",
-        ".json": "application/json; charset=utf-8",
-        ".wasm": "application/wasm",
-    }
+    paths_to_add: list[str] = [str(wptserve_dir), str(tools_dir)]
+    third_party = tools_dir / "third_party"
+    if third_party.is_dir():
+        for entry in sorted(third_party.iterdir()):
+            src_dir = entry / "src"
+            if src_dir.is_dir():
+                paths_to_add.append(str(src_dir))
+            if entry.is_dir():
+                paths_to_add.append(str(entry))
 
-    def log_message(self, format: str, *args: Any) -> None:
-        return
+    for p in reversed(paths_to_add):
+        if p not in sys.path:
+            sys.path.insert(0, p)
 
-    def guess_type(self, path: str) -> str:
-        ctype, _ = mimetypes.guess_type(path)
-        if path.endswith(".mjs"):
-            return "text/javascript; charset=utf-8"
-        if ctype:
-            return ctype
-        return super().guess_type(path)
 
-    def do_GET(self) -> None:
-        parsed = urlsplit(self.path)
-        clean_path = unquote(parsed.path)
-        if clean_path == "/resources/testharnessreport.js":
+def _reserve_free_ports(count: int) -> list[int]:
+    sockets: list[socket.socket] = []
+    ports: list[int] = []
+    try:
+        for _ in range(count):
+            sock = socket.socket(socket.AF_INET6, socket.SOCK_STREAM)
+            sock.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            sock.bind(("::", 0))
+            ports.append(int(sock.getsockname()[1]))
+            sockets.append(sock)
+    finally:
+        for sock in sockets:
+            sock.close()
+    return ports
+
+
+def _generate_wpt_tls_materials(cert_dir: Path) -> tuple[Path, Path, Path]:
+    """Generate an ephemeral test CA + localhost/127.0.0.1 leaf cert via OpenSSL."""
+    ca_key = cert_dir / "wpt-ca.key"
+    ca_cert = cert_dir / "wpt-ca.pem"
+    srv_key = cert_dir / "wpt-server.key"
+    srv_csr = cert_dir / "wpt-server.csr"
+    srv_cert = cert_dir / "wpt-server.pem"
+    ca_cnf = cert_dir / "ca.cnf"
+    srv_cnf = cert_dir / "srv.cnf"
+
+    ca_cnf.write_text(
+        "[req]\n"
+        "distinguished_name = dn\n"
+        "x509_extensions = v3_ca\n"
+        "prompt = no\n"
+        "[dn]\n"
+        "CN = Monel WPT Local CA\n"
+        "[v3_ca]\n"
+        "basicConstraints = critical, CA:TRUE\n"
+        "keyUsage = critical, keyCertSign, cRLSign\n",
+        encoding="utf-8",
+    )
+    srv_cnf.write_text(
+        "[req]\n"
+        "distinguished_name = dn\n"
+        "prompt = no\n"
+        "[dn]\n"
+        "CN = localhost\n"
+        "[v3_srv]\n"
+        "basicConstraints = critical, CA:FALSE\n"
+        "keyUsage = critical, digitalSignature, keyEncipherment\n"
+        "extendedKeyUsage = serverAuth\n"
+        "subjectAltName = DNS:localhost,DNS:*.localhost,IP:127.0.0.1,IP:::1\n",
+        encoding="utf-8",
+    )
+
+    subprocess.run(
+        [
+            "openssl",
+            "req",
+            "-x509",
+            "-newkey",
+            "ec",
+            "-pkeyopt",
+            "ec_paramgen_curve:prime256v1",
+            "-nodes",
+            "-days",
+            "2",
+            "-keyout",
+            str(ca_key),
+            "-out",
+            str(ca_cert),
+            "-config",
+            str(ca_cnf),
+        ],
+        check=True,
+        capture_output=True,
+    )
+    subprocess.run(
+        [
+            "openssl",
+            "req",
+            "-new",
+            "-newkey",
+            "ec",
+            "-pkeyopt",
+            "ec_paramgen_curve:prime256v1",
+            "-nodes",
+            "-keyout",
+            str(srv_key),
+            "-out",
+            str(srv_csr),
+            "-config",
+            str(srv_cnf),
+        ],
+        check=True,
+        capture_output=True,
+    )
+    subprocess.run(
+        [
+            "openssl",
+            "x509",
+            "-req",
+            "-in",
+            str(srv_csr),
+            "-CA",
+            str(ca_cert),
+            "-CAkey",
+            str(ca_key),
+            "-CAcreateserial",
+            "-out",
+            str(srv_cert),
+            "-days",
+            "2",
+            "-extfile",
+            str(srv_cnf),
+            "-extensions",
+            "v3_srv",
+        ],
+        check=True,
+        capture_output=True,
+    )
+    return ca_cert, srv_key, srv_cert
+
+
+@dataclass
+class WptServerCluster:
+    http_base_url: str
+    https_base_url: str
+    ca_cert_path: Path
+    _stack: ExitStack
+    _servers: list[Any]
+
+    def close(self) -> None:
+        for srv in self._servers:
+            try:
+                srv.stop()
+            except Exception:
+                pass
+        self._stack.close()
+
+
+def start_wptserve_cluster(wpt_root: Path, browser_host: str) -> WptServerCluster:
+    """Start bundled wptserve HTTP/HTTPS servers with .py, .headers, .sub, and stash."""
+    _bootstrap_wptserve_imports(wpt_root)
+    from serve import serve as wpt_serve
+    from wptserve import config as wpt_config
+    from wptserve import server as wpt_server
+    from wptserve import stash as wpt_stash
+
+    class _DualStackSocketProxy:
+        def __init__(self, inner: Any) -> None:
+            self._inner = inner
+
+        def getsockname(self) -> tuple[str, int]:
+            info = self._inner.getsockname()
+            return (info[0], info[1])
+
+        def fileno(self) -> int:
+            return self._inner.fileno()
+
+        def __getattr__(self, name: str) -> Any:
+            return getattr(self._inner, name)
+
+    class DualStackWebTestServer(wpt_server.WebTestServer):
+        address_family = socket.AF_INET6
+
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            super().__init__(*args, **kwargs)
+            self.socket = _DualStackSocketProxy(self.socket)
+
+        def server_bind(self) -> None:
+            self.socket.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
+            super().server_bind()
+
+        def shutdown_request(self, request: Any) -> None:
+            # Send TLS close_notify before closing the TCP socket so strict TLS
+            # clients (rustls) receive a clean EOF on close-delimited HTTP/1.1
+            # responses from wptserve.
+            if hasattr(request, "unwrap"):
+                try:
+                    request.settimeout(0.5)
+                    request.unwrap()
+                except OSError:
+                    pass
+            super().shutdown_request(request)
+
+    stack = ExitStack()
+    try:
+        cert_tmp = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="monel-wpt-tls-")))
+        ca_cert, srv_key, srv_cert = _generate_wpt_tls_materials(cert_tmp)
+
+        http0, http1, https0, https1 = _reserve_free_ports(4)
+
+        logger = logging.getLogger("monel.wptserve")
+        logger.setLevel(logging.CRITICAL)
+        logger.propagate = False
+        wpt_logger = logging.getLogger("wptserve")
+        wpt_logger.setLevel(logging.CRITICAL)
+        wpt_logger.propagate = False
+
+        stash_authkey = os.urandom(16)
+        stack.enter_context(wpt_stash.StashServer(None, authkey=stash_authkey))
+
+        cfg = stack.enter_context(
+            wpt_config.ConfigBuilder(
+                logger,
+                browser_host=browser_host,
+                alternate_hosts={"alt": "127.0.0.1"},
+                subdomains=WPT_SUBDOMAINS,
+                not_subdomains={"nonexistent"},
+                doc_root=str(wpt_root),
+                ports={
+                    "http": [http0, http1],
+                    "https": [https0, https1],
+                    "ws": [http0],
+                    "wss": [https0],
+                    "h2": [https0],
+                },
+                ssl={
+                    "type": "pregenerated",
+                    "encrypt_after_connect": False,
+                    "pregenerated": {
+                        "host_key_path": str(srv_key),
+                        "host_cert_path": str(srv_cert),
+                        "ca_cert_path": str(ca_cert),
+                    },
+                },
+            )
+        )
+
+        def synthetic_testharnessreport(_request: Any, response: Any) -> Any:
             payload = SYNTHETIC_TESTHARNESSREPORT_JS.encode("utf-8")
-            self.send_response(200)
-            self.send_header("Content-Type", "application/javascript; charset=utf-8")
-            self.send_header("Content-Length", str(len(payload)))
-            self.end_headers()
-            self.wfile.write(payload)
-            return
-        super().do_GET()
+            response.headers.set("Content-Type", "application/javascript; charset=utf-8")
+            response.headers.set("Cache-Control", "no-store")
+            return 200, [], payload
 
+        routes_builder = wpt_serve.RoutesBuilder()
+        routes_builder.add_mount_point("/", str(wpt_root))
+        routes = [
+            ("GET", "/resources/testharnessreport.js", synthetic_testharnessreport),
+            *routes_builder.get_routes(),
+        ]
 
-def start_http_server(wpt_root: Path, host: str) -> tuple[ThreadingHTTPServer, int, threading.Thread]:
-    handler = functools.partial(WptHttpHandler, directory=str(wpt_root))
-    server = ThreadingHTTPServer((host, 0), handler)
-    port = int(server.server_address[1])
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
-    return server, port, thread
+        servers: list[Any] = []
+        for port in (http0, http1):
+            httpd = wpt_server.WebTestHttpd(
+                host="::",
+                port=port,
+                server_cls=DualStackWebTestServer,
+                doc_root=str(wpt_root),
+                routes=routes,
+                config=cfg,
+                use_ssl=False,
+            )
+            httpd.start()
+            servers.append(httpd)
+
+        for port in (https0, https1):
+            httpsd = wpt_server.WebTestHttpd(
+                host="::",
+                port=port,
+                server_cls=DualStackWebTestServer,
+                doc_root=str(wpt_root),
+                routes=routes,
+                config=cfg,
+                use_ssl=True,
+                key_file=str(srv_key),
+                certificate=str(srv_cert),
+            )
+            httpsd.start()
+            servers.append(httpsd)
+
+        return WptServerCluster(
+            http_base_url=f"http://{browser_host}:{http0}",
+            https_base_url=f"https://{browser_host}:{https0}",
+            ca_cert_path=ca_cert,
+            _stack=stack,
+            _servers=servers,
+        )
+    except Exception:
+        stack.close()
+        raise
 
 
 def is_testharness_html(path: Path) -> bool:
@@ -179,7 +440,17 @@ def is_testharness_html(path: Path) -> bool:
     return b"testharness.js" in head
 
 
-def discover_tests(wpt_root: Path, categories: list[str], limit_per_category: int) -> dict[str, list[Path]]:
+def is_https_test(rel_path: str) -> bool:
+    name = Path(rel_path).name
+    return ".https." in name
+
+
+def discover_tests(
+    wpt_root: Path,
+    categories: list[str],
+    limit_per_category: int,
+    filter_substring: str | None = None,
+) -> dict[str, list[Path]]:
     discovered: dict[str, list[Path]] = {}
     for cat in categories:
         rel = CATEGORY_MAP.get(cat, cat)
@@ -187,6 +458,8 @@ def discover_tests(wpt_root: Path, categories: list[str], limit_per_category: in
         if not cat_dir.is_dir():
             raise FileNotFoundError(f"WPT category directory not found for '{cat}': {cat_dir}")
         files = sorted(p for p in cat_dir.rglob("*.html") if is_testharness_html(p))
+        if filter_substring:
+            files = [p for p in files if filter_substring in p.relative_to(wpt_root).as_posix()]
         if limit_per_category > 0:
             files = files[:limit_per_category]
         discovered[cat] = files
@@ -251,16 +524,23 @@ class CategoryStats:
 def run_single_test(
     runner_bin: Path,
     wpt_root: Path,
-    base_url: str,
+    http_base_url: str,
+    https_base_url: str,
+    ca_cert_path: Path,
     category: str,
     test_path: Path,
     size: str,
     timeout_ms: int,
 ) -> FileOutcome:
     rel_path = test_path.relative_to(wpt_root).as_posix()
+    base_url = https_base_url if is_https_test(rel_path) else http_base_url
     url = f"{base_url}/{rel_path}"
     started = time.monotonic()
     wall_timeout_s = max(5.0, (timeout_ms / 1000.0) + 10.0)
+
+    env = dict(os.environ)
+    env["SSL_CERT_FILE"] = str(ca_cert_path)
+    env["MONEL_ALLOW_POPUPS"] = "1"
 
     with tempfile.TemporaryDirectory(prefix="monel-wpt-") as tmp_dir:
         cmd = [
@@ -283,6 +563,7 @@ def run_single_test(
         try:
             proc = subprocess.run(
                 cmd,
+                env=env,
                 capture_output=True,
                 text=True,
                 timeout=wall_timeout_s,
@@ -448,6 +729,11 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         help="Maximum tests to run per category (0 = all discovered tests).",
     )
     parser.add_argument(
+        "--filter",
+        default=None,
+        help="Optional substring filter on WPT relative paths.",
+    )
+    parser.add_argument(
         "--workers",
         type=int,
         default=4,
@@ -466,8 +752,8 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     )
     parser.add_argument(
         "--host",
-        default="127.0.0.1",
-        help="Loopback address for the embedded WPT HTTP server (default: 127.0.0.1).",
+        default="localhost",
+        help="Primary hostname for the embedded wptserve cluster (default: localhost).",
     )
     parser.add_argument(
         "--wpt-root",
@@ -519,7 +805,7 @@ def main(argv: list[str]) -> int:
         return 2
 
     try:
-        discovered = discover_tests(wpt_root, categories, args.limit)
+        discovered = discover_tests(wpt_root, categories, args.limit, args.filter)
     except FileNotFoundError as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 2
@@ -533,8 +819,7 @@ def main(argv: list[str]) -> int:
         print("ERROR: No testharness.js HTML tests discovered for selected categories.", file=sys.stderr)
         return 2
 
-    server, port, _ = start_http_server(wpt_root, args.host)
-    base_url = f"http://{args.host}:{port}"
+    cluster = start_wptserve_cluster(wpt_root, args.host)
 
     stats_by_cat: dict[str, CategoryStats] = {cat: CategoryStats() for cat in categories}
     outcomes: list[FileOutcome] = []
@@ -547,7 +832,9 @@ def main(argv: list[str]) -> int:
                     run_single_test,
                     runner_bin,
                     wpt_root,
-                    base_url,
+                    cluster.http_base_url,
+                    cluster.https_base_url,
+                    cluster.ca_cert_path,
                     cat,
                     path,
                     args.size,
@@ -558,8 +845,7 @@ def main(argv: list[str]) -> int:
             for fut in as_completed(futures):
                 outcomes.append(fut.result())
     finally:
-        server.shutdown()
-        server.server_close()
+        cluster.close()
 
     outcomes.sort(key=lambda o: (categories.index(o.category), o.rel_path))
     for out in outcomes:
