@@ -98,7 +98,7 @@ page layers:
   (`filtrate::GaussianBlur`), drop shadows (`Draw::shadow`), and CSS backdrop
   filters run inline through `filtrate` and Cherenkov, while full SVG filter
   DAGs execute on the shared `wgpu::Device` under
-  `crates/monel-gpu-process/src/filters/` (and optionally via
+  `gpu-process/src/filters/` (and optionally via
   `filtrate::Effect`).
 - Retained `PageCompositor` (Phase B): separated from per-`ImageBuffer`
   `SceneBridge` draws, `PageCompositor` manages one persistent `Surface<Gpu>`

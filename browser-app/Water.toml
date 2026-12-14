@@ -1,0 +1,13 @@
+[package]
+name = "Monel"
+bundle_identifier = "cool.lexo.monel"
+
+[platforms.linux]
+backend = "hydrolysis"
+
+[hydrolysis]
+theme = "material3"
+
+[permissions.internet]
+enable = true
+description = "Required for browsing web pages"

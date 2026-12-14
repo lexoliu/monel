@@ -746,9 +746,9 @@ mod ffi {
     }
 }
 
-const WEBKIT_PIN: &str = include_str!("../../../pins/WebKit.lock");
-const WATERKIT_PIN: &str = include_str!("../../../pins/WaterKit.lock");
-const WATERUI_PIN: &str = include_str!("../../../pins/WaterUI.lock");
+const WEBKIT_PIN: &str = include_str!("../../pins/WebKit.lock");
+const WATERKIT_PIN: &str = include_str!("../../pins/WaterKit.lock");
+const WATERUI_PIN: &str = include_str!("../../pins/WaterUI.lock");
 const EVENT_CHANNEL_CAPACITY: usize = 64;
 
 fn rust_abi_version() -> u32 {

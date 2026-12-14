@@ -20,7 +20,7 @@ use url::{Host, Url};
 
 const DATABASE: &[u8] = include_bytes!(concat!(
     env!("CARGO_MANIFEST_DIR"),
-    "/../../third_party/hstspreload/hstspreload/hstspreload.bin"
+    "/../third_party/hstspreload/hstspreload/hstspreload.bin"
 ));
 const JUMP_TABLE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/hsts-jump-table.bin"));
 const GTLDS: &[u8] = include_bytes!(concat!(

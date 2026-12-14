@@ -1,0 +1,52 @@
+//! Production `WaterUI` 0.6.1 browser application built on `monel-waterui`.
+
+pub mod omnibox;
+pub mod state;
+pub mod store;
+pub mod ui;
+
+use std::path::PathBuf;
+
+use waterui::app::{App, AppMenuBar, Windows};
+use waterui::prelude::*;
+
+pub use omnibox::{SearchEngine, favicon_letter_for, normalize_omnibox_input};
+pub use state::{BrowserState, BrowserTab, ClosedTabRecord};
+pub use store::{
+    BookmarkEntry, BrowserSettings, BrowserStoreData, DownloadEntry, DownloadStatus, HistoryEntry,
+    PersistedSandboxMode, StoreError, default_store_path,
+};
+
+/// Builds the `WaterUI` Monel browser application with default profile storage.
+pub fn app(env: Environment) -> App<impl Windows, impl AppMenuBar> {
+    app_with_options(env, default_store_path(), None)
+}
+
+/// Builds the `WaterUI` Monel browser application with an explicit profile store
+/// path and optional initial URL.
+pub fn app_with_options(
+    mut env: Environment,
+    store_path: PathBuf,
+    initial_url: Option<&str>,
+) -> App<impl Windows, impl AppMenuBar> {
+    let state = BrowserState::load_with_store(store_path, initial_url);
+
+    let scheme = state
+        .dark_mode
+        .select(ColorScheme::Dark, ColorScheme::Light);
+    env.insert(Theme::new().color_scheme(scheme));
+
+    let window_state = state.clone();
+    let menu_state = state.clone();
+
+    App::new(env)
+        .state(&state)
+        .window(
+            Window::new("Monel", move || ui::browser_window_content(&window_state))
+                .default_size(waterui::layout::Size::new(1280.0, 840.0)),
+        )
+        .menu_bar(ui::browser_menu_bar(&menu_state))
+        .on_terminate(|state: BrowserState| async move {
+            state.persist();
+        })
+}

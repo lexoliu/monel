@@ -1,0 +1,28 @@
+[package]
+name = "monel-sandbox"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+authors = ["Lexo Liu <me@lexo.cool>"]
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/lexoliu/monel"
+description = "Sandboxed execution and crash-containment supervisor for Monel auxiliary processes."
+
+[dependencies]
+async-channel = "2.5"
+blocking = "1"
+executor-core = { version = "0.7", features = ["smol", "std", "tokio"] }
+futures-lite = "2"
+heel = { version = "0.10.9", default-features = false }
+smol = "2"
+thiserror = "2.0"
+tokio = { version = "1.54", features = ["fs", "io-util", "net", "rt", "rt-multi-thread", "sync", "time"] }
+tracing = "0.1"
+
+[dev-dependencies]
+tempfile = "3"
+tokio = { version = "1.54", features = ["io-util", "macros", "net", "rt-multi-thread", "time"] }
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+
+[lints]
+workspace = true

@@ -1,22 +1,56 @@
+[package]
+name = "monel"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+monel-platform.workspace = true
+monel-process.workspace = true
+thiserror.workspace = true
+url.workspace = true
+zeroize.workspace = true
+
+[target.'cfg(target_os = "android")'.dependencies]
+monel-android.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+monel-linux.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+monel-macos.workspace = true
+
+[target.'cfg(target_os = "windows")'.dependencies]
+monel-windows.workspace = true
+
+[lints]
+workspace = true
+
 [workspace]
 resolver = "2"
 members = [
-    "crates/monel",
-    "crates/monel-acceptance",
-    "crates/monel-bridge",
-    "crates/monel-browser",
-    "crates/monel-frame",
-    "crates/monel-gpu-process",
-    "crates/monel-network",
-    "crates/monel-platform",
-    "crates/monel-process",
-    "crates/monel-ui-process",
-    "platforms/monel-android",
-    "platforms/monel-linux",
-    "platforms/monel-macos",
-    "platforms/monel-windows",
+    "acceptance",
+    "bridge",
+    "browser",
+    "browser-app",
+    "frame",
+    "gpu-process",
+    "ipc",
+    "network",
+    "platform",
+    "process",
+    "sandbox",
+    "ui-process",
+    "waterui",
+    "platforms/android",
+    "platforms/linux",
+    "platforms/macos",
+    "platforms/windows",
 ]
-default-members = ["crates/monel-browser"]
+default-members = ["browser"]
 
 [workspace.package]
 version = "0.1.0"
@@ -67,8 +101,8 @@ ruzstd = "=0.9.1"
 serde = { version = "=1.0.229", features = ["derive"] }
 serde_json = "=1.0.154"
 shaderloom = { version = "0.4.0", default-features = false }
-rustix = { version = "=1.1.4", features = ["event", "fs"] }
-objc2 = "=0.6.4"
+rustix = { version = "=1.1.6", features = ["event", "fs"] }
+objc2 = "=0.6.5"
 objc2-app-kit = { version = "=0.3.2", features = ["NSApplication", "NSEvent", "NSGraphics", "NSResponder", "NSView", "NSWindow"] }
 objc2-core-foundation = "=0.3.2"
 objc2-foundation = { version = "=0.3.2", features = ["NSGeometry", "NSString"] }
@@ -98,17 +132,18 @@ wgpu-hal = "=31.0.1"
 wayland-client = "=0.31.11"
 windows = { version = "=0.62.2", features = ["Win32_Foundation", "Win32_Graphics_Direct3D12", "Win32_Graphics_Dxgi_Common", "Win32_System_Threading", "Win32_UI_WindowsAndMessaging"] }
 zenwave = { version = "=0.14.0", default-features = false, features = ["native-compio", "native-http2", "native-http3", "webtransport"] }
-zeroize = { version = "=1.9.0", features = ["derive"] }
+zeroize = { version = "=1.9.2", features = ["derive"] }
 
-monel-frame = { path = "crates/monel-frame" }
-monel-gpu-process = { path = "crates/monel-gpu-process", default-features = false }
-monel-network = { path = "crates/monel-network" }
-monel-platform = { path = "crates/monel-platform" }
-monel-process = { path = "crates/monel-process" }
-monel-android = { path = "platforms/monel-android" }
-monel-linux = { path = "platforms/monel-linux" }
-monel-macos = { path = "platforms/monel-macos" }
-monel-windows = { path = "platforms/monel-windows" }
+monel-frame = { path = "frame" }
+monel-gpu-process = { path = "gpu-process", default-features = false }
+monel-network = { path = "network" }
+monel-platform = { path = "platform" }
+monel-process = { path = "process" }
+monel-waterui = { path = "waterui" }
+monel-android = { path = "platforms/android" }
+monel-linux = { path = "platforms/linux" }
+monel-macos = { path = "platforms/macos" }
+monel-windows = { path = "platforms/windows" }
 
 waterkit-audio = { version = "=0.4.0", default-features = false, features = ["recording", "streaming", "media-session"] }
 waterkit-camera = "=0.4.0"

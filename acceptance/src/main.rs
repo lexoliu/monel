@@ -18,47 +18,47 @@ use futures_util::SinkExt;
 use tracing::info;
 use tracing_subscriber::EnvFilter;
 
-const INDEX_HTML: &str = include_str!("../../../acceptance/index.html");
-const APPEARANCE_HTML: &str = include_str!("../../../acceptance/appearance.html");
-const APPEARANCE_JS: &str = include_str!("../../../acceptance/appearance.js");
-const MASK_HTML: &str = include_str!("../../../acceptance/mask.html");
-const FOCUS_HTML: &str = include_str!("../../../acceptance/focus.html");
-const FOCUS_JS: &str = include_str!("../../../acceptance/focus.js");
-const PATTERN_HTML: &str = include_str!("../../../acceptance/pattern.html");
-const PATTERN_JS: &str = include_str!("../../../acceptance/pattern.js");
-const TILE_SVG: &str = include_str!("../../../acceptance/tile.svg");
-const FILTER_HTML: &str = include_str!("../../../acceptance/filter.html");
-const DROP_SHADOW_HTML: &str = include_str!("../../../acceptance/drop-shadow.html");
-const STROKE_HTML: &str = include_str!("../../../acceptance/stroke.html");
-const COMPOSITE_HTML: &str = include_str!("../../../acceptance/composite.html");
-const CONTROLS_HTML: &str = include_str!("../../../acceptance/controls.html");
-const SVG_FILTERS_HTML: &str = include_str!("../../../acceptance/svg-filters.html");
-const ORIENTATION_HTML: &str = include_str!("../../../acceptance/orientation.html");
-const ORIENTATION_JS: &str = include_str!("../../../acceptance/orientation.js");
-const GLYPH_COORDINATES_HTML: &str = include_str!("../../../acceptance/glyph-coordinates.html");
-const PARTIAL_REPAINT_HTML: &str = include_str!("../../../acceptance/partial-repaint.html");
-const TILED_BACKGROUND_HTML: &str = include_str!("../../../acceptance/tiled-background.html");
-const OVERLAY_REPAINT_HTML: &str = include_str!("../../../acceptance/overlay-repaint.html");
-const OVERLAY_REPAINT_JS: &str = include_str!("../../../acceptance/overlay-repaint.js");
+const INDEX_HTML: &str = include_str!("../index.html");
+const APPEARANCE_HTML: &str = include_str!("../appearance.html");
+const APPEARANCE_JS: &str = include_str!("../appearance.js");
+const MASK_HTML: &str = include_str!("../mask.html");
+const FOCUS_HTML: &str = include_str!("../focus.html");
+const FOCUS_JS: &str = include_str!("../focus.js");
+const PATTERN_HTML: &str = include_str!("../pattern.html");
+const PATTERN_JS: &str = include_str!("../pattern.js");
+const TILE_SVG: &str = include_str!("../tile.svg");
+const FILTER_HTML: &str = include_str!("../filter.html");
+const DROP_SHADOW_HTML: &str = include_str!("../drop-shadow.html");
+const STROKE_HTML: &str = include_str!("../stroke.html");
+const COMPOSITE_HTML: &str = include_str!("../composite.html");
+const CONTROLS_HTML: &str = include_str!("../controls.html");
+const SVG_FILTERS_HTML: &str = include_str!("../svg-filters.html");
+const ORIENTATION_HTML: &str = include_str!("../orientation.html");
+const ORIENTATION_JS: &str = include_str!("../orientation.js");
+const GLYPH_COORDINATES_HTML: &str = include_str!("../glyph-coordinates.html");
+const PARTIAL_REPAINT_HTML: &str = include_str!("../partial-repaint.html");
+const TILED_BACKGROUND_HTML: &str = include_str!("../tiled-background.html");
+const OVERLAY_REPAINT_HTML: &str = include_str!("../overlay-repaint.html");
+const OVERLAY_REPAINT_JS: &str = include_str!("../overlay-repaint.js");
 const PARSER_STACK_OVERFLOW_HTML: &str = include_str!(
-    "../../../WebKit/LayoutTests/http/tests/workers/parser-stack-overflow-does-not-crash.html"
+    "../../WebKit/LayoutTests/http/tests/workers/parser-stack-overflow-does-not-crash.html"
 );
 const ORIENTATION_IMAGES: [&[u8]; 8] = [
-    include_bytes!("../../../WebKit/LayoutTests/fast/images/resources/exif-orientation-1-ul.jpg"),
-    include_bytes!("../../../WebKit/LayoutTests/fast/images/resources/exif-orientation-2-ur.jpg"),
-    include_bytes!("../../../WebKit/LayoutTests/fast/images/resources/exif-orientation-3-lr.jpg"),
-    include_bytes!("../../../WebKit/LayoutTests/fast/images/resources/exif-orientation-4-lol.jpg"),
-    include_bytes!("../../../WebKit/LayoutTests/fast/images/resources/exif-orientation-5-lu.jpg"),
-    include_bytes!("../../../WebKit/LayoutTests/fast/images/resources/exif-orientation-6-ru.jpg"),
-    include_bytes!("../../../WebKit/LayoutTests/fast/images/resources/exif-orientation-7-rl.jpg"),
-    include_bytes!("../../../WebKit/LayoutTests/fast/images/resources/exif-orientation-8-llo.jpg"),
+    include_bytes!("../../WebKit/LayoutTests/fast/images/resources/exif-orientation-1-ul.jpg"),
+    include_bytes!("../../WebKit/LayoutTests/fast/images/resources/exif-orientation-2-ur.jpg"),
+    include_bytes!("../../WebKit/LayoutTests/fast/images/resources/exif-orientation-3-lr.jpg"),
+    include_bytes!("../../WebKit/LayoutTests/fast/images/resources/exif-orientation-4-lol.jpg"),
+    include_bytes!("../../WebKit/LayoutTests/fast/images/resources/exif-orientation-5-lu.jpg"),
+    include_bytes!("../../WebKit/LayoutTests/fast/images/resources/exif-orientation-6-ru.jpg"),
+    include_bytes!("../../WebKit/LayoutTests/fast/images/resources/exif-orientation-7-rl.jpg"),
+    include_bytes!("../../WebKit/LayoutTests/fast/images/resources/exif-orientation-8-llo.jpg"),
 ];
-const APP_JS: &str = include_str!("../../../acceptance/app.js");
-const MODULE_PROBE_JS: &str = include_str!("../../../acceptance/module-probe.js");
-const DYNAMIC_PROBE_JS: &str = include_str!("../../../acceptance/dynamic-probe.js");
-const SERVICE_WORKER_JS: &str = include_str!("../../../acceptance/service-worker.js");
-const STYLES_CSS: &str = include_str!("../../../acceptance/styles.css");
-const SEARCH_SVG: &str = include_str!("../../../acceptance/search.svg");
+const APP_JS: &str = include_str!("../app.js");
+const MODULE_PROBE_JS: &str = include_str!("../module-probe.js");
+const DYNAMIC_PROBE_JS: &str = include_str!("../dynamic-probe.js");
+const SERVICE_WORKER_JS: &str = include_str!("../service-worker.js");
+const STYLES_CSS: &str = include_str!("../styles.css");
+const SEARCH_SVG: &str = include_str!("../search.svg");
 
 #[derive(Debug, Parser)]
 #[command(name = "monel-acceptance")]

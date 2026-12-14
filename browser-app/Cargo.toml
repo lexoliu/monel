@@ -1,0 +1,31 @@
+[package]
+name = "monel-browser-app"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+authors = ["Lexo Liu <me@lexo.cool>"]
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/lexoliu/monel"
+description = "Production WaterUI 0.6.1 browser application built on monel-waterui"
+
+[[bin]]
+name = "monel-browser-app"
+path = "src/main.rs"
+
+[dependencies]
+dirs = "7.0"
+monel-waterui.workspace = true
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+thiserror = "2.0"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+url = "2.5"
+waterui = "0.6.1"
+waterui-icons-lucide = "0.6.0"
+
+[dev-dependencies]
+tempfile = "3.27"
+
+[lints]
+workspace = true

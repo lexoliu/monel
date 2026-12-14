@@ -10,7 +10,7 @@ const ABSENT: u32 = u32::MAX;
 
 fn main() {
     let crate_directory = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").expect("manifest path"));
-    let source_directory = crate_directory.join("../../third_party/hstspreload/hstspreload");
+    let source_directory = crate_directory.join("../third_party/hstspreload/hstspreload");
     let source = source_directory.join("__init__.py");
     let database = source_directory.join("hstspreload.bin");
     let output_directory = PathBuf::from(env::var_os("OUT_DIR").expect("Cargo output path"));
