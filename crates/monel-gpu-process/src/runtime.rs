@@ -280,7 +280,7 @@ enum RenderCommand {
         preserve_contents: bool,
         wait_for_completion: bool,
         #[cfg(target_os = "macos")]
-        _iosurface_use_guard: Option<IoSurfaceUseGuard>,
+        iosurface_use_guard: Option<IoSurfaceUseGuard>,
         reply: Option<mpsc::Sender<Result<(), RenderRuntimeError>>>,
     },
     RenderBatch {
@@ -1032,7 +1032,7 @@ impl RenderRuntime {
                 preserve_contents,
                 wait_for_completion: false,
                 #[cfg(target_os = "macos")]
-                _iosurface_use_guard: iosurface_use_guard,
+                iosurface_use_guard,
                 reply: None,
             });
             deferred.len() >= MAX_DEFERRED_BATCH
@@ -1132,7 +1132,7 @@ impl RenderRuntime {
                 preserve_contents,
                 wait_for_completion,
                 #[cfg(target_os = "macos")]
-                _iosurface_use_guard: None,
+                iosurface_use_guard: None,
                 reply: Some(reply_tx),
             })?;
             reply_rx
@@ -1150,7 +1150,7 @@ impl RenderRuntime {
                 preserve_contents,
                 wait_for_completion: false,
                 #[cfg(target_os = "macos")]
-                _iosurface_use_guard: None,
+                iosurface_use_guard: None,
                 reply: None,
             }) {
                 self.pending_async_renders.fetch_sub(1, Ordering::AcqRel);
@@ -1306,6 +1306,11 @@ impl RenderRuntime {
     ///
     /// `surface` must remain a valid `IOSurface` for the lifetime of the
     /// returned texture.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `surface` is null or if the underlying `IOSurface` cannot be
+    /// wrapped as a Metal texture.
     #[cfg(target_os = "macos")]
     #[must_use]
     pub unsafe fn import_iosurface(
@@ -1879,7 +1884,7 @@ struct QueuedRender {
     preserve_contents: bool,
     wait_for_completion: bool,
     #[cfg(target_os = "macos")]
-    _iosurface_use_guard: Option<IoSurfaceUseGuard>,
+    iosurface_use_guard: Option<IoSurfaceUseGuard>,
     reply: Option<mpsc::Sender<Result<(), RenderRuntimeError>>>,
 }
 
@@ -2084,7 +2089,7 @@ impl RenderWorker {
                     preserve_contents,
                     wait_for_completion,
                     #[cfg(target_os = "macos")]
-                    _iosurface_use_guard,
+                    iosurface_use_guard,
                     reply,
                 } => {
                     let mut batch = vec![QueuedRender {
@@ -2097,7 +2102,7 @@ impl RenderWorker {
                         preserve_contents,
                         wait_for_completion,
                         #[cfg(target_os = "macos")]
-                        _iosurface_use_guard,
+                        iosurface_use_guard,
                         reply,
                     }];
                     let mut wait_submitted_replies = Vec::new();
@@ -2113,7 +2118,7 @@ impl RenderWorker {
                                 preserve_contents,
                                 wait_for_completion,
                                 #[cfg(target_os = "macos")]
-                                _iosurface_use_guard,
+                                iosurface_use_guard,
                                 reply,
                             }) => {
                                 batch.push(QueuedRender {
@@ -2126,7 +2131,7 @@ impl RenderWorker {
                                     preserve_contents,
                                     wait_for_completion,
                                     #[cfg(target_os = "macos")]
-                                    _iosurface_use_guard,
+                                    iosurface_use_guard,
                                     reply,
                                 });
                             }
@@ -2162,7 +2167,7 @@ impl RenderWorker {
                                 preserve_contents,
                                 wait_for_completion,
                                 #[cfg(target_os = "macos")]
-                                _iosurface_use_guard,
+                                iosurface_use_guard,
                                 reply,
                             }) => {
                                 items.push(QueuedRender {
@@ -2175,7 +2180,7 @@ impl RenderWorker {
                                     preserve_contents,
                                     wait_for_completion,
                                     #[cfg(target_os = "macos")]
-                                    _iosurface_use_guard,
+                                    iosurface_use_guard,
                                     reply,
                                 });
                             }
@@ -2252,7 +2257,7 @@ impl RenderWorker {
                 }
                 #[cfg(target_os = "macos")]
                 let target_iosurface_id = batch[i]
-                    ._iosurface_use_guard
+                    .iosurface_use_guard
                     .as_ref()
                     .map(IoSurfaceUseGuard::surface_id);
                 for j in (i + 1)..batch.len() {
@@ -14119,7 +14124,7 @@ fn ops_conflict_with_cherenkov_group(ops: &[SceneOp], group: &[BatchedCherenkovI
     {
         let mut target_ids = Vec::with_capacity(group.len());
         for existing in group {
-            let Some(guard) = existing.item._iosurface_use_guard.as_ref() else {
+            let Some(guard) = existing.item.iosurface_use_guard.as_ref() else {
                 return ops_reference_external_image(ops);
             };
             target_ids.push(guard.surface_id());

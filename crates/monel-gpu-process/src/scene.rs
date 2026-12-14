@@ -647,6 +647,7 @@ impl ExternalImageHandle {
     /// with kernel-unique surface identifiers.
     #[must_use]
     #[cfg_attr(not(target_os = "macos"), allow(clippy::unused_self))]
+    #[cfg_attr(target_os = "macos", allow(clippy::unnecessary_wraps))]
     pub(crate) fn cache_key(&self) -> Option<(usize, u32)> {
         #[cfg(target_os = "macos")]
         {
