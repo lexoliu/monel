@@ -2872,7 +2872,7 @@ fn estimate_op_bounds(op: &SceneOp) -> ProgramBounds {
             let pad = blur_sigma.map_or(0.0, |sigma| f64::from(sigma) * 3.5 + 2.0);
             estimate_program_bounds(children).inflate(pad)
         }
-        SceneOp::ExternalImage { clip, .. } => {
+        SceneOp::ExternalImage { clip, .. } | SceneOp::CachedImage { clip, .. } => {
             ProgramBounds::Rect(shape_local_bounds(clip).inflate(1.0, 1.0))
         }
         SceneOp::FilteredImage { clip, .. } => match clip {
@@ -3032,6 +3032,25 @@ fn translate_scene_op(op: &SceneOp, delta: Affine) -> SceneOp {
             repeat_x: *repeat_x,
             repeat_y: *repeat_y,
             interpolation_quality: *interpolation_quality,
+            alpha: *alpha,
+            blend: *blend,
+        },
+        SceneOp::CachedImage {
+            image_id,
+            clip,
+            image_to_device,
+            extend_x,
+            extend_y,
+            sampling,
+            alpha,
+            blend,
+        } => SceneOp::CachedImage {
+            image_id: *image_id,
+            clip: clip.transformed(delta),
+            image_to_device: delta * *image_to_device,
+            extend_x: *extend_x,
+            extend_y: *extend_y,
+            sampling: *sampling,
             alpha: *alpha,
             blend: *blend,
         },

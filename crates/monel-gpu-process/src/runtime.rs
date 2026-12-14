@@ -2,7 +2,7 @@
 //! ownership.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet, VecDeque},
     num::{NonZeroU32, NonZeroUsize},
     sync::{Arc, Mutex, mpsc},
     thread::JoinHandle,
@@ -11,7 +11,8 @@ use std::{
 use bytemuck::{Pod, Zeroable};
 use cherenkov::{
     BlendMode, BlendSpace, Draw as _, Engine, EvenOdd, FillRule, Filter, FilterId, Font,
-    FontSource, FrameTime, Glyph, GlyphRun, GlyphStyle, GpuProducer, Group, Layer, Paint, Picture,
+    FontSource, FrameTime, Glyph, GlyphRun, GlyphStyle, GpuProducer, Group, Image, ImageColorSpace,
+    ImageData, ImageId, ImagePattern, Layer, Paint, Picture, Rgba8 as CherenkovRgba8,
     StaticRecorder, Surface, WorkingColor,
 };
 use cherenkov_gpu::{
@@ -78,6 +79,9 @@ pub enum RenderRuntimeError {
     /// A glyph run referenced a font identifier that is not registered.
     #[error("Cherenkov glyph run referenced unregistered font id {0}")]
     InvalidFont(u64),
+    /// A cached-image draw referenced an image identifier that is not registered.
+    #[error("Cherenkov cached image referenced unregistered image id {0}")]
+    InvalidCachedImage(u64),
     /// An unsupported pixel format was requested for an operation.
     #[error("unsupported pixel format {0:?}")]
     UnsupportedFormat(PixelFormat),
@@ -204,6 +208,19 @@ enum RenderCommand {
         font_id: u64,
         reply: mpsc::Sender<()>,
     },
+    RegisterCachedImage {
+        image_id: u64,
+        width: u32,
+        height: u32,
+        rgba_bytes: Vec<u8>,
+        color_space: ImageColorSpace,
+        premultiplied: bool,
+        reply: mpsc::Sender<Result<bool, RenderRuntimeError>>,
+    },
+    UnregisterCachedImage {
+        image_id: u64,
+        reply: mpsc::Sender<()>,
+    },
     Render {
         submission: SceneSubmission,
         target_texture: wgpu::Texture,
@@ -233,6 +250,7 @@ pub struct RenderRuntime {
     shared: SharedDevice,
     sender: Mutex<Option<mpsc::Sender<RenderCommand>>>,
     worker_thread: Mutex<Option<JoinHandle<()>>>,
+    cached_image_ids: Arc<Mutex<HashSet<u64>>>,
     #[cfg(target_os = "macos")]
     metal_frame_event: Retained<ProtocolObject<dyn MTLSharedEvent>>,
     #[cfg(target_os = "macos")]
@@ -395,11 +413,13 @@ impl RenderRuntime {
     ) -> Result<Self, RenderRuntimeError> {
         let (tx, rx) = mpsc::channel::<RenderCommand>();
         let (init_tx, init_rx) = mpsc::channel::<Result<(), RenderRuntimeError>>();
+        let cached_image_ids = Arc::new(Mutex::new(HashSet::new()));
+        let worker_cached_image_ids = Arc::clone(&cached_image_ids);
         let worker_shared = shared.clone();
         let thread = std::thread::Builder::new()
             .name("monel-gpu-render".to_owned())
             .spawn(move || {
-                let mut worker = match RenderWorker::new(worker_shared) {
+                let mut worker = match RenderWorker::new(worker_shared, worker_cached_image_ids) {
                     Ok(worker) => {
                         let _ = init_tx.send(Ok(()));
                         worker
@@ -425,6 +445,7 @@ impl RenderRuntime {
             shared,
             sender: Mutex::new(Some(tx)),
             worker_thread: Mutex::new(Some(thread)),
+            cached_image_ids,
             #[cfg(target_os = "macos")]
             metal_frame_event,
             #[cfg(target_os = "macos")]
@@ -476,6 +497,113 @@ impl RenderRuntime {
         if self
             .send_command(RenderCommand::UnregisterFont {
                 font_id,
+                reply: reply_tx,
+            })
+            .is_ok()
+        {
+            let _ = reply_rx.recv();
+        }
+    }
+
+    /// Returns whether `image_id` is currently resident in the persistent
+    /// Cherenkov image cache without blocking on the render thread.
+    #[must_use]
+    pub fn has_cached_image(&self, image_id: u64) -> bool {
+        self.cached_image_ids
+            .lock()
+            .is_ok_and(|guard| guard.contains(&image_id))
+    }
+
+    /// Registers an 8-bit image in Cherenkov's persistent GPU image cache.
+    ///
+    /// Returns `Ok(true)` when the image is resident in the cache (either
+    /// already cached or newly uploaded), or `Ok(false)` when the image format,
+    /// color space, or dimensions are ineligible for cached 8-bit storage and
+    /// the caller should use the external-image path instead.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RenderRuntimeError`] if pixel lengths mismatch or the render
+    /// thread has stopped.
+    #[allow(clippy::too_many_arguments)]
+    pub fn register_cached_image(
+        &self,
+        image_id: u64,
+        width: u32,
+        height: u32,
+        bytes: &[u8],
+        format: PixelFormat,
+        color_space: ColorSpace,
+        premultiplied: bool,
+    ) -> Result<bool, RenderRuntimeError> {
+        if width == 0 || height == 0 {
+            return Ok(false);
+        }
+        if self.has_cached_image(image_id) {
+            return Ok(true);
+        }
+        let image_color_space = match color_space {
+            ColorSpace::Srgb => ImageColorSpace::Srgb,
+            ColorSpace::DisplayP3 => ImageColorSpace::DisplayP3,
+            ColorSpace::LinearSrgb => ImageColorSpace::LinearSrgb,
+            ColorSpace::LinearDisplayP3 => ImageColorSpace::LinearP3,
+            ColorSpace::Rec2020 | ColorSpace::ExtendedSrgb | ColorSpace::ExtendedLinearSrgb => {
+                return Ok(false);
+            }
+        };
+        let expected_len = usize::try_from(u64::from(width) * u64::from(height) * 4)
+            .map_err(|_| RenderRuntimeError::ExternalImage("cached image size overflow".into()))?;
+        if expected_len > CACHED_IMAGE_MAX_SINGLE_BYTES {
+            return Ok(false);
+        }
+        if bytes.len() != expected_len {
+            return Err(RenderRuntimeError::ExternalImage(format!(
+                "expected {expected_len} bytes for {}x{} cached image, got {}",
+                width,
+                height,
+                bytes.len()
+            )));
+        }
+        let (rgba_bytes, effective_premultiplied) = match format {
+            PixelFormat::Rgba8 => (bytes.to_vec(), premultiplied),
+            PixelFormat::Rgba8Unpremultiplied => (bytes.to_vec(), false),
+            PixelFormat::Bgra8 => {
+                let mut out = Vec::with_capacity(expected_len);
+                for px in bytes.as_chunks::<4>().0 {
+                    out.extend_from_slice(&[px[2], px[1], px[0], px[3]]);
+                }
+                (out, premultiplied)
+            }
+            PixelFormat::Bgrx8 => {
+                let mut out = Vec::with_capacity(expected_len);
+                for px in bytes.as_chunks::<4>().0 {
+                    out.extend_from_slice(&[px[2], px[1], px[0], 255]);
+                }
+                (out, true)
+            }
+            PixelFormat::Rgb10 | PixelFormat::Rgb10A8 | PixelFormat::Rgba16F => return Ok(false),
+        };
+        let (reply_tx, reply_rx) = mpsc::channel();
+        self.send_command(RenderCommand::RegisterCachedImage {
+            image_id,
+            width,
+            height,
+            rgba_bytes,
+            color_space: image_color_space,
+            premultiplied: effective_premultiplied,
+            reply: reply_tx,
+        })?;
+        reply_rx
+            .recv()
+            .map_err(|_| RenderRuntimeError::RenderThreadStopped)?
+    }
+
+    /// Removes `image_id` from Cherenkov's persistent GPU image cache.
+    pub fn unregister_cached_image(&self, image_id: u64) {
+        let (reply_tx, reply_rx) = mpsc::channel();
+        if self
+            .send_command(RenderCommand::UnregisterCachedImage {
+                image_id,
                 reply: reply_tx,
             })
             .is_ok()
@@ -1046,9 +1174,7 @@ impl RenderRuntime {
                 depth_or_array_layers: 1,
             },
         );
-        self.shared
-            .device
-            .poll(wgpu::PollType::wait_indefinitely())?;
+        self.shared.device.poll(wgpu::PollType::Poll)?;
         Ok(())
     }
 
@@ -1076,6 +1202,128 @@ impl RenderRuntime {
 
 const PRIMARY_SURFACE_CACHE_CAPACITY: usize = 16;
 const SCRATCH_SURFACE_CACHE_CAPACITY: usize = 8;
+const CACHED_IMAGE_MAX_ENTRIES: usize = 512;
+const CACHED_IMAGE_MAX_BYTES: usize = 128 * 1024 * 1024;
+const CACHED_IMAGE_MAX_SINGLE_BYTES: usize = 16 * 1024 * 1024;
+
+struct CachedImageEntry {
+    image: Image<CherenkovRgba8>,
+    bytes: usize,
+}
+
+struct CachedImageCache {
+    entries: HashMap<u64, CachedImageEntry>,
+    order: VecDeque<u64>,
+    total_bytes: usize,
+    shared_ids: Arc<Mutex<HashSet<u64>>>,
+}
+
+impl CachedImageCache {
+    fn new(shared_ids: Arc<Mutex<HashSet<u64>>>) -> Self {
+        Self {
+            entries: HashMap::new(),
+            order: VecDeque::new(),
+            total_bytes: 0,
+            shared_ids,
+        }
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.order.clear();
+        self.total_bytes = 0;
+        if let Ok(mut guard) = self.shared_ids.lock() {
+            guard.clear();
+        }
+    }
+
+    fn get_id(&self, image_id: u64) -> Option<ImageId> {
+        self.entries.get(&image_id).map(|entry| entry.image.id())
+    }
+
+    fn touch(&mut self, image_id: u64) {
+        if self.entries.contains_key(&image_id) {
+            if let Some(pos) = self.order.iter().position(|id| *id == image_id) {
+                self.order.remove(pos);
+            }
+            self.order.push_back(image_id);
+        }
+    }
+
+    fn remove(&mut self, image_id: u64) {
+        if let Some(entry) = self.entries.remove(&image_id) {
+            self.total_bytes = self.total_bytes.saturating_sub(entry.bytes);
+            if let Some(pos) = self.order.iter().position(|id| *id == image_id) {
+                self.order.remove(pos);
+            }
+            if let Ok(mut guard) = self.shared_ids.lock() {
+                guard.remove(&image_id);
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn insert(
+        &mut self,
+        engine: &Engine<Gpu>,
+        image_id: u64,
+        width: u32,
+        height: u32,
+        rgba_bytes: Vec<u8>,
+        color_space: ImageColorSpace,
+        premultiplied: bool,
+    ) -> Result<bool, RenderRuntimeError> {
+        if self.entries.contains_key(&image_id) {
+            self.touch(image_id);
+            return Ok(true);
+        }
+        let limits = engine.image_limits();
+        if width == 0
+            || height == 0
+            || width > limits.max_dimension
+            || height > limits.max_dimension
+        {
+            return Ok(false);
+        }
+        let byte_len = rgba_bytes.len();
+        if byte_len > CACHED_IMAGE_MAX_SINGLE_BYTES {
+            return Ok(false);
+        }
+        let mut data = ImageData::<CherenkovRgba8>::new(width, height, rgba_bytes)?;
+        data.color_space = color_space;
+        data.premultiplied = premultiplied;
+        let Ok(image) = engine.image(data) else {
+            return Ok(false);
+        };
+        while self.entries.len() >= CACHED_IMAGE_MAX_ENTRIES
+            || (self.total_bytes + byte_len > CACHED_IMAGE_MAX_BYTES && !self.order.is_empty())
+        {
+            if let Some(evicted_id) = self.order.pop_front()
+                && let Some(evicted) = self.entries.remove(&evicted_id)
+            {
+                self.total_bytes = self.total_bytes.saturating_sub(evicted.bytes);
+                if let Ok(mut guard) = self.shared_ids.lock() {
+                    guard.remove(&evicted_id);
+                }
+            } else {
+                break;
+            }
+        }
+        self.entries.insert(
+            image_id,
+            CachedImageEntry {
+                image,
+                bytes: byte_len,
+            },
+        );
+        self.order.push_back(image_id);
+        self.total_bytes += byte_len;
+        if let Ok(mut guard) = self.shared_ids.lock() {
+            guard.insert(image_id);
+        }
+        Ok(true)
+    }
+}
 
 type SurfaceCacheKey = (BlendSpace, (u32, u32));
 
@@ -1164,6 +1412,7 @@ struct RenderWorker {
     engine: Engine<Gpu>,
     presenter: Presenter,
     fonts: HashMap<u64, Font>,
+    cached_images: CachedImageCache,
     blur_filters: HashMap<u32, Filter>,
     primary_surfaces: SurfaceCache,
     scratch_surfaces: SurfaceCache,
@@ -1190,7 +1439,10 @@ struct PresentationPipelines {
 }
 
 impl RenderWorker {
-    fn new(shared: SharedDevice) -> Result<Self, RenderRuntimeError> {
+    fn new(
+        shared: SharedDevice,
+        cached_image_ids: Arc<Mutex<HashSet<u64>>>,
+    ) -> Result<Self, RenderRuntimeError> {
         let engine = Engine::<Gpu>::new(GpuConfig {
             device: Some(shared.clone()),
             ..Default::default()
@@ -1247,6 +1499,7 @@ impl RenderWorker {
             engine,
             presenter,
             fonts: HashMap::new(),
+            cached_images: CachedImageCache::new(cached_image_ids),
             blur_filters: HashMap::new(),
             primary_surfaces: SurfaceCache::new(PRIMARY_SURFACE_CACHE_CAPACITY),
             scratch_surfaces: SurfaceCache::new(SCRATCH_SURFACE_CACHE_CAPACITY),
@@ -1277,6 +1530,30 @@ impl RenderWorker {
                 }
                 RenderCommand::UnregisterFont { font_id, reply } => {
                     self.fonts.remove(&font_id);
+                    let _ = reply.send(());
+                }
+                RenderCommand::RegisterCachedImage {
+                    image_id,
+                    width,
+                    height,
+                    rgba_bytes,
+                    color_space,
+                    premultiplied,
+                    reply,
+                } => {
+                    let result = self.cached_images.insert(
+                        &self.engine,
+                        image_id,
+                        width,
+                        height,
+                        rgba_bytes,
+                        color_space,
+                        premultiplied,
+                    );
+                    let _ = reply.send(result);
+                }
+                RenderCommand::UnregisterCachedImage { image_id, reply } => {
+                    self.cached_images.remove(image_id);
                     let _ = reply.send(());
                 }
                 RenderCommand::Render {
@@ -1330,6 +1607,7 @@ impl RenderWorker {
         self.primary_surfaces.clear();
         self.scratch_surfaces.clear();
         self.fonts.clear();
+        self.cached_images.clear();
         self.blur_filters.clear();
         self.engine.shutdown_and_join();
     }
@@ -1379,7 +1657,10 @@ impl RenderWorker {
 
         let filtered_textures = self.evaluate_filtered_images(&submission.filtered_images)?;
 
-        let backdrop = if preserve_contents {
+        let overwrite = analyze_program_overwrite(&submission.program.ops, target_size);
+        let effective_preserve =
+            preserve_contents && matches!(overwrite, ProgramOverwrite::Partial);
+        let backdrop = if effective_preserve {
             let snapshot = self.snapshot_texture(target, target_size, target.format());
             let source_kind = source_kind_for_preserved(target_format, output_space);
             Some(BackdropSource {
@@ -1390,8 +1671,19 @@ impl RenderWorker {
             None
         };
 
+        let stripped_program;
+        let program_to_render =
+            if backdrop.is_none() && matches!(overwrite, ProgramOverwrite::LeadingFullClear) {
+                stripped_program = SceneProgram {
+                    ops: strip_leading_full_clear(&submission.program.ops, target_size),
+                };
+                &stripped_program
+            } else {
+                &submission.program
+            };
+
         let rendered = self.render_program_to_surface(
-            &submission.program,
+            program_to_render,
             target_size,
             storage_space,
             backdrop,
@@ -1868,11 +2160,13 @@ impl RenderWorker {
         let shared_device = &self.shared.device;
         let engine = &self.engine;
         let fonts = &self.fonts;
+        let cached_images = &self.cached_images;
         let external_sampler = &self.external_sampler;
         let mut ctx = LoweringContext {
             device: shared_device,
             engine,
             fonts,
+            cached_images,
             blur_map: &blur_map,
             external_sampler,
             filtered_textures: &[],
@@ -2013,8 +2307,9 @@ impl RenderWorker {
             blur_map.insert(sigma.to_bits(), id);
         }
 
-        // Validate all glyph run font ids up front so lowering is infallible.
+        // Validate all glyph run font ids and cached image ids up front so lowering is infallible.
         validate_fonts(ops, &self.fonts)?;
+        validate_cached_images(ops, &mut self.cached_images)?;
 
         let dims = (size.width.get(), size.height.get());
         let surface_map = if use_scratch_surface {
@@ -2036,12 +2331,14 @@ impl RenderWorker {
         let shared_device = &self.shared.device;
         let engine = &self.engine;
         let fonts = &self.fonts;
+        let cached_images = &self.cached_images;
         let external_sampler = &self.external_sampler;
 
         let mut ctx = LoweringContext {
             device: shared_device,
             engine,
             fonts,
+            cached_images,
             blur_map: &blur_map,
             external_sampler,
             filtered_textures,
@@ -2085,7 +2382,7 @@ impl RenderWorker {
                     tx[root].content(Picture::record(|_| {}));
                 }
             } else if is_pure_vector_slice(ops) && new_root_children.is_empty() {
-                let picture = record_vector_ops(ops, ctx.fonts, ctx.blur_map);
+                let picture = record_vector_ops(ops, ctx.fonts, ctx.cached_images, ctx.blur_map);
                 tx[root].content(picture);
             } else {
                 lower_ops_into_layer(
@@ -2806,6 +3103,13 @@ fn op_effective_clips_for_multipass(
         } if blend.is_destructive() => {
             clips.push(shape.transformed(active_transform * *transform));
         }
+        SceneOp::CachedImage {
+            clip,
+            blend: SceneBlend::Native(b),
+            ..
+        } if b.is_destructive() => {
+            clips.push(clip.transformed(active_transform));
+        }
         SceneOp::ExternalImage { clip, .. } => {
             clips.push(clip.transformed(active_transform));
         }
@@ -2852,6 +3156,10 @@ fn program_needs_multipass(
         | SceneOp::GlyphRun { blend, .. } => {
             let clips = op_effective_clips_for_multipass(op, active_clips, active_transform);
             op_needs_clipped_multipass(SceneBlend::Native(*blend), &clips, false)
+        }
+        SceneOp::CachedImage { blend, .. } => {
+            let clips = op_effective_clips_for_multipass(op, active_clips, active_transform);
+            op_needs_clipped_multipass(*blend, &clips, false)
         }
         SceneOp::ExternalImage { blend, .. }
         | SceneOp::ExternalPatternStroke { blend, .. }
@@ -2991,6 +3299,30 @@ fn flatten_multipass(
                     chunks.push(MultipassChunk::Normal(Box::new(wrapped)));
                 }
             }
+            SceneOp::CachedImage { blend, .. } => {
+                let clips = op_effective_clips_for_multipass(op, active_clips, active_transform);
+                if *blend == SceneBlend::PlusDarker {
+                    let normal_op = with_normal_blend(op);
+                    chunks.push(MultipassChunk::PlusDarker {
+                        clips: active_clips.to_vec(),
+                        transform: active_transform,
+                        children: vec![normal_op],
+                    });
+                } else if op_needs_clipped_multipass(*blend, &clips, false) {
+                    let unclipped = wrap_single_in_transform(active_transform, op.clone());
+                    chunks.push(MultipassChunk::MultiClipDestructive {
+                        clips,
+                        unclipped_op: Box::new(unclipped),
+                    });
+                } else {
+                    let wrapped = wrap_single_in_clips_and_transform(
+                        active_clips,
+                        active_transform,
+                        op.clone(),
+                    );
+                    chunks.push(MultipassChunk::Normal(Box::new(wrapped)));
+                }
+            }
             SceneOp::ExternalImage { blend, .. }
             | SceneOp::ExternalPatternStroke { blend, .. }
             | SceneOp::FilteredImage { blend, .. } => {
@@ -3033,7 +3365,8 @@ fn flatten_multipass(
 fn with_normal_blend(op: &SceneOp) -> SceneOp {
     let mut cloned = op.clone();
     match &mut cloned {
-        SceneOp::ExternalImage { blend, .. }
+        SceneOp::CachedImage { blend, .. }
+        | SceneOp::ExternalImage { blend, .. }
         | SceneOp::ExternalPatternStroke { blend, .. }
         | SceneOp::FilteredImage { blend, .. } => {
             *blend = SceneBlend::Native(BlendMode::Normal);
@@ -3130,12 +3463,188 @@ fn validate_fonts(ops: &[SceneOp], fonts: &HashMap<u64, Font>) -> Result<(), Ren
     Ok(())
 }
 
+fn validate_cached_images(
+    ops: &[SceneOp],
+    cached_images: &mut CachedImageCache,
+) -> Result<(), RenderRuntimeError> {
+    for op in ops {
+        match op {
+            SceneOp::CachedImage { image_id, .. } => {
+                if cached_images.get_id(*image_id).is_none() {
+                    return Err(RenderRuntimeError::InvalidCachedImage(*image_id));
+                }
+                cached_images.touch(*image_id);
+            }
+            SceneOp::Clip { children, .. }
+            | SceneOp::Transform { children, .. }
+            | SceneOp::Group { children, .. }
+            | SceneOp::ImageMask { children, .. } => {
+                validate_cached_images(children, cached_images)?;
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ProgramOverwrite {
+    Partial,
+    LeadingFullClear,
+    FullOpaqueFill,
+}
+
+fn axis_aligned_rect_covers(shape: &SceneShape, transform: Affine, target: Rect) -> bool {
+    let SceneShape::Rect(rect) = shape else {
+        return false;
+    };
+    let coeffs = transform.as_coeffs();
+    if coeffs[1].abs() > 1e-6 || coeffs[2].abs() > 1e-6 {
+        return false;
+    }
+    let normalized = rect.abs();
+    let p0 = transform * kurbo::Point::new(normalized.x0, normalized.y0);
+    let p1 = transform * kurbo::Point::new(normalized.x1, normalized.y1);
+    let covered = Rect::new(
+        p0.x.min(p1.x),
+        p0.y.min(p1.y),
+        p0.x.max(p1.x),
+        p0.y.max(p1.y),
+    );
+    rect_contains_rect(covered, target)
+}
+
+fn paint_is_opaque(paint: &Paint) -> bool {
+    match paint {
+        Paint::Solid(color) => color.components[3] >= 1.0 - 1e-6,
+        _ => false,
+    }
+}
+
+fn analyze_ops_overwrite(
+    ops: &[SceneOp],
+    active_transform: Affine,
+    target: Rect,
+) -> ProgramOverwrite {
+    let Some(first) = ops.first() else {
+        return ProgramOverwrite::Partial;
+    };
+    match first {
+        SceneOp::Clear { shape, transform } => {
+            if axis_aligned_rect_covers(shape, active_transform * *transform, target) {
+                ProgramOverwrite::LeadingFullClear
+            } else {
+                ProgramOverwrite::Partial
+            }
+        }
+        SceneOp::Fill {
+            shape,
+            transform,
+            paint,
+            blend,
+        } => {
+            if *blend == BlendMode::Normal
+                && paint_is_opaque(paint)
+                && axis_aligned_rect_covers(shape, active_transform * *transform, target)
+            {
+                ProgramOverwrite::FullOpaqueFill
+            } else {
+                ProgramOverwrite::Partial
+            }
+        }
+        SceneOp::Clip { shape, children } => {
+            if axis_aligned_rect_covers(shape, active_transform, target) {
+                analyze_ops_overwrite(children, active_transform, target)
+            } else {
+                ProgramOverwrite::Partial
+            }
+        }
+        SceneOp::Transform {
+            transform,
+            children,
+        } => analyze_ops_overwrite(children, active_transform * *transform, target),
+        _ => ProgramOverwrite::Partial,
+    }
+}
+
+fn analyze_program_overwrite(ops: &[SceneOp], size: RenderSize) -> ProgramOverwrite {
+    let target = Rect::new(
+        0.0,
+        0.0,
+        f64::from(size.width.get()),
+        f64::from(size.height.get()),
+    );
+    analyze_ops_overwrite(ops, Affine::IDENTITY, target)
+}
+
+fn strip_leading_full_clear_ops(
+    ops: &[SceneOp],
+    active_transform: Affine,
+    target: Rect,
+) -> Vec<SceneOp> {
+    let Some((first, rest)) = ops.split_first() else {
+        return Vec::new();
+    };
+    match first {
+        SceneOp::Clear { shape, transform }
+            if axis_aligned_rect_covers(shape, active_transform * *transform, target) =>
+        {
+            rest.to_vec()
+        }
+        SceneOp::Clip { shape, children }
+            if axis_aligned_rect_covers(shape, active_transform, target) =>
+        {
+            let stripped_children =
+                strip_leading_full_clear_ops(children, active_transform, target);
+            let mut out = Vec::with_capacity(ops.len());
+            if !stripped_children.is_empty() {
+                out.push(SceneOp::Clip {
+                    shape: shape.clone(),
+                    children: stripped_children,
+                });
+            }
+            out.extend_from_slice(rest);
+            out
+        }
+        SceneOp::Transform {
+            transform,
+            children,
+        } => {
+            let stripped_children =
+                strip_leading_full_clear_ops(children, active_transform * *transform, target);
+            let mut out = Vec::with_capacity(ops.len());
+            if !stripped_children.is_empty() {
+                out.push(SceneOp::Transform {
+                    transform: *transform,
+                    children: stripped_children,
+                });
+            }
+            out.extend_from_slice(rest);
+            out
+        }
+        _ => ops.to_vec(),
+    }
+}
+
+fn strip_leading_full_clear(ops: &[SceneOp], size: RenderSize) -> Vec<SceneOp> {
+    let target = Rect::new(
+        0.0,
+        0.0,
+        f64::from(size.width.get()),
+        f64::from(size.height.get()),
+    );
+    strip_leading_full_clear_ops(ops, Affine::IDENTITY, target)
+}
+
 fn is_pure_vector_op(op: &SceneOp) -> bool {
     match op {
         SceneOp::Shadow { .. } => true,
         SceneOp::Fill { blend, .. }
         | SceneOp::Stroke { blend, .. }
         | SceneOp::GlyphRun { blend, .. } => *blend == BlendMode::Normal,
+        SceneOp::CachedImage { blend, .. } => {
+            matches!(blend, SceneBlend::Native(BlendMode::Normal))
+        }
         SceneOp::Clip { children, .. } | SceneOp::Transform { children, .. } => {
             is_pure_vector_slice(children)
         }
@@ -3161,15 +3670,17 @@ fn is_pure_vector_slice(ops: &[SceneOp]) -> bool {
 fn record_vector_ops(
     ops: &[SceneOp],
     fonts: &HashMap<u64, Font>,
+    cached_images: &CachedImageCache,
     blur_map: &HashMap<u32, FilterId>,
 ) -> Picture {
     Picture::record(|r| {
         for op in ops {
-            record_vector_op(r, op, false, fonts, blur_map);
+            record_vector_op(r, op, false, fonts, cached_images, blur_map);
         }
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn record_vector_ops_in_clips(
     r: &mut StaticRecorder,
     ops: &[SceneOp],
@@ -3177,6 +3688,7 @@ fn record_vector_ops_in_clips(
     in_curved_clip: bool,
     transform: Affine,
     fonts: &HashMap<u64, Font>,
+    cached_images: &CachedImageCache,
     blur_map: &HashMap<u32, FilterId>,
 ) {
     if let Some((first, rest)) = clips.split_first() {
@@ -3186,7 +3698,16 @@ fn record_vector_ops_in_clips(
             // never merges a ClipMask onto the curved analytic DeviceClip and
             // clobbers its aspect/exponent fields.
             r.group(Group::new(), |r| {
-                record_vector_ops_in_clips(r, ops, rest, false, transform, fonts, blur_map);
+                record_vector_ops_in_clips(
+                    r,
+                    ops,
+                    rest,
+                    false,
+                    transform,
+                    fonts,
+                    cached_images,
+                    blur_map,
+                );
                 r.group(Group::new().blend(BlendMode::DestIn), |r| {
                     record_shape_fill(r, first, Paint::Solid(WorkingColor::WHITE));
                 });
@@ -3194,17 +3715,26 @@ fn record_vector_ops_in_clips(
         } else {
             let next_curved = in_curved_clip || is_curved_analytic_clip(first);
             record_shape_clip(r, first, |r| {
-                record_vector_ops_in_clips(r, ops, rest, next_curved, transform, fonts, blur_map);
+                record_vector_ops_in_clips(
+                    r,
+                    ops,
+                    rest,
+                    next_curved,
+                    transform,
+                    fonts,
+                    cached_images,
+                    blur_map,
+                );
             });
         }
     } else if transform == Affine::IDENTITY {
         for op in ops {
-            record_vector_op(r, op, in_curved_clip, fonts, blur_map);
+            record_vector_op(r, op, in_curved_clip, fonts, cached_images, blur_map);
         }
     } else {
         r.transform(transform, |r| {
             for op in ops {
-                record_vector_op(r, op, in_curved_clip, fonts, blur_map);
+                record_vector_op(r, op, in_curved_clip, fonts, cached_images, blur_map);
             }
         });
     }
@@ -3215,10 +3745,20 @@ fn record_vector_ops_with_context(
     clips: &[SceneShape],
     transform: Affine,
     fonts: &HashMap<u64, Font>,
+    cached_images: &CachedImageCache,
     blur_map: &HashMap<u32, FilterId>,
 ) -> Picture {
     Picture::record(|r| {
-        record_vector_ops_in_clips(r, ops, clips, false, transform, fonts, blur_map);
+        record_vector_ops_in_clips(
+            r,
+            ops,
+            clips,
+            false,
+            transform,
+            fonts,
+            cached_images,
+            blur_map,
+        );
     })
 }
 
@@ -3239,6 +3779,7 @@ fn contains_unisolated_blend(ops: &[SceneOp]) -> bool {
         | SceneOp::GlyphRun { blend, .. } => *blend != BlendMode::Normal,
         SceneOp::Clear { .. } | SceneOp::ClearStroke { .. } => true,
         SceneOp::Group { blend, .. }
+        | SceneOp::CachedImage { blend, .. }
         | SceneOp::ExternalImage { blend, .. }
         | SceneOp::ExternalPatternStroke { blend, .. }
         | SceneOp::FilteredImage { blend, .. } => !blend.is_default(),
@@ -3265,6 +3806,7 @@ fn contains_nested_clip_or_gpu_content(ops: &[SceneOp]) -> bool {
         | SceneOp::Stroke { .. }
         | SceneOp::Shadow { .. }
         | SceneOp::GlyphRun { .. }
+        | SceneOp::CachedImage { .. }
         | SceneOp::Clear { .. }
         | SceneOp::ClearStroke { .. } => false,
     })
@@ -3464,6 +4006,7 @@ fn record_vector_op(
     op: &SceneOp,
     in_curved_clip: bool,
     fonts: &HashMap<u64, Font>,
+    cached_images: &CachedImageCache,
     blur_map: &HashMap<u32, FilterId>,
 ) {
     match op {
@@ -3615,7 +4158,7 @@ fn record_vector_op(
         } => {
             r.transform(*transform, |r| {
                 for child in children {
-                    record_vector_op(r, child, in_curved_clip, fonts, blur_map);
+                    record_vector_op(r, child, in_curved_clip, fonts, cached_images, blur_map);
                 }
             });
         }
@@ -3623,7 +4166,7 @@ fn record_vector_op(
             if in_curved_clip && matches!(shape, SceneShape::Path { .. }) {
                 r.group(Group::new(), |r| {
                     for child in children {
-                        record_vector_op(r, child, false, fonts, blur_map);
+                        record_vector_op(r, child, false, fonts, cached_images, blur_map);
                     }
                     r.group(Group::new().blend(BlendMode::DestIn), |r| {
                         record_shape_fill(r, shape, Paint::Solid(WorkingColor::WHITE));
@@ -3633,7 +4176,7 @@ fn record_vector_op(
                 let next_curved = in_curved_clip || is_curved_analytic_clip(shape);
                 record_shape_clip(r, shape, |r| {
                     for child in children {
-                        record_vector_op(r, child, next_curved, fonts, blur_map);
+                        record_vector_op(r, child, next_curved, fonts, cached_images, blur_map);
                     }
                 });
             }
@@ -3654,9 +4197,37 @@ fn record_vector_op(
             let child_curved = if isolates { false } else { in_curved_clip };
             r.group(group, |r| {
                 for child in children {
-                    record_vector_op(r, child, child_curved, fonts, blur_map);
+                    record_vector_op(r, child, child_curved, fonts, cached_images, blur_map);
                 }
             });
+        }
+        SceneOp::CachedImage {
+            image_id,
+            clip,
+            image_to_device,
+            extend_x,
+            extend_y,
+            sampling,
+            alpha,
+            blend: SceneBlend::Native(BlendMode::Normal),
+        } => {
+            let cherenkov_id = cached_images
+                .get_id(*image_id)
+                .expect("cached image_id was validated before recording");
+            let paint = Paint::Image(ImagePattern {
+                image: cherenkov_id,
+                transform: *image_to_device,
+                extend_x: *extend_x,
+                extend_y: *extend_y,
+                sampling: *sampling,
+            });
+            if *alpha < 1.0 - 1e-6 {
+                r.group(Group::new().opacity(*alpha), |r| {
+                    record_shape_fill(r, clip, paint);
+                });
+            } else {
+                record_shape_fill(r, clip, paint);
+            }
         }
         _ => unreachable!("non-vector SceneOp reached record_vector_op"),
     }
@@ -3666,6 +4237,7 @@ struct LoweringContext<'a> {
     device: &'a wgpu::Device,
     engine: &'a Engine<Gpu>,
     fonts: &'a HashMap<u64, Font>,
+    cached_images: &'a CachedImageCache,
     blur_map: &'a HashMap<u32, FilterId>,
     external_sampler: &'a Arc<ExternalSamplePipeline>,
     filtered_textures: &'a [wgpu::Texture],
@@ -4064,7 +4636,12 @@ fn lower_ops_into_layer(
                 index += 1;
             }
             let picture = if active_clips.is_empty() && active_transform == Affine::IDENTITY {
-                record_vector_ops(&ops[start..index], ctx.fonts, ctx.blur_map)
+                record_vector_ops(
+                    &ops[start..index],
+                    ctx.fonts,
+                    ctx.cached_images,
+                    ctx.blur_map,
+                )
             } else {
                 let SimplifiedClips::Shapes(shapes) = simplify_clips(active_clips) else {
                     continue;
@@ -4074,6 +4651,7 @@ fn lower_ops_into_layer(
                     &shapes,
                     active_transform,
                     ctx.fonts,
+                    ctx.cached_images,
                     ctx.blur_map,
                 )
             };
@@ -4482,6 +5060,56 @@ fn lower_ops_into_layer(
                     );
                 }
             }
+            SceneOp::CachedImage {
+                image_id,
+                clip,
+                image_to_device,
+                extend_x,
+                extend_y,
+                sampling,
+                alpha,
+                blend: SceneBlend::Native(blend),
+            } => {
+                let cherenkov_id = ctx
+                    .cached_images
+                    .get_id(*image_id)
+                    .expect("cached image_id was validated before lowering");
+                let total_transform = active_transform * *image_to_device;
+                let device_clip = clip.transformed(active_transform);
+                let paint = Paint::Image(ImagePattern {
+                    image: cherenkov_id,
+                    transform: total_transform,
+                    extend_x: *extend_x,
+                    extend_y: *extend_y,
+                    sampling: *sampling,
+                });
+                let picture = Picture::record(|r| {
+                    record_shape_fill(r, &device_clip, paint);
+                });
+                let mut effective_clips = active_clips.to_vec();
+                if blend.is_destructive() {
+                    effective_clips.push(device_clip);
+                }
+                emit_blended_layer(
+                    surface,
+                    tx,
+                    parent,
+                    &BlendedLayerSpec {
+                        blend: *blend,
+                        opacity: *alpha,
+                        blur_sigma: None,
+                        clips: &effective_clips,
+                        inner_blends: false,
+                        allow_direct_clip_on_normal: true,
+                        is_gpu_content: false,
+                    },
+                    ctx,
+                    parent_children,
+                    |_surface, tx, target, _ctx, _nested| {
+                        tx[target].content(picture);
+                    },
+                );
+            }
             SceneOp::ExternalImage {
                 image,
                 clip,
@@ -4497,14 +5125,79 @@ fn lower_ops_into_layer(
                 let mut effective_clips = Vec::with_capacity(active_clips.len() + 1);
                 effective_clips.extend_from_slice(active_clips);
                 effective_clips.push(clip.transformed(active_transform));
+                let SimplifiedClips::Shapes(simplified_clips) = simplify_clips(&effective_clips)
+                else {
+                    index += 1;
+                    continue;
+                };
                 let imported = import_external_image(ctx.device, image);
                 let bilinear = *interpolation_quality != 1 && *interpolation_quality != 3;
+                let total_image_to_device = active_transform * *image_to_device;
+
+                // Bound non-destructive ExternalImage GpuProducers to the clipped
+                // device bounding box so small canvases/sprites avoid full-surface
+                // fragment shading.
+                let mut producer_origin = (0_u32, 0_u32);
+                let mut producer_size = ctx.size;
+                if !blend.is_destructive() {
+                    let target_rect =
+                        Rect::new(0.0, 0.0, f64::from(ctx.size.0), f64::from(ctx.size.1));
+                    let mut tight = target_rect;
+                    for shape in &simplified_clips {
+                        tight = tight.intersect(shape_bounding_box(shape));
+                    }
+                    if tight.width() <= 0.0 || tight.height() <= 0.0 {
+                        index += 1;
+                        continue;
+                    }
+                    let x0 = tight
+                        .x0
+                        .floor()
+                        .clamp(0.0, f64::from(ctx.size.0))
+                        .to_u32()
+                        .unwrap_or(0);
+                    let y0 = tight
+                        .y0
+                        .floor()
+                        .clamp(0.0, f64::from(ctx.size.1))
+                        .to_u32()
+                        .unwrap_or(0);
+                    let x1 = tight
+                        .x1
+                        .ceil()
+                        .clamp(0.0, f64::from(ctx.size.0))
+                        .to_u32()
+                        .unwrap_or(ctx.size.0);
+                    let y1 = tight
+                        .y1
+                        .ceil()
+                        .clamp(0.0, f64::from(ctx.size.1))
+                        .to_u32()
+                        .unwrap_or(ctx.size.1);
+                    let w = x1.saturating_sub(x0);
+                    let h = y1.saturating_sub(y0);
+                    if w == 0 || h == 0 {
+                        index += 1;
+                        continue;
+                    }
+                    producer_origin = (x0, y0);
+                    producer_size = (w, h);
+                }
+
+                let shifted_transform = if producer_origin == (0, 0) {
+                    total_image_to_device
+                } else {
+                    Affine::translate((
+                        -f64::from(producer_origin.0),
+                        -f64::from(producer_origin.1),
+                    )) * total_image_to_device
+                };
                 let producer = make_fullscreen_sample_producer(
                     ctx.engine,
                     ctx.external_sampler,
                     imported.texture().clone(),
                     source_kind_for_external(image.format),
-                    active_transform * *image_to_device,
+                    shifted_transform,
                     *src_rect,
                     *cell_size,
                     *repeat_x,
@@ -4520,15 +5213,27 @@ fn lower_ops_into_layer(
                         blend: *blend,
                         opacity: 1.0,
                         blur_sigma: None,
-                        clips: &effective_clips,
+                        clips: &simplified_clips,
                         inner_blends: false,
                         allow_direct_clip_on_normal: true,
                         is_gpu_content: true,
                     },
                     ctx,
                     parent_children,
-                    |_surface, tx, target, ctx, _nested| {
-                        tx[target].content(producer.at(ctx.size));
+                    |surface, tx, target, ctx, nested| {
+                        if producer_origin == (0, 0) {
+                            tx[target].content(producer.at(producer_size));
+                        } else {
+                            let placed = surface.layer();
+                            tx[&placed]
+                                .transform(Affine::translate((
+                                    f64::from(producer_origin.0),
+                                    f64::from(producer_origin.1),
+                                )))
+                                .content(producer.at(producer_size));
+                            tx[target].push(&placed);
+                            nested.push(placed);
+                        }
                         ctx.producers.push(producer);
                     },
                 );
@@ -10152,6 +10857,196 @@ mod tests {
             px(32, 32),
             [255, 255, 255, 255],
             "nested brightness(0) + invert(100%) must render white"
+        );
+    }
+
+    #[test]
+    fn cached_image_batches_as_pure_vector_and_renders_exact_pixels() {
+        use super::is_pure_vector_slice;
+        use crate::scene::{CachedImageDraw, Transform2d};
+
+        let mut runtime = RenderRuntime::new().expect("create GPU runtime");
+        let size = RenderSize {
+            width: NonZeroU32::new(64).expect("nonzero width"),
+            height: NonZeroU32::new(64).expect("nonzero height"),
+        };
+        let target = PageTexture::new(runtime.device(), size, Some("cached-image-test"));
+
+        // 2x2 BGRA8 image: top-left red (B=0,G=0,R=255,A=255), top-right green, bottom-left blue, bottom-right yellow.
+        let bgra_pixels: [u8; 16] = [
+            0, 0, 255, 255, 0, 255, 0, 255, 255, 0, 0, 255, 0, 255, 255, 255,
+        ];
+        assert!(!runtime.has_cached_image(42));
+        assert!(
+            runtime
+                .register_cached_image(
+                    42,
+                    2,
+                    2,
+                    &bgra_pixels,
+                    PixelFormat::Bgra8,
+                    ColorSpace::Srgb,
+                    true,
+                )
+                .expect("register cached BGRA8 image")
+        );
+        assert!(runtime.has_cached_image(42));
+
+        let mut scene = CherenkovScene::new(PageExtent::new(64.0, 64.0).expect("page extent"));
+        scene.fill_rect_with_color(
+            Rect::new(0.0, 0.0, 64.0, 64.0),
+            Rgba8 {
+                red: 255,
+                green: 255,
+                blue: 255,
+                alpha: 255,
+            },
+        );
+        // Scale 2x2 image to 20x20 at (10, 10) with nearest sampling.
+        scene.draw_cached_image(CachedImageDraw {
+            image_id: 42,
+            destination: Rect::new(10.0, 10.0, 30.0, 30.0),
+            image_transform: Transform2d {
+                a: 10.0,
+                b: 0.0,
+                c: 0.0,
+                d: 10.0,
+                e: 10.0,
+                f: 10.0,
+            },
+            interpolation_quality: 1,
+            composite_operator: 2,
+            blend_mode: 1,
+            is_opaque: true,
+        });
+        let submission = scene.finish_submission();
+        assert!(
+            is_pure_vector_slice(&submission.program.ops),
+            "Normal-blend CachedImage must batch inside the pure vector Picture path"
+        );
+
+        runtime
+            .render(&submission, &target, PixelFormat::Rgba8, false)
+            .expect("render cached image");
+        let pixels = readback_rgba8(runtime.device(), runtime.queue(), &target);
+        let px = |x: usize, y: usize| -> [u8; 4] {
+            let i = (y * 64 + x) * 4;
+            [pixels[i], pixels[i + 1], pixels[i + 2], pixels[i + 3]]
+        };
+        assert_eq!(px(15, 15), [255, 0, 0, 255], "top-left quadrant red");
+        assert_eq!(px(25, 15), [0, 255, 0, 255], "top-right quadrant green");
+        assert_eq!(px(15, 25), [0, 0, 255, 255], "bottom-left quadrant blue");
+        assert_eq!(
+            px(25, 25),
+            [255, 255, 0, 255],
+            "bottom-right quadrant yellow"
+        );
+        assert_eq!(px(2, 2), [255, 255, 255, 255], "outside remains white");
+
+        runtime.unregister_cached_image(42);
+        assert!(!runtime.has_cached_image(42));
+    }
+
+    #[test]
+    fn leading_full_clear_and_opaque_fill_skip_backdrop_and_render_exact_pixels() {
+        use super::{ProgramOverwrite, analyze_program_overwrite};
+        let mut runtime = RenderRuntime::new().expect("create GPU runtime");
+        let size = RenderSize {
+            width: NonZeroU32::new(64).expect("nonzero width"),
+            height: NonZeroU32::new(64).expect("nonzero height"),
+        };
+        let target = PageTexture::new(runtime.device(), size, Some("overwrite-elision-test"));
+
+        // Frame 1: fill entire target solid red.
+        let mut frame1 = CherenkovScene::new(PageExtent::new(64.0, 64.0).expect("page extent"));
+        frame1.fill_rect_with_color(
+            Rect::new(0.0, 0.0, 64.0, 64.0),
+            Rgba8 {
+                red: 255,
+                green: 0,
+                blue: 0,
+                alpha: 255,
+            },
+        );
+        runtime
+            .render(
+                &frame1.finish_submission(),
+                &target,
+                PixelFormat::Rgba8,
+                false,
+            )
+            .expect("render red frame");
+
+        // Frame 2: preserve_contents=true, but starts with full clear_rect + small green rect.
+        let mut frame2 = CherenkovScene::new(PageExtent::new(64.0, 64.0).expect("page extent"));
+        frame2.clear_rect(Rect::new(0.0, 0.0, 64.0, 64.0));
+        frame2.fill_rect_with_color(
+            Rect::new(20.0, 20.0, 44.0, 44.0),
+            Rgba8 {
+                red: 0,
+                green: 200,
+                blue: 0,
+                alpha: 255,
+            },
+        );
+        let sub2 = frame2.finish_submission();
+        assert_eq!(
+            analyze_program_overwrite(&sub2.program.ops, size),
+            ProgramOverwrite::LeadingFullClear
+        );
+        runtime
+            .render(&sub2, &target, PixelFormat::Rgba8, true)
+            .expect("render leading full clear frame");
+        let pixels2 = readback_rgba8(runtime.device(), runtime.queue(), &target);
+        let px2 = |x: usize, y: usize| -> [u8; 4] {
+            let i = (y * 64 + x) * 4;
+            [pixels2[i], pixels2[i + 1], pixels2[i + 2], pixels2[i + 3]]
+        };
+        assert_eq!(
+            px2(4, 4),
+            [0, 0, 0, 0],
+            "cleared region must be transparent"
+        );
+        assert_eq!(
+            px2(32, 32),
+            [0, 200, 0, 255],
+            "green rect must render cleanly"
+        );
+
+        // Frame 3: preserve_contents=true, starts with full opaque blue fill inside full clip.
+        let mut frame3 = CherenkovScene::new(PageExtent::new(64.0, 64.0).expect("page extent"));
+        frame3.clip_rect(Rect::new(0.0, 0.0, 64.0, 64.0));
+        frame3.fill_rect_with_color(
+            Rect::new(0.0, 0.0, 64.0, 64.0),
+            Rgba8 {
+                red: 0,
+                green: 40,
+                blue: 220,
+                alpha: 255,
+            },
+        );
+        let sub3 = frame3.finish_submission();
+        assert_eq!(
+            analyze_program_overwrite(&sub3.program.ops, size),
+            ProgramOverwrite::FullOpaqueFill
+        );
+        runtime
+            .render(&sub3, &target, PixelFormat::Rgba8, true)
+            .expect("render leading opaque fill frame");
+        let pixels3 = readback_rgba8(runtime.device(), runtime.queue(), &target);
+        let px3 = |x: usize, y: usize| -> [u8; 4] {
+            let i = (y * 64 + x) * 4;
+            [pixels3[i], pixels3[i + 1], pixels3[i + 2], pixels3[i + 3]]
+        };
+        assert_eq!(
+            px3(4, 4),
+            [0, 40, 220, 255],
+            "opaque fill must cover entire target"
+        );
+        assert_eq!(
+            px3(32, 32),
+            [0, 40, 220, 255],
+            "opaque fill must overwrite previous green"
         );
     }
 }
