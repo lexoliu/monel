@@ -11,7 +11,7 @@ use std::{
     path::PathBuf,
     sync::{
         Arc, Condvar, Mutex, OnceLock,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
 };
 
@@ -490,6 +490,7 @@ mod ffi {
         fn prewarm_renderer_runtime();
         #[allow(clippy::unnecessary_box_returns)]
         fn new_renderer_bridge() -> Box<RendererBridge>;
+        fn bridge_id(self: &RendererBridge) -> u64;
         fn max_texture_dimension_2d(self: &RendererBridge) -> u32;
         fn register_font(self: &RendererBridge, font_id: u64, data: &[u8], face_index: u32)
         -> bool;
@@ -771,10 +772,16 @@ pub struct SceneBridge {
 /// renderer. Sharing one runtime across `RemoteRenderingBackend` instances
 /// avoids recompiling GPU shader pipelines on every cross-origin navigation.
 pub struct RendererBridge {
+    bridge_id: u64,
     runtime: Arc<RenderRuntime>,
 }
 
 static SHARED_RENDER_RUNTIME: OnceLock<Arc<RenderRuntime>> = OnceLock::new();
+static NEXT_RENDERER_BRIDGE_ID: AtomicU64 = AtomicU64::new(1);
+
+fn next_renderer_bridge_id() -> u64 {
+    NEXT_RENDERER_BRIDGE_ID.fetch_add(1, Ordering::Relaxed)
+}
 
 fn shared_render_runtime() -> Arc<RenderRuntime> {
     Arc::clone(SHARED_RENDER_RUNTIME.get_or_init(|| {
@@ -801,6 +808,7 @@ fn new_scene_bridge(width: f64, height: f64) -> Box<SceneBridge> {
 )]
 fn new_renderer_bridge() -> Box<RendererBridge> {
     Box::new(RendererBridge {
+        bridge_id: next_renderer_bridge_id(),
         runtime: shared_render_runtime(),
     })
 }
@@ -1313,6 +1321,10 @@ impl SceneBridge {
 }
 
 impl RendererBridge {
+    const fn bridge_id(&self) -> u64 {
+        self.bridge_id
+    }
+
     fn max_texture_dimension_2d(&self) -> u32 {
         self.runtime.max_texture_dimension_2d()
     }
@@ -3001,5 +3013,15 @@ mod tests {
         assert_eq!(session.wait_ready_task(), 42);
         session.shutdown_ready_waiter();
         assert_eq!(session.wait_ready_task(), 0);
+    }
+
+    #[test]
+    fn renderer_bridge_ids_are_nonzero_and_strictly_increasing() {
+        let first = super::next_renderer_bridge_id();
+        let second = super::next_renderer_bridge_id();
+        let third = super::next_renderer_bridge_id();
+        assert!(first > 0);
+        assert!(second > first);
+        assert!(third > second);
     }
 }
