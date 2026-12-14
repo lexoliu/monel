@@ -266,14 +266,12 @@ impl LeaseTable {
             return Err(LeaseError::ZeroLeaseId);
         }
         if let Some(&metadata) = self.active.get(&slice.lease_id) {
-            let end = slice
-                .checked_end()
-                .ok_or(LeaseError::SliceOutOfBounds {
-                    lease_id: slice.lease_id,
-                    offset: slice.offset,
-                    len: slice.len,
-                    lease_len: metadata.byte_len,
-                })?;
+            let end = slice.checked_end().ok_or(LeaseError::SliceOutOfBounds {
+                lease_id: slice.lease_id,
+                offset: slice.offset,
+                len: slice.len,
+                lease_len: metadata.byte_len,
+            })?;
             if end > metadata.byte_len as u64 {
                 return Err(LeaseError::SliceOutOfBounds {
                     lease_id: slice.lease_id,

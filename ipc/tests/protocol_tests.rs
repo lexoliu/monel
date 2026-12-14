@@ -597,8 +597,10 @@ fn wire_format_uses_named_maps_le_length_and_binary_or_array_bytes() {
 
     let value = rmpv::decode::read_value(&mut Cursor::new(&framed[4..])).expect("valid msgpack");
     let root = value.as_map().expect("envelope must be a named map");
-    assert!(root.iter().any(|(k, v)| k.as_str() == Some("version")
-        && v.as_u64() == Some(u64::from(PROTOCOL_VERSION))));
+    assert!(
+        root.iter().any(|(k, v)| k.as_str() == Some("version")
+            && v.as_u64() == Some(u64::from(PROTOCOL_VERSION)))
+    );
     assert!(
         root.iter()
             .any(|(k, v)| k.as_str() == Some("seq") && v.as_u64() == Some(5))
@@ -1148,7 +1150,10 @@ fn protocol_session_enforces_handshake_and_sequence_order() {
             },
         ))
         .expect("Hello accepted");
-    assert!(matches!(session.state(), SessionState::AwaitingReady { .. }));
+    assert!(matches!(
+        session.state(),
+        SessionState::AwaitingReady { .. }
+    ));
 
     assert!(matches!(
         session.on_host_message(&HostToEngine::CreatePage {

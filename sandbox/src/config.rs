@@ -582,8 +582,9 @@ fn resolve_optional_path(path: &Path) -> Result<Option<ResolvedPath>> {
     }
 }
 
-/// Detects standard adjacent library directories next to an engine executable
-/// (`<exe_dir>/lib` or `<prefix>/lib` when `<exe_dir>` is `bin` or `libexec`).
+/// Detects standard adjacent library directories and co-located shared libraries/frameworks
+/// next to an engine executable (`<exe_dir>/lib`, `<prefix>/lib`, `<prefix>/Frameworks`,
+/// sibling `*.framework` bundles on macOS, and sibling `*.dll` files on Windows).
 fn detect_adjacent_library_dirs(executable: &Path) -> Vec<PathBuf> {
     let mut candidates = Vec::new();
     let Some(exe_dir) = executable.parent() else {
@@ -595,14 +596,48 @@ fn detect_adjacent_library_dirs(executable: &Path) -> Vec<PathBuf> {
         candidates.push(sibling_lib);
     }
 
+    let sibling_frameworks = exe_dir.join("Frameworks");
+    if sibling_frameworks.is_dir() {
+        candidates.push(sibling_frameworks);
+    }
+
     let is_bin_dir = exe_dir
         .file_name()
         .and_then(|name| name.to_str())
-        .is_some_and(|name| name == "bin" || name == "libexec");
+        .is_some_and(|name| {
+            name == "bin" || name == "libexec" || name == "MacOS" || name == "Helpers"
+        });
     if is_bin_dir && let Some(prefix) = exe_dir.parent() {
         let prefix_lib = prefix.join("lib");
         if prefix_lib.is_dir() {
             candidates.push(prefix_lib);
+        }
+        let prefix_frameworks = prefix.join("Frameworks");
+        if prefix_frameworks.is_dir() {
+            candidates.push(prefix_frameworks);
+        }
+    }
+
+    if let Ok(entries) = std::fs::read_dir(exe_dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            #[cfg(target_os = "macos")]
+            if (name.ends_with(".framework") && path.is_dir())
+                || (name.ends_with(".dylib") && path.is_file())
+            {
+                candidates.push(path);
+            }
+            #[cfg(target_os = "windows")]
+            if name.to_ascii_lowercase().ends_with(".dll") && path.is_file() {
+                candidates.push(path);
+            }
+            #[cfg(target_os = "linux")]
+            if (name.ends_with(".so") || name.contains(".so.")) && path.is_file() {
+                candidates.push(path);
+            }
         }
     }
 

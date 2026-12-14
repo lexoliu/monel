@@ -64,12 +64,11 @@ pub fn discover_webcore_executable() -> Result<PathBuf, EngineError> {
         && !configured.is_empty()
     {
         let path = PathBuf::from(configured);
-        let meta = std::fs::metadata(&path).map_err(|err| {
-            EngineError::InvalidConfiguredExecutable {
+        let meta =
+            std::fs::metadata(&path).map_err(|err| EngineError::InvalidConfiguredExecutable {
                 path: path.clone(),
                 reason: err.to_string(),
-            }
-        })?;
+            })?;
         if !meta.is_file() {
             return Err(EngineError::InvalidConfiguredExecutable {
                 path,
@@ -365,9 +364,7 @@ impl SandboxedWebCoreBackend {
 
     /// Returns the most recent cursor icon requested by `WebCore`.
     pub fn current_cursor(&self) -> CursorKind {
-        self.shared
-            .lock()
-            .map_or(CursorKind::Default, |s| s.cursor)
+        self.shared.lock().map_or(CursorKind::Default, |s| s.cursor)
     }
 
     /// Returns the host PID of the currently running sandboxed engine process, if alive.
@@ -454,9 +451,9 @@ impl MonelEngineBackend for SandboxedWebCoreBackend {
         let sandbox_config = apply_sandbox_mode(&self.engine_config.sandbox, sandbox_mode);
 
         // Fail fast before spawning background actor if executable or sandbox policy is invalid.
-        sandbox_config.resolve().map_err(|err| {
-            MonelError::Backend(format!("sandbox configuration invalid: {err}"))
-        })?;
+        sandbox_config
+            .resolve()
+            .map_err(|err| MonelError::Backend(format!("sandbox configuration invalid: {err}")))?;
 
         let mut net_config = self.engine_config.network.clone();
         if net_config.user_agent.is_none() {
@@ -699,10 +696,7 @@ struct HostActor {
 enum LoopAction {
     Restart,
     Shutdown,
-    Failed {
-        reason: String,
-        kill_child: bool,
-    },
+    Failed { reason: String, kill_child: bool },
 }
 
 impl HostActor {
@@ -831,9 +825,11 @@ impl HostActor {
             return Err(self.terminate_and_format_stderr(&err).await);
         }
 
-        let ready_result =
-            tokio::time::timeout(self.handshake_timeout, live.reader.read_frame::<EngineToHost>())
-                .await;
+        let ready_result = tokio::time::timeout(
+            self.handshake_timeout,
+            live.reader.read_frame::<EngineToHost>(),
+        )
+        .await;
         let ready_envelope = match ready_result {
             Ok(Ok(env)) => env,
             Ok(Err(ipc_err)) => {
@@ -1215,8 +1211,7 @@ impl HostActor {
                 self.current_url.clone_from(&url);
                 self.sink.set_url(url.clone());
                 self.sink.set_secure(url.starts_with("https://"));
-                self.sink
-                    .set_navigation_state(can_go_back, can_go_forward);
+                self.sink.set_navigation_state(can_go_back, can_go_forward);
             }
             EngineToHost::LoadProgress { progress, .. } => self.sink.set_progress(progress),
             EngineToHost::TitleChanged { title, .. } => {
@@ -1419,12 +1414,7 @@ impl HostActor {
         Ok(())
     }
 
-    async fn handle_crash(
-        &mut self,
-        live: ActiveSession,
-        reason: String,
-        kill_child: bool,
-    ) {
+    async fn handle_crash(&mut self, live: ActiveSession, reason: String, kill_child: bool) {
         self.network_broker.cancel_all();
         let ActiveSession {
             mut session,
@@ -1631,10 +1621,7 @@ const fn map_sandbox_mode(mode: UiSandboxMode) -> HeelSandboxMode {
     }
 }
 
-fn apply_sandbox_mode(
-    base: &WebCoreSandboxConfig,
-    mode: HeelSandboxMode,
-) -> WebCoreSandboxConfig {
+fn apply_sandbox_mode(base: &WebCoreSandboxConfig, mode: HeelSandboxMode) -> WebCoreSandboxConfig {
     if base.mode() == mode {
         return base.clone();
     }

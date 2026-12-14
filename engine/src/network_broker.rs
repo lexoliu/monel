@@ -235,9 +235,7 @@ impl NetworkBroker {
                 .iter()
                 .filter_map(|(&id, active)| (active.page_id == page_id).then_some(id))
                 .collect();
-            ids.into_iter()
-                .filter_map(|id| map.remove(&id))
-                .collect()
+            ids.into_iter().filter_map(|id| map.remove(&id)).collect()
         };
         let count = entries.len();
         for active in entries {
@@ -294,7 +292,9 @@ pub fn parse_data_url(raw: &str) -> Result<ParsedDataUrl, String> {
         .ok_or_else(|| "data: URL is missing ',' payload delimiter".to_owned())?;
 
     // Strip any URL fragment from the data payload per RFC 3986.
-    let payload = payload.split_once('#').map_or(payload, |(before, _)| before);
+    let payload = payload
+        .split_once('#')
+        .map_or(payload, |(before, _)| before);
 
     let (media_part, is_base64) = parse_data_meta(meta);
     let content_type = if media_part.is_empty() {
@@ -418,9 +418,7 @@ fn decode_b64_char(byte: u8) -> Result<u8, String> {
         b'0'..=b'9' => Ok(byte - b'0' + 52),
         b'+' => Ok(62),
         b'/' => Ok(63),
-        _ => Err(format!(
-            "invalid base64 byte 0x{byte:02x} in data: URL"
-        )),
+        _ => Err(format!("invalid base64 byte 0x{byte:02x} in data: URL")),
     }
 }
 
@@ -601,7 +599,10 @@ async fn execute_http_fetch(
 }
 
 enum StartHttpOutcome {
-    Receiving(monel_network::NetworkDataTaskHyper<monel_network::Receiving>, Url),
+    Receiving(
+        monel_network::NetworkDataTaskHyper<monel_network::Receiving>,
+        Url,
+    ),
     Cancelled,
     Failed(String),
 }
@@ -627,7 +628,9 @@ async fn start_http_with_redirects(
         }
         let uri = match current_url.as_str().parse::<Uri>() {
             Ok(uri) => uri,
-            Err(err) => return StartHttpOutcome::Failed(format!("invalid HTTP request URI: {err}")),
+            Err(err) => {
+                return StartHttpOutcome::Failed(format!("invalid HTTP request URI: {err}"));
+            }
         };
         let req_body = if body_bytes.is_empty() {
             upload_request_body(Vec::new())
@@ -867,7 +870,10 @@ fn collect_response_headers(headers: &HeaderMap) -> Vec<(String, String)> {
     let mut out = Vec::with_capacity(headers.len().min(MAX_HEADERS));
     for (name, value) in headers {
         if out.len() >= MAX_HEADERS {
-            warn!(max = MAX_HEADERS, "truncating oversized HTTP response header list");
+            warn!(
+                max = MAX_HEADERS,
+                "truncating oversized HTTP response header list"
+            );
             break;
         }
         let name_str = clamp_utf8(name.as_str(), MAX_HEADER_NAME_BYTES);
@@ -882,10 +888,7 @@ fn collect_response_headers(headers: &HeaderMap) -> Vec<(String, String)> {
 }
 
 fn extract_mime_type(content_type: &str, default: &str) -> String {
-    let raw = content_type
-        .split(';')
-        .next()
-        .map_or("", str::trim);
+    let raw = content_type.split(';').next().map_or("", str::trim);
     if raw.is_empty() {
         default.to_owned()
     } else {
@@ -1051,7 +1054,10 @@ mod tests {
                 other => panic!("unexpected fetch message: {other:?}"),
             }
         }
-        assert!(chunk_count >= 4, "expected chunked streaming, got {chunk_count}");
+        assert!(
+            chunk_count >= 4,
+            "expected chunked streaming, got {chunk_count}"
+        );
         assert_eq!(received, expected_body.as_bytes());
         server.await.expect("server completes");
     }

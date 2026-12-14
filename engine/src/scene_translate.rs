@@ -250,7 +250,10 @@ impl std::fmt::Debug for TranslatedFrame {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("TranslatedFrame")
             .field("extent", &self.submission.extent())
-            .field("filtered_image_count", &self.submission.filtered_image_count())
+            .field(
+                "filtered_image_count",
+                &self.submission.filtered_image_count(),
+            )
             .field("summary", &self.summary)
             .finish()
     }
@@ -351,7 +354,14 @@ pub fn translate_frame(
     let mut state_stack: Vec<TrackedGraphicsState> = Vec::new();
 
     for (op_index, op) in ops.iter().enumerate() {
-        translate_op(op_index, op, resources, &mut scene, &mut state, &mut state_stack)?;
+        translate_op(
+            op_index,
+            op,
+            resources,
+            &mut scene,
+            &mut state,
+            &mut state_stack,
+        )?;
     }
 
     let submission = scene.finish_submission();
@@ -418,8 +428,7 @@ fn translate_op(
                     blend_mode: BlendMode::Normal,
                     drop_shadow: Some(shadow),
                 };
-                let result =
-                    translate_draw_call_op(op_index, op, resources, scene, isolated_state);
+                let result = translate_draw_call_op(op_index, op, resources, scene, isolated_state);
                 scene.end_transparency_layer();
                 result
             } else {
@@ -514,10 +523,7 @@ fn translate_state_op(
             // so EndTransparencyLayer + Restore restores the exact prior state.
             state_stack.push(*state);
             scene.save();
-            scene.set_composite_mode(
-                composite_operator.to_webcore(),
-                blend_mode.to_webcore(),
-            );
+            scene.set_composite_mode(composite_operator.to_webcore(), blend_mode.to_webcore());
             if let Some(sigma) = *blur_sigma
                 && sigma > 0.0
             {
@@ -1032,9 +1038,7 @@ fn rec2020_decode_signed(v: f32) -> f32 {
 
 #[cfg(test)]
 mod tests {
-    use monel_ipc::draw::{
-        PositionedGlyph, StrokeStyle, VariationSetting, VideoPlaneFormat,
-    };
+    use monel_ipc::draw::{PositionedGlyph, StrokeStyle, VariationSetting, VideoPlaneFormat};
 
     use super::*;
 
@@ -1267,8 +1271,8 @@ mod tests {
         ops.extend(sample_gradient_and_close_ops());
 
         assert_eq!(ops.len(), 24);
-        let translated = translate_frame(640, 480, 2.0, &ops, &resources)
-            .expect("all 24 ops translate cleanly");
+        let translated =
+            translate_frame(640, 480, 2.0, &ops, &resources).expect("all 24 ops translate cleanly");
         assert_eq!(translated.summary.op_count, 24);
         assert_eq!(translated.summary.draw_call_count, 9);
         assert_eq!(translated.summary.max_stack_depth, 2);
@@ -1341,12 +1345,11 @@ mod tests {
     #[test]
     fn rejects_invalid_viewport() {
         let resources = SceneResourceTable::new();
-        let err = translate_frame(0, 600, 1.0, &[], &resources)
-            .expect_err("zero width must fail");
+        let err = translate_frame(0, 600, 1.0, &[], &resources).expect_err("zero width must fail");
         assert!(matches!(err, SceneTranslateError::InvalidViewport { .. }));
 
-        let err = translate_frame(800, 600, f32::NAN, &[], &resources)
-            .expect_err("NaN scale must fail");
+        let err =
+            translate_frame(800, 600, f32::NAN, &[], &resources).expect_err("NaN scale must fail");
         assert!(matches!(err, SceneTranslateError::InvalidViewport { .. }));
     }
 }

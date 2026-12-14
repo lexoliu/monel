@@ -3,9 +3,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::draw::{
-    DrawOp, check_finite_f32, check_finite_f64, check_unit_f32, validate_draw_ops,
-};
+use crate::draw::{DrawOp, check_finite_f32, check_finite_f64, check_unit_f32, validate_draw_ops};
 use crate::error::ValidationError;
 use crate::{
     MAX_ERROR_BYTES, MAX_HEADER_NAME_BYTES, MAX_HEADER_VALUE_BYTES, MAX_HEADERS, MAX_KEY_BYTES,
@@ -544,8 +542,7 @@ impl Validate for HostToEngine {
 impl HostToEngine {
     fn validate_input(&self) -> Result<(), ValidationError> {
         match self {
-            Self::PointerMove { page_id, x, y }
-            | Self::PointerButton { page_id, x, y, .. } => {
+            Self::PointerMove { page_id, x, y } | Self::PointerButton { page_id, x, y, .. } => {
                 check_non_zero_id(*page_id, "page_id")?;
                 check_finite_f64(*x, "pointer.x")?;
                 check_finite_f64(*y, "pointer.y")
@@ -920,7 +917,15 @@ impl Validate for EngineToHost {
                 scale,
                 ops,
                 lease_id,
-            } => validate_commit_frame(*page_id, *generation, *width, *height, *scale, ops, *lease_id),
+            } => validate_commit_frame(
+                *page_id,
+                *generation,
+                *width,
+                *height,
+                *scale,
+                ops,
+                *lease_id,
+            ),
             Self::CanvasReadbackRequest {
                 request_id,
                 page_id,

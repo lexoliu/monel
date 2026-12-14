@@ -23,8 +23,7 @@ pub use backend::{
     discover_webcore_executable,
 };
 pub use network_broker::{
-    FETCH_CHUNK_MAX_BYTES, FetchRequestInput, NetworkBroker, NetworkBrokerConfig,
-    parse_data_url,
+    FETCH_CHUNK_MAX_BYTES, FetchRequestInput, NetworkBroker, NetworkBrokerConfig, parse_data_url,
 };
 pub use scene_translate::{
     RegisteredFontInfo, RegisteredImageInfo, RegisteredVideoPlaneInfo, SceneResourceTable,

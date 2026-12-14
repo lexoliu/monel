@@ -15,9 +15,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use async_channel::Receiver;
-use monel_engine::{
-    SandboxedEngineConfig, SandboxedWebCoreBackend, discover_webcore_executable,
-};
+use monel_engine::{SandboxedEngineConfig, SandboxedWebCoreBackend, discover_webcore_executable};
 use monel_ipc::draw::{ColorF32, DrawOp, PositionedGlyph, RectF64};
 use monel_ipc::{
     CursorKind, EngineToHost, FrameReader, FrameWriter, HostToEngine, ImagePixelFormat,
@@ -25,9 +23,8 @@ use monel_ipc::{
 };
 use monel_sandbox::WebCoreSandboxConfig;
 use monel_waterui::{
-    BackendEngineStatus, BackendEvent, BackendUpdate, JsEvalReply, MonelConfig,
-    MonelEngineBackend, MonelEngineSink, MonelError, MonelInputEvent, MonelPointerButton,
-    SceneReplaySink,
+    BackendEngineStatus, BackendEvent, BackendUpdate, JsEvalReply, MonelConfig, MonelEngineBackend,
+    MonelEngineSink, MonelError, MonelInputEvent, MonelPointerButton, SceneReplaySink,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -49,7 +46,11 @@ fn main() {
         .with_max_level(tracing::Level::WARN)
         .try_init();
 
-    let filter = args.iter().skip(1).find(|arg| !arg.starts_with('-')).cloned();
+    let filter = args
+        .iter()
+        .skip(1)
+        .find(|arg| !arg.starts_with('-'))
+        .cloned();
 
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(4)
@@ -203,9 +204,7 @@ fn handle_probe_command<R: std::io::Read, W: std::io::Write>(
     payload: HostToEngine,
 ) -> bool {
     match payload {
-        HostToEngine::Navigate { url, .. } => {
-            handle_probe_navigate(state, reader, writer, &url)
-        }
+        HostToEngine::Navigate { url, .. } => handle_probe_navigate(state, reader, writer, &url),
         HostToEngine::Resize {
             width,
             height,
@@ -293,7 +292,9 @@ fn handle_probe_navigate<R: std::io::Read, W: std::io::Write>(
         })
         .expect("send FetchRequest");
 
-    let Some((final_url, body)) = read_probe_fetch_response(state.page_id, req_id, url, reader, writer) else {
+    let Some((final_url, body)) =
+        read_probe_fetch_response(state.page_id, req_id, url, reader, writer)
+    else {
         return true;
     };
 
@@ -544,7 +545,10 @@ async fn wait_for_generation(sink: &SceneReplaySink, target: u64, timeout: Durat
     );
 }
 
-async fn eval_js_async(backend: &SandboxedWebCoreBackend, script: &str) -> Result<String, MonelError> {
+async fn eval_js_async(
+    backend: &SandboxedWebCoreBackend,
+    script: &str,
+) -> Result<String, MonelError> {
     let (reply, rx) = JsEvalReply::channel();
     backend.eval_js(script, reply);
     tokio::time::timeout(Duration::from_secs(10), rx.recv())
@@ -652,7 +656,10 @@ async fn test_negative_ipc_oversized_frame_rejected() {
         .expect("start backend");
 
     let crashed = wait_for_update(&rx, Duration::from_secs(10), |u| {
-        matches!(u, BackendUpdate::EngineStatus(BackendEngineStatus::Crashed(_)))
+        matches!(
+            u,
+            BackendUpdate::EngineStatus(BackendEngineStatus::Crashed(_))
+        )
     })
     .await;
 
@@ -684,7 +691,10 @@ async fn test_negative_ipc_malformed_draw_ops_rejected() {
         .expect("start backend");
 
     let crashed = wait_for_update(&rx, Duration::from_secs(10), |u| {
-        matches!(u, BackendUpdate::EngineStatus(BackendEngineStatus::Crashed(_)))
+        matches!(
+            u,
+            BackendUpdate::EngineStatus(BackendEngineStatus::Crashed(_))
+        )
     })
     .await;
 
@@ -692,7 +702,9 @@ async fn test_negative_ipc_malformed_draw_ops_rejected() {
         unreachable!();
     };
     assert!(
-        reason.contains("unclosed Save") || reason.contains("unbalanced") || reason.contains("validation"),
+        reason.contains("unclosed Save")
+            || reason.contains("unbalanced")
+            || reason.contains("validation"),
         "expected draw-op validation failure diagnostic, got: {reason}"
     );
     assert_eq!(
@@ -738,7 +750,10 @@ async fn test_crash_recovery_revokes_leases_and_respawns() {
     );
 
     let crashed = wait_for_update(&rx, Duration::from_secs(10), |u| {
-        matches!(u, BackendUpdate::EngineStatus(BackendEngineStatus::Crashed(_)))
+        matches!(
+            u,
+            BackendUpdate::EngineStatus(BackendEngineStatus::Crashed(_))
+        )
     })
     .await;
     let BackendUpdate::EngineStatus(BackendEngineStatus::Crashed(reason)) = crashed else {
@@ -880,9 +895,11 @@ async fn test_real_webcore_daemon_inside_heel_sandbox() {
         click_count: 1,
     });
 
-    wait_for_update(&rx, Duration::from_secs(10), |u| {
-        matches!(u, BackendUpdate::Title(title) if title == "Clicked Real WebCore")
-    })
+    wait_for_update(
+        &rx,
+        Duration::from_secs(10),
+        |u| matches!(u, BackendUpdate::Title(title) if title == "Clicked Real WebCore"),
+    )
     .await;
     let clicked = eval_js_async(&backend, "window.__clicked")
         .await
@@ -895,7 +912,10 @@ async fn test_real_webcore_daemon_inside_heel_sandbox() {
     force_kill_pid(first_pid);
 
     wait_for_update(&rx, Duration::from_secs(10), |u| {
-        matches!(u, BackendUpdate::EngineStatus(BackendEngineStatus::Crashed(_)))
+        matches!(
+            u,
+            BackendUpdate::EngineStatus(BackendEngineStatus::Crashed(_))
+        )
     })
     .await;
 
@@ -907,7 +927,9 @@ async fn test_real_webcore_daemon_inside_heel_sandbox() {
     .await;
     wait_for_generation(&scene_sink, gen_before_restart + 1, Duration::from_secs(20)).await;
 
-    let second_pid = backend.engine_pid().expect("respawned real MonelWebCore pid");
+    let second_pid = backend
+        .engine_pid()
+        .expect("respawned real MonelWebCore pid");
     assert_ne!(first_pid, second_pid);
     let recovered_title = eval_js_async(&backend, "document.title")
         .await

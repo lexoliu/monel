@@ -375,9 +375,7 @@ pub enum SessionError {
     },
 
     /// `CommitFrame` carried a frame generation less than or equal to the last committed generation.
-    #[error(
-        "non-monotonic frame generation {actual} for page {page_id} (last committed {last})"
-    )]
+    #[error("non-monotonic frame generation {actual} for page {page_id} (last committed {last})")]
     StaleFrameGeneration {
         /// Page identifier.
         page_id: u64,

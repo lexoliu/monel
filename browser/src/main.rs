@@ -346,13 +346,12 @@ fn launch_platform(root: &Path, cli: &Cli, url: &Url) -> Result<(), String> {
     let missing_binary = required_binaries
         .iter()
         .any(|name| !bin_dir.join(name).is_file());
-    let mismatched_toolchain = cmake_cache_has_mismatched_rust_toolchain(&build_dir, &rust_toolchain);
+    let mismatched_toolchain =
+        cmake_cache_has_mismatched_rust_toolchain(&build_dir, &rust_toolchain);
     let needs_configure =
         cli.rebuild || !build_dir.join("build.ninja").is_file() || mismatched_toolchain;
-    let needs_build = cli.rebuild
-        || needs_configure
-        || missing_binary
-        || build_inputs_newer_than(root, &runner);
+    let needs_build =
+        cli.rebuild || needs_configure || missing_binary || build_inputs_newer_than(root, &runner);
 
     if needs_configure {
         let mut cmake = Command::new("cmake");
@@ -453,7 +452,8 @@ fn launch_platform(root: &Path, cli: &Cli, url: &Url) -> Result<(), String> {
     }
 
     let rust_toolchain = read_rust_toolchain_channel(root)?;
-    let mismatched_toolchain = cmake_cache_has_mismatched_rust_toolchain(&build_dir, &rust_toolchain);
+    let mismatched_toolchain =
+        cmake_cache_has_mismatched_rust_toolchain(&build_dir, &rust_toolchain);
     let needs_configure =
         cli.rebuild || !build_dir.join("build.ninja").is_file() || mismatched_toolchain;
     let needs_build = cli.rebuild
@@ -469,12 +469,7 @@ fn launch_platform(root: &Path, cli: &Cli, url: &Url) -> Result<(), String> {
             .arg(root.join("WebKit"))
             .arg("-B")
             .arg(&build_dir)
-            .args([
-                "-G",
-                "Ninja",
-                "-DPORT=Monel",
-                "-DCMAKE_BUILD_TYPE=Release",
-            ]);
+            .args(["-G", "Ninja", "-DPORT=Monel", "-DCMAKE_BUILD_TYPE=Release"]);
         apply_cmake_rust_toolchain_args(&mut cmake, &rust_toolchain);
         run_checked(&mut cmake, "CMake configure for macOS WebKit")?;
     }
@@ -643,7 +638,10 @@ mod tests {
             "[toolchain]\nchannel = \"stable\"\ncomponents = [\"clippy\"]\n",
         );
         assert_eq!(parsed.as_deref(), Some("stable"));
-        assert_eq!(parse_rust_toolchain_channel("[toolchain]\nprofile = \"minimal\"\n"), None);
+        assert_eq!(
+            parse_rust_toolchain_channel("[toolchain]\nprofile = \"minimal\"\n"),
+            None
+        );
 
         assert!(rust_toolchain_matches_channel("stable", "stable"));
         assert!(rust_toolchain_matches_channel(

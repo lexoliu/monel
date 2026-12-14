@@ -1134,10 +1134,11 @@ impl SceneReplay {
                 max: MAX_DRAW_OPS_PER_FRAME,
             });
         }
-        op.validate().map_err(|err| ValidationError::InvalidDrawOp {
-            index,
-            reason: err.to_string(),
-        })?;
+        op.validate()
+            .map_err(|err| ValidationError::InvalidDrawOp {
+                index,
+                reason: err.to_string(),
+            })?;
 
         match op {
             DrawOp::Save => self.push_scope(index, ScopeKind::Save)?,

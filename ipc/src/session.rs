@@ -403,13 +403,12 @@ impl ProtocolSession {
     ) -> Result<(), SessionError> {
         match msg {
             HostToEngine::FetchResponseHead { .. } => {
-                let track =
-                    self.pending_fetches
-                        .get_mut(&request_id)
-                        .ok_or(SessionError::UnknownRequest {
-                            kind: "fetch",
-                            request_id,
-                        })?;
+                let track = self.pending_fetches.get_mut(&request_id).ok_or(
+                    SessionError::UnknownRequest {
+                        kind: "fetch",
+                        request_id,
+                    },
+                )?;
                 if track.head_received {
                     return Err(SessionError::InvalidFetchState {
                         request_id,
@@ -643,15 +642,18 @@ impl ProtocolSession {
                 .saturating_mul(height as usize)
                 .saturating_mul(4)
                 .clamp(1, crate::MAX_SHM_LEASE_BYTES);
-            let _ =
-                self.leases
-                    .register(id, LeaseKind::FrameBuffer, frame_bytes, Some(page_id))?;
+            let _ = self
+                .leases
+                .register(id, LeaseKind::FrameBuffer, frame_bytes, Some(page_id))?;
         }
         for &video_lease_id in &summary.referenced_video_leases {
             if !self.leases.is_active(video_lease_id) {
-                let _ = self
-                    .leases
-                    .register(video_lease_id, LeaseKind::VideoPlane, 1, Some(page_id))?;
+                let _ = self.leases.register(
+                    video_lease_id,
+                    LeaseKind::VideoPlane,
+                    1,
+                    Some(page_id),
+                )?;
             }
         }
         self.require_page_mut(page_id)?.last_frame_generation = generation;

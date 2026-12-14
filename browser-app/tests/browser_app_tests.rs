@@ -180,8 +180,10 @@ fn bookmarks_history_downloads_and_settings_persist_round_trip() {
     let store_path = dir.path().join("profile").join("browser_state.json");
 
     {
-        let state =
-            BrowserState::load_with_store_local(store_path.clone(), Some("https://docs.rs/waterui"));
+        let state = BrowserState::load_with_store_local(
+            store_path.clone(),
+            Some("https://docs.rs/waterui"),
+        );
         state.toggle_bookmark_active();
         state.record_history("https://docs.rs/waterui", "Docs.rs WaterUI");
         let _ = state.add_download(
