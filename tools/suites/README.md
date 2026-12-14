@@ -11,7 +11,9 @@ Platform Tests (WPT), ECMAScript Test262, and local browser benchmarks
   Monel benchmark runs.
 - Built JavaScriptCore CLI at `build-webkit-linux/bin/jsc` plus Perl modules
   `libyaml-perl` and `libparallel-forkmanager-perl` for Test262.
-- Python 3.10+ (standard library only; no third-party Python packages required).
+- Python 3.10+ (standard library plus WebKit's bundled `wptserve`; no third-party
+  pip installs required) and `openssl` CLI for generating ephemeral loopback TLS
+  certificates for `*.https.html` WPT tests.
 - For Speedometer 3.1: `third_party/speedometer-3.1` cloned locally (`index.html`).
 
 ## Policy: PR CI vs Nightly CI vs Local
@@ -28,11 +30,15 @@ Platform Tests (WPT), ECMAScript Test262, and local browser benchmarks
 
 ## 1. W3C Web Platform Tests (`run_wpt.py`)
 
-Runs `testharness.js` HTML tests via an embedded loopback HTTP server (serving
-synthetic `/resources/testharnessreport.js` completion hooks) and drives
-`MonelLinuxRunner` across selectable categories (`dom`, `html`, `css`, `svg`,
-`2dcontext`, `fetch`, `url`, `encoding`, `websockets`, `WebCryptoAPI`,
-`cookies`). Note: `2dcontext` maps to `html/canvas`.
+Runs `testharness.js` HTML tests via WebKit's bundled `wptserve` cluster
+(dual-stack `localhost` / `*.localhost` / `127.0.0.1`, HTTP + HTTPS with an
+ephemeral local CA passed via `SSL_CERT_FILE`, `.py` handlers, `.headers`
+sidecars, `.sub.*` template substitution, `StashServer`, virtual `*.any.*`
+routes, and synthetic `/resources/testharnessreport.js` completion hooks) and
+drives `MonelLinuxRunner` (with `MONEL_ALLOW_POPUPS=1`) across selectable
+categories (`dom`, `html`, `css`, `svg`, `2dcontext`, `fetch`, `url`,
+`encoding`, `websockets`, `WebCryptoAPI`, `cookies`). Note: `2dcontext` maps to
+`html/canvas`. Pass `--filter <substring>` to narrow runs to matching paths.
 
 ```sh
 ./tools/suites/run_wpt.py \

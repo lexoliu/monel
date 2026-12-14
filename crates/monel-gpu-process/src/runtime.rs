@@ -4384,16 +4384,57 @@ impl RenderWorker {
     }
 
     #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
-    fn present_to_target(
+    fn present_into_render_target(
         &mut self,
         rendered: &wgpu::Texture,
         storage_space: BlendSpace,
-        target: &wgpu::Texture,
+        dst: &wgpu::Texture,
         target_size: RenderSize,
         target_format: PixelFormat,
         output_space: ColorSpace,
         headroom: f32,
     ) {
+        // SDR sRGB scenes rendered in `BlendSpace::SrgbEncoded` already hold
+        // sRGB-encoded premultiplied channels. Presenting through Cherenkov's
+        // HDR presenter would apply hue-preserving headroom tone-mapping to
+        // additive channels > 1.0 (e.g. Canvas 2D `lighter` / `PlusLighter`),
+        // scaling non-saturated channels down instead of clamping per-channel
+        // to [0, 1] as required by Canvas 2D and Porter-Duff SDR specs.
+        let use_sdr_clamp_blit = storage_space == BlendSpace::SrgbEncoded
+            && output_space == ColorSpace::Srgb
+            && matches!(
+                target_format,
+                PixelFormat::Rgba8
+                    | PixelFormat::Bgra8
+                    | PixelFormat::Bgrx8
+                    | PixelFormat::Rgba8Unpremultiplied
+            )
+            && matches!(
+                dst.format(),
+                wgpu::TextureFormat::Rgba8Unorm | wgpu::TextureFormat::Bgra8Unorm
+            )
+            && rendered.width() == target_size.width.get()
+            && rendered.height() == target_size.height.get();
+        if use_sdr_clamp_blit {
+            let full = ScissorRect {
+                x: 0,
+                y: 0,
+                width: target_size.width.get(),
+                height: target_size.height.get(),
+            };
+            self.partial_presenter.present(
+                &self.shared.device,
+                &self.shared.queue,
+                rendered,
+                dst,
+                target_format,
+                output_space,
+                &PartialPresentMode::Replace(full),
+                (0, 0),
+            );
+            return;
+        }
+
         let src_view = rendered.create_view(&wgpu::TextureViewDescriptor::default());
         let output_color = output_color_for(target_format, output_space);
         let output_alpha = match target_format {
@@ -4405,22 +4446,43 @@ impl RenderWorker {
             | PixelFormat::Rgb10A8
             | PixelFormat::Rgba16F => OutputAlpha::Premultiplied,
         };
-
         let safe_headroom = headroom.clamp(0.0, 1024.0);
+        self.presenter.texture_in(
+            &self.shared.device,
+            &self.shared.queue,
+            (&src_view, storage_space),
+            TextureOutput {
+                texture: dst,
+                color: output_color,
+                alpha: output_alpha,
+                headroom: safe_headroom,
+            },
+        );
+    }
+
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    fn present_to_target(
+        &mut self,
+        rendered: &wgpu::Texture,
+        storage_space: BlendSpace,
+        target: &wgpu::Texture,
+        target_size: RenderSize,
+        target_format: PixelFormat,
+        output_space: ColorSpace,
+        headroom: f32,
+    ) {
         if target
             .usage()
             .contains(wgpu::TextureUsages::RENDER_ATTACHMENT)
         {
-            self.presenter.texture_in(
-                &self.shared.device,
-                &self.shared.queue,
-                (&src_view, storage_space),
-                TextureOutput {
-                    texture: target,
-                    color: output_color,
-                    alpha: output_alpha,
-                    headroom: safe_headroom,
-                },
+            self.present_into_render_target(
+                rendered,
+                storage_space,
+                target,
+                target_size,
+                target_format,
+                output_space,
+                headroom,
             );
             return;
         }
@@ -4444,16 +4506,14 @@ impl RenderWorker {
             view_formats: &[],
             texture_binding_view_dimension: None,
         });
-        self.presenter.texture_in(
-            &self.shared.device,
-            &self.shared.queue,
-            (&src_view, storage_space),
-            TextureOutput {
-                texture: &staging,
-                color: output_color,
-                alpha: output_alpha,
-                headroom: safe_headroom,
-            },
+        self.present_into_render_target(
+            rendered,
+            storage_space,
+            &staging,
+            target_size,
+            target_format,
+            output_space,
+            headroom,
         );
         if target.usage().contains(wgpu::TextureUsages::COPY_DST) {
             let mut encoder =
@@ -11329,6 +11389,7 @@ struct PartialBlitPresenter {
     bgrx_blend: wgpu::RenderPipeline,
     rgba_replace: wgpu::RenderPipeline,
     rgba_blend: wgpu::RenderPipeline,
+    rgba_straight_replace: wgpu::RenderPipeline,
     bgra_p3_replace: wgpu::RenderPipeline,
     bgra_p3_blend: wgpu::RenderPipeline,
     bgrx_p3_replace: wgpu::RenderPipeline,
@@ -11440,6 +11501,12 @@ impl PartialBlitPresenter {
                 "fs_premul",
                 wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING,
             ),
+            rgba_straight_replace: make(
+                "Monel partial RGBA straight replace",
+                wgpu::TextureFormat::Rgba8Unorm,
+                "fs_straight",
+                wgpu::BlendState::REPLACE,
+            ),
             bgra_p3_replace: make(
                 "Monel partial BGRA P3 replace",
                 wgpu::TextureFormat::Bgra8Unorm,
@@ -11501,6 +11568,7 @@ impl PartialBlitPresenter {
             (PixelFormat::Bgrx8, false, true) => &self.bgrx_blend,
             (PixelFormat::Rgba8, false, false) => &self.rgba_replace,
             (PixelFormat::Rgba8, false, true) => &self.rgba_blend,
+            (PixelFormat::Rgba8Unpremultiplied, false, false) => &self.rgba_straight_replace,
             (PixelFormat::Bgra8, true, false) => &self.bgra_p3_replace,
             (PixelFormat::Bgra8, true, true) => &self.bgra_p3_blend,
             (PixelFormat::Bgrx8, true, false) => &self.bgrx_p3_replace,
@@ -19176,5 +19244,65 @@ mod tests {
         );
         assert_eq!(blitter.lookup(&key_a), Some(slot_a));
         assert_eq!(blitter.lookup(&key_b), Some(slot_b));
+    }
+
+    #[test]
+    fn plus_lighter_sdr_clamps_per_channel_without_tonemap_hue_shift() {
+        let runtime = RenderRuntime::new().expect("real Monel render runtime");
+        let extent = PageExtent::new(16.0, 16.0).expect("page extent");
+        let size = RenderSize {
+            width: NonZeroU32::new(16).expect("width"),
+            height: NonZeroU32::new(16).expect("height"),
+        };
+        let target = PageTexture::new(runtime.device(), size, Some("plus_lighter_sdr"));
+
+        // Reproduce WPT html/canvas/element/compositing/2d.composite.canvas.lighter.html:
+        // dst = rgba(0, 255, 255, 0.5) -> premul (0, 0.5, 0.5, 0.5)
+        // src = rgba(255, 255, 0, 0.75) -> premul (0.75, 0.75, 0, 0.75)
+        // PlusLighter sum = (0.75, 1.25, 0.50, 1.0) -> SDR per-channel clamp = (191, 255, 128, 255).
+        let mut scene = CherenkovScene::new(extent);
+        scene.fill_rect_with_color(
+            Rect::new(0.0, 0.0, 16.0, 16.0),
+            Rgba8 {
+                red: 0,
+                green: 255,
+                blue: 255,
+                alpha: 128,
+            },
+        );
+        scene.set_composite_mode(12 /* PlusLighter */, 1 /* Normal */);
+        scene.fill_rect_with_color(
+            Rect::new(0.0, 0.0, 16.0, 16.0),
+            Rgba8 {
+                red: 255,
+                green: 255,
+                blue: 0,
+                alpha: 191,
+            },
+        );
+
+        let submission = scene.finish_submission();
+        runtime
+            .render_with_color_space(
+                &submission,
+                &target,
+                PixelFormat::Rgba8,
+                ColorSpace::Srgb,
+                1.0,
+                false,
+            )
+            .expect("render PlusLighter SDR scene");
+        runtime.wait_for_idle().expect("idle");
+
+        let px = readback_rgba8(runtime.device(), runtime.queue(), &target);
+        let idx = (8 * 16 + 8) * 4;
+        let pixel = [px[idx], px[idx + 1], px[idx + 2], px[idx + 3]];
+        assert!(
+            (i16::from(pixel[0]) - 191).abs() <= 2
+                && pixel[1] == 255
+                && (i16::from(pixel[2]) - 128).abs() <= 2
+                && pixel[3] == 255,
+            "expected PlusLighter SDR pixel near [191, 255, 128, 255], got {pixel:?}"
+        );
     }
 }

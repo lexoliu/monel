@@ -40,7 +40,20 @@ fn linear_premul_to_encoded_premul(c: vec4<f32>) -> vec4<f32> {
 @fragment
 fn fs_premul(in: VsOut) -> @location(0) vec4<f32> {
     let coord = vec2<i32>(in.pos.xy) - vec2<i32>(in.src_offset);
-    return clamp(textureLoad(src_tex, coord, 0), vec4<f32>(0.0), vec4<f32>(1.0));
+    let c = textureLoad(src_tex, coord, 0);
+    let a = clamp(c.a, 0.0, 1.0);
+    return vec4<f32>(clamp(c.rgb, vec3<f32>(0.0), vec3<f32>(a)), a);
+}
+
+@fragment
+fn fs_straight(in: VsOut) -> @location(0) vec4<f32> {
+    let coord = vec2<i32>(in.pos.xy) - vec2<i32>(in.src_offset);
+    let c = textureLoad(src_tex, coord, 0);
+    let a = clamp(c.a, 0.0, 1.0);
+    if a <= 1e-6 {
+        return vec4<f32>(0.0);
+    }
+    return vec4<f32>(clamp(c.rgb / a, vec3<f32>(0.0), vec3<f32>(1.0)), a);
 }
 
 @fragment
