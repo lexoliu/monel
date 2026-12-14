@@ -100,9 +100,14 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Darwin" AND TARGET monel_bridge-static)
         INTERFACE_LINK_LIBRARIES
     )
     list(REMOVE_ITEM MONEL_RUST_NATIVE_LIBRARIES System c m)
+    # Corrosion hard-codes the Command Line Tools SDK library path, which can
+    # be newer than the selected Xcode toolchain and unreadable by its linker.
+    # The Xcode linker already searches the active macOS SDK.
     set_target_properties(
         monel_bridge-static
-        PROPERTIES INTERFACE_LINK_LIBRARIES "${MONEL_RUST_NATIVE_LIBRARIES}"
+        PROPERTIES
+            INTERFACE_LINK_LIBRARIES "${MONEL_RUST_NATIVE_LIBRARIES}"
+            INTERFACE_LINK_DIRECTORIES ""
     )
 endif()
 
