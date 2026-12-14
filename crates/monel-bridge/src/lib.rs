@@ -10,7 +10,7 @@ use std::{
     num::NonZeroU64,
     path::PathBuf,
     sync::{
-        Arc, Condvar, Mutex,
+        Arc, Condvar, Mutex, OnceLock,
         atomic::{AtomicBool, Ordering},
     },
 };
@@ -487,6 +487,7 @@ mod ffi {
         fn websocket_cancel(self: &WebSocketTaskBridge);
 
         fn new_scene_bridge(width: f64, height: f64) -> Box<SceneBridge>;
+        fn prewarm_renderer_runtime();
         #[allow(clippy::unnecessary_box_returns)]
         fn new_renderer_bridge() -> Box<RendererBridge>;
         fn max_texture_dimension_2d(self: &RendererBridge) -> u32;
@@ -766,9 +767,24 @@ pub struct SceneBridge {
     scene: CherenkovScene,
 }
 
-/// GPUProcess-owned native wgpu device and Cherenkov renderer.
+/// GPUProcess-owned handle to the shared native wgpu device and Cherenkov
+/// renderer. Sharing one runtime across `RemoteRenderingBackend` instances
+/// avoids recompiling GPU shader pipelines on every cross-origin navigation.
 pub struct RendererBridge {
-    runtime: RenderRuntime,
+    runtime: Arc<RenderRuntime>,
+}
+
+static SHARED_RENDER_RUNTIME: OnceLock<Arc<RenderRuntime>> = OnceLock::new();
+
+fn shared_render_runtime() -> Arc<RenderRuntime> {
+    Arc::clone(SHARED_RENDER_RUNTIME.get_or_init(|| {
+        install_process_tracing();
+        Arc::new(RenderRuntime::new().expect("failed to initialize the Monel Cherenkov runtime"))
+    }))
+}
+
+fn prewarm_renderer_runtime() {
+    let _ = shared_render_runtime();
 }
 
 fn new_scene_bridge(width: f64, height: f64) -> Box<SceneBridge> {
@@ -784,9 +800,8 @@ fn new_scene_bridge(width: f64, height: f64) -> Box<SceneBridge> {
     reason = "CXX opaque Rust types must cross the ABI in rust::Box"
 )]
 fn new_renderer_bridge() -> Box<RendererBridge> {
-    install_process_tracing();
     Box::new(RendererBridge {
-        runtime: RenderRuntime::new().expect("failed to initialize the Monel Cherenkov runtime"),
+        runtime: shared_render_runtime(),
     })
 }
 

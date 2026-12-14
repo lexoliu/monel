@@ -1722,7 +1722,7 @@ impl TiledCanvas {
     /// [`TiledCanvasError::Render`] if Cherenkov fails to render a tile.
     pub fn render_tiles<F>(
         &mut self,
-        runtime: &mut RenderRuntime,
+        runtime: &RenderRuntime,
         dirty_region: Option<TileRect>,
         preserve_contents: bool,
         mut build_tile_scene: F,
@@ -1766,7 +1766,7 @@ impl TiledCanvas {
     /// render failure.
     pub fn render_batch(
         &mut self,
-        runtime: &mut RenderRuntime,
+        runtime: &RenderRuntime,
         batch: &TiledDrawBatch,
         preserve_contents: bool,
     ) -> Result<Vec<TileCoord>, TiledCanvasError> {
@@ -1791,7 +1791,7 @@ impl TiledCanvas {
     /// Returns [`TiledCanvasError`] on budget overflow or GPU render failure.
     pub fn render_batch_in_region(
         &mut self,
-        runtime: &mut RenderRuntime,
+        runtime: &RenderRuntime,
         batch: &TiledDrawBatch,
         dirty_region: Option<TileRect>,
         preserve_contents: bool,
@@ -1824,7 +1824,7 @@ impl TiledCanvas {
     /// GPU texture limit, budgets are exceeded, or tile rendering fails.
     pub fn render_submission(
         &mut self,
-        runtime: &mut RenderRuntime,
+        runtime: &RenderRuntime,
         submission: &SceneSubmission,
         dirty_region: Option<TileRect>,
         preserve_contents: bool,
@@ -1851,7 +1851,7 @@ impl TiledCanvas {
     /// filtered images, budget overflow, or GPU render failure.
     pub fn render_submission_with_origin(
         &mut self,
-        runtime: &mut RenderRuntime,
+        runtime: &RenderRuntime,
         submission: &SceneSubmission,
         origin: (f64, f64),
         dirty_region: Option<TileRect>,
@@ -1937,7 +1937,7 @@ impl TiledCanvas {
     /// or [`TiledCanvasError::Render`] if a tile clear pass fails.
     pub fn clear_rect(
         &mut self,
-        runtime: &mut RenderRuntime,
+        runtime: &RenderRuntime,
         rect: Rect,
     ) -> Result<Vec<TileCoord>, TiledCanvasError> {
         let Some(clamped) = self.grid.clamp_f64_rect(rect)? else {
@@ -2394,7 +2394,7 @@ impl TiledCanvas {
 
     fn render_tile_submission(
         &mut self,
-        runtime: &mut RenderRuntime,
+        runtime: &RenderRuntime,
         coord: TileCoord,
         submission: &SceneSubmission,
         preserve_contents: bool,

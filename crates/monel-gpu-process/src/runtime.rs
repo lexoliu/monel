@@ -1,6 +1,8 @@
 //! GPUProcess-scoped Cherenkov device, render thread, and native render-target
 //! ownership.
 
+#[cfg(target_os = "macos")]
+use std::sync::atomic::AtomicU64;
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     num::{NonZeroU32, NonZeroUsize},
@@ -36,7 +38,7 @@ use wgpu::util::DeviceExt;
 #[cfg(target_os = "macos")]
 use objc2::{rc::Retained, runtime::ProtocolObject};
 #[cfg(target_os = "macos")]
-use objc2_metal::MTLSharedEvent;
+use objc2_metal::{MTLCommandBuffer, MTLSharedEvent};
 
 use crate::{
     renderer::{PageTexture, RenderSize},
@@ -247,6 +249,28 @@ impl Drop for IoSurfaceUseGuard {
     }
 }
 
+#[cfg(target_os = "macos")]
+struct MetalFenceToken {
+    command_buffer: Retained<ProtocolObject<dyn MTLCommandBuffer>>,
+    _guards: Vec<IoSurfaceUseGuard>,
+}
+
+#[cfg(target_os = "macos")]
+// SAFETY: A committed `MTLCommandBuffer` supports cross-thread `status()` and
+// `waitUntilCompleted()`, and `IoSurfaceUseGuard` is `Send`.
+unsafe impl Send for MetalFenceToken {}
+
+#[cfg(target_os = "macos")]
+// SAFETY: Read-only status/completion queries on a committed `MTLCommandBuffer`
+// are thread-safe, and `_guards` is only dropped when the last `Arc` drops.
+unsafe impl Sync for MetalFenceToken {}
+
+#[cfg(target_os = "macos")]
+type WaitForSubmittedPayload = Option<(u64, Arc<MetalFenceToken>)>;
+
+#[cfg(not(target_os = "macos"))]
+type WaitForSubmittedPayload = ();
+
 enum RenderCommand {
     RegisterFont {
         font_id: u64,
@@ -287,7 +311,7 @@ enum RenderCommand {
         items: Vec<QueuedRender>,
     },
     WaitForSubmitted {
-        reply: mpsc::Sender<()>,
+        reply: mpsc::Sender<WaitForSubmittedPayload>,
     },
     WaitForIdle {
         reply: mpsc::Sender<Result<(), RenderRuntimeError>>,
@@ -316,13 +340,17 @@ pub struct RenderRuntime {
     cached_image_ids: Arc<Mutex<HashSet<u64>>>,
     max_cached_image_dimension: u32,
     pending_async_renders: Arc<AtomicUsize>,
+    #[cfg(target_os = "macos")]
+    gpu_submit_generation: Arc<AtomicU64>,
+    #[cfg(target_os = "macos")]
+    gpu_completed_generation: Arc<AtomicU64>,
     deferred_renders: Mutex<Vec<QueuedRender>>,
     #[cfg(target_os = "macos")]
     iosurface_cache: Mutex<LruCache<IoSurfaceCacheKey, PageTexture>>,
     #[cfg(target_os = "macos")]
     metal_frame_event: Retained<ProtocolObject<dyn MTLSharedEvent>>,
     #[cfg(target_os = "macos")]
-    next_metal_frame_value: u64,
+    next_metal_frame_value: AtomicU64,
     // Keep last so `Drop::drop` joins the worker thread and drops `shared`
     // (`vkDestroyDevice`) before releasing the concurrent test device slot.
     #[cfg(test)]
@@ -484,8 +512,16 @@ impl RenderRuntime {
         let (init_tx, init_rx) = mpsc::channel::<Result<u32, RenderRuntimeError>>();
         let cached_image_ids = Arc::new(Mutex::new(HashSet::new()));
         let pending_async_renders = Arc::new(AtomicUsize::new(0));
+        #[cfg(target_os = "macos")]
+        let gpu_submit_generation = Arc::new(AtomicU64::new(0));
+        #[cfg(target_os = "macos")]
+        let gpu_completed_generation = Arc::new(AtomicU64::new(0));
         let worker_cached_image_ids = Arc::clone(&cached_image_ids);
         let worker_pending_async = Arc::clone(&pending_async_renders);
+        #[cfg(target_os = "macos")]
+        let worker_submit_gen = Arc::clone(&gpu_submit_generation);
+        #[cfg(target_os = "macos")]
+        let worker_completed_gen = Arc::clone(&gpu_completed_generation);
         let worker_shared = shared.clone();
         let thread = std::thread::Builder::new()
             .name("monel-gpu-render".to_owned())
@@ -494,6 +530,10 @@ impl RenderRuntime {
                     worker_shared,
                     worker_cached_image_ids,
                     worker_pending_async,
+                    #[cfg(target_os = "macos")]
+                    worker_submit_gen,
+                    #[cfg(target_os = "macos")]
+                    worker_completed_gen,
                 ) {
                     Ok(worker) => {
                         let max_dim = worker.engine.image_limits().max_dimension;
@@ -524,6 +564,10 @@ impl RenderRuntime {
             cached_image_ids,
             max_cached_image_dimension,
             pending_async_renders,
+            #[cfg(target_os = "macos")]
+            gpu_submit_generation,
+            #[cfg(target_os = "macos")]
+            gpu_completed_generation,
             deferred_renders: Mutex::new(Vec::new()),
             #[cfg(target_os = "macos")]
             iosurface_cache: Mutex::new(LruCache::new(
@@ -532,7 +576,7 @@ impl RenderRuntime {
             #[cfg(target_os = "macos")]
             metal_frame_event,
             #[cfg(target_os = "macos")]
-            next_metal_frame_value: 0,
+            next_metal_frame_value: AtomicU64::new(0),
             #[cfg(test)]
             _test_gpu_permit: test_gpu_permit,
         })
@@ -746,19 +790,18 @@ impl RenderRuntime {
     /// Panics if the frame sequence overflows, Metal cannot allocate a command
     /// buffer, or the event handle does not expose a valid Mach send right.
     #[cfg(target_os = "macos")]
-    pub fn signal_metal_frame_completion(&mut self) -> MetalFrameCompletion {
+    pub fn signal_metal_frame_completion(&self) -> MetalFrameCompletion {
         use mach2::{
             kern_return::KERN_SUCCESS, mach_port::mach_port_mod_refs, port::MACH_PORT_RIGHT_SEND,
             traps::mach_task_self,
         };
-        use objc2_metal::{MTLCommandBuffer, MTLCommandQueue};
+        use objc2_metal::MTLCommandQueue;
         use wgpu_hal::api::Metal;
 
-        self.next_metal_frame_value = self
-            .next_metal_frame_value
+        let previous = self.next_metal_frame_value.fetch_add(1, Ordering::AcqRel);
+        let value = previous
             .checked_add(1)
             .expect("Monel exhausted the Metal frame-event sequence");
-        let value = self.next_metal_frame_value;
         let hal_queue = unsafe { self.shared.queue.as_hal::<Metal>() }
             .expect("Monel macOS rendering requires the wgpu Metal queue");
         let command_buffer = hal_queue
@@ -790,7 +833,7 @@ impl RenderRuntime {
     ///
     /// Returns Cherenkov's exact recording, rendering, or completion failure.
     pub fn render(
-        &mut self,
+        &self,
         submission: &SceneSubmission,
         target: &PageTexture,
         target_format: PixelFormat,
@@ -821,7 +864,7 @@ impl RenderRuntime {
     ///
     /// Returns Cherenkov's exact recording, rendering, or completion failure.
     pub fn render_with_color_space(
-        &mut self,
+        &self,
         submission: &SceneSubmission,
         target: &PageTexture,
         target_format: PixelFormat,
@@ -853,7 +896,7 @@ impl RenderRuntime {
     /// Returns Cherenkov's exact recording, rendering, or completion failure.
     #[allow(clippy::too_many_arguments)]
     pub fn render_with_color_space_pipelined(
-        &mut self,
+        &self,
         submission: &SceneSubmission,
         target: &PageTexture,
         target_format: PixelFormat,
@@ -881,7 +924,7 @@ impl RenderRuntime {
     /// Returns Cherenkov's exact recording, rendering, or submission failure.
     #[allow(clippy::too_many_arguments)]
     pub fn render_owned_with_color_space_pipelined(
-        &mut self,
+        &self,
         submission: SceneSubmission,
         target: &PageTexture,
         target_format: PixelFormat,
@@ -913,7 +956,7 @@ impl RenderRuntime {
     /// has exited.
     #[allow(clippy::too_many_arguments)]
     pub fn render_owned_with_color_space_async(
-        &mut self,
+        &self,
         submission: SceneSubmission,
         target: &PageTexture,
         target_format: PixelFormat,
@@ -943,7 +986,7 @@ impl RenderRuntime {
     /// has exited.
     #[allow(clippy::too_many_arguments)]
     pub fn render_owned_with_color_space_deferred(
-        &mut self,
+        &self,
         submission: SceneSubmission,
         target: &PageTexture,
         target_format: PixelFormat,
@@ -963,7 +1006,7 @@ impl RenderRuntime {
     }
 
     /// Deferred asynchronous render with an optional platform native handle so
-    /// macOS can pin the backing `IOSurface` use count until Metal submission.
+    /// macOS can pin the backing `IOSurface` use count until Metal GPU completion.
     ///
     /// # Safety
     ///
@@ -976,7 +1019,7 @@ impl RenderRuntime {
     /// has exited.
     #[allow(clippy::too_many_arguments)]
     pub unsafe fn render_owned_with_color_space_deferred_with_native_handle(
-        &mut self,
+        &self,
         submission: SceneSubmission,
         target: &PageTexture,
         target_format: PixelFormat,
@@ -998,7 +1041,7 @@ impl RenderRuntime {
 
     #[allow(clippy::too_many_arguments)]
     fn render_owned_with_color_space_deferred_raw(
-        &mut self,
+        &self,
         submission: SceneSubmission,
         target: &PageTexture,
         target_format: PixelFormat,
@@ -1051,7 +1094,7 @@ impl RenderRuntime {
     /// Returns Cherenkov's exact recording, rendering, or completion failure.
     #[allow(clippy::too_many_arguments)]
     pub fn render_owned_with_color_space(
-        &mut self,
+        &self,
         submission: SceneSubmission,
         target: &PageTexture,
         target_format: PixelFormat,
@@ -1087,7 +1130,7 @@ impl RenderRuntime {
 
     #[allow(clippy::too_many_arguments)]
     fn render_with_color_space_mode(
-        &mut self,
+        &self,
         submission: &SceneSubmission,
         target: &PageTexture,
         target_format: PixelFormat,
@@ -1110,7 +1153,7 @@ impl RenderRuntime {
 
     #[allow(clippy::too_many_arguments)]
     fn render_owned_with_color_space_mode(
-        &mut self,
+        &self,
         submission: SceneSubmission,
         target: &PageTexture,
         target_format: PixelFormat,
@@ -1160,23 +1203,53 @@ impl RenderRuntime {
         }
     }
 
-    /// Waits until all previously enqueued asynchronous renders have been
-    /// encoded and submitted to the GPU queue, without waiting for GPU
-    /// execution completion.
+    /// Waits until all previously enqueued asynchronous renders have completed
+    /// GPU execution on macOS (via a lightweight marker `MTLCommandBuffer`
+    /// waited off the render thread) or been submitted to the GPU queue on
+    /// other platforms.
     ///
     /// # Errors
     ///
     /// Returns [`RenderRuntimeError::RenderThreadStopped`] if the render thread
     /// has exited.
     pub fn wait_for_submitted(&self) -> Result<(), RenderRuntimeError> {
-        if self.pending_async_renders.load(Ordering::Acquire) == 0 {
-            return Ok(());
+        #[cfg(target_os = "macos")]
+        {
+            let no_pending = self.pending_async_renders.load(Ordering::Acquire) == 0
+                && self
+                    .deferred_renders
+                    .lock()
+                    .is_ok_and(|deferred| deferred.is_empty());
+            if no_pending
+                && self.gpu_completed_generation.load(Ordering::Acquire)
+                    >= self.gpu_submit_generation.load(Ordering::Acquire)
+            {
+                return Ok(());
+            }
+            let (reply_tx, reply_rx) = mpsc::channel();
+            self.send_command(RenderCommand::WaitForSubmitted { reply: reply_tx })?;
+            let token = reply_rx
+                .recv()
+                .map_err(|_| RenderRuntimeError::RenderThreadStopped)?;
+            if let Some((generation, fence)) = token {
+                fence.command_buffer.waitUntilCompleted();
+                self.gpu_completed_generation
+                    .fetch_max(generation, Ordering::AcqRel);
+                drop(fence);
+            }
+            Ok(())
         }
-        let (reply_tx, reply_rx) = mpsc::channel();
-        self.send_command(RenderCommand::WaitForSubmitted { reply: reply_tx })?;
-        reply_rx
-            .recv()
-            .map_err(|_| RenderRuntimeError::RenderThreadStopped)
+        #[cfg(not(target_os = "macos"))]
+        {
+            if self.pending_async_renders.load(Ordering::Acquire) == 0 {
+                return Ok(());
+            }
+            let (reply_tx, reply_rx) = mpsc::channel();
+            self.send_command(RenderCommand::WaitForSubmitted { reply: reply_tx })?;
+            reply_rx
+                .recv()
+                .map_err(|_| RenderRuntimeError::RenderThreadStopped)
+        }
     }
 
     /// Converts a native texture to a luminance alpha mask without a CPU
@@ -1186,7 +1259,7 @@ impl RenderRuntime {
     ///
     /// Returns the exact device completion failure.
     pub fn convert_to_luminance_mask(
-        &mut self,
+        &self,
         target: &PageTexture,
         target_format: PixelFormat,
     ) -> Result<(), RenderRuntimeError> {
@@ -1929,6 +2002,18 @@ struct RenderWorker {
     path_mask_blitter: PathMaskBlitter,
     analytic_scratch: Vec<AnalyticPrimInstance>,
     pending_async_renders: Arc<AtomicUsize>,
+    #[cfg(target_os = "macos")]
+    gpu_submit_generation: Arc<AtomicU64>,
+    #[cfg(target_os = "macos")]
+    gpu_completed_generation: Arc<AtomicU64>,
+    #[cfg(target_os = "macos")]
+    last_submitted_gen: u64,
+    #[cfg(target_os = "macos")]
+    last_fenced_gen: u64,
+    #[cfg(target_os = "macos")]
+    pending_iosurface_guards: Vec<IoSurfaceUseGuard>,
+    #[cfg(target_os = "macos")]
+    in_flight_fences: VecDeque<(u64, Arc<MetalFenceToken>)>,
 }
 
 struct PresentationPipelines {
@@ -1942,6 +2027,8 @@ impl RenderWorker {
         shared: SharedDevice,
         cached_image_ids: Arc<Mutex<HashSet<u64>>>,
         pending_async_renders: Arc<AtomicUsize>,
+        #[cfg(target_os = "macos")] gpu_submit_generation: Arc<AtomicU64>,
+        #[cfg(target_os = "macos")] gpu_completed_generation: Arc<AtomicU64>,
     ) -> Result<Self, RenderRuntimeError> {
         let engine = Engine::<Gpu>::new(GpuConfig {
             device: Some(shared.clone()),
@@ -2017,7 +2104,102 @@ impl RenderWorker {
             path_mask_blitter,
             analytic_scratch: Vec::new(),
             pending_async_renders,
+            #[cfg(target_os = "macos")]
+            gpu_submit_generation,
+            #[cfg(target_os = "macos")]
+            gpu_completed_generation,
+            #[cfg(target_os = "macos")]
+            last_submitted_gen: 0,
+            #[cfg(target_os = "macos")]
+            last_fenced_gen: 0,
+            #[cfg(target_os = "macos")]
+            pending_iosurface_guards: Vec::new(),
+            #[cfg(target_os = "macos")]
+            in_flight_fences: VecDeque::new(),
         })
+    }
+
+    #[cfg(target_os = "macos")]
+    fn reap_completed_metal_fences(&mut self) {
+        use objc2_metal::MTLCommandBufferStatus;
+
+        while let Some((generation, fence)) = self.in_flight_fences.front() {
+            let status = fence.command_buffer.status();
+            if matches!(
+                status,
+                MTLCommandBufferStatus::Completed | MTLCommandBufferStatus::Error
+            ) {
+                let completed_gen = *generation;
+                self.in_flight_fences.pop_front();
+                self.gpu_completed_generation
+                    .fetch_max(completed_gen, Ordering::AcqRel);
+            } else {
+                break;
+            }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn note_metal_gpu_submission(&mut self) {
+        self.last_submitted_gen = self.last_submitted_gen.wrapping_add(1).max(1);
+        self.gpu_submit_generation
+            .store(self.last_submitted_gen, Ordering::Release);
+    }
+
+    #[cfg(target_os = "macos")]
+    fn commit_metal_fence(&mut self) -> WaitForSubmittedPayload {
+        use objc2_metal::MTLCommandQueue;
+        use wgpu_hal::api::Metal;
+
+        self.reap_completed_metal_fences();
+        if self.last_submitted_gen > self.last_fenced_gen
+            || !self.pending_iosurface_guards.is_empty()
+        {
+            if self.last_submitted_gen <= self.last_fenced_gen {
+                self.note_metal_gpu_submission();
+            }
+            let generation = self.last_submitted_gen;
+            let hal_queue = unsafe { self.shared.queue.as_hal::<Metal>() }
+                .expect("Monel macOS rendering requires the wgpu Metal queue");
+            let command_buffer = hal_queue
+                .as_raw()
+                .commandBuffer()
+                .expect("Metal refused to create the Monel completion marker command buffer");
+            command_buffer.commit();
+            let token = Arc::new(MetalFenceToken {
+                command_buffer,
+                _guards: std::mem::take(&mut self.pending_iosurface_guards),
+            });
+            self.in_flight_fences
+                .push_back((generation, Arc::clone(&token)));
+            self.last_fenced_gen = generation;
+            return Some((generation, token));
+        }
+        self.in_flight_fences.back().cloned()
+    }
+
+    #[cfg(target_os = "macos")]
+    fn finish_wait_submitted_replies(
+        &mut self,
+        replies: Vec<mpsc::Sender<WaitForSubmittedPayload>>,
+    ) {
+        if replies.is_empty() {
+            if !self.pending_iosurface_guards.is_empty() {
+                let _ = self.commit_metal_fence();
+            }
+            return;
+        }
+        let fence = self.commit_metal_fence();
+        for reply in replies {
+            let _ = reply.send(fence.clone());
+        }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn finish_wait_submitted_replies(replies: Vec<mpsc::Sender<WaitForSubmittedPayload>>) {
+        for reply in replies {
+            let _ = reply.send(());
+        }
     }
 
     #[allow(clippy::too_many_lines)]
@@ -2149,9 +2331,10 @@ impl RenderWorker {
                         }
                     }
                     self.execute_render_batch(batch);
-                    for reply in wait_submitted_replies {
-                        let _ = reply.send(());
-                    }
+                    #[cfg(target_os = "macos")]
+                    self.finish_wait_submitted_replies(wait_submitted_replies);
+                    #[cfg(not(target_os = "macos"))]
+                    Self::finish_wait_submitted_replies(wait_submitted_replies);
                 }
                 RenderCommand::RenderBatch { mut items } => {
                     let mut wait_submitted_replies = Vec::new();
@@ -2198,12 +2381,21 @@ impl RenderWorker {
                         }
                     }
                     self.execute_render_batch(items);
-                    for reply in wait_submitted_replies {
-                        let _ = reply.send(());
-                    }
+                    #[cfg(target_os = "macos")]
+                    self.finish_wait_submitted_replies(wait_submitted_replies);
+                    #[cfg(not(target_os = "macos"))]
+                    Self::finish_wait_submitted_replies(wait_submitted_replies);
                 }
                 RenderCommand::WaitForSubmitted { reply } => {
-                    let _ = reply.send(());
+                    #[cfg(target_os = "macos")]
+                    {
+                        let fence = self.commit_metal_fence();
+                        let _ = reply.send(fence);
+                    }
+                    #[cfg(not(target_os = "macos"))]
+                    {
+                        let _ = reply.send(());
+                    }
                 }
                 RenderCommand::WaitForIdle { reply } => {
                     let result = self
@@ -2212,6 +2404,14 @@ impl RenderWorker {
                         .poll(wgpu::PollType::wait_indefinitely())
                         .map(|_| ())
                         .map_err(RenderRuntimeError::from);
+                    #[cfg(target_os = "macos")]
+                    {
+                        self.pending_iosurface_guards.clear();
+                        self.in_flight_fences.clear();
+                        self.last_fenced_gen = self.last_submitted_gen;
+                        self.gpu_completed_generation
+                            .fetch_max(self.last_submitted_gen, Ordering::AcqRel);
+                    }
                     let _ = reply.send(result);
                 }
                 RenderCommand::ConvertToLuminanceMask {
@@ -2246,6 +2446,9 @@ impl RenderWorker {
 
     #[allow(clippy::too_many_lines)]
     fn execute_render_batch(&mut self, mut batch: Vec<QueuedRender>) {
+        #[cfg(target_os = "macos")]
+        self.reap_completed_metal_fences();
+
         if batch.len() > 1 {
             // Drop earlier renders targeting the same surface when a later item
             // in the same coalesced batch completely overwrites that target and
@@ -2372,6 +2575,13 @@ impl RenderWorker {
                                 .map(|_| ())
                                 .map_err(RenderRuntimeError::from)
                         } else {
+                            #[cfg(target_os = "macos")]
+                            {
+                                if let Some(guard) = item.iosurface_use_guard {
+                                    self.pending_iosurface_guards.push(guard);
+                                }
+                                self.note_metal_gpu_submission();
+                            }
                             self.shared
                                 .device
                                 .poll(wgpu::PollType::Poll)
@@ -2548,6 +2758,13 @@ impl RenderWorker {
                 item.preserve_contents,
                 item.wait_for_completion,
             );
+            #[cfg(target_os = "macos")]
+            if result.is_ok() && !item.wait_for_completion {
+                if let Some(guard) = item.iosurface_use_guard {
+                    self.pending_iosurface_guards.push(guard);
+                }
+                self.note_metal_gpu_submission();
+            }
             self.finish_render_reply(item.reply, result);
         }
 
@@ -2823,10 +3040,16 @@ impl RenderWorker {
                     .map_or(wgpu::LoadOp::Load, wgpu::LoadOp::Clear),
             );
             encoded_any = true;
+            #[cfg(target_os = "macos")]
+            if let Some(guard) = batched.item.iosurface_use_guard {
+                self.pending_iosurface_guards.push(guard);
+            }
             self.finish_render_reply(batched.item.reply, Ok(()));
         }
         if encoded_any {
             self.shared.queue.submit([encoder.finish()]);
+            #[cfg(target_os = "macos")]
+            self.note_metal_gpu_submission();
             let _ = self.shared.device.poll(wgpu::PollType::Poll);
         }
     }
@@ -3254,11 +3477,23 @@ impl RenderWorker {
             height: NonZeroU32::new(PATH_MASK_TILE_PX).expect("tile height"),
         };
 
+        // Pin every atlas slot already referenced by this chunk so allocating
+        // uncached paths within the same batch can never evict and overwrite a
+        // slot that an earlier or later draw in `draws` will sample.
+        let mut pinned = [false; PATH_MASK_ATLAS_SLOTS];
+        for draw in draws {
+            if let Some(slot) = self.path_mask_blitter.lookup(&draw.key) {
+                pinned[slot] = true;
+            }
+        }
+
         for draw in draws {
             let slot_idx = if let Some(slot) = self.path_mask_blitter.lookup(&draw.key) {
                 slot
             } else {
-                let slot = self.path_mask_blitter.allocate_slot(draw.key.clone());
+                let slot = self
+                    .path_mask_blitter
+                    .allocate_slot(draw.key.clone(), &mut pinned);
                 let normalized = normalize_path_to_mask_tile(draw.path, draw.bbox);
                 let mask_ops = [SceneOp::Fill {
                     shape: SceneShape::Path {
@@ -13041,9 +13276,18 @@ impl PathMaskBlitter {
         self.cache.get(key).copied()
     }
 
-    fn allocate_slot(&mut self, key: PathMaskKey) -> usize {
-        let slot = self.next_slot % PATH_MASK_ATLAS_SLOTS;
-        self.next_slot = self.next_slot.wrapping_add(1);
+    fn allocate_slot(
+        &mut self,
+        key: PathMaskKey,
+        pinned: &mut [bool; PATH_MASK_ATLAS_SLOTS],
+    ) -> usize {
+        let start = self.next_slot % PATH_MASK_ATLAS_SLOTS;
+        let slot = (0..PATH_MASK_ATLAS_SLOTS)
+            .map(|offset| (start + offset) % PATH_MASK_ATLAS_SLOTS)
+            .find(|&candidate| !pinned[candidate])
+            .expect("path mask chunk distinct keys exceed atlas slot capacity");
+        self.next_slot = (slot + 1) % PATH_MASK_ATLAS_SLOTS;
+        pinned[slot] = true;
         if let Some(old_key) = self.slot_keys[slot].take() {
             self.cache.remove(&old_key);
         }
@@ -14937,7 +15181,7 @@ mod tests {
 
     #[test]
     fn morphology_dilation_preserves_premultiplied_source_color() {
-        let mut runtime = RenderRuntime::new().expect("real Monel render runtime");
+        let runtime = RenderRuntime::new().expect("real Monel render runtime");
         let size = RenderSize {
             width: NonZeroU32::new(64).expect("nonzero width"),
             height: NonZeroU32::new(64).expect("nonzero height"),
@@ -14997,7 +15241,7 @@ mod tests {
 
     #[test]
     fn tile_repeats_the_declared_primitive_region() {
-        let mut runtime = RenderRuntime::new().expect("real Monel render runtime");
+        let runtime = RenderRuntime::new().expect("real Monel render runtime");
         let size = RenderSize {
             width: NonZeroU32::new(32).expect("nonzero width"),
             height: NonZeroU32::new(32).expect("nonzero height"),
@@ -15048,7 +15292,7 @@ mod tests {
 
     #[test]
     fn filter_image_samples_the_declared_source_and_destination_rectangles() {
-        let mut runtime = RenderRuntime::new().expect("real Monel render runtime");
+        let runtime = RenderRuntime::new().expect("real Monel render runtime");
         let source_size = RenderSize {
             width: NonZeroU32::new(8).expect("nonzero width"),
             height: NonZeroU32::new(8).expect("nonzero height"),
@@ -15175,7 +15419,7 @@ mod tests {
 
     #[test]
     fn distant_and_point_lighting_preserve_a_flat_opaque_height_field() {
-        let mut runtime = RenderRuntime::new().expect("real Monel render runtime");
+        let runtime = RenderRuntime::new().expect("real Monel render runtime");
         let size = RenderSize {
             width: NonZeroU32::new(16).expect("nonzero width"),
             height: NonZeroU32::new(16).expect("nonzero height"),
@@ -15237,7 +15481,7 @@ mod tests {
 
     #[test]
     fn preserves_existing_pixels_before_incremental_rendering() {
-        let mut runtime = RenderRuntime::new().expect("real Monel render runtime");
+        let runtime = RenderRuntime::new().expect("real Monel render runtime");
         let size = RenderSize {
             width: NonZeroU32::new(32).expect("nonzero width"),
             height: NonZeroU32::new(32).expect("nonzero height"),
@@ -15296,7 +15540,7 @@ mod tests {
 
     #[test]
     fn premultiplied_alpha_does_not_decay_across_incremental_rendering() {
-        let mut runtime = RenderRuntime::new().expect("real Monel render runtime");
+        let runtime = RenderRuntime::new().expect("real Monel render runtime");
         let size = RenderSize {
             width: NonZeroU32::new(16).expect("nonzero width"),
             height: NonZeroU32::new(16).expect("nonzero height"),
@@ -15347,7 +15591,7 @@ mod tests {
 
     #[test]
     fn renders_path_shadows_through_gpu_gaussian_filtering() {
-        let mut runtime = RenderRuntime::new().expect("real Monel render runtime");
+        let runtime = RenderRuntime::new().expect("real Monel render runtime");
         let size = RenderSize {
             width: NonZeroU32::new(64).expect("nonzero width"),
             height: NonZeroU32::new(64).expect("nonzero height"),
@@ -15391,7 +15635,7 @@ mod tests {
 
     #[test]
     fn canvas_path_shadows_ignore_the_current_transform() {
-        let mut runtime = RenderRuntime::new().expect("real Monel render runtime");
+        let runtime = RenderRuntime::new().expect("real Monel render runtime");
         let size = RenderSize {
             width: NonZeroU32::new(96).expect("nonzero width"),
             height: NonZeroU32::new(64).expect("nonzero height"),
@@ -15452,7 +15696,7 @@ mod tests {
         const SOURCE_OVER: u8 = 2;
         const NORMAL_BLEND: u8 = 1;
 
-        let mut runtime = RenderRuntime::new().expect("real Monel render runtime");
+        let runtime = RenderRuntime::new().expect("real Monel render runtime");
         let size = RenderSize {
             width: NonZeroU32::new(64).expect("nonzero width"),
             height: NonZeroU32::new(64).expect("nonzero height"),
@@ -15505,7 +15749,7 @@ mod tests {
 
     #[test]
     fn renders_zero_blur_stroke_shadows_without_filtering() {
-        let mut runtime = RenderRuntime::new().expect("real Monel render runtime");
+        let runtime = RenderRuntime::new().expect("real Monel render runtime");
         let size = RenderSize {
             width: NonZeroU32::new(96).expect("nonzero width"),
             height: NonZeroU32::new(64).expect("nonzero height"),
@@ -15555,7 +15799,7 @@ mod tests {
 
     #[test]
     fn renders_inset_shadows_inside_the_hole() {
-        let mut runtime = RenderRuntime::new().expect("real Monel render runtime");
+        let runtime = RenderRuntime::new().expect("real Monel render runtime");
         let size = RenderSize {
             width: NonZeroU32::new(64).expect("nonzero width"),
             height: NonZeroU32::new(64).expect("nonzero height"),
@@ -15602,7 +15846,7 @@ mod tests {
 
     #[test]
     fn transparency_layers_apply_and_restore_explicit_composite_modes() {
-        let mut runtime = RenderRuntime::new().expect("real Monel render runtime");
+        let runtime = RenderRuntime::new().expect("real Monel render runtime");
         let size = RenderSize {
             width: NonZeroU32::new(32).expect("nonzero width"),
             height: NonZeroU32::new(32).expect("nonzero height"),
@@ -15676,7 +15920,7 @@ mod tests {
 
     #[test]
     fn transparency_layers_restore_the_complete_graphics_state() {
-        let mut runtime = RenderRuntime::new().expect("real Monel render runtime");
+        let runtime = RenderRuntime::new().expect("real Monel render runtime");
         let size = RenderSize {
             width: NonZeroU32::new(32).expect("nonzero width"),
             height: NonZeroU32::new(32).expect("nonzero height"),
@@ -15720,7 +15964,7 @@ mod tests {
 
     #[test]
     fn transformed_copy_fill_replaces_every_pixel_inside_the_clip() {
-        let mut runtime = RenderRuntime::new().expect("real Monel render runtime");
+        let runtime = RenderRuntime::new().expect("real Monel render runtime");
         let size = RenderSize {
             width: NonZeroU32::new(128).expect("nonzero width"),
             height: NonZeroU32::new(128).expect("nonzero height"),
@@ -15800,7 +16044,7 @@ mod tests {
 
     #[test]
     fn translated_page_tile_paints_opaque_background_in_local_target() {
-        let mut runtime = RenderRuntime::new().expect("real Monel render runtime");
+        let runtime = RenderRuntime::new().expect("real Monel render runtime");
         let size = RenderSize {
             width: NonZeroU32::new(3024).expect("nonzero width"),
             height: NonZeroU32::new(1024).expect("nonzero height"),
@@ -15865,7 +16109,7 @@ mod tests {
 
     #[test]
     fn copy_fill_preserves_pixels_outside_the_drawn_geometry() {
-        let mut runtime = RenderRuntime::new().expect("real Monel render runtime");
+        let runtime = RenderRuntime::new().expect("real Monel render runtime");
         let size = RenderSize {
             width: NonZeroU32::new(32).expect("nonzero width"),
             height: NonZeroU32::new(32).expect("nonzero height"),
@@ -15924,7 +16168,7 @@ mod tests {
 
     #[test]
     fn retina_tiled_copy_fill_covers_a_large_opaque_backing_store() {
-        let mut runtime = RenderRuntime::new().expect("real Monel render runtime");
+        let runtime = RenderRuntime::new().expect("real Monel render runtime");
         let size = RenderSize {
             width: NonZeroU32::new(3024).expect("nonzero width"),
             height: NonZeroU32::new(1024).expect("nonzero height"),
@@ -15986,7 +16230,7 @@ mod tests {
 
     #[test]
     fn plus_darker_matches_core_graphics_opaque_composition() {
-        let mut runtime = RenderRuntime::new().expect("real Monel render runtime");
+        let runtime = RenderRuntime::new().expect("real Monel render runtime");
         let size = RenderSize {
             width: NonZeroU32::new(16).expect("nonzero width"),
             height: NonZeroU32::new(16).expect("nonzero height"),
@@ -16032,7 +16276,7 @@ mod tests {
 
     #[test]
     fn graphics_color_matrix_filters_a_complete_transparency_group() {
-        let mut runtime = RenderRuntime::new().expect("real Monel render runtime");
+        let runtime = RenderRuntime::new().expect("real Monel render runtime");
         let size = RenderSize {
             width: NonZeroU32::new(32).expect("nonzero width"),
             height: NonZeroU32::new(32).expect("nonzero height"),
@@ -16081,7 +16325,7 @@ mod tests {
 
     #[test]
     fn converts_native_texture_to_luminance_mask() {
-        let mut runtime = RenderRuntime::new().expect("real Monel render runtime");
+        let runtime = RenderRuntime::new().expect("real Monel render runtime");
         let size = RenderSize {
             width: NonZeroU32::new(16).expect("nonzero width"),
             height: NonZeroU32::new(16).expect("nonzero height"),
@@ -16120,7 +16364,7 @@ mod tests {
 
     #[test]
     fn component_transfer_filters_a_complete_transparency_group() {
-        let mut runtime = RenderRuntime::new().expect("real Monel render runtime");
+        let runtime = RenderRuntime::new().expect("real Monel render runtime");
         let size = RenderSize {
             width: NonZeroU32::new(32).expect("nonzero width"),
             height: NonZeroU32::new(32).expect("nonzero height"),
@@ -16166,7 +16410,7 @@ mod tests {
 
     #[test]
     fn drop_shadow_filter_preserves_source_and_adds_offset_alpha() {
-        let mut runtime = RenderRuntime::new().expect("real Monel render runtime");
+        let runtime = RenderRuntime::new().expect("real Monel render runtime");
         let size = RenderSize {
             width: NonZeroU32::new(64).expect("nonzero width"),
             height: NonZeroU32::new(64).expect("nonzero height"),
@@ -16222,7 +16466,7 @@ mod tests {
 
     #[test]
     fn hdr_rgba16f_preserves_extended_range_above_one() {
-        let mut runtime = RenderRuntime::new().expect("real Monel render runtime");
+        let runtime = RenderRuntime::new().expect("real Monel render runtime");
         let size = RenderSize {
             width: NonZeroU32::new(16).expect("nonzero width"),
             height: NonZeroU32::new(16).expect("nonzero height"),
@@ -16268,7 +16512,7 @@ mod tests {
 
     #[test]
     fn rgb10a2_presents_ten_bit_display_p3_output() {
-        let mut runtime = RenderRuntime::new().expect("real Monel render runtime");
+        let runtime = RenderRuntime::new().expect("real Monel render runtime");
         let size = RenderSize {
             width: NonZeroU32::new(16).expect("nonzero width"),
             height: NonZeroU32::new(16).expect("nonzero height"),
@@ -16314,7 +16558,7 @@ mod tests {
 
     #[test]
     fn filtrate_gaussian_blur_and_analytic_box_shadow_render_on_gpu() {
-        let mut runtime = RenderRuntime::new().expect("real Monel render runtime");
+        let runtime = RenderRuntime::new().expect("real Monel render runtime");
         let size = RenderSize {
             width: NonZeroU32::new(64).expect("nonzero width"),
             height: NonZeroU32::new(64).expect("nonzero height"),
@@ -16377,7 +16621,7 @@ mod tests {
 
         use crate::scene::NativeImageDescriptor;
 
-        let mut runtime = RenderRuntime::new().expect("real Monel render runtime");
+        let runtime = RenderRuntime::new().expect("real Monel render runtime");
         let allocated = runtime
             .allocate_external_image(16, 16, PixelFormat::Bgra8)
             .expect("allocate Linux Vulkan DMA-BUF");
@@ -16436,7 +16680,7 @@ mod tests {
 
     #[test]
     fn unregistered_font_and_corrupted_font_fail_cleanly_without_poisoning_runtime() {
-        let mut runtime = RenderRuntime::new().expect("real Monel render runtime");
+        let runtime = RenderRuntime::new().expect("real Monel render runtime");
         assert!(matches!(
             runtime.register_font(42, b"not-a-valid-ttf-font", 0),
             Err(RenderRuntimeError::Resource(_))
@@ -16500,7 +16744,7 @@ mod tests {
 
     #[test]
     fn luminance_mask_rejects_unsupported_hdr_and_ten_bit_formats() {
-        let mut runtime = RenderRuntime::new().expect("real Monel render runtime");
+        let runtime = RenderRuntime::new().expect("real Monel render runtime");
         let size = RenderSize {
             width: NonZeroU32::new(8).expect("nonzero width"),
             height: NonZeroU32::new(8).expect("nonzero height"),
@@ -16611,7 +16855,7 @@ mod tests {
         };
         let extent = PageExtent::new(32.0, 32.0).expect("page extent");
         for cycle in 0..6_u8 {
-            let mut runtime = RenderRuntime::new().expect("create Monel render runtime");
+            let runtime = RenderRuntime::new().expect("create Monel render runtime");
             let target =
                 PageTexture::new(runtime.device(), size, Some("Monel teardown cycle target"));
             let mut scene = CherenkovScene::new(extent);
@@ -16647,7 +16891,7 @@ mod tests {
             height: NonZeroU32::new(80).expect("nonzero height"),
         };
         let extent = PageExtent::new(80.0, 80.0).expect("page extent");
-        let mut runtime = RenderRuntime::new().expect("real Monel render runtime");
+        let runtime = RenderRuntime::new().expect("real Monel render runtime");
 
         let white = Rgba8 {
             red: 255,
@@ -16764,7 +17008,7 @@ mod tests {
             height: NonZeroU32::new(80).expect("nonzero height"),
         };
         let extent = PageExtent::new(80.0, 80.0).expect("page extent");
-        let mut runtime = RenderRuntime::new().expect("real Monel render runtime");
+        let runtime = RenderRuntime::new().expect("real Monel render runtime");
 
         let target = PageTexture::new(runtime.device(), size, Some("clipped_blends"));
         let mut scene = CherenkovScene::new(extent);
@@ -16844,7 +17088,7 @@ mod tests {
             height: NonZeroU32::new(80).expect("nonzero height"),
         };
         let extent = PageExtent::new(80.0, 80.0).expect("page extent");
-        let mut runtime = RenderRuntime::new().expect("real Monel render runtime");
+        let runtime = RenderRuntime::new().expect("real Monel render runtime");
 
         let mask = runtime
             .allocate_external_image(40, 40, PixelFormat::Rgba8)
@@ -16959,7 +17203,7 @@ mod tests {
             height: NonZeroU32::new(80).expect("nonzero height"),
         };
         let extent = PageExtent::new(80.0, 80.0).expect("page extent");
-        let mut runtime = RenderRuntime::new().expect("real Monel render runtime");
+        let runtime = RenderRuntime::new().expect("real Monel render runtime");
 
         let dst_color = Rgba8 {
             red: 200,
@@ -17081,7 +17325,7 @@ mod tests {
             height: NonZeroU32::new(80).expect("nonzero height"),
         };
         let extent = PageExtent::new(80.0, 80.0).expect("page extent");
-        let mut runtime = RenderRuntime::new().expect("real Monel render runtime");
+        let runtime = RenderRuntime::new().expect("real Monel render runtime");
 
         let push_rounded_path_clip = |scene: &mut CherenkovScene| {
             let rr = RoundedRect::from_rect(
@@ -17234,7 +17478,7 @@ mod tests {
             height: NonZeroU32::new(80).expect("nonzero height"),
         };
         let extent = PageExtent::new(80.0, 80.0).expect("page extent");
-        let mut runtime = RenderRuntime::new().expect("real Monel render runtime");
+        let runtime = RenderRuntime::new().expect("real Monel render runtime");
         let target = PageTexture::new(runtime.device(), size, Some("bug_d_rounded_border"));
 
         let mut scene = CherenkovScene::new(extent);
@@ -17312,7 +17556,7 @@ mod tests {
 
     #[test]
     fn bgrx8_display_p3_preserve_and_surface_cache_keep_white_tile_pixels() {
-        let mut runtime = RenderRuntime::new().expect("create GPU runtime");
+        let runtime = RenderRuntime::new().expect("create GPU runtime");
         let tile_size = RenderSize {
             width: NonZeroU32::new(64).expect("nonzero width"),
             height: NonZeroU32::new(64).expect("nonzero height"),
@@ -17411,7 +17655,7 @@ mod tests {
 
     #[test]
     fn nested_filtered_images_evaluate_in_topological_order_without_panicking() {
-        let mut runtime = RenderRuntime::new().expect("create GPU runtime");
+        let runtime = RenderRuntime::new().expect("create GPU runtime");
         let size = RenderSize {
             width: NonZeroU32::new(64).expect("nonzero width"),
             height: NonZeroU32::new(64).expect("nonzero height"),
@@ -17472,7 +17716,7 @@ mod tests {
         use super::is_pure_vector_slice;
         use crate::scene::{CachedImageDraw, Transform2d};
 
-        let mut runtime = RenderRuntime::new().expect("create GPU runtime");
+        let runtime = RenderRuntime::new().expect("create GPU runtime");
         let size = RenderSize {
             width: NonZeroU32::new(64).expect("nonzero width"),
             height: NonZeroU32::new(64).expect("nonzero height"),
@@ -17557,7 +17801,7 @@ mod tests {
     #[test]
     fn leading_full_clear_and_opaque_fill_skip_backdrop_and_render_exact_pixels() {
         use super::{ProgramOverwrite, analyze_program_overwrite};
-        let mut runtime = RenderRuntime::new().expect("create GPU runtime");
+        let runtime = RenderRuntime::new().expect("create GPU runtime");
         let size = RenderSize {
             width: NonZeroU32::new(64).expect("nonzero width"),
             height: NonZeroU32::new(64).expect("nonzero height"),
@@ -17661,7 +17905,7 @@ mod tests {
     #[allow(clippy::too_many_lines)]
     fn scoped_dirty_rect_and_pure_source_over_preserve_outside_pixels() {
         use super::{ProgramOverwrite, ScissorRect, analyze_program_overwrite};
-        let mut runtime = RenderRuntime::new().expect("create GPU runtime");
+        let runtime = RenderRuntime::new().expect("create GPU runtime");
         let size = RenderSize {
             width: NonZeroU32::new(64).expect("nonzero width"),
             height: NonZeroU32::new(64).expect("nonzero height"),
@@ -17783,7 +18027,7 @@ mod tests {
 
     #[test]
     fn analytic_primitive_blitter_renders_arcs_pies_and_lines() {
-        let mut runtime = RenderRuntime::new().expect("real Monel render runtime");
+        let runtime = RenderRuntime::new().expect("real Monel render runtime");
         let size = RenderSize {
             width: NonZeroU32::new(128).expect("nonzero width"),
             height: NonZeroU32::new(128).expect("nonzero height"),
@@ -17872,7 +18116,7 @@ mod tests {
 
         use crate::scene::{ExternalImageDraw, NativeImageDescriptor, Transform2d};
 
-        let mut runtime = RenderRuntime::new().expect("real Monel render runtime");
+        let runtime = RenderRuntime::new().expect("real Monel render runtime");
         let size = RenderSize {
             width: NonZeroU32::new(64).expect("nonzero width"),
             height: NonZeroU32::new(64).expect("nonzero height"),
@@ -17992,7 +18236,7 @@ mod tests {
             GradientDefinition, GradientGeometry, GradientStop, StrokeJoin, Transform2d,
         };
 
-        let mut runtime = RenderRuntime::new().expect("real Monel render runtime");
+        let runtime = RenderRuntime::new().expect("real Monel render runtime");
         let size = RenderSize {
             width: NonZeroU32::new(128).expect("nonzero width"),
             height: NonZeroU32::new(128).expect("nonzero height"),
@@ -18121,7 +18365,7 @@ mod tests {
         use crate::scene::{CachedImageDraw, Transform2d};
         use kurbo::RoundedRectRadii;
 
-        let mut runtime = RenderRuntime::new().expect("real Monel render runtime");
+        let runtime = RenderRuntime::new().expect("real Monel render runtime");
         let size = RenderSize {
             width: NonZeroU32::new(128).expect("nonzero width"),
             height: NonZeroU32::new(128).expect("nonzero height"),
@@ -18230,7 +18474,7 @@ mod tests {
         assert_eq!(super::f32_to_f16_bits(1.0), 0x3c00);
         assert_eq!(super::f32_to_f16_bits(24.0), 0x4e00);
 
-        let mut runtime = RenderRuntime::new().expect("runtime");
+        let runtime = RenderRuntime::new().expect("runtime");
         let size = RenderSize {
             width: NonZeroU32::new(64).expect("width"),
             height: NonZeroU32::new(64).expect("height"),
@@ -18317,7 +18561,7 @@ mod tests {
         use super::{DirectChunk, extract_direct_srgb_plan};
         use crate::scene::{GradientDefinition, GradientGeometry, GradientStop, Transform2d};
 
-        let mut runtime = RenderRuntime::new().expect("real Monel render runtime");
+        let runtime = RenderRuntime::new().expect("real Monel render runtime");
         let size = RenderSize {
             width: NonZeroU32::new(128).expect("width"),
             height: NonZeroU32::new(128).expect("height"),
@@ -18520,7 +18764,7 @@ mod tests {
     #[test]
     #[allow(clippy::too_many_lines)]
     fn multi_dirty_rect_scoped_clear_and_deferred_batch_render_accurately() {
-        let mut runtime = RenderRuntime::new().expect("real Monel render runtime");
+        let runtime = RenderRuntime::new().expect("real Monel render runtime");
         let size = RenderSize {
             width: NonZeroU32::new(128).expect("width"),
             height: NonZeroU32::new(128).expect("height"),
@@ -18645,7 +18889,7 @@ mod tests {
 
     #[test]
     fn partial_scissor_elides_matching_outer_clip_without_leaking_outside_scissor() {
-        let mut runtime = RenderRuntime::new().expect("wgpu render runtime");
+        let runtime = RenderRuntime::new().expect("wgpu render runtime");
         let size = RenderSize {
             width: NonZeroU32::new(128).expect("width"),
             height: NonZeroU32::new(128).expect("height"),
@@ -18767,7 +19011,7 @@ mod tests {
 
         use crate::scene::{ExternalImageDraw, NativeImageDescriptor, Transform2d};
 
-        let mut runtime = RenderRuntime::new().expect("wgpu render runtime");
+        let runtime = RenderRuntime::new().expect("wgpu render runtime");
         let size = RenderSize {
             width: NonZeroU32::new(64).expect("width"),
             height: NonZeroU32::new(64).expect("height"),
@@ -18901,5 +19145,36 @@ mod tests {
         // Bottom strip inside path is solid green, and outside path was cleared to transparent black.
         assert_eq!(at(16, 40), [0, 255, 0, 255]);
         assert_eq!(at(58, 22), [0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn path_mask_blitter_pins_referenced_slots_within_a_batch() {
+        let runtime = RenderRuntime::new().expect("real Monel render runtime");
+        let mut blitter = super::PathMaskBlitter::new(runtime.device());
+        let mut pinned = [false; super::PATH_MASK_ATLAS_SLOTS];
+
+        let key_a = super::PathMaskKey {
+            fill_rule: 0,
+            quantized: vec![1, 0, 0, 2, 100, 0, 2, 100, 100, 5],
+        };
+        let slot_a = blitter.allocate_slot(key_a.clone(), &mut pinned);
+        assert_eq!(slot_a, 0);
+
+        // Wrap next_slot back to 0 as if earlier frames filled the ring buffer.
+        blitter.next_slot = slot_a;
+        let mut next_batch_pinned = [false; super::PATH_MASK_ATLAS_SLOTS];
+        next_batch_pinned[blitter.lookup(&key_a).expect("key_a cached")] = true;
+
+        let key_b = super::PathMaskKey {
+            fill_rule: 0,
+            quantized: vec![1, 0, 0, 2, 200, 50, 2, 50, 200, 5],
+        };
+        let slot_b = blitter.allocate_slot(key_b.clone(), &mut next_batch_pinned);
+        assert_ne!(
+            slot_b, slot_a,
+            "allocating a new path must not evict a slot pinned by the same batch"
+        );
+        assert_eq!(blitter.lookup(&key_a), Some(slot_a));
+        assert_eq!(blitter.lookup(&key_b), Some(slot_b));
     }
 }
