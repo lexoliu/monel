@@ -14,6 +14,7 @@ pub struct RenderSize {
 }
 
 /// A GPU texture rendered or imported by the Monel Cherenkov backend.
+#[derive(Clone)]
 pub struct PageTexture {
     texture: wgpu::Texture,
     view: wgpu::TextureView,

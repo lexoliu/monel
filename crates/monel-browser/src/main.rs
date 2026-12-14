@@ -473,7 +473,7 @@ fn launch_platform(root: &Path, cli: &Cli, url: &Url) -> Result<(), String> {
                 "-G",
                 "Ninja",
                 "-DPORT=Monel",
-                "-DCMAKE_BUILD_TYPE=RelWithDebInfo",
+                "-DCMAKE_BUILD_TYPE=Release",
             ]);
         apply_cmake_rust_toolchain_args(&mut cmake, &rust_toolchain);
         run_checked(&mut cmake, "CMake configure for macOS WebKit")?;

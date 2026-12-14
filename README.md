@@ -75,11 +75,12 @@ cmake --build build
 
 The product build is the WebKit port, configured from the `WebKit`
 subproject. WebKit's own tooling locates a build by configuration name, so
-the binary directory must be `WebKit/WebKitBuild/Release` even though the
-acceptance gates require `RelWithDebInfo` optimization settings:
+the binary directory must be `WebKit/WebKitBuild/Release` (`Release` is the
+default for `cargo run` on macOS, while Linux builds and symbolizable
+acceptance profiles use `RelWithDebInfo`):
 
 ```text
-cmake -S WebKit -B WebKit/WebKitBuild/Release -G Ninja -DPORT=Monel -DCMAKE_BUILD_TYPE=RelWithDebInfo
+cmake -S WebKit -B WebKit/WebKitBuild/Release -G Ninja -DPORT=Monel -DCMAKE_BUILD_TYPE=Release
 ninja -C WebKit/WebKitBuild/Release
 ```
 
