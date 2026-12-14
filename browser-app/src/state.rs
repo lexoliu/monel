@@ -3,10 +3,12 @@
 use std::cell::Cell;
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::Arc;
 
+use monel_engine::{SandboxedEngineConfig, SandboxedWebCoreBackend};
 use monel_waterui::{
-    EngineStatus, MonelConfig, MonelEvent, MonelProxy, MonelSurfaceView, MonelView, SandboxMode,
-    clamp_zoom,
+    EngineStatus, MonelConfig, MonelEngineBackend, MonelEvent, MonelProxy, MonelSurfaceView,
+    MonelView, SandboxMode, clamp_zoom,
 };
 use tracing::{info, warn};
 use waterui::prelude::*;
@@ -181,6 +183,7 @@ pub struct BrowserState {
 
     next_id: Rc<Cell<u64>>,
     store_path: Rc<PathBuf>,
+    use_sandboxed_engine: bool,
 }
 
 impl std::fmt::Debug for BrowserState {
@@ -197,8 +200,29 @@ impl BrowserState {
     /// Initializes [`BrowserState`] by loading persisted bookmarks, history,
     /// downloads, and settings from `store_path`, then opens `initial_url` (or
     /// `monel://newtab` when `None`).
+    ///
+    /// Automatically attaches [`SandboxedWebCoreBackend`] (`heel::Sandbox` `DenyAll`,
+    /// `MonelWebCore`, Zenwave, and Cherenkov) whenever the `MonelWebCore` executable
+    /// is discovered (unless `MONEL_USE_LOCAL_BACKEND=1` is explicitly set).
     #[must_use]
     pub fn load_with_store(store_path: PathBuf, initial_url: Option<&str>) -> Self {
+        let prefer_local = std::env::var_os("MONEL_USE_LOCAL_BACKEND")
+            .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+        Self::load_with_store_mode(store_path, initial_url, !prefer_local)
+    }
+
+    /// Initializes [`BrowserState`] using the in-process deterministic `LocalSceneBackend`
+    /// (for fast headless UI unit testing without spawning `MonelWebCore`).
+    #[must_use]
+    pub fn load_with_store_local(store_path: PathBuf, initial_url: Option<&str>) -> Self {
+        Self::load_with_store_mode(store_path, initial_url, false)
+    }
+
+    fn load_with_store_mode(
+        store_path: PathBuf,
+        initial_url: Option<&str>,
+        use_sandboxed_engine: bool,
+    ) -> Self {
         let store = match BrowserStoreData::load_from(&store_path) {
             Ok(data) => data,
             Err(err) => {
@@ -255,6 +279,7 @@ impl BrowserState {
             show_settings: Binding::bool(false),
             next_id: Rc::new(Cell::new(max_id.saturating_add(1))),
             store_path: Rc::new(store_path),
+            use_sandboxed_engine,
         };
 
         let start_url = initial_url.unwrap_or(NEWTAB_URL);
@@ -266,6 +291,16 @@ impl BrowserState {
         let id = self.next_id.get();
         self.next_id.set(id.saturating_add(1));
         id
+    }
+
+    fn try_build_sandboxed_backend() -> Option<Arc<dyn MonelEngineBackend>> {
+        match SandboxedEngineConfig::discover() {
+            Ok(engine_config) => Some(Arc::new(SandboxedWebCoreBackend::new(engine_config))),
+            Err(err) => {
+                tracing::debug!(error = %err, "MonelWebCore executable not found; using local scene backend");
+                None
+            }
+        }
     }
 
     /// Returns the currently active [`BrowserTab`], if any.
@@ -305,11 +340,15 @@ impl BrowserState {
             .sandbox_mode(self.sandbox_mode.snapshot());
 
         let state_for_events = self.clone();
-        let (surface, proxy) = MonelView::with_config(config)
-            .on_event(move |event| {
-                state_for_events.handle_tab_event(tab_id, &event);
-            })
-            .build_parts();
+        let mut view = MonelView::with_config(config).on_event(move |event| {
+            state_for_events.handle_tab_event(tab_id, &event);
+        });
+        if self.use_sandboxed_engine
+            && let Some(backend) = Self::try_build_sandboxed_backend()
+        {
+            view = view.shared_backend(backend);
+        }
+        let (surface, proxy) = view.build_parts();
 
         let tab = BrowserTab {
             id: tab_id,

@@ -9,7 +9,7 @@ if [ -d "$repository_root/crates" ]; then
 fi
 
 workspace_dirs=$(
-    for d in src acceptance bridge browser browser-app frame gpu-process ipc network platform platforms process sandbox ui-process waterui; do
+    for d in src acceptance bridge browser browser-app engine frame gpu-process ipc network platform platforms process sandbox ui-process waterui; do
         if [ -d "$repository_root/$d" ]; then
             printf '%s\n' "$repository_root/$d"
         fi
@@ -217,7 +217,7 @@ check_target_trees() {
         exit 1
     fi
 
-    waterui_tree=$(cargo tree --offline -p monel-waterui -p monel-browser-app --all-features --target "$target" --prefix none)
+    waterui_tree=$(cargo tree --offline -p monel-engine -p monel-waterui -p monel-browser-app --all-features --target "$target" --prefix none)
     if echo "$waterui_tree" | grep -E "$forbidden_tree_pattern"; then
         echo "WaterUI embedder crates contain a forbidden crate on $target" >&2
         exit 1
@@ -257,7 +257,7 @@ if nm -u "$monel_rlib" 2>/dev/null \
     exit 1
 fi
 
-for safe_crate in monel-ipc monel-sandbox monel-waterui monel-browser-app; do
+for safe_crate in monel-engine monel-ipc monel-sandbox monel-waterui monel-browser-app; do
     artifact=$(
         cargo build -p "$safe_crate" --manifest-path "$repository_root/Cargo.toml" --message-format=json \
         | jq -r --arg name "$safe_crate" 'select(.reason == "compiler-artifact" and .package_id != null and (.target.name == $name or .target.name == ($name | gsub("-"; "_")))) | .filenames[] | select(endswith(".rlib") or (contains(".") | not))' \

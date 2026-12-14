@@ -36,6 +36,7 @@ members = [
     "bridge",
     "browser",
     "browser-app",
+    "engine",
     "frame",
     "gpu-process",
     "ipc",
@@ -134,11 +135,14 @@ windows = { version = "=0.62.2", features = ["Win32_Foundation", "Win32_Graphics
 zenwave = { version = "=0.14.0", default-features = false, features = ["native-compio", "native-http2", "native-http3", "webtransport"] }
 zeroize = { version = "=1.9.2", features = ["derive"] }
 
+monel-engine = { path = "engine" }
 monel-frame = { path = "frame" }
 monel-gpu-process = { path = "gpu-process", default-features = false }
+monel-ipc = { path = "ipc" }
 monel-network = { path = "network" }
 monel-platform = { path = "platform" }
 monel-process = { path = "process" }
+monel-sandbox = { path = "sandbox" }
 monel-waterui = { path = "waterui" }
 monel-android = { path = "platforms/android" }
 monel-linux = { path = "platforms/linux" }

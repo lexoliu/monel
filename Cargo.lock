@@ -4813,6 +4813,7 @@ name = "monel-browser-app"
 version = "0.1.0"
 dependencies = [
  "dirs",
+ "monel-engine",
  "monel-waterui",
  "serde",
  "serde_json",
@@ -4823,6 +4824,29 @@ dependencies = [
  "url",
  "waterui",
  "waterui-icons-lucide",
+]
+
+[[package]]
+name = "monel-engine"
+version = "0.1.0"
+dependencies = [
+ "async-channel",
+ "bytes",
+ "hyper",
+ "kurbo",
+ "monel-gpu-process",
+ "monel-ipc",
+ "monel-network",
+ "monel-sandbox",
+ "monel-waterui",
+ "rmp-serde",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "tracing-subscriber",
+ "url",
 ]
 
 [[package]]

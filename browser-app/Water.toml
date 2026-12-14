@@ -2,7 +2,13 @@
 name = "Monel"
 bundle_identifier = "cool.lexo.monel"
 
+[platforms.macos]
+backend = "apple"
+
 [platforms.linux]
+backend = "hydrolysis"
+
+[platforms.windows]
 backend = "hydrolysis"
 
 [hydrolysis]
@@ -11,3 +17,7 @@ theme = "material3"
 [permissions.internet]
 enable = true
 description = "Required for browsing web pages"
+
+[network]
+allow_local_networking = true
+allow_arbitrary_loads = true

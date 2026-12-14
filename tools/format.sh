@@ -10,6 +10,7 @@ cargo fmt \
     --package monel-bridge \
     --package monel-browser \
     --package monel-browser-app \
+    --package monel-engine \
     --package monel-frame \
     --package monel-gpu-process \
     --package monel-ipc \

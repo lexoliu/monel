@@ -402,10 +402,23 @@ fn probe_network_denied() {
 
     let loopback_err = TcpStream::connect_timeout(&addr, Duration::from_secs(2))
         .expect_err("outbound TCP to loopback must be denied by DenyAll");
+    #[cfg(unix)]
     assert_eq!(
         loopback_err.kind(),
         ErrorKind::PermissionDenied,
         "expected PermissionDenied for loopback TCP under DenyAll, got: {loopback_err:?}"
+    );
+    #[cfg(windows)]
+    assert!(
+        matches!(
+            loopback_err.kind(),
+            ErrorKind::PermissionDenied
+                | ErrorKind::TimedOut
+                | ErrorKind::ConnectionRefused
+                | ErrorKind::NetworkUnreachable
+                | ErrorKind::HostUnreachable
+        ),
+        "expected Windows AppContainer DenyAll to block loopback TCP, got: {loopback_err:?}"
     );
 
     let external_addr: SocketAddr = "192.0.2.1:80".parse().expect("valid TEST-NET addr");

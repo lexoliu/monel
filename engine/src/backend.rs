@@ -1,0 +1,1874 @@
+//! `SandboxedWebCoreBackend`: Process-1 `MonelEngineBackend` implementation
+//! supervising a `heel` `DenyAll`-sandboxed `MonelWebCore` daemon over framed
+//! `monel-ipc` pipes, brokering all network traffic through Zenwave, and
+//! translating validated display lists into Cherenkov scenes.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::num::NonZeroU64;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use monel_gpu_process::scene::ColorSpace as GpuColorSpace;
+use monel_ipc::{
+    AsyncFrameReader, CrashRevocationReport, CursorKind, EngineToHost, HostToEngine, IpcEnvelope,
+    IpcError, MAX_MESSAGE_BYTES, MAX_SCALE, MAX_VIEWPORT_DIM, MODIFIER_ALT, MODIFIER_CONTROL,
+    MODIFIER_META, MODIFIER_REPEAT, MODIFIER_SHIFT, PROTOCOL_VERSION, PointerButtonKind,
+    ProtocolSession, write_frame_async_with_limit,
+};
+use monel_sandbox::{
+    EngineSupervisor, SandboxMode as HeelSandboxMode, TabId, TokioEngineStdin, TokioEngineStdout,
+    WebCoreSandboxConfig,
+};
+use monel_waterui::{
+    BackendEngineStatus, BackendEvent, JsEvalReply, MonelConfig, MonelEngineBackend,
+    MonelEngineSink, MonelError, MonelInputEvent, MonelKeyModifiers, MonelPointerButton,
+    MonelScrollUnit, SandboxMode as UiSandboxMode, clamp_zoom,
+};
+use tokio::sync::mpsc;
+use tracing::{debug, error, info, trace, warn};
+use url::Url;
+
+use crate::EngineError;
+use crate::network_broker::{FetchRequestInput, NetworkBroker, NetworkBrokerConfig};
+use crate::scene_translate::{SceneResourceTable, ipc_pixel_format_to_gpu, translate_frame};
+
+/// Environment variable overriding automatic `MonelWebCore` executable discovery.
+pub const MONEL_WEBCORE_BIN_ENV: &str = "MONEL_WEBCORE_BIN";
+
+const DEFAULT_VIEWPORT_WIDTH: u32 = 1280;
+const DEFAULT_VIEWPORT_HEIGHT: u32 = 800;
+const DEFAULT_VIEWPORT_SCALE: f32 = 1.0;
+const DEFAULT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
+const PRIMARY_PAGE_ID: u64 = 1;
+const PRIMARY_TAB_ID: TabId = TabId::new(NonZeroU64::MIN);
+
+/// Optional host callback fulfilling `EngineToHost::CanvasReadbackRequest`
+/// with tightly packed RGBA8 pixels (`width * height * 4` bytes).
+pub type CanvasReadbackHandler =
+    Arc<dyn Fn(u64, u32, u32, u32, u32) -> Result<Vec<u8>, String> + Send + Sync>;
+
+/// Discovers the standalone `MonelWebCore` / `monel-webcore` executable.
+///
+/// Search order:
+/// 1. `MONEL_WEBCORE_BIN` environment variable (fails fast if set to a missing/invalid path).
+/// 2. Sibling binary next to `std::env::current_exe()` (and its parent directory for Cargo `deps/`).
+/// 3. Standard Monel/WebKit build directories relative to `current_dir()` and `current_exe()`.
+///
+/// # Errors
+///
+/// Returns [`EngineError::InvalidConfiguredExecutable`] when `MONEL_WEBCORE_BIN` is set
+/// to a non-file path, or [`EngineError::ExecutableNotFound`] when no candidate exists.
+pub fn discover_webcore_executable() -> Result<PathBuf, EngineError> {
+    if let Some(configured) = std::env::var_os(MONEL_WEBCORE_BIN_ENV)
+        && !configured.is_empty()
+    {
+        let path = PathBuf::from(configured);
+        let meta = std::fs::metadata(&path).map_err(|err| {
+            EngineError::InvalidConfiguredExecutable {
+                path: path.clone(),
+                reason: err.to_string(),
+            }
+        })?;
+        if !meta.is_file() {
+            return Err(EngineError::InvalidConfiguredExecutable {
+                path,
+                reason: "path is not a regular file".to_owned(),
+            });
+        }
+        return Ok(path);
+    }
+
+    let exe_suffix = std::env::consts::EXE_SUFFIX;
+    let names = [
+        format!("MonelWebCore{exe_suffix}"),
+        format!("monel-webcore{exe_suffix}"),
+    ];
+
+    let mut searched = Vec::new();
+    let mut push_candidate = |candidate: PathBuf| {
+        if !searched.contains(&candidate) {
+            searched.push(candidate);
+        }
+    };
+
+    if let Ok(current_exe) = std::env::current_exe()
+        && let Some(exe_dir) = current_exe.parent()
+    {
+        for name in &names {
+            push_candidate(exe_dir.join(name));
+        }
+        if let Some(parent) = exe_dir.parent() {
+            for name in &names {
+                push_candidate(parent.join(name));
+                push_candidate(parent.join("Resources").join(name));
+                push_candidate(parent.join("Helpers").join(name));
+            }
+        }
+    }
+
+    let relative_dirs = [
+        "build-webkit-linux/bin",
+        "build-webkit-macos/bin",
+        "build-webkit-windows/bin",
+        "build/bin",
+        "build",
+        "WebKit/WebKitBuild/Release/bin",
+        "WebKit/WebKitBuild/Release",
+        "WebKit/WebKitBuild/Debug/bin",
+        "WebKit/WebKitBuild/Debug",
+        "target/release",
+        "target/debug",
+    ];
+
+    let mut roots = Vec::new();
+    if let Ok(cwd) = std::env::current_dir() {
+        roots.push(cwd.clone());
+        if let Some(parent) = cwd.parent() {
+            roots.push(parent.to_path_buf());
+        }
+    }
+    if let Ok(current_exe) = std::env::current_exe() {
+        for ancestor in current_exe.ancestors().take(6) {
+            let p = ancestor.to_path_buf();
+            if !roots.contains(&p) {
+                roots.push(p);
+            }
+        }
+    }
+
+    for root in &roots {
+        for rel in relative_dirs {
+            for name in &names {
+                push_candidate(root.join(rel).join(name));
+            }
+        }
+    }
+
+    for candidate in &searched {
+        if std::fs::metadata(candidate).is_ok_and(|meta| meta.is_file()) {
+            return Ok(candidate.clone());
+        }
+    }
+
+    Err(EngineError::ExecutableNotFound { searched })
+}
+
+/// Configuration for [`SandboxedWebCoreBackend`].
+#[derive(Clone)]
+pub struct SandboxedEngineConfig {
+    /// Base `heel::Sandbox` configuration (`DenyAll`, strict filesystem, no GPU/home access).
+    pub sandbox: WebCoreSandboxConfig,
+    /// Zenwave network broker configuration.
+    pub network: NetworkBrokerConfig,
+    /// Initial logical viewport `(width, height, scale)` sent in `CreatePage`.
+    pub initial_viewport: (u32, u32, f32),
+    /// Maximum duration to wait for the `Hello -> Ready` IPC handshake.
+    pub handshake_timeout: Duration,
+    /// Optional handler for `EngineToHost::CanvasReadbackRequest`.
+    pub readback_handler: Option<CanvasReadbackHandler>,
+}
+
+impl std::fmt::Debug for SandboxedEngineConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SandboxedEngineConfig")
+            .field("sandbox", &self.sandbox)
+            .field("network", &self.network)
+            .field("initial_viewport", &self.initial_viewport)
+            .field("handshake_timeout", &self.handshake_timeout)
+            .field("has_readback_handler", &self.readback_handler.is_some())
+            .finish()
+    }
+}
+
+impl SandboxedEngineConfig {
+    /// Discovers the `MonelWebCore` executable and constructs a default sandboxed configuration.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EngineError`] if executable discovery fails.
+    pub fn discover() -> Result<Self, EngineError> {
+        let executable = discover_webcore_executable()?;
+        Ok(Self::from_executable(executable))
+    }
+
+    /// Creates a configuration targeting `executable` with strict `DenyAll` sandbox defaults.
+    pub fn from_executable(executable: impl Into<PathBuf>) -> Self {
+        Self::from_sandbox_config(WebCoreSandboxConfig::builder(executable).build())
+    }
+
+    /// Creates a configuration from an explicit [`WebCoreSandboxConfig`].
+    pub fn from_sandbox_config(sandbox: WebCoreSandboxConfig) -> Self {
+        Self {
+            sandbox,
+            network: NetworkBrokerConfig::default(),
+            initial_viewport: (
+                DEFAULT_VIEWPORT_WIDTH,
+                DEFAULT_VIEWPORT_HEIGHT,
+                DEFAULT_VIEWPORT_SCALE,
+            ),
+            handshake_timeout: DEFAULT_HANDSHAKE_TIMEOUT,
+            readback_handler: None,
+        }
+    }
+
+    /// Overrides the Zenwave [`NetworkBrokerConfig`].
+    #[must_use]
+    pub fn network_config(mut self, network: NetworkBrokerConfig) -> Self {
+        self.network = network;
+        self
+    }
+
+    /// Overrides the initial logical viewport `(width, height, scale)`.
+    #[must_use]
+    pub fn initial_viewport(mut self, width: u32, height: u32, scale: f32) -> Self {
+        self.initial_viewport = (
+            width.clamp(1, MAX_VIEWPORT_DIM),
+            height.clamp(1, MAX_VIEWPORT_DIM),
+            if scale.is_finite() && scale > 0.0 {
+                scale.min(MAX_SCALE)
+            } else {
+                DEFAULT_VIEWPORT_SCALE
+            },
+        );
+        self
+    }
+
+    /// Overrides the `Hello -> Ready` handshake timeout.
+    #[must_use]
+    pub const fn handshake_timeout(mut self, timeout: Duration) -> Self {
+        self.handshake_timeout = timeout;
+        self
+    }
+
+    /// Installs an optional GPU canvas readback handler.
+    #[must_use]
+    pub fn readback_handler(mut self, handler: CanvasReadbackHandler) -> Self {
+        self.readback_handler = Some(handler);
+        self
+    }
+}
+
+#[derive(Debug)]
+enum HostCommand {
+    Navigate(String),
+    LoadHtml { html: String, base_url: String },
+    GoBack,
+    GoForward,
+    Reload,
+    Stop,
+    SetZoom(f32),
+    FindInPage { query: String, forward: bool },
+    EvalJs { script: String, reply: JsEvalReply },
+    Input(MonelInputEvent),
+    UnregisterFont(u64),
+    UnregisterImage(u64),
+    Restart,
+    Shutdown,
+}
+
+#[derive(Debug)]
+struct SharedState {
+    status: BackendEngineStatus,
+    cursor: CursorKind,
+    engine_pid: Option<u32>,
+    active_lease_count: usize,
+    registered_font_count: usize,
+    registered_image_count: usize,
+    last_crash_report: Option<CrashRevocationReport>,
+    command_tx: Option<mpsc::UnboundedSender<HostCommand>>,
+    javascript_enabled: bool,
+    // Owned Tokio runtime created lazily when `start` is called outside an active Tokio context.
+    owned_runtime: Option<tokio::runtime::Runtime>,
+}
+
+impl Default for SharedState {
+    fn default() -> Self {
+        Self {
+            status: BackendEngineStatus::Starting,
+            cursor: CursorKind::Default,
+            engine_pid: None,
+            active_lease_count: 0,
+            registered_font_count: 0,
+            registered_image_count: 0,
+            last_crash_report: None,
+            command_tx: None,
+            javascript_enabled: true,
+            owned_runtime: None,
+        }
+    }
+}
+
+/// Process-1 [`MonelEngineBackend`] running `MonelWebCore` inside a `heel::Sandbox`
+/// (`DenyAll`) and bridging IPC frames, Zenwave HTTP/H2/H3 fetches, and Cherenkov
+/// scene submissions to [`MonelEngineSink`].
+pub struct SandboxedWebCoreBackend {
+    engine_config: SandboxedEngineConfig,
+    runtime_handle: Option<tokio::runtime::Handle>,
+    shared: Arc<Mutex<SharedState>>,
+}
+
+impl std::fmt::Debug for SandboxedWebCoreBackend {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let status = self.status();
+        f.debug_struct("SandboxedWebCoreBackend")
+            .field("engine_config", &self.engine_config)
+            .field("status", &status)
+            .field("engine_pid", &self.engine_pid())
+            .field("active_lease_count", &self.active_lease_count())
+            .finish_non_exhaustive()
+    }
+}
+
+impl SandboxedWebCoreBackend {
+    /// Creates a backend with explicit [`SandboxedEngineConfig`].
+    pub fn new(engine_config: SandboxedEngineConfig) -> Self {
+        Self {
+            engine_config,
+            runtime_handle: None,
+            shared: Arc::new(Mutex::new(SharedState::default())),
+        }
+    }
+
+    /// Creates a backend by discovering `MonelWebCore` automatically.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EngineError`] if no `MonelWebCore` executable can be located.
+    pub fn discover() -> Result<Self, EngineError> {
+        Ok(Self::new(SandboxedEngineConfig::discover()?))
+    }
+
+    /// Creates a backend targeting a specific executable path.
+    pub fn with_executable(executable: impl Into<PathBuf>) -> Self {
+        Self::new(SandboxedEngineConfig::from_executable(executable))
+    }
+
+    /// Creates a backend from an explicit [`WebCoreSandboxConfig`].
+    pub fn with_sandbox_config(sandbox: WebCoreSandboxConfig) -> Self {
+        Self::new(SandboxedEngineConfig::from_sandbox_config(sandbox))
+    }
+
+    /// Pins this backend to an explicit Tokio runtime handle.
+    #[must_use]
+    pub fn with_runtime_handle(mut self, handle: tokio::runtime::Handle) -> Self {
+        self.runtime_handle = Some(handle);
+        self
+    }
+
+    /// Returns the latest engine lifecycle status.
+    pub fn status(&self) -> BackendEngineStatus {
+        self.shared
+            .lock()
+            .map_or(BackendEngineStatus::Starting, |s| s.status.clone())
+    }
+
+    /// Returns the most recent cursor icon requested by `WebCore`.
+    pub fn current_cursor(&self) -> CursorKind {
+        self.shared
+            .lock()
+            .map_or(CursorKind::Default, |s| s.cursor)
+    }
+
+    /// Returns the host PID of the currently running sandboxed engine process, if alive.
+    pub fn engine_pid(&self) -> Option<u32> {
+        self.shared.lock().ok().and_then(|s| s.engine_pid)
+    }
+
+    /// Returns the number of currently active IPC resource leases in `LeaseTable`.
+    pub fn active_lease_count(&self) -> usize {
+        self.shared.lock().map_or(0, |s| s.active_lease_count)
+    }
+
+    /// Returns the number of currently registered fonts.
+    pub fn registered_font_count(&self) -> usize {
+        self.shared.lock().map_or(0, |s| s.registered_font_count)
+    }
+
+    /// Returns the number of currently registered images.
+    pub fn registered_image_count(&self) -> usize {
+        self.shared.lock().map_or(0, |s| s.registered_image_count)
+    }
+
+    /// Returns the most recent [`CrashRevocationReport`] recorded on engine crash.
+    pub fn last_crash_report(&self) -> Option<CrashRevocationReport> {
+        self.shared
+            .lock()
+            .ok()
+            .and_then(|s| s.last_crash_report.clone())
+    }
+
+    /// Unregisters a previously registered font from the scene table and GPU sink.
+    pub fn unregister_font(&self, font_id: u64) {
+        if let Ok(state) = self.shared.lock()
+            && let Some(tx) = &state.command_tx
+        {
+            let _ = tx.send(HostCommand::UnregisterFont(font_id));
+        }
+    }
+
+    /// Unregisters a previously registered image from the scene table and GPU sink.
+    pub fn unregister_image(&self, image_id: u64) {
+        if let Ok(state) = self.shared.lock()
+            && let Some(tx) = &state.command_tx
+        {
+            let _ = tx.send(HostCommand::UnregisterImage(image_id));
+        }
+    }
+
+    fn send_command_checked(&self, command: HostCommand) -> Result<(), MonelError> {
+        let state = self.shared.lock().map_err(|_| {
+            MonelError::BackendDisconnected("engine host mutex poisoned".to_owned())
+        })?;
+        if let BackendEngineStatus::Crashed(reason) = &state.status {
+            return Err(MonelError::EngineCrashed(reason.clone()));
+        }
+        let Some(tx) = &state.command_tx else {
+            return Err(MonelError::BackendDisconnected(
+                "engine host has not been started".to_owned(),
+            ));
+        };
+        tx.send(command).map_err(|_| {
+            MonelError::BackendDisconnected("engine host actor channel closed".to_owned())
+        })
+    }
+}
+
+impl Drop for SandboxedWebCoreBackend {
+    fn drop(&mut self) {
+        if let Ok(mut state) = self.shared.lock() {
+            if let Some(tx) = state.command_tx.take() {
+                let _ = tx.send(HostCommand::Shutdown);
+            }
+            if let Some(rt) = state.owned_runtime.take() {
+                rt.shutdown_background();
+            }
+        }
+    }
+}
+
+impl MonelEngineBackend for SandboxedWebCoreBackend {
+    fn start(&self, config: &MonelConfig, sink: MonelEngineSink) -> Result<(), MonelError> {
+        let parsed_url = validate_navigation_url(&config.initial_url)?;
+        let sandbox_mode = map_sandbox_mode(config.sandbox_mode);
+        let sandbox_config = apply_sandbox_mode(&self.engine_config.sandbox, sandbox_mode);
+
+        // Fail fast before spawning background actor if executable or sandbox policy is invalid.
+        sandbox_config.resolve().map_err(|err| {
+            MonelError::Backend(format!("sandbox configuration invalid: {err}"))
+        })?;
+
+        let mut net_config = self.engine_config.network.clone();
+        if net_config.user_agent.is_none() {
+            net_config.user_agent.clone_from(&config.user_agent);
+        }
+
+        let (handle, owned_runtime) = resolve_tokio_handle(self.runtime_handle.as_ref())
+            .map_err(|err| MonelError::Backend(err.to_string()))?;
+
+        let network_broker = NetworkBroker::new(&handle, net_config)
+            .map_err(|err| MonelError::Backend(format!("network broker init failed: {err}")))?;
+
+        let (command_tx, command_rx) = mpsc::unbounded_channel();
+        let zoom = clamp_zoom(config.initial_zoom);
+
+        {
+            let mut state = self.shared.lock().map_err(|_| {
+                MonelError::BackendDisconnected("engine host mutex poisoned".to_owned())
+            })?;
+            if let Some(old_tx) = state.command_tx.take() {
+                let _ = old_tx.send(HostCommand::Shutdown);
+            }
+            state.status = BackendEngineStatus::Starting;
+            state.cursor = CursorKind::Default;
+            state.engine_pid = None;
+            state.active_lease_count = 0;
+            state.registered_font_count = 0;
+            state.registered_image_count = 0;
+            state.last_crash_report = None;
+            state.javascript_enabled = config.javascript_enabled;
+            state.command_tx = Some(command_tx);
+            if let Some(rt) = owned_runtime {
+                state.owned_runtime = Some(rt);
+            }
+        }
+
+        sink.set_zoom(zoom);
+        sink.set_url(parsed_url.as_str());
+        sink.set_secure(parsed_url.scheme() == "https");
+        sink.set_engine_status(BackendEngineStatus::Starting);
+
+        let actor = HostActor {
+            supervisor: EngineSupervisor::new(sandbox_config),
+            network_broker,
+            sink,
+            shared: Arc::clone(&self.shared),
+            command_rx,
+            current_url: parsed_url.as_str().to_owned(),
+            current_html: None,
+            current_title: String::new(),
+            viewport: self.engine_config.initial_viewport,
+            zoom,
+            handshake_timeout: self.engine_config.handshake_timeout,
+            readback_handler: self.engine_config.readback_handler.clone(),
+            next_js_request_id: 1,
+            pending_js: BTreeMap::new(),
+            resources: SceneResourceTable::new(),
+            active_frame_lease: None,
+        };
+
+        handle.spawn(actor.run());
+        info!(
+            url = %parsed_url,
+            sandbox_mode = %sandbox_mode,
+            executable = %self.engine_config.sandbox.executable().display(),
+            "SandboxedWebCoreBackend started"
+        );
+        Ok(())
+    }
+
+    fn navigate(&self, url: &str) -> Result<(), MonelError> {
+        let parsed = validate_navigation_url(url)?;
+        self.send_command_checked(HostCommand::Navigate(parsed.as_str().to_owned()))
+    }
+
+    fn load_html(&self, html: &str, base_url: &str) -> Result<(), MonelError> {
+        let parsed = validate_navigation_url(base_url)?;
+        self.send_command_checked(HostCommand::LoadHtml {
+            html: html.to_owned(),
+            base_url: parsed.as_str().to_owned(),
+        })
+    }
+
+    fn go_back(&self) -> Result<(), MonelError> {
+        self.send_command_checked(HostCommand::GoBack)
+    }
+
+    fn go_forward(&self) -> Result<(), MonelError> {
+        self.send_command_checked(HostCommand::GoForward)
+    }
+
+    fn reload(&self) -> Result<(), MonelError> {
+        self.send_command_checked(HostCommand::Reload)
+    }
+
+    fn stop(&self) -> Result<(), MonelError> {
+        self.send_command_checked(HostCommand::Stop)
+    }
+
+    fn set_zoom(&self, zoom: f32) -> Result<(), MonelError> {
+        let clamped = clamp_zoom(zoom);
+        self.send_command_checked(HostCommand::SetZoom(clamped))
+    }
+
+    fn find_in_page(&self, query: &str, forward: bool) -> Result<(), MonelError> {
+        self.send_command_checked(HostCommand::FindInPage {
+            query: query.to_owned(),
+            forward,
+        })
+    }
+
+    fn restart(&self) -> Result<(), MonelError> {
+        let state = self.shared.lock().map_err(|_| {
+            MonelError::BackendDisconnected("engine host mutex poisoned".to_owned())
+        })?;
+        let Some(tx) = &state.command_tx else {
+            return Err(MonelError::BackendDisconnected(
+                "engine host has not been started".to_owned(),
+            ));
+        };
+        tx.send(HostCommand::Restart).map_err(|_| {
+            MonelError::BackendDisconnected("engine host actor channel closed".to_owned())
+        })
+    }
+
+    fn eval_js(&self, script: &str, reply: JsEvalReply) {
+        let Ok(state) = self.shared.lock() else {
+            reply.resolve(Err(MonelError::BackendDisconnected(
+                "engine host mutex poisoned".to_owned(),
+            )));
+            return;
+        };
+        if let BackendEngineStatus::Crashed(reason) = &state.status {
+            reply.resolve(Err(MonelError::EngineCrashed(reason.clone())));
+            return;
+        }
+        if !state.javascript_enabled {
+            reply.resolve(Err(MonelError::JsEvalFailed(
+                "JavaScript is disabled in MonelConfig".to_owned(),
+            )));
+            return;
+        }
+        let Some(tx) = &state.command_tx else {
+            reply.resolve(Err(MonelError::BackendDisconnected(
+                "engine host has not been started".to_owned(),
+            )));
+            return;
+        };
+        if tx
+            .send(HostCommand::EvalJs {
+                script: script.to_owned(),
+                reply,
+            })
+            .is_err()
+        {
+            warn!("failed to dispatch EvalJs: host actor channel closed");
+        }
+    }
+
+    fn dispatch_input(&self, event: MonelInputEvent) {
+        let Ok(state) = self.shared.lock() else {
+            return;
+        };
+        if matches!(state.status, BackendEngineStatus::Crashed(_))
+            && !matches!(event, MonelInputEvent::Resize { .. })
+        {
+            return;
+        }
+        if let Some(tx) = &state.command_tx {
+            let _ = tx.send(HostCommand::Input(event));
+        }
+    }
+
+    fn shutdown(&self) {
+        if let Ok(mut state) = self.shared.lock()
+            && let Some(tx) = state.command_tx.take()
+        {
+            let _ = tx.send(HostCommand::Shutdown);
+        }
+    }
+}
+
+struct ActiveSession {
+    session: ProtocolSession,
+    stdin: TokioEngineStdin,
+    reader: AsyncFrameReader<TokioEngineStdout>,
+    next_host_seq: u64,
+    max_message_bytes: usize,
+    active_fetch_ids: BTreeSet<u64>,
+    fetch_reply_tx: mpsc::UnboundedSender<HostToEngine>,
+    fetch_reply_rx: mpsc::UnboundedReceiver<HostToEngine>,
+}
+
+impl ActiveSession {
+    fn new(stdin: TokioEngineStdin, stdout: TokioEngineStdout) -> Self {
+        let (fetch_reply_tx, fetch_reply_rx) = mpsc::unbounded_channel();
+        Self {
+            session: ProtocolSession::new(),
+            stdin,
+            reader: AsyncFrameReader::new(stdout),
+            next_host_seq: 1,
+            max_message_bytes: MAX_MESSAGE_BYTES,
+            active_fetch_ids: BTreeSet::new(),
+            fetch_reply_tx,
+            fetch_reply_rx,
+        }
+    }
+
+    async fn send(&mut self, payload: HostToEngine) -> Result<(), String> {
+        let envelope = IpcEnvelope::new(self.next_host_seq, payload);
+        self.session
+            .on_host_envelope(&envelope)
+            .map_err(|err| format!("host IPC session error: {err}"))?;
+        self.next_host_seq = self.next_host_seq.saturating_add(1);
+        write_frame_async_with_limit(&mut self.stdin, &envelope, self.max_message_bytes)
+            .await
+            .map_err(|err| format!("host IPC write error: {err}"))
+    }
+}
+
+struct HostActor {
+    supervisor: EngineSupervisor,
+    network_broker: NetworkBroker,
+    sink: MonelEngineSink,
+    shared: Arc<Mutex<SharedState>>,
+    command_rx: mpsc::UnboundedReceiver<HostCommand>,
+    current_url: String,
+    current_html: Option<(String, String)>,
+    current_title: String,
+    viewport: (u32, u32, f32),
+    zoom: f32,
+    handshake_timeout: Duration,
+    readback_handler: Option<CanvasReadbackHandler>,
+    next_js_request_id: u64,
+    pending_js: BTreeMap<u64, JsEvalReply>,
+    resources: SceneResourceTable,
+    active_frame_lease: Option<u64>,
+}
+
+enum LoopAction {
+    Restart,
+    Shutdown,
+    Failed {
+        reason: String,
+        kill_child: bool,
+    },
+}
+
+impl HostActor {
+    async fn run(mut self) {
+        let mut active = match self.launch_session(false).await {
+            Ok(live) => Some(live),
+            Err(reason) => {
+                self.record_crash_without_session(reason);
+                None
+            }
+        };
+
+        loop {
+            if let Some(mut live) = active.take() {
+                let action = self.run_active_session(&mut live).await;
+                match action {
+                    LoopAction::Shutdown => {
+                        self.graceful_shutdown(Some(live)).await;
+                        break;
+                    }
+                    LoopAction::Restart => {
+                        self.teardown_for_restart(&mut live).await;
+                        drop(live);
+                        active = match self.launch_session(true).await {
+                            Ok(fresh) => Some(fresh),
+                            Err(reason) => {
+                                self.record_crash_without_session(reason);
+                                None
+                            }
+                        };
+                    }
+                    LoopAction::Failed { reason, kill_child } => {
+                        self.handle_crash(live, reason, kill_child).await;
+                        active = None;
+                    }
+                }
+            } else {
+                // Crashed state: wait for Restart or Shutdown while preserving Resize updates.
+                match self.command_rx.recv().await {
+                    None | Some(HostCommand::Shutdown) => {
+                        self.graceful_shutdown(None).await;
+                        break;
+                    }
+                    Some(HostCommand::Restart) => {
+                        active = match self.launch_session(true).await {
+                            Ok(fresh) => Some(fresh),
+                            Err(reason) => {
+                                self.record_crash_without_session(reason);
+                                None
+                            }
+                        };
+                    }
+                    Some(HostCommand::EvalJs { reply, .. }) => {
+                        let reason = self.current_crash_reason();
+                        reply.resolve(Err(MonelError::EngineCrashed(reason)));
+                    }
+                    Some(HostCommand::Input(MonelInputEvent::Resize {
+                        width,
+                        height,
+                        scale,
+                    })) => {
+                        self.update_viewport(width, height, scale);
+                    }
+                    Some(_) => {}
+                }
+            }
+        }
+    }
+
+    async fn launch_session(&mut self, is_restart: bool) -> Result<ActiveSession, String> {
+        self.set_status(BackendEngineStatus::Starting);
+        self.sink.set_engine_status(BackendEngineStatus::Starting);
+
+        let engine_id = if is_restart {
+            let (_, id) = self
+                .supervisor
+                .respawn_for_tab(PRIMARY_TAB_ID)
+                .await
+                .map_err(|err| format!("failed to respawn sandboxed engine: {err}"))?;
+            id
+        } else {
+            self.supervisor
+                .spawn_for_tab(PRIMARY_TAB_ID)
+                .await
+                .map_err(|err| format!("failed to spawn sandboxed engine: {err}"))?
+        };
+
+        let pid = self
+            .supervisor
+            .engine(PRIMARY_TAB_ID)
+            .map(monel_sandbox::SandboxedEngineProcess::pid);
+        if let Ok(mut state) = self.shared.lock() {
+            state.engine_pid = pid;
+            state.active_lease_count = 0;
+        }
+
+        let channels = self
+            .supervisor
+            .take_ipc_channels(PRIMARY_TAB_ID)
+            .map_err(|err| format!("failed to take IPC channels: {err}"))?;
+        let (stdin, stdout) = channels
+            .into_tokio()
+            .map_err(|err| format!("failed to register IPC pipes with Tokio: {err}"))?;
+
+        let mut live = ActiveSession::new(stdin, stdout);
+        self.perform_handshake(&mut live, engine_id, pid).await?;
+        self.initialize_primary_page(&mut live, is_restart).await?;
+
+        Ok(live)
+    }
+
+    async fn perform_handshake(
+        &mut self,
+        live: &mut ActiveSession,
+        engine_id: monel_sandbox::EngineId,
+        pid: Option<u32>,
+    ) -> Result<(), String> {
+        let max_bytes = u32::try_from(MAX_MESSAGE_BYTES).unwrap_or(u32::MAX);
+        if let Err(err) = live
+            .send(HostToEngine::Hello {
+                protocol_version: PROTOCOL_VERSION,
+                max_message_bytes: max_bytes,
+            })
+            .await
+        {
+            return Err(self.terminate_and_format_stderr(&err).await);
+        }
+
+        let ready_result =
+            tokio::time::timeout(self.handshake_timeout, live.reader.read_frame::<EngineToHost>())
+                .await;
+        let ready_envelope = match ready_result {
+            Ok(Ok(env)) => env,
+            Ok(Err(ipc_err)) => {
+                let reason = format!("IPC handshake failed: {ipc_err}");
+                return Err(self
+                    .reap_or_terminate_stderr(&reason, !is_disconnect(&ipc_err))
+                    .await);
+            }
+            Err(_) => {
+                let reason = format!(
+                    "IPC handshake timed out after {}ms waiting for Ready",
+                    self.handshake_timeout.as_millis()
+                );
+                return Err(self.terminate_and_format_stderr(&reason).await);
+            }
+        };
+
+        if let Err(session_err) = live.session.on_engine_envelope(&ready_envelope) {
+            let reason = format!("IPC handshake rejected by ProtocolSession: {session_err}");
+            return Err(self.terminate_and_format_stderr(&reason).await);
+        }
+
+        match &ready_envelope.payload {
+            EngineToHost::Ready { engine_name, .. } => {
+                info!(
+                    engine_id = %engine_id,
+                    pid = ?pid,
+                    %engine_name,
+                    "completed Hello/Ready IPC handshake with sandboxed WebCore"
+                );
+                Ok(())
+            }
+            other => {
+                let reason = format!(
+                    "expected EngineToHost::Ready during handshake, received {}",
+                    other.variant_name()
+                );
+                Err(self.terminate_and_format_stderr(&reason).await)
+            }
+        }
+    }
+
+    async fn initialize_primary_page(
+        &mut self,
+        live: &mut ActiveSession,
+        is_restart: bool,
+    ) -> Result<(), String> {
+        let (width, height, scale) = self.viewport;
+        if let Err(err) = live
+            .send(HostToEngine::CreatePage {
+                page_id: PRIMARY_PAGE_ID,
+                width,
+                height,
+                scale,
+            })
+            .await
+        {
+            return Err(self.terminate_and_format_stderr(&err).await);
+        }
+
+        if (self.zoom - 1.0).abs() > 1e-4
+            && let Err(err) = live
+                .send(HostToEngine::SetZoom {
+                    page_id: PRIMARY_PAGE_ID,
+                    zoom: self.zoom,
+                })
+                .await
+        {
+            return Err(self.terminate_and_format_stderr(&err).await);
+        }
+
+        self.set_status(BackendEngineStatus::Running);
+        self.sink.set_engine_status(BackendEngineStatus::Running);
+        if is_restart {
+            self.sink.emit_event(BackendEvent::EngineRestarted);
+        }
+
+        let load_cmd = if let Some((html, base_url)) = self.current_html.clone() {
+            HostToEngine::LoadHtml {
+                page_id: PRIMARY_PAGE_ID,
+                html,
+                base_url,
+            }
+        } else {
+            HostToEngine::Navigate {
+                page_id: PRIMARY_PAGE_ID,
+                url: self.current_url.clone(),
+            }
+        };
+        if let Err(err) = live.send(load_cmd).await {
+            return Err(self.terminate_and_format_stderr(&err).await);
+        }
+
+        Ok(())
+    }
+
+    async fn run_active_session(&mut self, live: &mut ActiveSession) -> LoopAction {
+        loop {
+            tokio::select! {
+                biased;
+                cmd = self.command_rx.recv() => {
+                    match cmd {
+                        None | Some(HostCommand::Shutdown) => return LoopAction::Shutdown,
+                        Some(HostCommand::Restart) => return LoopAction::Restart,
+                        Some(other) => {
+                            if let Err(reason) = self.dispatch_host_command(live, other).await {
+                                return LoopAction::Failed {
+                                    reason,
+                                    kill_child: true,
+                                };
+                            }
+                        }
+                    }
+                }
+                fetch_msg = live.fetch_reply_rx.recv() => {
+                    if let Some(msg) = fetch_msg
+                        && let Err(reason) = self.forward_fetch_reply(live, msg).await
+                    {
+                        return LoopAction::Failed {
+                            reason,
+                            kill_child: true,
+                        };
+                    }
+                }
+                frame = live.reader.read_frame::<EngineToHost>() => {
+                    match frame {
+                        Ok(envelope) => {
+                            if let Err(reason) = self.handle_engine_envelope(live, envelope).await {
+                                return LoopAction::Failed {
+                                    reason,
+                                    kill_child: true,
+                                };
+                            }
+                        }
+                        Err(ipc_err) => {
+                            let kill_child = !is_disconnect(&ipc_err);
+                            let reason = if kill_child {
+                                format!("malformed or oversized IPC frame from engine: {ipc_err}")
+                            } else {
+                                format!("engine IPC pipe closed unexpectedly: {ipc_err}")
+                            };
+                            return LoopAction::Failed { reason, kill_child };
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    async fn dispatch_host_command(
+        &mut self,
+        live: &mut ActiveSession,
+        cmd: HostCommand,
+    ) -> Result<(), String> {
+        match cmd {
+            HostCommand::Navigate(url) => {
+                self.current_url.clone_from(&url);
+                self.current_html = None;
+                live.send(HostToEngine::Navigate {
+                    page_id: PRIMARY_PAGE_ID,
+                    url,
+                })
+                .await?;
+            }
+            HostCommand::LoadHtml { html, base_url } => {
+                self.current_url.clone_from(&base_url);
+                self.current_html = Some((html.clone(), base_url.clone()));
+                live.send(HostToEngine::LoadHtml {
+                    page_id: PRIMARY_PAGE_ID,
+                    html,
+                    base_url,
+                })
+                .await?;
+            }
+            HostCommand::GoBack => {
+                live.send(HostToEngine::GoBack {
+                    page_id: PRIMARY_PAGE_ID,
+                })
+                .await?;
+            }
+            HostCommand::GoForward => {
+                live.send(HostToEngine::GoForward {
+                    page_id: PRIMARY_PAGE_ID,
+                })
+                .await?;
+            }
+            HostCommand::Reload => {
+                live.send(HostToEngine::Reload {
+                    page_id: PRIMARY_PAGE_ID,
+                })
+                .await?;
+            }
+            HostCommand::Stop => {
+                live.send(HostToEngine::Stop {
+                    page_id: PRIMARY_PAGE_ID,
+                })
+                .await?;
+                self.sink.set_loading(false);
+            }
+            HostCommand::SetZoom(zoom) => {
+                self.zoom = zoom;
+                self.sink.set_zoom(zoom);
+                live.send(HostToEngine::SetZoom {
+                    page_id: PRIMARY_PAGE_ID,
+                    zoom,
+                })
+                .await?;
+            }
+            HostCommand::FindInPage { query, forward } => {
+                live.send(HostToEngine::FindInPage {
+                    page_id: PRIMARY_PAGE_ID,
+                    query,
+                    forward,
+                    case_sensitive: false,
+                })
+                .await?;
+            }
+            HostCommand::EvalJs { script, reply } => {
+                let request_id = self.next_js_request_id;
+                self.next_js_request_id = self.next_js_request_id.saturating_add(1).max(1);
+                self.pending_js.insert(request_id, reply);
+                if let Err(err) = live
+                    .send(HostToEngine::EvalJs {
+                        page_id: PRIMARY_PAGE_ID,
+                        request_id,
+                        script,
+                    })
+                    .await
+                {
+                    if let Some(pending) = self.pending_js.remove(&request_id) {
+                        pending.resolve(Err(MonelError::Backend(err.clone())));
+                    }
+                    return Err(err);
+                }
+            }
+            HostCommand::Input(event) => {
+                self.dispatch_input_to_engine(live, event).await?;
+            }
+            HostCommand::UnregisterFont(font_id) => {
+                self.resources.unregister_font(font_id);
+                self.sink.scene_sink().unregister_font(font_id);
+                self.sync_resource_counts();
+            }
+            HostCommand::UnregisterImage(image_id) => {
+                self.resources.unregister_image(image_id);
+                self.sink.scene_sink().unregister_cached_image(image_id);
+                self.sync_resource_counts();
+            }
+            HostCommand::Restart | HostCommand::Shutdown => {}
+        }
+        Ok(())
+    }
+
+    async fn dispatch_input_to_engine(
+        &mut self,
+        live: &mut ActiveSession,
+        event: MonelInputEvent,
+    ) -> Result<(), String> {
+        let message = match event {
+            MonelInputEvent::Resize {
+                width,
+                height,
+                scale,
+            } => self
+                .update_viewport(width, height, scale)
+                .map(|(w, h, s)| HostToEngine::Resize {
+                    page_id: PRIMARY_PAGE_ID,
+                    width: w,
+                    height: h,
+                    scale: s,
+                }),
+            other => translate_non_resize_input(other),
+        };
+        if let Some(msg) = message {
+            live.send(msg).await?;
+        }
+        Ok(())
+    }
+
+    async fn forward_fetch_reply(
+        &self,
+        live: &mut ActiveSession,
+        msg: HostToEngine,
+    ) -> Result<(), String> {
+        let (request_id, is_terminal) = match &msg {
+            HostToEngine::FetchResponseHead { request_id, .. }
+            | HostToEngine::FetchResponseChunk { request_id, .. } => (*request_id, false),
+            HostToEngine::FetchResponseComplete { request_id }
+            | HostToEngine::FetchResponseFailed { request_id, .. } => (*request_id, true),
+            _ => return Ok(()),
+        };
+
+        // Drop stale messages raced with FetchCancel before they touch ProtocolSession.
+        if !live.active_fetch_ids.contains(&request_id) {
+            return Ok(());
+        }
+        if is_terminal {
+            live.active_fetch_ids.remove(&request_id);
+        }
+        live.send(msg).await
+    }
+
+    async fn handle_engine_envelope(
+        &mut self,
+        live: &mut ActiveSession,
+        envelope: IpcEnvelope<EngineToHost>,
+    ) -> Result<(), String> {
+        live.session
+            .on_engine_envelope(&envelope)
+            .map_err(|err| format!("IPC protocol violation from engine: {err}"))?;
+
+        self.sync_lease_count(&live.session);
+
+        match envelope.payload {
+            EngineToHost::Ready { .. } => {
+                Err("unexpected duplicate EngineToHost::Ready".to_owned())
+            }
+            EngineToHost::NavigationStarted { .. }
+            | EngineToHost::NavigationCommitted { .. }
+            | EngineToHost::LoadProgress { .. }
+            | EngineToHost::TitleChanged { .. }
+            | EngineToHost::NavigationFinished { .. }
+            | EngineToHost::NavigationFailed { .. }
+            | EngineToHost::CursorChanged { .. }
+            | EngineToHost::DownloadRequested { .. }
+            | EngineToHost::FindResult { .. }
+            | EngineToHost::JsResult { .. }
+            | EngineToHost::Error { .. } => {
+                self.handle_engine_ui_event(envelope.payload);
+                Ok(())
+            }
+            EngineToHost::FetchRequest {
+                request_id,
+                page_id,
+                method,
+                url,
+                headers,
+                body,
+            } => {
+                live.active_fetch_ids.insert(request_id);
+                self.network_broker.start_fetch(
+                    FetchRequestInput {
+                        request_id,
+                        page_id,
+                        method,
+                        url,
+                        headers,
+                        body,
+                    },
+                    live.fetch_reply_tx.clone(),
+                );
+                Ok(())
+            }
+            EngineToHost::FetchCancel { request_id } => {
+                live.active_fetch_ids.remove(&request_id);
+                self.network_broker.cancel(request_id);
+                Ok(())
+            }
+            other => self.handle_engine_render_event(live, other).await,
+        }
+    }
+
+    fn handle_engine_ui_event(&mut self, payload: EngineToHost) {
+        match payload {
+            EngineToHost::NavigationStarted { url, .. } => {
+                self.current_url.clone_from(&url);
+                self.sink
+                    .emit_event(BackendEvent::WillNavigate { url: url.clone() });
+                self.sink.set_loading(true);
+                self.sink.set_url(url.clone());
+                self.sink.set_secure(url.starts_with("https://"));
+            }
+            EngineToHost::NavigationCommitted {
+                url,
+                can_go_back,
+                can_go_forward,
+                ..
+            } => {
+                self.current_url.clone_from(&url);
+                self.sink.set_url(url.clone());
+                self.sink.set_secure(url.starts_with("https://"));
+                self.sink
+                    .set_navigation_state(can_go_back, can_go_forward);
+            }
+            EngineToHost::LoadProgress { progress, .. } => self.sink.set_progress(progress),
+            EngineToHost::TitleChanged { title, .. } => {
+                self.current_title.clone_from(&title);
+                self.sink.set_title(title);
+            }
+            EngineToHost::NavigationFinished { url, .. } => {
+                self.current_url.clone_from(&url);
+                self.sink.set_url(url.clone());
+                self.sink.set_secure(url.starts_with("https://"));
+                self.sink.set_progress(1.0);
+                self.sink.set_loading(false);
+                self.sink.emit_event(BackendEvent::Loaded {
+                    url,
+                    title: self.current_title.clone(),
+                });
+            }
+            EngineToHost::NavigationFailed { url, error, .. } => {
+                self.sink.set_loading(false);
+                self.sink.emit_event(BackendEvent::Error(format!(
+                    "navigation failed for {url}: {error}"
+                )));
+            }
+            EngineToHost::CursorChanged { cursor, .. } => {
+                if let Ok(mut state) = self.shared.lock() {
+                    state.cursor = cursor;
+                }
+                trace!(?cursor, "WebCore cursor changed");
+            }
+            EngineToHost::DownloadRequested {
+                url,
+                suggested_filename,
+                ..
+            } => {
+                let suggested = (!suggested_filename.is_empty()).then_some(suggested_filename);
+                self.sink.emit_event(BackendEvent::DownloadRequested {
+                    url,
+                    suggested_filename: suggested,
+                });
+            }
+            EngineToHost::JsResult {
+                request_id,
+                ok,
+                value,
+            } => {
+                if let Some(reply) = self.pending_js.remove(&request_id) {
+                    if ok {
+                        reply.resolve(Ok(value));
+                    } else {
+                        reply.resolve(Err(MonelError::JsEvalFailed(value)));
+                    }
+                }
+            }
+            EngineToHost::FindResult {
+                match_count,
+                active_index,
+                ..
+            } => {
+                let active_1_based = if match_count == 0 {
+                    0
+                } else {
+                    active_index.saturating_add(1)
+                };
+                self.sink.set_find_matches(active_1_based, match_count);
+            }
+            EngineToHost::Error { code, message } => {
+                error!(code, %message, "sandboxed WebCore reported engine error");
+                self.sink.emit_event(BackendEvent::Error(format!(
+                    "engine error ({code}): {message}"
+                )));
+            }
+            _ => {}
+        }
+    }
+
+    async fn handle_engine_render_event(
+        &mut self,
+        live: &mut ActiveSession,
+        payload: EngineToHost,
+    ) -> Result<(), String> {
+        match payload {
+            EngineToHost::RegisterFont {
+                font_id,
+                content_hash,
+                face_index,
+                sfnt_bytes,
+                shm_lease,
+            } => {
+                if shm_lease.is_some() {
+                    return Err(format!(
+                        "RegisterFont({font_id}) requested unattached shm_lease transport"
+                    ));
+                }
+                self.resources
+                    .register_font(font_id, content_hash, face_index);
+                self.sink.scene_sink().register_font(
+                    font_id,
+                    Arc::<[u8]>::from(sfnt_bytes),
+                    face_index,
+                );
+                self.sync_resource_counts();
+            }
+            EngineToHost::RegisterImage {
+                image_id,
+                width,
+                height,
+                format,
+                premultiplied,
+                pixels,
+                shm_lease,
+            } => {
+                if shm_lease.is_some() {
+                    return Err(format!(
+                        "RegisterImage({image_id}) requested unattached shm_lease transport"
+                    ));
+                }
+                self.resources
+                    .register_image(image_id, width, height, format, premultiplied);
+                self.sink.scene_sink().register_cached_image(
+                    image_id,
+                    width,
+                    height,
+                    pixels,
+                    ipc_pixel_format_to_gpu(format),
+                    GpuColorSpace::Srgb,
+                    premultiplied,
+                );
+                self.sync_resource_counts();
+            }
+            EngineToHost::CommitFrame {
+                generation,
+                width,
+                height,
+                scale,
+                ops,
+                lease_id,
+                ..
+            } => {
+                self.handle_commit_frame(live, generation, width, height, scale, &ops, lease_id)
+                    .await?;
+            }
+            EngineToHost::CanvasReadbackRequest {
+                request_id,
+                page_id,
+                x,
+                y,
+                width,
+                height,
+            } => {
+                let Some(handler) = &self.readback_handler else {
+                    return Err(format!(
+                        "CanvasReadbackRequest({request_id}) received without a configured readback handler"
+                    ));
+                };
+                let rgba = handler(page_id, x, y, width, height)
+                    .map_err(|err| format!("canvas readback failed: {err}"))?;
+                live.send(HostToEngine::CanvasReadbackReply {
+                    request_id,
+                    width,
+                    height,
+                    rgba,
+                })
+                .await?;
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn handle_commit_frame(
+        &mut self,
+        live: &mut ActiveSession,
+        generation: u64,
+        width: u32,
+        height: u32,
+        scale: f32,
+        ops: &[monel_ipc::draw::DrawOp],
+        lease_id: Option<u64>,
+    ) -> Result<(), String> {
+        let translated = translate_frame(width, height, scale, ops, &self.resources)
+            .map_err(|err| format!("CommitFrame translation failed: {err}"))?;
+        trace!(
+            generation,
+            ops = translated.summary.op_count,
+            draw_calls = translated.summary.draw_call_count,
+            "submitting translated Cherenkov scene to MonelEngineSink"
+        );
+        self.sink.scene_sink().submit_scene(translated.submission);
+
+        // Hold the active frame lease until superseded by the next frame or crash.
+        if let Some(prev_lease) = self.active_frame_lease.take() {
+            live.send(HostToEngine::ReleaseLease {
+                lease_id: prev_lease,
+            })
+            .await?;
+            self.sync_lease_count(&live.session);
+        }
+        self.active_frame_lease = lease_id;
+        Ok(())
+    }
+
+    async fn handle_crash(
+        &mut self,
+        live: ActiveSession,
+        reason: String,
+        kill_child: bool,
+    ) {
+        self.network_broker.cancel_all();
+        let ActiveSession {
+            mut session,
+            stdin,
+            reader,
+            ..
+        } = live;
+        // Drop IPC pipe halves so a still-exiting child sees EOF before wait_exit/terminate.
+        drop(stdin);
+        drop(reader);
+        let full_reason = self.reap_or_terminate_stderr(&reason, kill_child).await;
+        let revocation = session.on_engine_crash(&full_reason);
+        self.active_frame_lease = None;
+        self.clear_registered_resources();
+        self.fail_pending_js(&full_reason);
+
+        error!(
+            reason = %full_reason,
+            revoked_leases = revocation.revoked_leases.len(),
+            closed_pages = revocation.closed_pages.len(),
+            aborted_fetches = revocation.aborted_fetches.len(),
+            aborted_js = revocation.aborted_js_requests.len(),
+            "contained sandboxed WebCore crash and revoked session state"
+        );
+
+        if let Ok(mut state) = self.shared.lock() {
+            state.status = BackendEngineStatus::Crashed(full_reason.clone());
+            state.engine_pid = None;
+            state.active_lease_count = session.leases().active_count();
+            state.last_crash_report = Some(revocation);
+        }
+
+        self.sink.set_loading(false);
+        self.sink
+            .set_engine_status(BackendEngineStatus::Crashed(full_reason));
+    }
+
+    async fn teardown_for_restart(&mut self, live: &mut ActiveSession) {
+        self.network_broker.cancel_all();
+        let _ = live.send(HostToEngine::Shutdown).await;
+        self.active_frame_lease = None;
+        self.clear_registered_resources();
+        self.fail_pending_js("engine restarting");
+        let _ = self.supervisor.terminate_tab(PRIMARY_TAB_ID).await;
+        if let Ok(mut state) = self.shared.lock() {
+            state.engine_pid = None;
+            state.active_lease_count = 0;
+        }
+    }
+
+    async fn graceful_shutdown(&mut self, mut live: Option<ActiveSession>) {
+        self.network_broker.cancel_all();
+        if let Some(session) = live.as_mut() {
+            let _ = session
+                .send(HostToEngine::ClosePage {
+                    page_id: PRIMARY_PAGE_ID,
+                })
+                .await;
+            let _ = session.send(HostToEngine::Shutdown).await;
+        }
+        drop(live);
+        self.active_frame_lease = None;
+        self.clear_registered_resources();
+        self.fail_pending_js("engine shutting down");
+        if let Err(err) = self.supervisor.terminate_all().await {
+            debug!(error = %err, "engine terminate_all during shutdown reported error");
+        }
+        if let Ok(mut state) = self.shared.lock() {
+            state.engine_pid = None;
+            state.active_lease_count = 0;
+        }
+    }
+
+    async fn reap_or_terminate_stderr(&mut self, base_reason: &str, kill_child: bool) -> String {
+        let report = if kill_child {
+            self.supervisor
+                .terminate_tab(PRIMARY_TAB_ID)
+                .await
+                .ok()
+                .flatten()
+        } else {
+            self.supervisor.wait_exit(PRIMARY_TAB_ID).await.ok()
+        };
+        format_crash_diagnostic(base_reason, report.as_ref())
+    }
+
+    async fn terminate_and_format_stderr(&mut self, base_reason: &str) -> String {
+        self.reap_or_terminate_stderr(base_reason, true).await
+    }
+
+    fn record_crash_without_session(&mut self, reason: String) {
+        self.network_broker.cancel_all();
+        self.active_frame_lease = None;
+        self.clear_registered_resources();
+        self.fail_pending_js(&reason);
+        if let Ok(mut state) = self.shared.lock() {
+            state.status = BackendEngineStatus::Crashed(reason.clone());
+            state.engine_pid = None;
+            state.active_lease_count = 0;
+        }
+        self.sink.set_loading(false);
+        self.sink
+            .set_engine_status(BackendEngineStatus::Crashed(reason));
+    }
+
+    fn clear_registered_resources(&mut self) {
+        for font_id in self.resources.font_ids() {
+            self.sink.scene_sink().unregister_font(font_id);
+        }
+        for image_id in self.resources.image_ids() {
+            self.sink.scene_sink().unregister_cached_image(image_id);
+        }
+        self.resources.clear();
+        self.sync_resource_counts();
+    }
+
+    fn fail_pending_js(&mut self, reason: &str) {
+        let pending = std::mem::take(&mut self.pending_js);
+        for (_, reply) in pending {
+            reply.resolve(Err(MonelError::EngineCrashed(reason.to_owned())));
+        }
+    }
+
+    fn set_status(&self, status: BackendEngineStatus) {
+        if let Ok(mut state) = self.shared.lock() {
+            state.status = status;
+        }
+    }
+
+    fn current_crash_reason(&self) -> String {
+        self.shared
+            .lock()
+            .ok()
+            .and_then(|state| match &state.status {
+                BackendEngineStatus::Crashed(reason) => Some(reason.clone()),
+                _ => None,
+            })
+            .unwrap_or_else(|| "engine is not running".to_owned())
+    }
+
+    fn sync_lease_count(&self, session: &ProtocolSession) {
+        if let Ok(mut state) = self.shared.lock() {
+            state.active_lease_count = session.leases().active_count();
+        }
+    }
+
+    fn sync_resource_counts(&self) {
+        if let Ok(mut state) = self.shared.lock() {
+            state.registered_font_count = self.resources.font_ids().len();
+            state.registered_image_count = self.resources.image_ids().len();
+        }
+    }
+
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "values are validated finite and clamped to 1..=MAX_VIEWPORT_DIM"
+    )]
+    fn update_viewport(&mut self, width: f64, height: f64, scale: f32) -> Option<(u32, u32, f32)> {
+        if !width.is_finite()
+            || !height.is_finite()
+            || !scale.is_finite()
+            || width <= 0.0
+            || height <= 0.0
+            || scale <= 0.0
+        {
+            return None;
+        }
+        let max_dim = f64::from(MAX_VIEWPORT_DIM);
+        let w = width.round().clamp(1.0, max_dim) as u32;
+        let h = height.round().clamp(1.0, max_dim) as u32;
+        let s = scale.min(MAX_SCALE);
+        self.viewport = (w, h, s);
+        Some((w, h, s))
+    }
+}
+
+fn format_crash_diagnostic(
+    base_reason: &str,
+    report: Option<&monel_sandbox::EngineExitReport>,
+) -> String {
+    let Some(report) = report else {
+        return base_reason.to_owned();
+    };
+    let tail = report.stderr_tail.trim();
+    if tail.is_empty() {
+        format!("{base_reason} ({report})")
+    } else {
+        format!("{base_reason} ({report}); stderr tail: {tail}")
+    }
+}
+
+const fn is_disconnect(err: &IpcError) -> bool {
+    matches!(
+        err,
+        IpcError::ConnectionClosed | IpcError::TruncatedFrame | IpcError::Io(_)
+    )
+}
+
+const fn map_sandbox_mode(mode: UiSandboxMode) -> HeelSandboxMode {
+    match mode {
+        UiSandboxMode::PerTab => HeelSandboxMode::PerTab,
+        UiSandboxMode::SharedEngine => HeelSandboxMode::SharedEngine,
+    }
+}
+
+fn apply_sandbox_mode(
+    base: &WebCoreSandboxConfig,
+    mode: HeelSandboxMode,
+) -> WebCoreSandboxConfig {
+    if base.mode() == mode {
+        return base.clone();
+    }
+    WebCoreSandboxConfig::builder(base.executable())
+        .args(base.args().iter().cloned())
+        .envs(base.envs().iter().cloned())
+        .library_dirs(base.library_dirs().iter().cloned())
+        .read_only_paths(base.extra_read_only_paths().iter().cloned())
+        .resource_limits(base.limits())
+        .mode(mode)
+        .process_isolation(base.process_isolation())
+        .stderr_tail_limit_bytes(base.stderr_tail_limit_bytes())
+        .build()
+}
+
+fn resolve_tokio_handle(
+    explicit: Option<&tokio::runtime::Handle>,
+) -> Result<(tokio::runtime::Handle, Option<tokio::runtime::Runtime>), EngineError> {
+    if let Some(handle) = explicit {
+        return Ok((handle.clone(), None));
+    }
+    if let Ok(current) = tokio::runtime::Handle::try_current() {
+        return Ok((current, None));
+    }
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .thread_name("monel-engine-host")
+        .enable_all()
+        .build()
+        .map_err(EngineError::Runtime)?;
+    let handle = runtime.handle().clone();
+    Ok((handle, Some(runtime)))
+}
+
+fn validate_navigation_url(raw: &str) -> Result<Url, MonelError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(MonelError::InvalidUrl {
+            url: raw.to_owned(),
+            reason: "URL must not be empty".to_owned(),
+        });
+    }
+    let parsed = Url::parse(trimmed).map_err(|err| MonelError::InvalidUrl {
+        url: raw.to_owned(),
+        reason: err.to_string(),
+    })?;
+    match parsed.scheme() {
+        "http" | "https" => {
+            if !parsed.has_host() {
+                return Err(MonelError::InvalidUrl {
+                    url: raw.to_owned(),
+                    reason: "HTTP(S) URL must include a host".to_owned(),
+                });
+            }
+        }
+        "monel" | "about" | "data" => {}
+        other => {
+            return Err(MonelError::InvalidUrl {
+                url: raw.to_owned(),
+                reason: format!("unsupported URL scheme '{other}'"),
+            });
+        }
+    }
+    Ok(parsed)
+}
+
+fn translate_non_resize_input(event: MonelInputEvent) -> Option<HostToEngine> {
+    match event {
+        MonelInputEvent::PointerMove { x, y } if x.is_finite() && y.is_finite() => {
+            Some(HostToEngine::PointerMove {
+                page_id: PRIMARY_PAGE_ID,
+                x,
+                y,
+            })
+        }
+        MonelInputEvent::PointerButton {
+            pressed,
+            button,
+            x,
+            y,
+            click_count,
+        } if x.is_finite() && y.is_finite() => Some(HostToEngine::PointerButton {
+            page_id: PRIMARY_PAGE_ID,
+            x,
+            y,
+            button: map_pointer_button(button),
+            pressed,
+            click_count: u8::try_from(click_count).unwrap_or(u8::MAX),
+        }),
+        MonelInputEvent::Scroll {
+            x,
+            y,
+            delta_x,
+            delta_y,
+            unit,
+            ..
+        } if x.is_finite() && y.is_finite() && delta_x.is_finite() && delta_y.is_finite() => {
+            let step = match unit {
+                MonelScrollUnit::Line => 40.0,
+                MonelScrollUnit::Pixel => 1.0,
+            };
+            #[allow(clippy::cast_possible_truncation)]
+            let dx = (delta_x * step) as f32;
+            #[allow(clippy::cast_possible_truncation)]
+            let dy = (delta_y * step) as f32;
+            Some(HostToEngine::Wheel {
+                page_id: PRIMARY_PAGE_ID,
+                x,
+                y,
+                delta_x: dx,
+                delta_y: dy,
+            })
+        }
+        MonelInputEvent::Key {
+            pressed,
+            key,
+            code,
+            modifiers,
+            repeat,
+            ..
+        } => Some(HostToEngine::Key {
+            page_id: PRIMARY_PAGE_ID,
+            key,
+            code,
+            pressed,
+            modifiers: pack_key_modifiers(modifiers, repeat),
+        }),
+        MonelInputEvent::TextInput(text) | MonelInputEvent::Paste(text) => {
+            Some(HostToEngine::TextInput {
+                page_id: PRIMARY_PAGE_ID,
+                text,
+            })
+        }
+        MonelInputEvent::CompositionUpdate { text, .. } => Some(HostToEngine::CompositionUpdate {
+            page_id: PRIMARY_PAGE_ID,
+            text,
+        }),
+        MonelInputEvent::CompositionCommit(text) => Some(HostToEngine::CompositionCommit {
+            page_id: PRIMARY_PAGE_ID,
+            text,
+        }),
+        MonelInputEvent::CompositionCancel => Some(HostToEngine::CompositionUpdate {
+            page_id: PRIMARY_PAGE_ID,
+            text: String::new(),
+        }),
+        _ => None,
+    }
+}
+
+const fn map_pointer_button(button: MonelPointerButton) -> PointerButtonKind {
+    match button {
+        MonelPointerButton::Primary => PointerButtonKind::Primary,
+        MonelPointerButton::Secondary => PointerButtonKind::Secondary,
+        MonelPointerButton::Middle => PointerButtonKind::Middle,
+        MonelPointerButton::Back => PointerButtonKind::Back,
+        MonelPointerButton::Forward => PointerButtonKind::Forward,
+    }
+}
+
+const fn pack_key_modifiers(modifiers: MonelKeyModifiers, repeat: bool) -> u8 {
+    let mut mask = 0_u8;
+    if modifiers.shift {
+        mask |= MODIFIER_SHIFT;
+    }
+    if modifiers.control {
+        mask |= MODIFIER_CONTROL;
+    }
+    if modifiers.alt {
+        mask |= MODIFIER_ALT;
+    }
+    if modifiers.meta {
+        mask |= MODIFIER_META;
+    }
+    if repeat {
+        mask |= MODIFIER_REPEAT;
+    }
+    mask
+}
+
+/// Checks whether a candidate executable path exists and is a regular file.
+pub fn is_valid_executable_file(path: &Path) -> bool {
+    std::fs::metadata(path).is_ok_and(|meta| meta.is_file())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn maps_pointer_buttons_and_modifiers_exactly() {
+        assert_eq!(
+            map_pointer_button(MonelPointerButton::Primary),
+            PointerButtonKind::Primary
+        );
+        assert_eq!(
+            map_pointer_button(MonelPointerButton::Secondary),
+            PointerButtonKind::Secondary
+        );
+        assert_eq!(
+            map_pointer_button(MonelPointerButton::Middle),
+            PointerButtonKind::Middle
+        );
+        assert_eq!(
+            map_pointer_button(MonelPointerButton::Back),
+            PointerButtonKind::Back
+        );
+        assert_eq!(
+            map_pointer_button(MonelPointerButton::Forward),
+            PointerButtonKind::Forward
+        );
+
+        let mask = pack_key_modifiers(
+            MonelKeyModifiers {
+                shift: true,
+                control: true,
+                alt: false,
+                meta: true,
+            },
+            true,
+        );
+        assert_eq!(
+            mask,
+            MODIFIER_SHIFT | MODIFIER_CONTROL | MODIFIER_META | MODIFIER_REPEAT
+        );
+    }
+
+    #[test]
+    fn rejects_invalid_and_unsupported_navigation_urls() {
+        assert!(validate_navigation_url("").is_err());
+        assert!(validate_navigation_url("ftp://example.com/file").is_err());
+        assert!(validate_navigation_url("http://").is_err());
+        assert!(validate_navigation_url("https://example.com/page").is_ok());
+        assert!(validate_navigation_url("data:text/html,<h1>hi</h1>").is_ok());
+        assert!(validate_navigation_url("about:blank").is_ok());
+        assert!(validate_navigation_url("monel://newtab").is_ok());
+    }
+}

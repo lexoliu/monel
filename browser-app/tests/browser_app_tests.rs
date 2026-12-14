@@ -75,7 +75,7 @@ fn omnibox_normalizes_urls_localhost_bare_domains_and_search_queries() {
 fn tab_lifecycle_open_switch_pin_duplicate_close_and_reopen() {
     let dir = tempdir().expect("tempdir");
     let store_path = dir.path().join("browser_state.json");
-    let state = BrowserState::load_with_store(store_path, Some("https://example.com/"));
+    let state = BrowserState::load_with_store_local(store_path, Some("https://example.com/"));
 
     assert_eq!(state.tabs.len(), 1);
     let first_id = state.active_tab_id.snapshot();
@@ -125,7 +125,7 @@ fn tab_lifecycle_open_switch_pin_duplicate_close_and_reopen() {
 fn tab_crash_is_isolated_to_that_tab_and_recovers() {
     let dir = tempdir().expect("tempdir");
     let store_path = dir.path().join("browser_state.json");
-    let state = BrowserState::load_with_store(store_path, Some("https://healthy.example/"));
+    let state = BrowserState::load_with_store_local(store_path, Some("https://healthy.example/"));
 
     let crashed_backend = Arc::new(LocalSceneBackend::new());
     let (surface, proxy) = MonelView::open("https://tab2.example/")
@@ -181,7 +181,7 @@ fn bookmarks_history_downloads_and_settings_persist_round_trip() {
 
     {
         let state =
-            BrowserState::load_with_store(store_path.clone(), Some("https://docs.rs/waterui"));
+            BrowserState::load_with_store_local(store_path.clone(), Some("https://docs.rs/waterui"));
         state.toggle_bookmark_active();
         state.record_history("https://docs.rs/waterui", "Docs.rs WaterUI");
         let _ = state.add_download(
@@ -219,7 +219,7 @@ fn bookmarks_history_downloads_and_settings_persist_round_trip() {
     assert_eq!(reloaded.settings.dark_mode, Some(false));
     assert!((reloaded.settings.default_zoom - 1.5).abs() < 1e-4);
 
-    let state2 = BrowserState::load_with_store(store_path.clone(), None);
+    let state2 = BrowserState::load_with_store_local(store_path.clone(), None);
     assert_eq!(state2.search_engine.snapshot(), SearchEngine::Kagi);
     assert_eq!(state2.sandbox_mode.snapshot(), SandboxMode::SharedEngine);
     assert!(!state2.dark_mode.snapshot());
@@ -235,4 +235,31 @@ fn app_builder_constructs_windows_and_menu_bar() {
     let dir = tempdir().expect("tempdir");
     let store_path = dir.path().join("browser_state.json");
     let _app = app_with_options(Environment::new(), store_path, Some("monel://newtab"));
+}
+
+#[test]
+fn browser_state_renders_html_in_real_heel_sandbox_when_webcore_present() {
+    if monel_engine::discover_webcore_executable().is_err() {
+        return;
+    }
+    let dir = tempdir().expect("tempdir");
+    let store_path = dir.path().join("sandboxed_state.json");
+    let state = BrowserState::load_with_store(store_path, Some("about:blank"));
+    let proxy = state.active_proxy().expect("active proxy");
+    proxy.load_html(
+        "<!doctype html><html><head><title>Monel App Live</title></head><body><h1>Hello</h1></body></html>",
+        "https://monel.local/",
+    );
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while std::time::Instant::now() < deadline {
+        proxy.pump_updates();
+        if proxy.title().snapshot().as_str() == "Monel App Live" {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    assert_eq!(proxy.title().snapshot().as_str(), "Monel App Live");
+    assert_eq!(proxy.engine_status().snapshot(), EngineStatus::Running);
+    proxy.shutdown();
 }
