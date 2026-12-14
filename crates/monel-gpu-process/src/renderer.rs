@@ -303,7 +303,7 @@ mod tests {
 
     #[test]
     fn renders_a_scene_through_the_real_gpu_pipeline() {
-        let mut runtime = RenderRuntime::new().expect("Monel Cherenkov render runtime");
+        let runtime = RenderRuntime::new().expect("Monel Cherenkov render runtime");
         let size = RenderSize {
             width: NonZeroU32::new(1024).expect("nonzero width"),
             height: NonZeroU32::new(1024).expect("nonzero height"),

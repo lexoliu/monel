@@ -14,7 +14,7 @@ use std::{
     num::NonZeroU64,
     path::PathBuf,
     pin::Pin,
-    sync::Arc,
+    sync::{Arc, OnceLock},
     task::{Context, Poll},
     time::Duration,
 };
@@ -547,8 +547,13 @@ fn failed_start(
 /// on `compio` (`io_uring` on Linux, `kqueue` on macOS, IOCP on Windows).
 #[derive(Clone)]
 pub struct NetworkSessionHyper {
+    runtime: tokio::runtime::Handle,
     hsts: HstsService,
-    http3: Http3Session,
+    zenwave_transport: zenwave::Transport,
+    zenwave_backend: zenwave::backend::NativeBackend,
+    alt_svc: AltSvcCache,
+    http3: Arc<OnceLock<Http3Session>>,
+    use_quinn_alt_svc_intercept: bool,
 }
 
 fn to_zenwave_request(request: Request<RequestBody>) -> zenwave::Request {
@@ -612,11 +617,18 @@ impl NetworkSessionHyper {
         storage_directory: Option<PathBuf>,
     ) -> Result<Self, NetworkError> {
         ensure_rustls_provider();
-        let roots = Arc::new(load_native_root_store()?);
-        let http3 = Http3Session::from_shared_roots(runtime, roots, Duration::from_millis(1500))?;
+        let zenwave_transport = zenwave::Transport::builder()
+            .build()
+            .map_err(|error| NetworkError::Http3(Http3Error::Zenwave(error.to_string())))?;
+        let zenwave_backend = zenwave::backend::NativeBackend::new(zenwave_transport.clone());
         Ok(Self {
+            runtime: runtime.clone(),
             hsts: HstsService::new(runtime, storage_directory),
-            http3,
+            zenwave_transport,
+            zenwave_backend,
+            alt_svc: AltSvcCache::new(),
+            http3: Arc::new(OnceLock::new()),
+            use_quinn_alt_svc_intercept: false,
         })
     }
 
@@ -648,20 +660,47 @@ impl NetworkSessionHyper {
             pem,
             quic_connect_timeout,
         )?;
+        let zenwave_transport = http3.zenwave_transport().clone();
+        let zenwave_backend = http3.zenwave_backend().clone();
+        let alt_svc = http3.alt_svc().clone();
+        let cell = Arc::new(OnceLock::new());
+        let _ = cell.set(http3);
         Ok(Self {
+            runtime: runtime.clone(),
             hsts: HstsService::new(runtime, storage_directory),
-            http3,
+            zenwave_transport,
+            zenwave_backend,
+            alt_svc,
+            http3: cell,
+            use_quinn_alt_svc_intercept: true,
         })
     }
 
     /// Returns the session's shared HTTP/3 (QUIC) transport and connection pool.
-    pub const fn http3(&self) -> &Http3Session {
-        &self.http3
+    ///
+    /// Lazily initializes the auxiliary `quinn` session on first explicit use so
+    /// standard `zenwave` sessions never pay a synchronous system-Keychain dump
+    /// on startup.
+    ///
+    /// # Panics
+    ///
+    /// Panics if native trust roots or QUIC sockets cannot be initialized on
+    /// explicit first access.
+    pub fn http3(&self) -> &Http3Session {
+        self.http3.get_or_init(|| {
+            ensure_rustls_provider();
+            let roots = Arc::new(
+                load_native_root_store()
+                    .expect("failed to load native trust roots for explicit HTTP/3 session"),
+            );
+            Http3Session::from_shared_roots(&self.runtime, roots, Duration::from_millis(1500))
+                .expect("failed to initialize explicit HTTP/3 session")
+        })
     }
 
     /// Returns the session's bounded LRU `Alt-Svc` cache.
     pub const fn alt_svc(&self) -> &AltSvcCache {
-        self.http3.alt_svc()
+        &self.alt_svc
     }
 
     /// Establishes a WebTransport session sharing this session's trust store
@@ -679,7 +718,7 @@ impl NetworkSessionHyper {
     ) -> Result<WebTransportSession, WebTransportError> {
         WebTransportSession::connect_with_transport(
             uri,
-            self.http3.zenwave_transport(),
+            &self.zenwave_transport,
             config,
             WebTransportLimits::default(),
             cancellation,
@@ -794,7 +833,7 @@ impl NetworkSessionHyper {
             "starting request over zenwave native compio backend"
         );
         let mut native_request = to_zenwave_request(request);
-        let mut backend = self.http3.zenwave_backend().clone();
+        let mut backend = self.zenwave_backend.clone();
         Ok(backend.respond(&mut native_request).await?)
     }
 
@@ -847,10 +886,11 @@ impl NetworkPreconnectTask {
             .to_owned();
         let port = self.uri.port_u16().unwrap_or(default_port);
 
-        if let Some(origin) = AltSvcOrigin::from_uri(&self.uri)
-            && let Some(endpoint) = self.session.http3.alt_svc().lookup(&origin)
+        if self.session.use_quinn_alt_svc_intercept
+            && let Some(origin) = AltSvcOrigin::from_uri(&self.uri)
+            && let Some(endpoint) = self.session.alt_svc.lookup(&origin)
         {
-            self.session.http3.warm_origin(origin, endpoint.port);
+            self.session.http3().warm_origin(origin, endpoint.port);
         }
 
         tokio::select! {
@@ -971,12 +1011,11 @@ async fn finalize_hyper_response(
         failed_start(identifier, cancellation.clone(), NetworkError::Hsts(error))
     })?;
     if let Some(origin) = AltSvcOrigin::from_uri(request_uri) {
-        session
-            .http3
-            .alt_svc()
-            .observe_headers(&origin, &parts.headers);
-        if let Some(endpoint) = session.http3.alt_svc().lookup(&origin) {
-            session.http3.warm_origin(origin, endpoint.port);
+        session.alt_svc.observe_headers(&origin, &parts.headers);
+        if session.use_quinn_alt_svc_intercept
+            && let Some(endpoint) = session.alt_svc.lookup(&origin)
+        {
+            session.http3().warm_origin(origin, endpoint.port);
         }
     }
     let decoder = prepare_response_decoder(request_method, parts.status, &mut parts.headers)
@@ -1031,12 +1070,16 @@ fn select_http3_target(
     let origin = AltSvcOrigin::from_uri(request_uri)?;
     let udp_port = if request.version() == Version::HTTP_3 {
         session
-            .http3
-            .alt_svc()
+            .alt_svc
             .lookup(&origin)
             .map_or_else(|| origin.port(), |endpoint| endpoint.port)
+    } else if session.use_quinn_alt_svc_intercept {
+        session.alt_svc.lookup(&origin)?.port
     } else {
-        session.http3.alt_svc().lookup(&origin)?.port
+        // Production sessions rely directly on `zenwave::backend::NativeBackend`
+        // (`native-http3` + `compio`) which races QUIC/TCP without blocking on
+        // a duplicate `quinn` `Alt-Svc` dial.
+        return None;
     };
     Some((origin, udp_port))
 }
@@ -1053,14 +1096,13 @@ async fn try_start_http3(
     udp_port: u16,
     mut request: Request<RequestBody>,
 ) -> Http3Attempt {
+    let http3 = session.http3();
     let connect_result = if request.version() == Version::HTTP_3 {
-        session
-            .http3
+        http3
             .connect_origin(origin.host(), udp_port, cancellation)
             .await
     } else {
-        session
-            .http3
+        http3
             .try_connect_alt_svc(origin, udp_port, cancellation)
             .await
     };
@@ -1078,7 +1120,7 @@ async fn try_start_http3(
                 "QUIC handshake not ready before headers; falling back to HTTP/2 or HTTP/1.1"
             );
             if !matches!(error, Http3Error::ConnectTimeout(_)) {
-                session.http3.alt_svc().record_failure(origin);
+                session.alt_svc.record_failure(origin);
             }
             if request.version() == Version::HTTP_3 {
                 *request.version_mut() = Version::HTTP_11;
@@ -1095,8 +1137,7 @@ async fn try_start_http3(
         )
     });
 
-    match session
-        .http3
+    match http3
         .send_on_connection(sender, request, cancellation)
         .await
     {
@@ -1115,8 +1156,8 @@ async fn try_start_http3(
         ),
         Ok(None) => Http3Attempt::Finished(Ok(cancelled_start(identifier, cancellation.clone()))),
         Err(error) => {
-            session.http3.evict_origin(origin.host(), udp_port).await;
-            session.http3.alt_svc().record_failure(origin);
+            http3.evict_origin(origin.host(), udp_port).await;
+            session.alt_svc.record_failure(origin);
             if let Some(fallback) = build_empty_fallback_request(replayable_empty_head) {
                 tracing::debug!(
                     task = %identifier.get(),

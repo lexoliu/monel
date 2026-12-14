@@ -1021,7 +1021,7 @@ fn hdr_linear_rgba16float_and_rgb10a2unorm_compositor_presentation() {
 #[test]
 fn hdr_linear_rgba16float_and_rgb10a2unorm_render_runtime_shared_device() {
     let _gpu = gpu_session();
-    let mut runtime = new_runtime();
+    let runtime = new_runtime();
     let extent = PageExtent::new(32.0, 32.0).expect("valid extent");
     let mut scene = CherenkovScene::new(extent);
     scene.fill_rect_with_color_f32(
@@ -1088,7 +1088,7 @@ fn hdr_linear_rgba16float_and_rgb10a2unorm_render_runtime_shared_device() {
 #[test]
 fn phase_b_rounded_rect_fill_stroke_clip_and_drop_shadow() {
     let _gpu = gpu_session();
-    let mut runtime = new_runtime();
+    let runtime = new_runtime();
     let extent = PageExtent::new(128.0, 128.0).expect("valid extent");
     let mut scene = CherenkovScene::new(extent);
     scene.fill_rect_with_color(
@@ -1171,7 +1171,7 @@ fn phase_b_rounded_rect_fill_stroke_clip_and_drop_shadow() {
 #[test]
 fn phase_b_analytic_inset_box_shadow() {
     let _gpu = gpu_session();
-    let mut runtime = new_runtime();
+    let runtime = new_runtime();
     let mut inset_scene = CherenkovScene::new(PageExtent::new(96.0, 96.0).expect("valid extent"));
     inset_scene.fill_rect_with_color(
         Rect::new(0.0, 0.0, 96.0, 96.0),
@@ -1249,7 +1249,7 @@ fn load_dejavu_sans_with_hi_glyphs() -> (Vec<u8>, u32, u32) {
 fn phase_b_direct_glyph_run_on_render_runtime() {
     let _gpu = gpu_session();
     let (font_bytes, glyph_h, glyph_i) = load_dejavu_sans_with_hi_glyphs();
-    let mut runtime = new_runtime();
+    let runtime = new_runtime();
     runtime
         .register_font(42, &font_bytes, 0)
         .expect("register DejaVuSans font on RenderRuntime");

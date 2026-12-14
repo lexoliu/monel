@@ -4,7 +4,7 @@ use std::{
     collections::BTreeMap,
     io::Write,
     path::PathBuf,
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use headers::{HeaderMapExt, StrictTransportSecurity};
@@ -36,6 +36,8 @@ const INCLUDE_SUBDOMAINS: u8 = 0x40;
 const STORE_VERSION: u32 = 1;
 const COMMAND_CAPACITY: usize = 64;
 const STORE_FILE_NAME: &str = "monel-hsts.json";
+const HSTS_PERSIST_EXPIRY_SLACK_SECS: u64 = 60;
+const HSTS_PERSIST_COALESCE_WINDOW: Duration = Duration::from_millis(2);
 
 /// Request-specific permissions derived from `WebKit` privacy policy.
 #[derive(Debug, Clone, Copy)]
@@ -233,7 +235,33 @@ async fn run_owner(mut receiver: mpsc::Receiver<Command>, storage_directory: Opt
         }
     };
 
-    while let Some(command) = receiver.recv().await {
+    let mut dirty = false;
+    let mut flush_deadline: Option<tokio::time::Instant> = None;
+
+    loop {
+        let command = if let Some(deadline) = flush_deadline {
+            tokio::select! {
+                biased;
+                maybe_command = receiver.recv() => maybe_command,
+                () = tokio::time::sleep_until(deadline) => {
+                    flush_deadline = None;
+                    if dirty {
+                        dirty = false;
+                        if let Err(error) = persist_store(storage_path.as_ref(), &entries).await {
+                            tracing::warn!(%error, "failed to persist HSTS store");
+                        }
+                    }
+                    continue;
+                }
+            }
+        } else {
+            receiver.recv().await
+        };
+
+        let Some(command) = command else {
+            break;
+        };
+
         match command {
             Command::ShouldUpgrade { host, response } => {
                 let result = Ok(dynamic_match(&entries, &host, unix_seconds()));
@@ -245,16 +273,42 @@ async fn run_owner(mut receiver: mpsc::Receiver<Command>, storage_directory: Opt
                 response,
             } => {
                 let now = unix_seconds();
-                entries.retain(|_, policy| policy.expires_at_unix_seconds > now);
+                let before_len = entries.len();
+                entries.retain(|_, existing| existing.expires_at_unix_seconds > now);
+                let mut changed = entries.len() != before_len;
                 if policy.expires_at_unix_seconds <= now {
-                    entries.remove(&host);
+                    if entries.remove(&host).is_some() {
+                        changed = true;
+                    }
                 } else {
+                    let unchanged = entries.get(&host).is_some_and(|existing| {
+                        existing.include_subdomains == policy.include_subdomains
+                            && existing
+                                .expires_at_unix_seconds
+                                .abs_diff(policy.expires_at_unix_seconds)
+                                < HSTS_PERSIST_EXPIRY_SLACK_SECS
+                    });
                     entries.insert(host, policy);
+                    if !unchanged {
+                        changed = true;
+                    }
                 }
-                let result = persist_store(storage_path.as_ref(), &entries).await;
-                let _ignored = response.send(result);
+                // Reply immediately after updating in-memory state so response
+                // headers never block on serialized filesystem writes.
+                let _ignored = response.send(Ok(()));
+                if changed && storage_path.is_some() {
+                    dirty = true;
+                    if flush_deadline.is_none() {
+                        flush_deadline =
+                            Some(tokio::time::Instant::now() + HSTS_PERSIST_COALESCE_WINDOW);
+                    }
+                }
             }
         }
+    }
+
+    if dirty && let Err(error) = persist_store(storage_path.as_ref(), &entries).await {
+        tracing::warn!(%error, "failed to flush HSTS store on shutdown");
     }
 }
 

@@ -94,7 +94,7 @@ fn max_channel_diff(lhs: &[u8], rhs: &[u8]) -> u8 {
 }
 
 fn render_reference_rgba8(
-    runtime: &mut RenderRuntime,
+    runtime: &RenderRuntime,
     width: u32,
     height: u32,
     build: impl FnOnce(&mut CherenkovScene),
@@ -117,7 +117,7 @@ fn render_reference_rgba8(
 #[test]
 fn oversized_canvas_exceeding_hardware_max_texture_dimension_renders_lazily_on_vulkan() {
     let _gpu = gpu_session();
-    let mut runtime = new_runtime();
+    let runtime = new_runtime();
     let max_dim = runtime.max_texture_dimension_2d();
     assert!(
         max_dim >= 4096,
@@ -163,7 +163,7 @@ fn oversized_canvas_exceeding_hardware_max_texture_dimension_renders_lazily_on_v
         );
 
     let rendered = canvas
-        .render_batch(&mut runtime, &batch, false)
+        .render_batch(&runtime, &batch, false)
         .expect("render across hardware max_texture_dimension_2d seam");
     assert_eq!(
         rendered.len(),
@@ -204,7 +204,7 @@ fn oversized_canvas_exceeding_hardware_max_texture_dimension_renders_lazily_on_v
 #[test]
 fn zero_seam_diagonal_stroked_path_across_four_tiles_matches_single_texture_reference() {
     let _gpu = gpu_session();
-    let mut runtime = new_runtime();
+    let runtime = new_runtime();
     let width = 640_u32;
     let height = 400_u32;
     let bg = Rgba8 {
@@ -229,7 +229,7 @@ fn zero_seam_diagonal_stroked_path_across_four_tiles_matches_single_texture_refe
         Point::new(592.0, 352.0),
     );
 
-    let reference = render_reference_rgba8(&mut runtime, width, height, |scene| {
+    let reference = render_reference_rgba8(&runtime, width, height, |scene| {
         scene.fill_rect_with_color(Rect::new(0.0, 0.0, f64::from(width), f64::from(height)), bg);
         scene.set_stroke_color(stroke_color);
         scene.set_stroke_width(14.0);
@@ -261,7 +261,7 @@ fn zero_seam_diagonal_stroked_path_across_four_tiles_matches_single_texture_refe
         .stroke_path(path);
 
     canvas
-        .render_batch(&mut runtime, &batch, false)
+        .render_batch(&runtime, &batch, false)
         .expect("render diagonal stroked path across 3x2 grid");
 
     let tiled = canvas
@@ -281,7 +281,7 @@ fn zero_seam_diagonal_stroked_path_across_four_tiles_matches_single_texture_refe
 #[test]
 fn zero_seam_linear_gradient_spanning_three_tiles_matches_reference() {
     let _gpu = gpu_session();
-    let mut runtime = new_runtime();
+    let runtime = new_runtime();
     let width = 640_u32;
     let height = 400_u32;
 
@@ -330,7 +330,7 @@ fn zero_seam_linear_gradient_spanning_three_tiles_matches_reference() {
     let config = TiledCanvasConfig::sdr(width, height, 256);
     let mut canvas = TiledCanvas::new(&runtime, config).expect("create 3x2 gradient canvas");
     let rendered = canvas
-        .render_submission(&mut runtime, &submission, None, false)
+        .render_submission(&runtime, &submission, None, false)
         .expect("render SceneSubmission linear gradient across 3x2 tiles");
     assert_eq!(rendered.len(), 6);
 
@@ -359,7 +359,7 @@ fn zero_seam_linear_gradient_spanning_three_tiles_matches_reference() {
 #[test]
 fn zero_seam_analytic_rounded_rect_and_box_shadow_straddling_tile_seam() {
     let _gpu = gpu_session();
-    let mut runtime = new_runtime();
+    let runtime = new_runtime();
     let width = 640_u32;
     let height = 400_u32;
 
@@ -379,7 +379,7 @@ fn zero_seam_analytic_rounded_rect_and_box_shadow_straddling_tile_seam() {
     };
     let shadow_color = ColorF32::srgb(0.05, 0.08, 0.16, 0.65);
 
-    let reference = render_reference_rgba8(&mut runtime, width, height, |scene| {
+    let reference = render_reference_rgba8(&runtime, width, height, |scene| {
         scene.fill_rect_with_color(Rect::new(0.0, 0.0, f64::from(width), f64::from(height)), bg);
         scene.draw_box_shadow(
             card_rect,
@@ -415,7 +415,7 @@ fn zero_seam_analytic_rounded_rect_and_box_shadow_straddling_tile_seam() {
         .fill_rounded_rect(card_rect, card_radii);
 
     canvas
-        .render_batch(&mut runtime, &batch, false)
+        .render_batch(&runtime, &batch, false)
         .expect("render rounded rect + analytic box shadow across tile seam");
 
     let tiled = canvas
@@ -440,7 +440,7 @@ fn zero_seam_analytic_rounded_rect_and_box_shadow_straddling_tile_seam() {
 #[test]
 fn incremental_preserve_contents_across_three_submissions_and_cross_tile_clear_rect() {
     let _gpu = gpu_session();
-    let mut runtime = new_runtime();
+    let runtime = new_runtime();
     let width = 640_u32;
     let height = 400_u32;
 
@@ -469,7 +469,7 @@ fn incremental_preserve_contents_across_three_submissions_and_cross_tile_clear_r
             },
         );
     let tiles1 = canvas
-        .render_batch(&mut runtime, &batch1, false)
+        .render_batch(&runtime, &batch1, false)
         .expect("submission 1");
     assert_eq!(tiles1, vec![TileCoord::new(0, 0), TileCoord::new(1, 0)]);
 
@@ -492,7 +492,7 @@ fn incremental_preserve_contents_across_three_submissions_and_cross_tile_clear_r
         },
     );
     canvas
-        .render_batch(&mut runtime, &batch2, true)
+        .render_batch(&runtime, &batch2, true)
         .expect("submission 2 with preserve_contents");
 
     // Submission 3 (preserve_contents = true): yellow rect straddling x = 512.
@@ -507,7 +507,7 @@ fn incremental_preserve_contents_across_three_submissions_and_cross_tile_clear_r
         },
     );
     canvas
-        .render_batch(&mut runtime, &batch3, true)
+        .render_batch(&runtime, &batch3, true)
         .expect("submission 3 with preserve_contents");
 
     let full = canvas
@@ -526,7 +526,7 @@ fn incremental_preserve_contents_across_three_submissions_and_cross_tile_clear_r
 
     // Cross-tile partial clear_rect straddling all 4 tiles around (256, 256).
     canvas
-        .clear_rect(&mut runtime, Rect::new(230.0, 220.0, 290.0, 290.0))
+        .clear_rect(&runtime, Rect::new(230.0, 220.0, 290.0, 290.0))
         .expect("cross-tile partial clear_rect");
     let after_clear = canvas
         .readback_subrect(&runtime, TileRect::new(200, 200, 120, 120))
@@ -541,7 +541,7 @@ fn incremental_preserve_contents_across_three_submissions_and_cross_tile_clear_r
     assert!(canvas.is_tile_allocated(TileCoord::new(2, 1)));
     let bytes_before = canvas.allocated_bytes();
     canvas
-        .clear_rect(&mut runtime, Rect::new(512.0, 0.0, 640.0, 400.0))
+        .clear_rect(&runtime, Rect::new(512.0, 0.0, 640.0, 400.0))
         .expect("full-tile clear_rect");
     assert!(!canvas.is_tile_allocated(TileCoord::new(2, 1)));
     assert!(canvas.allocated_bytes() < bytes_before);
@@ -550,7 +550,7 @@ fn incremental_preserve_contents_across_three_submissions_and_cross_tile_clear_r
 #[test]
 fn hdr_rgba16f_and_sdr_bgra8_tiled_formats_preserve_extended_range_and_channel_order() {
     let _gpu = gpu_session();
-    let mut runtime = new_runtime();
+    let runtime = new_runtime();
 
     // 1. HDR Rgba16F linear Display P3 with extended-range values > 1.0 across x = 256.
     let hdr_config = TiledCanvasConfig::hdr_rgba16f(640, 256, 256);
@@ -565,7 +565,7 @@ fn hdr_rgba16f_and_sdr_bgra8_tiled_formats_preserve_extended_range_and_channel_o
     let mut hdr_batch = TiledDrawBatch::new();
     hdr_batch.fill_rect_with_color_f32(Rect::new(192.0, 32.0, 320.0, 224.0), hdr_color);
     hdr_canvas
-        .render_batch(&mut runtime, &hdr_batch, false)
+        .render_batch(&runtime, &hdr_batch, false)
         .expect("render HDR Rgba16F across seam");
 
     let hdr_pixels = hdr_canvas
@@ -599,7 +599,7 @@ fn hdr_rgba16f_and_sdr_bgra8_tiled_formats_preserve_extended_range_and_channel_o
         },
     );
     bgra_canvas
-        .render_batch(&mut runtime, &bgra_batch, false)
+        .render_batch(&runtime, &bgra_batch, false)
         .expect("render BGRA8 across seam");
 
     let bgra_bytes = bgra_canvas
@@ -638,7 +638,7 @@ fn build_six_tile_color_batch() -> TiledDrawBatch {
 #[test]
 fn mount_viewport_layers_composites_only_visible_tiles_seamlessly_in_page_compositor() {
     let _gpu = gpu_session();
-    let mut runtime = new_runtime();
+    let runtime = new_runtime();
     let canvas_config = TiledCanvasConfig::sdr(640, 400, 256);
     let mut canvas = TiledCanvas::new(&runtime, canvas_config).expect("create 3x2 canvas");
 
@@ -646,7 +646,7 @@ fn mount_viewport_layers_composites_only_visible_tiles_seamlessly_in_page_compos
     // the (256, 256) tile junction.
     let batch = build_six_tile_color_batch();
     canvas
-        .render_batch(&mut runtime, &batch, false)
+        .render_batch(&runtime, &batch, false)
         .expect("render 6-tile canvas");
     assert_eq!(canvas.allocated_tile_count(), 6);
 
@@ -746,7 +746,7 @@ fn mount_viewport_layers_composites_only_visible_tiles_seamlessly_in_page_compos
 #[test]
 fn negative_tests_reject_zero_dimensions_budget_overflow_and_out_of_bounds_readback() {
     let _gpu = gpu_session();
-    let mut runtime = new_runtime();
+    let runtime = new_runtime();
     let max_dim = runtime.max_texture_dimension_2d();
 
     // 1. Zero dimensions rejected cleanly.
@@ -801,7 +801,7 @@ fn negative_tests_reject_zero_dimensions_budget_overflow_and_out_of_bounds_readb
         },
     );
     tight_canvas
-        .render_batch(&mut runtime, &single_tile_batch, true)
+        .render_batch(&runtime, &single_tile_batch, true)
         .expect("single tile fits within 300 KiB budget");
     assert_eq!(tight_canvas.allocated_tile_count(), 1);
     assert_eq!(tight_canvas.allocated_bytes(), 256 * 256 * 4);
@@ -817,7 +817,7 @@ fn negative_tests_reject_zero_dimensions_budget_overflow_and_out_of_bounds_readb
         },
     );
     let budget_err = tight_canvas
-        .render_batch(&mut runtime, &multi_tile_batch, true)
+        .render_batch(&runtime, &multi_tile_batch, true)
         .expect_err("multi-tile allocation must fail fast on memory budget");
     assert!(
         matches!(budget_err, TiledCanvasError::MemoryBudgetExceeded { .. }),
@@ -835,7 +835,7 @@ fn negative_tests_reject_zero_dimensions_budget_overflow_and_out_of_bounds_readb
     let mut huge_canvas =
         TiledCanvas::new(&runtime, huge_config).expect("create huge logical canvas");
     let huge_err = huge_canvas
-        .render_tiles(&mut runtime, None, false, |_scene, _vp| {})
+        .render_tiles(&runtime, None, false, |_scene, _vp| {})
         .expect_err("full draw over 1Mx1M canvas must fail fast on tile budget");
     assert!(
         matches!(huge_err, TiledCanvasError::TileBudgetExceeded { .. }),
@@ -888,7 +888,7 @@ fn hdr_headroom_validation_matches_compositor_range() {
 #[test]
 fn failed_initial_tile_render_does_not_leak_uninitialized_tile_or_corrupt_subsequent_preserve() {
     let _gpu = gpu_session();
-    let mut runtime = new_runtime();
+    let runtime = new_runtime();
 
     let config = TiledCanvasConfig::sdr(512, 256, 256);
     let mut canvas = TiledCanvas::new(&runtime, config).expect("create 2x1 canvas");
@@ -909,7 +909,7 @@ fn failed_initial_tile_render_does_not_leak_uninitialized_tile_or_corrupt_subseq
         0.0,
     );
     let err = canvas
-        .render_batch(&mut runtime, &failing_batch, true)
+        .render_batch(&runtime, &failing_batch, true)
         .expect_err("unregistered font must fail render");
     assert!(
         matches!(
@@ -939,7 +939,7 @@ fn failed_initial_tile_render_does_not_leak_uninitialized_tile_or_corrupt_subseq
         },
     );
     let rendered = canvas
-        .render_batch(&mut runtime, &recovery_batch, true)
+        .render_batch(&runtime, &recovery_batch, true)
         .expect("recovery render succeeds cleanly");
     assert_eq!(rendered, vec![TileCoord::new(0, 0)]);
     assert_eq!(canvas.allocated_tile_count(), 1);
