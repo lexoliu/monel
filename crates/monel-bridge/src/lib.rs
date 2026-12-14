@@ -5,7 +5,15 @@ mod media_bridge;
 
 use media_bridge::{MediaPlayerBridge, media_supports_type, new_media_player_bridge};
 
-use std::{collections::VecDeque, num::NonZeroU64, path::PathBuf};
+use std::{
+    collections::VecDeque,
+    num::NonZeroU64,
+    path::PathBuf,
+    sync::{
+        Arc, Condvar, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+};
 
 use async_channel::{Receiver, Sender, TryRecvError};
 use bytes::Bytes;
@@ -436,6 +444,8 @@ mod ffi {
         fn rust_abi_version() -> u32;
         fn source_pins() -> SourcePins;
         fn new_network_session_bridge(hsts_storage_directory: &str) -> Box<NetworkSessionBridge>;
+        fn wait_ready_task(self: &NetworkSessionBridge) -> u64;
+        fn shutdown_ready_waiter(self: &NetworkSessionBridge);
         #[allow(clippy::unnecessary_box_returns)]
         fn start_request(
             self: &NetworkSessionBridge,
@@ -630,6 +640,17 @@ mod ffi {
             src_bytes: &[u8],
         ) -> bool;
         #[cfg(target_os = "macos")]
+        fn render_external_image_with_color_space_pipelined(
+            self: &mut RendererBridge,
+            scene: Box<SceneBridge>,
+            image: NativeImage,
+            output_space: ColorSpace,
+            headroom: f32,
+            preserve_contents: bool,
+        );
+        #[cfg(target_os = "macos")]
+        fn wait_for_gpu_idle(self: &RendererBridge);
+        #[cfg(target_os = "macos")]
         fn signal_metal_frame_completion(self: &mut RendererBridge) -> MetalFrameCompletion;
         fn convert_external_image_to_luminance_mask(self: &mut RendererBridge, image: NativeImage);
 
@@ -669,7 +690,7 @@ mod ffi {
 const WEBKIT_PIN: &str = include_str!("../../../pins/WebKit.lock");
 const WATERKIT_PIN: &str = include_str!("../../../pins/WaterKit.lock");
 const WATERUI_PIN: &str = include_str!("../../../pins/WaterUI.lock");
-const EVENT_CHANNEL_CAPACITY: usize = 8;
+const EVENT_CHANNEL_CAPACITY: usize = 64;
 
 fn rust_abi_version() -> u32 {
     1
@@ -1328,6 +1349,41 @@ impl RendererBridge {
     }
 
     #[cfg(target_os = "macos")]
+    fn render_external_image_with_color_space_pipelined(
+        &mut self,
+        scene: Box<SceneBridge>,
+        image: ffi::NativeImage,
+        output_space: ffi::ColorSpace,
+        headroom: f32,
+        preserve_contents: bool,
+    ) {
+        let target = unsafe {
+            self.runtime
+                .import_native_render_target(native_image(image))
+        };
+        let (target, format) = target;
+        let SceneBridge { scene } = *scene;
+        let scene = scene.finish_submission();
+        self.runtime
+            .render_with_color_space_pipelined(
+                &scene,
+                &target,
+                format,
+                color_space(output_space),
+                headroom,
+                preserve_contents,
+            )
+            .expect("Cherenkov failed to render the WebCore HDR display list");
+    }
+
+    #[cfg(target_os = "macos")]
+    fn wait_for_gpu_idle(&self) {
+        self.runtime
+            .wait_for_idle()
+            .expect("Cherenkov failed while waiting for GPU completion");
+    }
+
+    #[cfg(target_os = "macos")]
     fn signal_metal_frame_completion(&mut self) -> ffi::MetalFrameCompletion {
         let (event_port, value) = self.runtime.signal_metal_frame_completion().into_bridge();
         ffi::MetalFrameCompletion { event_port, value }
@@ -1616,17 +1672,120 @@ fn decode_extended_image_filter_operation(
     }
 }
 
+struct ReadyQueueState {
+    ready_ids: VecDeque<u64>,
+    closed: bool,
+}
+
+struct ReadyNotifier {
+    state: Mutex<ReadyQueueState>,
+    condvar: Condvar,
+}
+
+impl ReadyNotifier {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(ReadyQueueState {
+                ready_ids: VecDeque::new(),
+                closed: false,
+            }),
+            condvar: Condvar::new(),
+        }
+    }
+
+    fn push(&self, task_id: u64) {
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.closed {
+            return;
+        }
+        guard.ready_ids.push_back(task_id);
+        self.condvar.notify_one();
+    }
+
+    fn wait(&self) -> u64 {
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        loop {
+            if let Some(task_id) = guard.ready_ids.pop_front() {
+                return task_id;
+            }
+            if guard.closed {
+                return 0;
+            }
+            guard = self
+                .condvar
+                .wait(guard)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+    }
+
+    fn close(&self) {
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.closed = true;
+        self.condvar.notify_all();
+    }
+}
+
 /// Rust-owned runtime and Hyper session scoped to one `WebKit`
 /// `NetworkSession`.
 pub struct NetworkSessionBridge {
     runtime: Runtime,
     session: NetworkSessionHyper,
+    ready: Arc<ReadyNotifier>,
+}
+
+/// Coalesced event sender that wakes the `NetworkProcess` `RunLoop` as soon as a
+/// task produces headers, data, or a terminal state.
+#[derive(Clone)]
+pub(crate) struct TaskEventSender {
+    sender: Sender<TaskEvent>,
+    task_id: u64,
+    ready: Option<Arc<ReadyNotifier>>,
+    notified: Arc<AtomicBool>,
+}
+
+impl TaskEventSender {
+    #[cfg(test)]
+    pub(crate) fn for_test(sender: Sender<TaskEvent>) -> Self {
+        Self {
+            sender,
+            task_id: 0,
+            ready: None,
+            notified: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    pub(crate) async fn send(
+        &self,
+        event: TaskEvent,
+    ) -> Result<(), async_channel::SendError<TaskEvent>> {
+        self.sender.send(event).await?;
+        self.notify_ready();
+        Ok(())
+    }
+
+    fn notify_ready(&self) {
+        if let Some(ready) = &self.ready
+            && !self.notified.swap(true, Ordering::AcqRel)
+        {
+            ready.push(self.task_id);
+        }
+    }
 }
 
 /// CXX-owned handle for one asynchronously driven Hyper data task.
 pub struct NetworkTaskBridge {
     receiver: Box<Receiver<TaskEvent>>,
     pending_event: Option<TaskEvent>,
+    notified: Arc<AtomicBool>,
     cancellation: Option<TaskCancellation>,
     upload_sender: Option<mpsc::Sender<Bytes>>,
     terminal_delivered: bool,
@@ -1717,10 +1876,37 @@ fn new_network_session_bridge(hsts_storage_directory: &str) -> Box<NetworkSessio
         (!hsts_storage_directory.is_empty()).then(|| PathBuf::from(hsts_storage_directory));
     let session = NetworkSessionHyper::with_hsts_storage(runtime.handle(), storage_directory)
         .expect("failed to create Monel Hyper session");
-    Box::new(NetworkSessionBridge { runtime, session })
+    Box::new(NetworkSessionBridge {
+        runtime,
+        session,
+        ready: Arc::new(ReadyNotifier::new()),
+    })
 }
 
 impl NetworkSessionBridge {
+    fn wait_ready_task(&self) -> u64 {
+        self.ready.wait()
+    }
+
+    fn shutdown_ready_waiter(&self) {
+        self.ready.close();
+    }
+
+    fn event_channel(
+        &self,
+        task_id: u64,
+    ) -> (TaskEventSender, Receiver<TaskEvent>, Arc<AtomicBool>) {
+        let (sender, receiver) = async_channel::bounded(EVENT_CHANNEL_CAPACITY);
+        let notified = Arc::new(AtomicBool::new(false));
+        let event_sender = TaskEventSender {
+            sender,
+            task_id,
+            ready: Some(Arc::clone(&self.ready)),
+            notified: Arc::clone(&notified),
+        };
+        (event_sender, receiver, notified)
+    }
+
     #[allow(
         clippy::unnecessary_box_returns,
         reason = "CXX opaque Rust types must cross the ABI in rust::Box"
@@ -1753,6 +1939,7 @@ impl NetworkSessionBridge {
             let method = Method::from_bytes(method.as_bytes())
                 .expect("WebKit supplied an invalid file request method");
             let headers = request_headers(headers);
+            let task_id = identifier;
             let identifier = NetworkTaskIdentifier::new(
                 NonZeroU64::new(identifier).expect("network task identifier must be nonzero"),
             );
@@ -1763,12 +1950,13 @@ impl NetworkSessionBridge {
                 headers,
                 allow_content_sniffing,
             );
-            let (sender, receiver) = async_channel::bounded(EVENT_CHANNEL_CAPACITY);
+            let (sender, receiver, notified) = self.event_channel(task_id);
             let span = tracing::info_span!("local_file_task", task = %identifier.get());
             let _driver = self.runtime.spawn(task.drive(sender).instrument(span));
             return Box::new(NetworkTaskBridge {
                 receiver: Box::new(receiver),
                 pending_event: None,
+                notified,
                 cancellation: Some(TaskCancellation::LocalFile(cancellation)),
                 upload_sender: None,
                 terminal_delivered: false,
@@ -1785,6 +1973,7 @@ impl NetworkSessionBridge {
                 response_url.scheme()
             )));
         }
+        let task_id = identifier;
         let (identifier, uri) = task_identity_and_uri(identifier, &url);
         let method = Method::from_bytes(method.as_bytes())
             .expect("WebKit supplied an invalid HTTP request method");
@@ -1802,7 +1991,7 @@ impl NetworkSessionBridge {
                 HstsRequestPolicy::new(allow_hsts_upgrade, allow_hsts_storage),
             )
             .expect("WebKit supplied an invalid Hyper request");
-        let (sender, receiver) = async_channel::bounded(EVENT_CHANNEL_CAPACITY);
+        let (sender, receiver, notified) = self.event_channel(task_id);
         let span = tracing::info_span!("network_data_task", task = %identifier.get());
         let _driver = self.runtime.spawn(
             drive_network_task(task, sender, response_url, allow_content_sniffing).instrument(span),
@@ -1810,6 +1999,7 @@ impl NetworkSessionBridge {
         Box::new(NetworkTaskBridge {
             receiver: Box::new(receiver),
             pending_event: None,
+            notified,
             cancellation: Some(TaskCancellation::Hyper(cancellation)),
             upload_sender,
             terminal_delivered: false,
@@ -1821,9 +2011,10 @@ impl NetworkSessionBridge {
         reason = "CXX opaque Rust types must cross the ABI in rust::Box"
     )]
     fn start_preconnect(&self, identifier: u64, url: &str) -> Box<NetworkTaskBridge> {
+        let task_id = identifier;
         let (identifier, uri) = task_identity_and_uri(identifier, url);
         let (task, cancellation) = self.session.preconnect_task(identifier, uri);
-        let (sender, receiver) = async_channel::bounded(EVENT_CHANNEL_CAPACITY);
+        let (sender, receiver, notified) = self.event_channel(task_id);
         let span = tracing::info_span!("network_preconnect", task = %identifier.get());
         let _driver = self
             .runtime
@@ -1831,6 +2022,7 @@ impl NetworkSessionBridge {
         Box::new(NetworkTaskBridge {
             receiver: Box::new(receiver),
             pending_event: None,
+            notified,
             cancellation: Some(TaskCancellation::Hyper(cancellation)),
             upload_sender: None,
             terminal_delivered: false,
@@ -1910,6 +2102,7 @@ impl NetworkTaskBridge {
         Self {
             receiver: Box::new(receiver),
             pending_event: Some(TaskEvent::Failed(failure)),
+            notified: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             cancellation: None,
             upload_sender: None,
             terminal_delivered: false,
@@ -1921,6 +2114,8 @@ impl NetworkTaskBridge {
             !self.terminal_delivered,
             "network task was polled after its terminal event"
         );
+        self.notified
+            .store(false, std::sync::atomic::Ordering::Release);
         match self.next_event() {
             Ok(event) => {
                 self.terminal_delivered = event.is_terminal();
@@ -1929,7 +2124,20 @@ impl NetworkTaskBridge {
                 }
                 ffi_event(event)
             }
-            Err(TryRecvError::Empty) => empty_ffi_event(ffi::NetworkEventKind::Pending),
+            Err(TryRecvError::Empty) => {
+                // Re-check after clearing `notified` so an event pushed
+                // concurrently before the clear is never missed.
+                self.notified
+                    .store(false, std::sync::atomic::Ordering::SeqCst);
+                if let Ok(event) = self.next_event() {
+                    self.terminal_delivered = event.is_terminal();
+                    if self.terminal_delivered {
+                        self.cancellation = None;
+                    }
+                    return ffi_event(event);
+                }
+                empty_ffi_event(ffi::NetworkEventKind::Pending)
+            }
             Err(TryRecvError::Closed) => {
                 panic!("network task event channel closed before a terminal event")
             }
@@ -2005,7 +2213,7 @@ impl NetworkTaskBridge {
 
 async fn drive_network_task(
     task: NetworkDataTaskHyper<monel_network::Created>,
-    sender: Sender<TaskEvent>,
+    sender: TaskEventSender,
     response_url: Url,
     allow_content_sniffing: bool,
 ) {
@@ -2224,7 +2432,7 @@ fn task_event(frame: NetworkResponseFrame) -> TaskEvent {
     }
 }
 
-async fn drive_preconnect(task: NetworkPreconnectTask, sender: Sender<TaskEvent>) {
+async fn drive_preconnect(task: NetworkPreconnectTask, sender: TaskEventSender) {
     match task.start().await {
         Ok(NetworkPreconnectResult::Completed) => {
             send_terminal(&sender, TaskEvent::Complete).await;
@@ -2238,7 +2446,7 @@ async fn drive_preconnect(task: NetworkPreconnectTask, sender: Sender<TaskEvent>
     }
 }
 
-async fn send_terminal(sender: &Sender<TaskEvent>, event: TaskEvent) {
+async fn send_terminal(sender: &TaskEventSender, event: TaskEvent) {
     let _result = sender.send(event).await;
 }
 
@@ -2527,6 +2735,7 @@ mod tests {
         let mut task = NetworkTaskBridge {
             receiver: Box::new(receiver),
             pending_event: None,
+            notified: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             cancellation: None,
             upload_sender: None,
             terminal_delivered: false,
@@ -2559,5 +2768,24 @@ mod tests {
             sniff_content_type(b"User-agent", &url, "", true),
             Some("text/plain".to_owned())
         );
+    }
+
+    #[test]
+    fn network_ready_waiter_wakes_with_task_id_and_unblocks_on_shutdown() {
+        let session = super::new_network_session_bridge("");
+        let (sender, _receiver, _notified) = session.event_channel(42);
+        session.runtime.block_on(async {
+            sender
+                .send(TaskEvent::Data(vec![7]))
+                .await
+                .expect("send first");
+            sender
+                .send(TaskEvent::Data(vec![8]))
+                .await
+                .expect("send coalesced second");
+        });
+        assert_eq!(session.wait_ready_task(), 42);
+        session.shutdown_ready_waiter();
+        assert_eq!(session.wait_ready_task(), 0);
     }
 }

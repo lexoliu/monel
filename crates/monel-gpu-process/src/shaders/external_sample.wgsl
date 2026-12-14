@@ -14,7 +14,8 @@ struct ExternalSampleParams {
     tile_size: vec4<f32>,
     // x: repeat_x (0|1), y: repeat_y (0|1),
     // z: source_kind (0=premul sRGB, 1=opaque sRGB, 2=straight sRGB,
-    //                 3=premul linear P3, 4=premul encoded P3, 5=premul linear sRGB),
+    //                 3=premul linear P3, 4=premul encoded P3, 5=premul linear sRGB,
+    //                 6=opaque encoded P3),
     // w: filter_mode (0=nearest, 1=bilinear).
     flags: vec4<u32>,
     // x: opacity multiplier, yzw: reserved.
@@ -68,6 +69,10 @@ fn decode_source(raw: vec4<f32>, kind: u32) -> vec4<f32> {
         case 5u: {
             // Premultiplied linear sRGB -> premultiplied linear Display P3.
             return vec4<f32>(SPACE_SRGB_TO_P3 * raw.rgb, raw.a);
+        }
+        case 6u: {
+            // Opaque Display P3 with sRGB transfer (e.g. BGRX8 Display P3) -> linear Display P3.
+            return vec4<f32>(space_srgb_decode(raw.rgb), 1.0);
         }
         default: {
             return space_from_srgb(raw);

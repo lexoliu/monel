@@ -4,7 +4,6 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use async_channel::Sender;
 use hyper::{
     HeaderMap, Method,
     header::{ACCEPT_RANGES, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, IF_RANGE, RANGE},
@@ -16,7 +15,9 @@ use tokio::{
 };
 use url::Url;
 
-use super::{NetworkTaskIdentifier, TaskEvent, ffi, send_terminal, sniff_content_type};
+use super::{
+    NetworkTaskIdentifier, TaskEvent, TaskEventSender, ffi, send_terminal, sniff_content_type,
+};
 
 const FILE_READ_CHUNK_SIZE: usize = 64 * 1024;
 const MIME_SNIFF_LIMIT: usize = 512;
@@ -86,7 +87,7 @@ impl LocalFileTask {
         )
     }
 
-    pub(super) async fn drive(mut self, sender: Sender<TaskEvent>) {
+    pub(super) async fn drive(mut self, sender: TaskEventSender) {
         let result = self.drive_inner(&sender).await;
         match result {
             Ok(LocalFileTerminal::Completed) => {
@@ -101,10 +102,7 @@ impl LocalFileTask {
         }
     }
 
-    async fn drive_inner(
-        &mut self,
-        sender: &Sender<TaskEvent>,
-    ) -> Result<LocalFileTerminal, String> {
+    async fn drive_inner(&mut self, sender: &TaskEventSender) -> Result<LocalFileTerminal, String> {
         let path = self.local_path()?;
         let mut file = match self.wait_for(File::open(&path)).await {
             Some(result) => result.map_err(|error| file_error("open", &path, &error))?,
@@ -255,7 +253,7 @@ impl LocalFileTask {
         }
     }
 
-    async fn send(&mut self, sender: &Sender<TaskEvent>, event: TaskEvent) -> bool {
+    async fn send(&mut self, sender: &TaskEventSender, event: TaskEvent) -> bool {
         matches!(self.wait_for(sender.send(event)).await, Some(Ok(())))
     }
 }
@@ -362,7 +360,7 @@ mod tests {
             true,
         );
         let (sender, receiver) = async_channel::bounded(8);
-        task.drive(sender).await;
+        task.drive(crate::TaskEventSender::for_test(sender)).await;
         collect(receiver).await
     }
 

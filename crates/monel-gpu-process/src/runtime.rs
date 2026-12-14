@@ -212,6 +212,10 @@ enum RenderCommand {
         output_space: ColorSpace,
         headroom: f32,
         preserve_contents: bool,
+        wait_for_completion: bool,
+        reply: mpsc::Sender<Result<(), RenderRuntimeError>>,
+    },
+    WaitForIdle {
         reply: mpsc::Sender<Result<(), RenderRuntimeError>>,
     },
     ConvertToLuminanceMask {
@@ -571,6 +575,74 @@ impl RenderRuntime {
         headroom: f32,
         preserve_contents: bool,
     ) -> Result<(), RenderRuntimeError> {
+        self.render_with_color_space_mode(
+            submission,
+            target,
+            target_format,
+            output_space,
+            headroom,
+            preserve_contents,
+            true,
+        )
+    }
+
+    /// Renders one complete Cherenkov scene into a native external texture
+    /// without stalling the CPU thread for GPU completion.
+    ///
+    /// Callers synchronizing via an explicit GPU fence on the same queue (such
+    /// as `MTLSharedEvent` via [`Self::signal_metal_frame_completion`]) avoid
+    /// per-tile CPU-GPU pipeline bubbles. Call [`Self::wait_for_idle`] before
+    /// performing CPU pixel readback from `target`.
+    ///
+    /// # Errors
+    ///
+    /// Returns Cherenkov's exact recording, rendering, or completion failure.
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_with_color_space_pipelined(
+        &mut self,
+        submission: &SceneSubmission,
+        target: &PageTexture,
+        target_format: PixelFormat,
+        output_space: ColorSpace,
+        headroom: f32,
+        preserve_contents: bool,
+    ) -> Result<(), RenderRuntimeError> {
+        self.render_with_color_space_mode(
+            submission,
+            target,
+            target_format,
+            output_space,
+            headroom,
+            preserve_contents,
+            false,
+        )
+    }
+
+    /// Blocks until all previously submitted GPU work on the shared device
+    /// has completed.
+    ///
+    /// # Errors
+    ///
+    /// Returns the exact wgpu poll or worker-thread failure.
+    pub fn wait_for_idle(&self) -> Result<(), RenderRuntimeError> {
+        let (reply_tx, reply_rx) = mpsc::channel();
+        self.send_command(RenderCommand::WaitForIdle { reply: reply_tx })?;
+        reply_rx
+            .recv()
+            .map_err(|_| RenderRuntimeError::RenderThreadStopped)?
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_with_color_space_mode(
+        &mut self,
+        submission: &SceneSubmission,
+        target: &PageTexture,
+        target_format: PixelFormat,
+        output_space: ColorSpace,
+        headroom: f32,
+        preserve_contents: bool,
+        wait_for_completion: bool,
+    ) -> Result<(), RenderRuntimeError> {
         let (reply_tx, reply_rx) = mpsc::channel();
         self.send_command(RenderCommand::Render {
             submission: submission.clone(),
@@ -580,6 +652,7 @@ impl RenderRuntime {
             output_space,
             headroom,
             preserve_contents,
+            wait_for_completion,
             reply: reply_tx,
         })?;
         reply_rx
@@ -1001,12 +1074,86 @@ impl RenderRuntime {
     }
 }
 
+const PRIMARY_SURFACE_CACHE_CAPACITY: usize = 16;
+const SCRATCH_SURFACE_CACHE_CAPACITY: usize = 8;
+
+type SurfaceCacheKey = (BlendSpace, (u32, u32));
+
+struct SurfaceCache {
+    entries: HashMap<SurfaceCacheKey, CachedSurface>,
+    order: std::collections::VecDeque<SurfaceCacheKey>,
+    capacity: usize,
+}
+
+impl SurfaceCache {
+    fn new(capacity: usize) -> Self {
+        Self {
+            entries: HashMap::new(),
+            order: std::collections::VecDeque::new(),
+            capacity,
+        }
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.order.clear();
+    }
+
+    fn acquire(
+        &mut self,
+        engine: &Engine<Gpu>,
+        size: (u32, u32),
+        storage_space: BlendSpace,
+    ) -> Result<&mut CachedSurface, RenderRuntimeError> {
+        let key = (storage_space, size);
+        if self.entries.contains_key(&key) {
+            if let Some(pos) = self.order.iter().position(|k| *k == key) {
+                self.order.remove(pos);
+            }
+            self.order.push_back(key);
+            return Ok(self
+                .entries
+                .get_mut(&key)
+                .expect("cached surface entry present"));
+        }
+
+        while self.entries.len() >= self.capacity {
+            if let Some(evict_key) = self.order.pop_front() {
+                self.entries.remove(&evict_key);
+            } else {
+                break;
+            }
+        }
+
+        let (target, textures) = TextureTarget::new(size);
+        let (wake_tx, wake_rx) = mpsc::channel();
+        let surface = engine.surface(target, move || {
+            let _ = wake_tx.send(());
+        })?;
+        surface.storage_space(storage_space);
+        surface.clear_color(WorkingColor::TRANSPARENT);
+        self.entries.insert(
+            key,
+            CachedSurface {
+                surface,
+                textures,
+                wake_rx,
+                current: None,
+                live_root_children: Vec::new(),
+                live_layers: Vec::new(),
+                live_producers: Vec::new(),
+            },
+        );
+        self.order.push_back(key);
+        Ok(self.entries.get_mut(&key).expect("inserted cached surface"))
+    }
+}
+
 struct CachedSurface {
     surface: Surface<Gpu>,
     textures: mpsc::Receiver<wgpu::Texture>,
     wake_rx: mpsc::Receiver<()>,
     current: Option<wgpu::Texture>,
-    size: (u32, u32),
     live_root_children: Vec<Layer>,
     live_layers: Vec<Layer>,
     live_producers: Vec<GpuProducer<Gpu>>,
@@ -1018,8 +1165,8 @@ struct RenderWorker {
     presenter: Presenter,
     fonts: HashMap<u64, Font>,
     blur_filters: HashMap<u32, Filter>,
-    primary_surfaces: HashMap<BlendSpace, CachedSurface>,
-    scratch_surfaces: HashMap<BlendSpace, CachedSurface>,
+    primary_surfaces: SurfaceCache,
+    scratch_surfaces: SurfaceCache,
     external_sampler: Arc<ExternalSamplePipeline>,
     plus_darker: PlusDarkerPass,
     luminance_mask: TextureConverter,
@@ -1101,8 +1248,8 @@ impl RenderWorker {
             presenter,
             fonts: HashMap::new(),
             blur_filters: HashMap::new(),
-            primary_surfaces: HashMap::new(),
-            scratch_surfaces: HashMap::new(),
+            primary_surfaces: SurfaceCache::new(PRIMARY_SURFACE_CACHE_CAPACITY),
+            scratch_surfaces: SurfaceCache::new(SCRATCH_SURFACE_CACHE_CAPACITY),
             external_sampler,
             plus_darker,
             luminance_mask,
@@ -1140,6 +1287,7 @@ impl RenderWorker {
                     output_space,
                     headroom,
                     preserve_contents,
+                    wait_for_completion,
                     reply,
                 } => {
                     let result = self.render_submission(
@@ -1150,7 +1298,17 @@ impl RenderWorker {
                         output_space,
                         headroom,
                         preserve_contents,
+                        wait_for_completion,
                     );
+                    let _ = reply.send(result);
+                }
+                RenderCommand::WaitForIdle { reply } => {
+                    let result = self
+                        .shared
+                        .device
+                        .poll(wgpu::PollType::wait_indefinitely())
+                        .map(|_| ())
+                        .map_err(RenderRuntimeError::from);
                     let _ = reply.send(result);
                 }
                 RenderCommand::ConvertToLuminanceMask {
@@ -1193,37 +1351,11 @@ impl RenderWorker {
 
     fn acquire_surface<'a>(
         engine: &Engine<Gpu>,
-        map: &'a mut HashMap<BlendSpace, CachedSurface>,
+        cache: &'a mut SurfaceCache,
         size: (u32, u32),
         storage_space: BlendSpace,
     ) -> Result<&'a mut CachedSurface, RenderRuntimeError> {
-        if let std::collections::hash_map::Entry::Vacant(entry) = map.entry(storage_space) {
-            let (target, textures) = TextureTarget::new(size);
-            let (wake_tx, wake_rx) = mpsc::channel();
-            let surface = engine.surface(target, move || {
-                let _ = wake_tx.send(());
-            })?;
-            surface.storage_space(storage_space);
-            surface.clear_color(WorkingColor::TRANSPARENT);
-            entry.insert(CachedSurface {
-                surface,
-                textures,
-                wake_rx,
-                current: None,
-                size,
-                live_root_children: Vec::new(),
-                live_layers: Vec::new(),
-                live_producers: Vec::new(),
-            });
-        }
-        let cached = map
-            .get_mut(&storage_space)
-            .expect("inserted cached surface");
-        if cached.size != size {
-            cached.surface.resize(size)?;
-            cached.size = size;
-        }
-        Ok(cached)
+        cache.acquire(engine, size, storage_space)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1236,6 +1368,7 @@ impl RenderWorker {
         output_space: ColorSpace,
         headroom: f32,
         preserve_contents: bool,
+        wait_for_completion: bool,
     ) -> Result<(), RenderRuntimeError> {
         let storage_space =
             if target_format.is_hdr_or_wide() || !matches!(output_space, ColorSpace::Srgb) {
@@ -1275,9 +1408,13 @@ impl RenderWorker {
             output_space,
             headroom,
         );
-        self.shared
-            .device
-            .poll(wgpu::PollType::wait_indefinitely())?;
+        if wait_for_completion {
+            self.shared
+                .device
+                .poll(wgpu::PollType::wait_indefinitely())?;
+        } else {
+            self.shared.device.poll(wgpu::PollType::Poll)?;
+        }
         Ok(())
     }
 
@@ -1346,7 +1483,7 @@ impl RenderWorker {
                 size,
                 BlendSpace::SrgbEncoded,
                 None,
-                &[],
+                &results,
                 true,
             )?;
             let source_rgba =
@@ -2545,10 +2682,14 @@ const SOURCE_KIND_STRAIGHT_SRGB: u32 = 2;
 const SOURCE_KIND_PREMUL_LINEAR_P3: u32 = 3;
 const SOURCE_KIND_PREMUL_ENCODED_P3: u32 = 4;
 const SOURCE_KIND_PREMUL_LINEAR_SRGB: u32 = 5;
+const SOURCE_KIND_OPAQUE_ENCODED_P3: u32 = 6;
 
 const fn source_kind_for_preserved(format: PixelFormat, space: ColorSpace) -> u32 {
     match format {
-        PixelFormat::Bgrx8 => SOURCE_KIND_OPAQUE_SRGB,
+        PixelFormat::Bgrx8 => match space {
+            ColorSpace::DisplayP3 => SOURCE_KIND_OPAQUE_ENCODED_P3,
+            _ => SOURCE_KIND_OPAQUE_SRGB,
+        },
         PixelFormat::Rgba8Unpremultiplied => SOURCE_KIND_STRAIGHT_SRGB,
         PixelFormat::Rgba16F => match space {
             ColorSpace::LinearSrgb | ColorSpace::ExtendedLinearSrgb => {
@@ -9855,5 +9996,162 @@ mod tests {
         );
         // Interior pixel (40, 40) must remain white.
         assert_eq!(px(40, 40), [255, 255, 255, 255], "interior must stay white");
+    }
+
+    #[test]
+    fn bgrx8_display_p3_preserve_and_surface_cache_keep_white_tile_pixels() {
+        let mut runtime = RenderRuntime::new().expect("create GPU runtime");
+        let tile_size = RenderSize {
+            width: NonZeroU32::new(64).expect("nonzero width"),
+            height: NonZeroU32::new(64).expect("nonzero height"),
+        };
+        let tile = PageTexture::new(runtime.device(), tile_size, Some("display-p3-bgrx-tile"));
+
+        let mut initial = CherenkovScene::new(PageExtent::new(64.0, 64.0).expect("page extent"));
+        initial.fill_rect_with_color(
+            Rect::new(0.0, 0.0, 64.0, 64.0),
+            Rgba8 {
+                red: 255,
+                green: 255,
+                blue: 255,
+                alpha: 255,
+            },
+        );
+        runtime
+            .render_with_color_space(
+                &initial.finish_submission(),
+                &tile,
+                PixelFormat::Bgrx8,
+                ColorSpace::DisplayP3,
+                1.0,
+                false,
+            )
+            .expect("render initial Display P3 BGRX tile");
+
+        // Interleave a differently sized target to exercise the multi-size surface cache.
+        let other_size = RenderSize {
+            width: NonZeroU32::new(32).expect("nonzero width"),
+            height: NonZeroU32::new(48).expect("nonzero height"),
+        };
+        let other = PageTexture::new(runtime.device(), other_size, Some("other-size-tile"));
+        let mut other_scene =
+            CherenkovScene::new(PageExtent::new(32.0, 48.0).expect("page extent"));
+        other_scene.fill_rect_with_color(
+            Rect::new(0.0, 0.0, 32.0, 48.0),
+            Rgba8 {
+                red: 16,
+                green: 32,
+                blue: 48,
+                alpha: 255,
+            },
+        );
+        runtime
+            .render_with_color_space_pipelined(
+                &other_scene.finish_submission(),
+                &other,
+                PixelFormat::Bgrx8,
+                ColorSpace::DisplayP3,
+                1.0,
+                false,
+            )
+            .expect("render interleaved tile");
+
+        // Preserve the Display P3 BGRX tile while painting a small accent rect.
+        let mut partial = CherenkovScene::new(PageExtent::new(64.0, 64.0).expect("page extent"));
+        partial.fill_rect_with_color(
+            Rect::new(4.0, 4.0, 16.0, 16.0),
+            Rgba8 {
+                red: 255,
+                green: 0,
+                blue: 0,
+                alpha: 255,
+            },
+        );
+        runtime
+            .render_with_color_space_pipelined(
+                &partial.finish_submission(),
+                &tile,
+                PixelFormat::Bgrx8,
+                ColorSpace::DisplayP3,
+                1.0,
+                true,
+            )
+            .expect("preserve Display P3 BGRX tile");
+        runtime.wait_for_idle().expect("wait for pipelined render");
+
+        let pixels = readback_rgba8(runtime.device(), runtime.queue(), &tile);
+        let px = |x: usize, y: usize| -> [u8; 4] {
+            let i = (y * 64 + x) * 4;
+            [pixels[i], pixels[i + 1], pixels[i + 2], pixels[i + 3]]
+        };
+        assert_eq!(
+            px(40, 40),
+            [255, 255, 255, 255],
+            "preserved Display P3 BGRX background pixel must remain white"
+        );
+        // sRGB (255, 0, 0) encoded in Display P3 is approximately (234, 51, 35, 255).
+        let accent = px(8, 8);
+        assert!(
+            accent[0] >= 225 && accent[1] <= 60 && accent[2] <= 45 && accent[3] == 255,
+            "unexpected Display P3 red pixel: {accent:?}"
+        );
+    }
+
+    #[test]
+    fn nested_filtered_images_evaluate_in_topological_order_without_panicking() {
+        let mut runtime = RenderRuntime::new().expect("create GPU runtime");
+        let size = RenderSize {
+            width: NonZeroU32::new(64).expect("nonzero width"),
+            height: NonZeroU32::new(64).expect("nonzero height"),
+        };
+        let target = PageTexture::new(runtime.device(), size, Some("nested-filter-target"));
+
+        // Outer filtered transparency layer (invert) wrapping an inner filtered
+        // transparency layer (brightness), matching CSS `filter: brightness(0) invert(100%)`
+        // inside a composited filtered group on browserbench.org.
+        let mut scene = CherenkovScene::new(PageExtent::new(64.0, 64.0).expect("page extent"));
+        let invert_matrix = [
+            -1.0, 0.0, 0.0, 0.0, 1.0, 0.0, -1.0, 0.0, 0.0, 1.0, 0.0, 0.0, -1.0, 0.0, 1.0, 0.0, 0.0,
+            0.0, 1.0, 0.0,
+        ];
+        let zero_brightness_matrix = [
+            0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+            0.0, 1.0, 0.0,
+        ];
+        scene.set_graphics_color_matrix(invert_matrix);
+        scene.begin_transparency_layer(1.0);
+        scene.set_graphics_color_matrix(zero_brightness_matrix);
+        scene.begin_transparency_layer(1.0);
+        scene.fill_rect_with_color(
+            Rect::new(8.0, 8.0, 56.0, 56.0),
+            Rgba8 {
+                red: 120,
+                green: 80,
+                blue: 40,
+                alpha: 255,
+            },
+        );
+        scene.end_transparency_layer();
+        scene.end_transparency_layer();
+
+        runtime
+            .render(
+                &scene.finish_submission(),
+                &target,
+                PixelFormat::Rgba8,
+                false,
+            )
+            .expect("nested filtered images must render without panicking");
+        let pixels = readback_rgba8(runtime.device(), runtime.queue(), &target);
+        let px = |x: usize, y: usize| -> [u8; 4] {
+            let i = (y * 64 + x) * 4;
+            [pixels[i], pixels[i + 1], pixels[i + 2], pixels[i + 3]]
+        };
+        // Brightness(0) turns RGB -> (0,0,0), then Invert(100%) turns (0,0,0) -> (255,255,255).
+        assert_eq!(
+            px(32, 32),
+            [255, 255, 255, 255],
+            "nested brightness(0) + invert(100%) must render white"
+        );
     }
 }
