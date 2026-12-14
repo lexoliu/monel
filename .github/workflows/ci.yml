@@ -101,10 +101,6 @@ jobs:
       - name: Verify the architecture contract and embedder binary audit
         run: tools/verify-architecture.sh
 
-      - name: Lint (Linux)
-        if: matrix.platform == 'linux'
-        run: cargo clippy --workspace --all-targets -- -D warnings
-
       - name: Test (macOS full workspace)
         if: matrix.platform == 'macos'
         run: cargo test --workspace --all-targets
@@ -123,9 +119,17 @@ jobs:
             -p monel-linux \
             -p monel-acceptance
 
-  macos-lint:
-    name: Rust lint (macos-latest)
-    runs-on: macos-latest
+  lint:
+    name: Rust lint (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+            platform: macos
+          - os: ubuntu-24.04
+            platform: linux
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 15
     steps:
       - name: Check out Monel
@@ -156,5 +160,28 @@ jobs:
         with:
           workspaces: .
 
-      - name: Lint (macOS)
+      - name: Install Linux system dependencies
+        if: matrix.platform == 'linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang \
+            lld \
+            nasm \
+            libclang-dev \
+            pkg-config \
+            libegl-dev \
+            libgl-dev \
+            libx11-dev \
+            libxcb1-dev \
+            libwayland-dev \
+            libxkbcommon-dev \
+            libasound2-dev \
+            libudev-dev \
+            libdbus-1-dev \
+            libpipewire-0.3-dev \
+            libgbm-dev \
+            libva-dev
+
+      - name: Lint
         run: cargo clippy --workspace --all-targets -- -D warnings
