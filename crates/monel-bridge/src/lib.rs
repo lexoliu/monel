@@ -25,10 +25,10 @@ use mime_sniffer::{HttpRequest, MimeTypeSniffable, MimeTypeSniffer};
 use monel_gpu_process::{
     runtime::RenderRuntime,
     scene::{
-        CherenkovScene, ColorF32, ColorSpace, ExternalImageDraw, ExternalImagePattern,
-        ExternalPatternBrush, FilterImageSource, GradientDefinition, GradientGeometry,
-        GradientStop, ImageFilterOperation, NativeImageDescriptor, PageExtent, PixelFormat,
-        PositionedGlyph, Rgba8, RoundedRectRadii, StrokeCap, StrokeJoin, Transform2d,
+        CachedImageDraw, CherenkovScene, ColorF32, ColorSpace, ExternalImageDraw,
+        ExternalImagePattern, ExternalPatternBrush, FilterImageSource, GradientDefinition,
+        GradientGeometry, GradientStop, ImageFilterOperation, NativeImageDescriptor, PageExtent,
+        PixelFormat, PositionedGlyph, Rgba8, RoundedRectRadii, StrokeCap, StrokeJoin, Transform2d,
         VariationSetting,
     },
 };
@@ -299,6 +299,18 @@ mod ffi {
         blend_mode: u8,
     }
 
+    /// One persistent Cherenkov cached-image draw.
+    #[derive(Debug, Clone, Copy)]
+    struct CachedImageDraw {
+        image_id: u64,
+        destination: Rect,
+        image_transform: Transform,
+        interpolation_quality: u8,
+        composite_operator: u8,
+        blend_mode: u8,
+        is_opaque: bool,
+    }
+
     /// One GPU-resident external image pattern draw.
     #[derive(Debug, Clone, Copy)]
     struct ExternalImagePattern {
@@ -481,6 +493,19 @@ mod ffi {
         fn register_font(self: &RendererBridge, font_id: u64, data: &[u8], face_index: u32)
         -> bool;
         fn unregister_font(self: &RendererBridge, font_id: u64);
+        fn has_cached_image(self: &RendererBridge, image_id: u64) -> bool;
+        #[allow(clippy::too_many_arguments)]
+        fn register_cached_image(
+            self: &RendererBridge,
+            image_id: u64,
+            width: u32,
+            height: u32,
+            bytes: &[u8],
+            pixel_format: PixelFormat,
+            color_space: ColorSpace,
+            premultiplied: bool,
+        ) -> bool;
+        fn unregister_cached_image(self: &RendererBridge, image_id: u64);
         fn take_submission_scene(self: &mut SceneBridge) -> Box<SceneBridge>;
         fn operation_count(self: &SceneBridge) -> usize;
         fn save(self: &mut SceneBridge);
@@ -587,6 +612,7 @@ mod ffi {
             synthetic_bold_px: f32,
         );
         fn draw_external_image(self: &mut SceneBridge, draw: ExternalImageDraw);
+        fn draw_cached_image(self: &mut SceneBridge, draw: CachedImageDraw);
         fn draw_external_filter(self: &mut SceneBridge, filter: ExternalImageFilter);
         fn draw_external_pattern(self: &mut SceneBridge, draw: ExternalImagePattern);
         fn set_fill_external_pattern(self: &mut SceneBridge, pattern: ExternalPatternBrush);
@@ -639,7 +665,6 @@ mod ffi {
             image: NativeImage,
             src_bytes: &[u8],
         ) -> bool;
-        #[cfg(target_os = "macos")]
         fn render_external_image_with_color_space_pipelined(
             self: &mut RendererBridge,
             scene: Box<SceneBridge>,
@@ -648,7 +673,6 @@ mod ffi {
             headroom: f32,
             preserve_contents: bool,
         );
-        #[cfg(target_os = "macos")]
         fn wait_for_gpu_idle(self: &RendererBridge);
         #[cfg(target_os = "macos")]
         fn signal_metal_frame_completion(self: &mut RendererBridge) -> MetalFrameCompletion;
@@ -1053,6 +1077,18 @@ impl SceneBridge {
         );
     }
 
+    fn draw_cached_image(&mut self, draw: ffi::CachedImageDraw) {
+        self.scene.draw_cached_image(CachedImageDraw {
+            image_id: draw.image_id,
+            destination: draw.destination.into(),
+            image_transform: transform2d(draw.image_transform),
+            interpolation_quality: draw.interpolation_quality,
+            composite_operator: draw.composite_operator,
+            blend_mode: draw.blend_mode,
+            is_opaque: draw.is_opaque,
+        });
+    }
+
     fn draw_external_filter(&mut self, filter: ffi::ExternalImageFilter) {
         let inputs = filter
             .inputs
@@ -1225,6 +1261,42 @@ impl RendererBridge {
         self.runtime.unregister_font(font_id);
     }
 
+    fn has_cached_image(&self, image_id: u64) -> bool {
+        self.runtime.has_cached_image(image_id)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn register_cached_image(
+        &self,
+        image_id: u64,
+        width: u32,
+        height: u32,
+        bytes: &[u8],
+        format: ffi::PixelFormat,
+        space: ffi::ColorSpace,
+        premultiplied: bool,
+    ) -> bool {
+        match self.runtime.register_cached_image(
+            image_id,
+            width,
+            height,
+            bytes,
+            pixel_format(format),
+            color_space(space),
+            premultiplied,
+        ) {
+            Ok(cached) => cached,
+            Err(error) => {
+                tracing::error!(image_id, width, height, %error, "failed to register cached image");
+                false
+            }
+        }
+    }
+
+    fn unregister_cached_image(&self, image_id: u64) {
+        self.runtime.unregister_cached_image(image_id);
+    }
+
     fn render_external_image(
         &mut self,
         scene: Box<SceneBridge>,
@@ -1348,7 +1420,6 @@ impl RendererBridge {
         }
     }
 
-    #[cfg(target_os = "macos")]
     fn render_external_image_with_color_space_pipelined(
         &mut self,
         scene: Box<SceneBridge>,
@@ -1376,7 +1447,6 @@ impl RendererBridge {
             .expect("Cherenkov failed to render the WebCore HDR display list");
     }
 
-    #[cfg(target_os = "macos")]
     fn wait_for_gpu_idle(&self) {
         self.runtime
             .wait_for_idle()

@@ -13,7 +13,7 @@ use std::ptr::NonNull;
 
 use cherenkov::{
     BlendMode, Color, ColorStop, DisplayP3, Extend, FillRule, Interpolation, LinearGradient, Paint,
-    RadialGradient, Rec2020, Shadow, Srgb, SweepGradient, WorkingColor,
+    RadialGradient, Rec2020, Sampling, Shadow, Srgb, SweepGradient, WorkingColor,
 };
 use filtrate_core::space::{SRGB_TO_P3, srgb_decode, transform as color_transform};
 use kurbo::{
@@ -701,6 +701,25 @@ pub struct ExternalImageDraw {
     pub composite_operator: u8,
     /// `WebCore` blend-mode discriminant.
     pub blend_mode: u8,
+}
+
+/// Geometry and compositing state for one persistent Cherenkov cached-image draw.
+#[derive(Debug, Clone, Copy)]
+pub struct CachedImageDraw {
+    /// Stable monotonic image key registered with [`crate::runtime::RenderRuntime`].
+    pub image_id: u64,
+    /// Logical destination rectangle.
+    pub destination: Rect,
+    /// Physical image coordinates mapped into logical destination space.
+    pub image_transform: Transform2d,
+    /// `WebCore` interpolation-quality discriminant.
+    pub interpolation_quality: u8,
+    /// `WebCore` composite-operator discriminant.
+    pub composite_operator: u8,
+    /// `WebCore` blend-mode discriminant.
+    pub blend_mode: u8,
+    /// Whether the underlying cached image is fully opaque.
+    pub is_opaque: bool,
 }
 
 /// Geometry and compositing state for one repeated external image pattern draw.
@@ -1690,6 +1709,18 @@ pub(crate) enum SceneOp {
         repeat_x: bool,
         repeat_y: bool,
         interpolation_quality: u8,
+        alpha: f32,
+        blend: SceneBlend,
+    },
+    /// Persistent Cherenkov cached image rendered via `Paint::Image` inside batched `Picture`s.
+    CachedImage {
+        image_id: u64,
+        clip: SceneShape,
+        /// Maps physical image coordinates into device pixel coordinates.
+        image_to_device: Affine,
+        extend_x: Extend,
+        extend_y: Extend,
+        sampling: Sampling,
         alpha: f32,
         blend: SceneBlend,
     },
@@ -2977,6 +3008,135 @@ impl CherenkovScene {
             blend: SceneBlend::from_webcore(composite_operator, blend_mode),
         });
         self.operation_count += 1;
+    }
+
+    /// Draws a persistent Cherenkov-cached image inside the batched vector stream.
+    ///
+    /// # Panics
+    ///
+    /// Panics for zero-sized destination rectangles, singular transforms, or
+    /// unknown interpolation qualities.
+    pub fn draw_cached_image(&mut self, draw: CachedImageDraw) {
+        let CachedImageDraw {
+            image_id,
+            destination,
+            image_transform,
+            interpolation_quality,
+            composite_operator,
+            blend_mode,
+            is_opaque,
+        } = draw;
+        assert!(
+            destination.width().is_finite()
+                && destination.height().is_finite()
+                && destination.width() > 0.0
+                && destination.height() > 0.0,
+            "WebCore supplied an invalid Cherenkov cached-image rectangle"
+        );
+        validate_interpolation_quality(interpolation_quality);
+        let format = if is_opaque {
+            PixelFormat::Bgrx8
+        } else {
+            PixelFormat::Rgba8
+        };
+        let sampling = if interpolation_quality == 1 || interpolation_quality == 3 {
+            Sampling::Nearest
+        } else {
+            Sampling::Linear
+        };
+        if self.painting_drop_shadow().is_some() {
+            self.draw_cached_image_shadowed(draw, format, sampling);
+            return;
+        }
+        let (clear_destination, composite_operator) =
+            external_image_composition(format, self.state.alpha, composite_operator);
+        if clear_destination {
+            self.clear_shape(&SceneShape::Rect(destination));
+        }
+        let image_transform = image_transform.affine();
+        assert!(
+            image_transform.determinant().is_finite() && image_transform.determinant() != 0.0,
+            "WebCore supplied a singular Cherenkov cached-image transform"
+        );
+        let image_to_device = self.state.transform * image_transform;
+        let clip = SceneShape::Rect(destination).transformed(self.state.transform);
+        self.ensure_layers_encoded();
+        self.emit(SceneOp::CachedImage {
+            image_id,
+            clip,
+            image_to_device,
+            extend_x: Extend::Pad,
+            extend_y: Extend::Pad,
+            sampling,
+            alpha: self.state.alpha,
+            blend: SceneBlend::from_webcore(composite_operator, blend_mode),
+        });
+        self.operation_count += 1;
+    }
+
+    fn draw_cached_image_shadowed(
+        &mut self,
+        draw: CachedImageDraw,
+        format: PixelFormat,
+        sampling: Sampling,
+    ) {
+        let shadow = self
+            .painting_drop_shadow()
+            .cloned()
+            .expect("shadowed cached-image draw requires a painting drop shadow");
+        let (clear_destination, composite_operator) =
+            external_image_composition(format, self.state.alpha, draw.composite_operator);
+        if clear_destination {
+            self.clear_shape(&SceneShape::Rect(draw.destination));
+        }
+        let image_transform = draw.image_transform.affine();
+        assert!(
+            image_transform.determinant().is_finite() && image_transform.determinant() != 0.0,
+            "WebCore supplied a singular Cherenkov cached-image transform"
+        );
+        let clip = SceneShape::Rect(draw.destination).transformed(self.state.transform);
+        let clip_bbox = clip.to_bez_path().bounding_box();
+        let source_program = SceneProgram {
+            ops: vec![SceneOp::CachedImage {
+                image_id: draw.image_id,
+                clip,
+                image_to_device: self.state.transform * image_transform,
+                extend_x: Extend::Pad,
+                extend_y: Extend::Pad,
+                sampling,
+                alpha: self.state.alpha,
+                blend: SceneBlend::default(),
+            }],
+        };
+
+        let (offset, sigma) = self.shadow_device_offset_and_sigma(&shadow);
+        let graph = ImageFilterGraph::linear(
+            vec![ImageFilterOperation::DropShadow {
+                sigma_x: filter_parameter(sigma),
+                sigma_y: filter_parameter(sigma),
+                offset_x: filter_parameter(offset.0),
+                offset_y: filter_parameter(offset.1),
+                color: Rgba8::from_srgb_f32(
+                    shadow.color.r,
+                    shadow.color.g,
+                    shadow.color.b,
+                    shadow.color.a,
+                ),
+                opacity: shadow.opacity * self.state.alpha,
+            }],
+            self.extent.rect(),
+        );
+        let blend = SceneBlend::from_webcore(composite_operator, draw.blend_mode);
+        self.append_filtered_program(
+            source_program,
+            clip_bbox,
+            graph,
+            FilteredImagePlacement {
+                base_transform: Affine::IDENTITY,
+                blend,
+                alpha: 1.0,
+            },
+        );
     }
 
     fn painting_drop_shadow(&self) -> Option<&DropShadow> {
