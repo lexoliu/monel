@@ -169,9 +169,10 @@ recorded in `pins/WaterKit.lock`. The authoritative WaterUI source for
   network stack. WebKit and `NetworkDataTaskHyper` fetch manifests, segments,
   keys, and media bytes. WaterKit receives bounded byte streams or uses an
   injected Monel transport implemented by the same Hyper and rustls session.
-- Disable `native-tls` and `curl-backend` features across Monel and WaterKit;
-  use Zenwave (`hyper-backend`, `rustls`, `http2`, `http3`, `webtransport`,
-  `ws`) and Skyzen strictly on pure-Rust `rustls`. If a required WaterKit
+- Disable `native-tls`, `hyper-backend`, and `curl-backend` features across
+  Monel and WaterKit; use Zenwave (`native-compio`, `native-http2`,
+  `native-http3`, `webtransport`, and pure-Rust `rustls`) and Skyzen strictly on
+  pure-Rust `rustls`. If a required WaterKit
   streaming API cannot accept an injected transport, keep media fetches in
   `monel-network` and deliver bounded byte streams to WaterKit without
   bypassing WebKit cookie, cache, credential, proxy, or origin policy.

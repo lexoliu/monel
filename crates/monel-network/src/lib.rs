@@ -1,5 +1,5 @@
-//! Zenwave, Hyper, QUIC/HTTP/3, WebTransport, and rustls production transport
-//! for the `WebKit` `NetworkProcess`.
+//! Zenwave (`native-backend` + `compio` driver), QUIC/HTTP/3, WebTransport,
+//! and rustls production transport for the `WebKit` `NetworkProcess`.
 
 pub mod encoding;
 pub mod hsts;
@@ -21,15 +21,12 @@ use std::{
 
 use async_stream::stream;
 use bytes::Bytes;
+use futures_util::StreamExt;
 use http_body_util::{BodyExt, Empty, StreamBody, combinators::UnsyncBoxBody};
 use hyper::{
     HeaderMap, Method, Request, StatusCode, Uri, Version,
-    body::{Body, Frame, Incoming, SizeHint},
-};
-use hyper_rustls::{HttpsConnector, HttpsConnectorBuilder};
-use hyper_util::{
-    client::legacy::{Client, connect::HttpConnector},
-    rt::TokioExecutor,
+    body::{Body, Frame, SizeHint},
+    header::{CONTENT_LENGTH, HeaderValue},
 };
 use thiserror::Error;
 use tokio::{
@@ -38,6 +35,7 @@ use tokio::{
     sync::mpsc,
 };
 use tokio_util::sync::CancellationToken;
+use zenwave::{Body as ZenwaveBody, BodyFrame, Endpoint};
 
 use crate::{
     encoding::{
@@ -47,7 +45,7 @@ use crate::{
     hsts::{HstsError, HstsRequestPolicy, HstsService},
     http3::{
         AltSvcCache, AltSvcOrigin, Http3Error, Http3ResponseStream, Http3Session,
-        ensure_rustls_provider, parse_pem_certificates,
+        ensure_rustls_provider, load_native_root_store, parse_pem_certificates,
     },
     webtransport::{
         WebTransportConfig, WebTransportError, WebTransportLimits, WebTransportSession,
@@ -57,10 +55,8 @@ use crate::{
 /// Error type accepted by every streaming upload body.
 pub type RequestBodyError = Box<dyn StdError + Send + Sync>;
 
-/// Upload body accepted by the single Hyper client.
+/// Upload body accepted by the production network transport.
 pub type RequestBody = UnsyncBoxBody<Bytes, RequestBodyError>;
-
-type HttpsClient = Client<HttpsConnector<HttpConnector>, RequestBody>;
 
 /// Boxes a streaming upload body for Hyper without buffering it.
 pub fn request_body<BodyType>(body: BodyType) -> RequestBody
@@ -238,12 +234,12 @@ pub enum NetworkError {
     /// Native trust roots could not be loaded.
     #[error("failed to load native trust roots: {0}")]
     NativeTrust(#[from] std::io::Error),
-    /// Hyper rejected or failed the request.
-    #[error("Hyper request failed: {0}")]
-    Hyper(#[from] hyper_util::client::legacy::Error),
-    /// Hyper failed while streaming a response body.
-    #[error("Hyper response body failed: {0}")]
-    Body(#[from] hyper::Error),
+    /// Zenwave native (`compio`) transport rejected or failed the request.
+    #[error("Zenwave native request failed: {0}")]
+    Transport(#[from] zenwave::Error),
+    /// Response body streaming failed.
+    #[error("response body failed: {0}")]
+    Body(#[from] zenwave::BodyError),
     /// Hyper rejected the HTTP request structure.
     #[error("invalid HTTP request: {0}")]
     Http(#[from] hyper::http::Error),
@@ -297,7 +293,7 @@ pub struct Receiving {
 }
 
 enum ReceivingBody {
-    Hyper(Incoming),
+    Native(ZenwaveBody),
     Http3(Http3ResponseStream),
 }
 
@@ -547,18 +543,54 @@ fn failed_start(
 }
 
 /// The single production HTTP/1.1, HTTP/2, HTTP/3, WebTransport, and TLS
-/// session used by `NetworkProcess`.
+/// session used by `NetworkProcess`, driven by `zenwave::backend::NativeBackend`
+/// on `compio` (`io_uring` on Linux, `kqueue` on macOS, IOCP on Windows).
 #[derive(Clone)]
 pub struct NetworkSessionHyper {
-    client: HttpsClient,
     hsts: HstsService,
     http3: Http3Session,
 }
 
+fn to_zenwave_request(request: Request<RequestBody>) -> zenwave::Request {
+    let (mut parts, mut body) = request.into_parts();
+    let exact_len = body.size_hint().exact();
+    if let Some(len) = exact_len
+        && len > 0
+        && !parts.headers.contains_key(CONTENT_LENGTH)
+        && let Ok(value) = HeaderValue::from_str(&len.to_string())
+    {
+        parts.headers.insert(CONTENT_LENGTH, value);
+    }
+    let zenwave_body = if exact_len == Some(0) {
+        ZenwaveBody::empty()
+    } else {
+        let (tx, rx) = async_channel::bounded::<Result<BodyFrame, std::io::Error>>(4);
+        tokio::spawn(async move {
+            while let Some(item) = body.frame().await {
+                let frame = match item {
+                    Ok(frame) => match frame.into_data() {
+                        Ok(data) => Ok(BodyFrame::Data(data)),
+                        Err(frame) => match frame.into_trailers() {
+                            Ok(trailers) => Ok(BodyFrame::Trailers(trailers)),
+                            Err(_) => Err(std::io::Error::other("unsupported HTTP request frame")),
+                        },
+                    },
+                    Err(error) => Err(std::io::Error::other(error.to_string())),
+                };
+                if tx.send(frame).await.is_err() {
+                    break;
+                }
+            }
+        });
+        ZenwaveBody::from_frames(rx)
+    };
+    zenwave::Request::from_parts(parts, zenwave_body)
+}
+
 impl NetworkSessionHyper {
-    /// Constructs a session using rustls, native trust roots, HTTP/1.1,
-    /// HTTP/2, HTTP/3 (QUIC), and WebTransport. No alternative HTTP or TLS
-    /// backend is installed.
+    /// Constructs a session using `zenwave` (`native-backend` + `compio`),
+    /// rustls, native trust roots, HTTP/1.1, HTTP/2, HTTP/3 (QUIC), and
+    /// WebTransport. No alternative HTTP or TLS backend is installed.
     ///
     /// # Errors
     ///
@@ -580,17 +612,9 @@ impl NetworkSessionHyper {
         storage_directory: Option<PathBuf>,
     ) -> Result<Self, NetworkError> {
         ensure_rustls_provider();
-        let provider = rustls::crypto::aws_lc_rs::default_provider();
-        let connector = HttpsConnectorBuilder::new()
-            .with_provider_and_native_roots(provider)?
-            .https_or_http()
-            .enable_http1()
-            .enable_http2()
-            .build();
-        let client = Client::builder(TokioExecutor::new()).build(connector);
-        let http3 = Http3Session::new(runtime)?;
+        let roots = Arc::new(load_native_root_store()?);
+        let http3 = Http3Session::from_shared_roots(runtime, roots, Duration::from_millis(1500))?;
         Ok(Self {
-            client,
             hsts: HstsService::new(runtime, storage_directory),
             http3,
         })
@@ -610,9 +634,7 @@ impl NetworkSessionHyper {
         quic_connect_timeout: Duration,
     ) -> Result<Self, NetworkError> {
         ensure_rustls_provider();
-        let loaded = rustls_native_certs::load_native_certs();
-        let mut roots = rustls::RootCertStore::empty();
-        let _ = roots.add_parsable_certificates(loaded.certs);
+        let mut roots = load_native_root_store()?;
         let extra = parse_pem_certificates(pem)?;
         let (added, _) = roots.add_parsable_certificates(extra);
         if added == 0 {
@@ -620,22 +642,13 @@ impl NetworkSessionHyper {
                 "PEM input contained no valid X.509 certificates".to_owned(),
             )));
         }
-        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-        let tls_config = rustls::ClientConfig::builder_with_provider(provider)
-            .with_safe_default_protocol_versions()
-            .map_err(|error| NetworkError::Http3(Http3Error::QuicConfig(error.to_string())))?
-            .with_root_certificates(roots)
-            .with_no_client_auth();
-        let connector = HttpsConnectorBuilder::new()
-            .with_tls_config(tls_config)
-            .https_or_http()
-            .enable_http1()
-            .enable_http2()
-            .build();
-        let client = Client::builder(TokioExecutor::new()).build(connector);
-        let http3 = Http3Session::with_extra_roots_pem(runtime, pem, quic_connect_timeout)?;
+        let http3 = Http3Session::from_shared_roots_with_extra_pem(
+            runtime,
+            Arc::new(roots),
+            pem,
+            quic_connect_timeout,
+        )?;
         Ok(Self {
-            client,
             hsts: HstsService::new(runtime, storage_directory),
             http3,
         })
@@ -764,43 +777,45 @@ impl NetworkSessionHyper {
         Ok(self.data_task(identifier, request, hsts_policy))
     }
 
-    /// Executes a streaming request and returns immediately after response
-    /// headers arrive.
+    /// Executes a streaming request through `zenwave::backend::NativeBackend`
+    /// (`compio` driver) and returns immediately after response headers arrive.
     ///
     /// # Errors
     ///
-    /// Returns a typed Hyper transport failure.
+    /// Returns a typed Zenwave transport failure.
     pub async fn request(
         &self,
         request: Request<RequestBody>,
-    ) -> Result<hyper::Response<Incoming>, NetworkError> {
+    ) -> Result<zenwave::Response, NetworkError> {
         tracing::debug!(
             method = %request.method(),
             scheme = ?request.uri().scheme_str(),
             authority = ?request.uri().authority(),
-            "starting request"
+            "starting request over zenwave native compio backend"
         );
-        Ok(self.client.request(request).await?)
+        let mut native_request = to_zenwave_request(request);
+        let mut backend = self.http3.zenwave_backend().clone();
+        Ok(backend.respond(&mut native_request).await?)
     }
 
     /// Convenience streaming GET used by diagnostics and transport tests.
     ///
     /// # Errors
     ///
-    /// Returns a typed request-construction or Hyper transport error.
-    pub async fn get(&self, uri: Uri) -> Result<hyper::Response<Incoming>, NetworkError> {
+    /// Returns a typed request-construction or transport error.
+    pub async fn get(&self, uri: Uri) -> Result<zenwave::Response, NetworkError> {
         let request = Request::get(uri).body(empty_request_body())?;
         self.request(request).await
     }
 }
 
 impl NetworkPreconnectTask {
-    /// Establishes and returns a connection to the owning Hyper session pool
-    /// without sending an HTTP request.
+    /// Warms DNS and any cached HTTP/3 (QUIC) endpoint for the target origin
+    /// without transmitting an HTTP request.
     ///
     /// # Errors
     ///
-    /// Returns a transport error when DNS, TCP, TLS, or HTTP negotiation
+    /// Returns a transport error when the URI is invalid or DNS resolution
     /// fails.
     pub async fn start(self) -> Result<NetworkPreconnectResult, NetworkError> {
         tracing::debug!(
@@ -809,11 +824,40 @@ impl NetworkPreconnectTask {
             authority = ?self.uri.authority(),
             "preconnecting"
         );
+        let scheme = self.uri.scheme_str().unwrap_or("");
+        let default_port = match scheme {
+            "http" => 80,
+            "https" => 443,
+            _ => {
+                return Err(NetworkError::NativeTrust(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!("unsupported preconnect scheme `{scheme}`"),
+                )));
+            }
+        };
+        let host = self
+            .uri
+            .host()
+            .ok_or_else(|| {
+                NetworkError::NativeTrust(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "preconnect URI is missing a host",
+                ))
+            })?
+            .to_owned();
+        let port = self.uri.port_u16().unwrap_or(default_port);
+
+        if let Some(origin) = AltSvcOrigin::from_uri(&self.uri)
+            && let Some(endpoint) = self.session.http3.alt_svc().lookup(&origin)
+        {
+            self.session.http3.warm_origin(origin, endpoint.port);
+        }
+
         tokio::select! {
             biased;
             () = self.cancellation.cancelled() => Ok(NetworkPreconnectResult::Cancelled),
-            result = self.session.client.preconnect(self.uri) => {
-                result?;
+            resolved = tokio::net::lookup_host((host.as_str(), port)) => {
+                let _ = resolved?;
                 Ok(NetworkPreconnectResult::Completed)
             }
         }
@@ -913,7 +957,7 @@ async fn finalize_hyper_response(
     request_uri: &Uri,
     request_method: &Method,
     hsts_policy: HstsRequestPolicy,
-    response: hyper::Response<Incoming>,
+    response: zenwave::Response,
 ) -> Result<NetworkTaskStart, NetworkTaskFailure> {
     let (mut parts, body) = response.into_parts();
     let hsts_result = tokio::select! {
@@ -931,6 +975,9 @@ async fn finalize_hyper_response(
             .http3
             .alt_svc()
             .observe_headers(&origin, &parts.headers);
+        if let Some(endpoint) = session.http3.alt_svc().lookup(&origin) {
+            session.http3.warm_origin(origin, endpoint.port);
+        }
     }
     let decoder = prepare_response_decoder(request_method, parts.status, &mut parts.headers)
         .map_err(|error| {
@@ -943,7 +990,15 @@ async fn finalize_hyper_response(
     let expected_content_length = if decoder.is_some() {
         None
     } else {
-        body.size_hint().exact()
+        body.len()
+            .and_then(|length| u64::try_from(length).ok())
+            .or_else(|| {
+                parts
+                    .headers
+                    .get(CONTENT_LENGTH)
+                    .and_then(|value| value.to_str().ok())
+                    .and_then(|value| value.trim().parse::<u64>().ok())
+            })
     };
     Ok(NetworkTaskStart::Receiving(NetworkDataTaskHyper {
         identifier,
@@ -956,7 +1011,7 @@ async fn finalize_hyper_response(
                     headers: parts.headers,
                     expected_content_length,
                 },
-                body: ReceivingBody::Hyper(body),
+                body: ReceivingBody::Native(body),
                 decoding: DecodedFrameState::new(decoder),
             }),
         },
@@ -998,11 +1053,18 @@ async fn try_start_http3(
     udp_port: u16,
     mut request: Request<RequestBody>,
 ) -> Http3Attempt {
-    let sender = match session
-        .http3
-        .connect_origin(origin.host(), udp_port, cancellation)
-        .await
-    {
+    let connect_result = if request.version() == Version::HTTP_3 {
+        session
+            .http3
+            .connect_origin(origin.host(), udp_port, cancellation)
+            .await
+    } else {
+        session
+            .http3
+            .try_connect_alt_svc(origin, udp_port, cancellation)
+            .await
+    };
+    let sender = match connect_result {
         Ok(Some(sender)) => sender,
         Ok(None) => {
             return Http3Attempt::Finished(Ok(cancelled_start(identifier, cancellation.clone())));
@@ -1013,9 +1075,11 @@ async fn try_start_http3(
                 host = %origin.host(),
                 udp_port,
                 %error,
-                "QUIC handshake failed before headers; falling back to HTTP/2 or HTTP/1.1"
+                "QUIC handshake not ready before headers; falling back to HTTP/2 or HTTP/1.1"
             );
-            session.http3.alt_svc().record_failure(origin);
+            if !matches!(error, Http3Error::ConnectTimeout(_)) {
+                session.http3.alt_svc().record_failure(origin);
+            }
             if request.version() == Version::HTTP_3 {
                 *request.version_mut() = Version::HTTP_11;
             }
@@ -1236,18 +1300,24 @@ async fn next_raw_frame(
     cancellation: &CancellationToken,
 ) -> RawFrameOutcome {
     match body {
-        ReceivingBody::Hyper(incoming) => {
+        ReceivingBody::Native(stream) => loop {
             let frame = tokio::select! {
                 biased;
                 () = cancellation.cancelled() => return RawFrameOutcome::Cancelled,
-                frame = incoming.frame() => frame,
+                frame = stream.next() => frame,
             };
             match frame {
-                Some(Ok(frame)) => RawFrameOutcome::Frame(split_response_frame(frame)),
-                Some(Err(error)) => RawFrameOutcome::Error(NetworkError::Body(error)),
-                None => RawFrameOutcome::Eof,
+                Some(Ok(BodyFrame::Data(data))) => {
+                    return RawFrameOutcome::Frame(NetworkResponseFrame::Data(data));
+                }
+                Some(Ok(BodyFrame::Trailers(trailers))) => {
+                    return RawFrameOutcome::Frame(NetworkResponseFrame::Trailers(trailers));
+                }
+                Some(Ok(_)) => {}
+                Some(Err(error)) => return RawFrameOutcome::Error(NetworkError::Body(error)),
+                None => return RawFrameOutcome::Eof,
             }
-        }
+        },
         ReceivingBody::Http3(stream) => {
             let frame = tokio::select! {
                 biased;
@@ -1263,17 +1333,6 @@ async fn next_raw_frame(
                 Err(error) => RawFrameOutcome::Error(NetworkError::Http3(error)),
             }
         }
-    }
-}
-
-fn split_response_frame(frame: Frame<Bytes>) -> NetworkResponseFrame {
-    match frame.into_data() {
-        Ok(data) => NetworkResponseFrame::Data(data),
-        Err(frame) => NetworkResponseFrame::Trailers(
-            frame
-                .into_trailers()
-                .expect("Hyper response frame must contain data or trailers"),
-        ),
     }
 }
 
@@ -1468,13 +1527,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn preconnect_reuses_the_established_connection_for_get() {
+    async fn preconnect_warms_origin_and_reuses_compio_pooled_connection_across_gets() {
         let listener = TcpListener::bind(("127.0.0.1", 0))
             .await
             .expect("loopback listener");
         let address = listener.local_addr().expect("loopback address");
         let server = tokio::spawn(async move {
-            let (stream, _) = listener.accept().await.expect("preconnect connection");
+            let (stream, _) = listener.accept().await.expect("first connection");
             let service = service_fn(|_| async {
                 Ok::<_, Infallible>(Response::new(Full::new(Bytes::from_static(b"reused"))))
             });
@@ -1487,10 +1546,10 @@ mod tests {
             });
 
             assert!(
-                timeout(Duration::from_millis(500), listener.accept())
+                timeout(Duration::from_millis(400), listener.accept())
                     .await
                     .is_err(),
-                "GET opened a second connection instead of reusing preconnect"
+                "second GET opened a new connection instead of reusing the compio pool"
             );
             connection.await.expect("HTTP connection task");
         });
@@ -1507,14 +1566,15 @@ mod tests {
             NetworkPreconnectResult::Completed
         ));
 
-        let response = session.get(uri).await.expect("GET after preconnect");
-        let body = response
-            .into_body()
-            .collect()
-            .await
-            .expect("response body")
-            .to_bytes();
-        assert_eq!(body, "reused");
+        for _ in 0..2 {
+            let response = session.get(uri.clone()).await.expect("GET over compio");
+            let body = response
+                .into_body()
+                .into_bytes()
+                .await
+                .expect("response body");
+            assert_eq!(body, "reused");
+        }
         drop(session);
         server.await.expect("loopback server task");
     }

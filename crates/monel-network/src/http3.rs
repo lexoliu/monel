@@ -10,7 +10,7 @@ use std::{
     num::NonZeroUsize,
     sync::{
         Arc, Mutex, Once,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -42,7 +42,7 @@ use crate::{
 pub const DEFAULT_ALT_SVC_CAPACITY: usize = 1024;
 
 /// Default negative cooldown applied to an origin after a QUIC handshake failure.
-pub const DEFAULT_ALT_SVC_FAILURE_COOLDOWN: Duration = Duration::from_secs(60);
+pub const DEFAULT_ALT_SVC_FAILURE_COOLDOWN: Duration = Duration::from_secs(300);
 
 /// Default `Alt-Svc` freshness lifetime when `ma` is omitted (RFC 7838 Section 3).
 const ALT_SVC_DEFAULT_MAX_AGE: Duration = Duration::from_hours(24);
@@ -51,7 +51,15 @@ const ALT_SVC_DEFAULT_MAX_AGE: Duration = Duration::from_hours(24);
 const ALT_SVC_MAX_AGE_CAP: Duration = Duration::from_hours(365 * 24);
 
 /// Default QUIC handshake timeout before falling back to HTTP/2 or HTTP/1.1.
-const DEFAULT_QUIC_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
+const DEFAULT_QUIC_CONNECT_TIMEOUT: Duration = Duration::from_millis(1500);
+
+/// Maximum Happy-Eyeballs wait budget for opportunistic `Alt-Svc` HTTP/3
+/// upgrades before falling back immediately to an already-warm HTTP/2 pool.
+const ALT_SVC_FAST_UPGRADE_WAIT: Duration = Duration::from_millis(250);
+
+/// Consecutive QUIC timeouts across origins before temporarily suppressing
+/// opportunistic `Alt-Svc` blocking waits on UDP-blocked networks.
+const QUIC_CONSECUTIVE_TIMEOUT_SUPPRESS_THRESHOLD: usize = 2;
 
 /// QUIC connection idle timeout (aligned with `zenwave::transport::quic`).
 const QUIC_MAX_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
@@ -645,8 +653,10 @@ pub struct Http3Session {
     pool: Arc<AsyncMutex<HashMap<AltSvcOrigin, OriginPoolSlot>>>,
     alt_svc: AltSvcCache,
     zenwave_transport: zenwave::Transport,
-    zenwave_backend: zenwave::backend::HyperBackend,
+    zenwave_backend: zenwave::backend::NativeBackend,
     connect_timeout: Duration,
+    consecutive_timeouts: Arc<AtomicUsize>,
+    udp_suppressed_until: Arc<Mutex<Option<Instant>>>,
 }
 
 impl Debug for Http3Session {
@@ -669,7 +679,23 @@ impl Http3Session {
     /// the UDP socket cannot be initialized.
     pub fn new(runtime: &Handle) -> Result<Self, Http3Error> {
         ensure_rustls_provider();
-        let roots = load_native_root_store()?;
+        let roots = Arc::new(load_native_root_store()?);
+        Self::from_shared_roots(runtime, roots, DEFAULT_QUIC_CONNECT_TIMEOUT)
+    }
+
+    /// Constructs an HTTP/3 session sharing an already-loaded [`RootCertStore`]
+    /// so system trust stores (such as the macOS Keychain) are only queried once
+    /// per network session.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Http3Error`] when QUIC configuration or UDP socket binding fails.
+    pub(crate) fn from_shared_roots(
+        runtime: &Handle,
+        roots: Arc<RootCertStore>,
+        connect_timeout: Duration,
+    ) -> Result<Self, Http3Error> {
+        ensure_rustls_provider();
         let zenwave_transport = zenwave::Transport::builder()
             .build()
             .map_err(|error| Http3Error::Zenwave(error.to_string()))?;
@@ -678,7 +704,7 @@ impl Http3Session {
             roots,
             zenwave_transport,
             AltSvcCache::new(),
-            DEFAULT_QUIC_CONNECT_TIMEOUT,
+            connect_timeout,
         )
     }
 
@@ -704,6 +730,16 @@ impl Http3Session {
                 "PEM input contained no valid X.509 certificates".to_owned(),
             ));
         }
+        Self::from_shared_roots_with_extra_pem(runtime, Arc::new(roots), pem, connect_timeout)
+    }
+
+    pub(crate) fn from_shared_roots_with_extra_pem(
+        runtime: &Handle,
+        roots: Arc<RootCertStore>,
+        pem: &[u8],
+        connect_timeout: Duration,
+    ) -> Result<Self, Http3Error> {
+        ensure_rustls_provider();
         let zenwave_transport = zenwave::Transport::builder()
             .proxy(zenwave::Proxy::none())
             .extra_root_certificates_pem(pem)
@@ -721,14 +757,14 @@ impl Http3Session {
 
     fn from_roots_and_transport(
         runtime: &Handle,
-        roots: RootCertStore,
+        roots: Arc<RootCertStore>,
         zenwave_transport: zenwave::Transport,
         alt_svc: AltSvcCache,
         connect_timeout: Duration,
     ) -> Result<Self, Http3Error> {
         let quic_client_config = build_quic_client_config(roots)?;
         let (endpoint_v4, endpoint_v6) = bind_quic_client_endpoints(runtime)?;
-        let zenwave_backend = zenwave::backend::HyperBackend::new(zenwave_transport.clone());
+        let zenwave_backend = zenwave::backend::NativeBackend::new(zenwave_transport.clone());
         Ok(Self {
             runtime: runtime.clone(),
             endpoint_v4,
@@ -739,6 +775,8 @@ impl Http3Session {
             zenwave_transport,
             zenwave_backend,
             connect_timeout,
+            consecutive_timeouts: Arc::new(AtomicUsize::new(0)),
+            udp_suppressed_until: Arc::new(Mutex::new(None)),
         })
     }
 
@@ -752,8 +790,8 @@ impl Http3Session {
         &self.zenwave_transport
     }
 
-    /// Returns the shared `zenwave::backend::HyperBackend`.
-    pub const fn zenwave_backend(&self) -> &zenwave::backend::HyperBackend {
+    /// Returns the shared `zenwave::backend::NativeBackend` (driven by `compio`).
+    pub const fn zenwave_backend(&self) -> &zenwave::backend::NativeBackend {
         &self.zenwave_backend
     }
 
@@ -791,6 +829,143 @@ impl Http3Session {
     ///
     /// Returns [`Http3Error`] when DNS, QUIC handshake, timeout, or HTTP/3
     /// initialization fails.
+    fn is_udp_suppressed(&self) -> bool {
+        let Ok(mut guard) = self.udp_suppressed_until.lock() else {
+            return false;
+        };
+        if let Some(until) = *guard {
+            if Instant::now() < until {
+                return true;
+            }
+            *guard = None;
+            self.consecutive_timeouts.store(0, Ordering::Release);
+        }
+        false
+    }
+
+    fn record_quic_timeout(&self) {
+        let count = self.consecutive_timeouts.fetch_add(1, Ordering::AcqRel) + 1;
+        if count >= QUIC_CONSECUTIVE_TIMEOUT_SUPPRESS_THRESHOLD
+            && let Ok(mut guard) = self.udp_suppressed_until.lock()
+        {
+            *guard = Some(Instant::now() + DEFAULT_ALT_SVC_FAILURE_COOLDOWN);
+        }
+    }
+
+    fn record_quic_success(&self) {
+        self.consecutive_timeouts.store(0, Ordering::Release);
+        if let Ok(mut guard) = self.udp_suppressed_until.lock() {
+            *guard = None;
+        }
+    }
+
+    /// Starts a non-blocking single-flight QUIC warm-up for an `Alt-Svc` origin
+    /// so subsequent requests can upgrade to HTTP/3 without waiting on a cold
+    /// handshake.
+    pub(crate) fn warm_origin(&self, alt_svc_origin: AltSvcOrigin, udp_port: u16) {
+        if self.is_udp_suppressed() {
+            return;
+        }
+        let session = self.clone();
+        let _warm = self.runtime.spawn(async move {
+            let key = AltSvcOrigin::new(alt_svc_origin.host(), udp_port);
+            let mut guard = session.pool.lock().await;
+            match guard.get(&key) {
+                Some(OriginPoolSlot::Connected(existing)) if !existing.is_closed() => {}
+                Some(OriginPoolSlot::Connecting(_)) => {}
+                _ => {
+                    let (tx, rx) = watch::channel(ConnectAttemptState::Pending);
+                    guard.insert(key.clone(), OriginPoolSlot::Connecting(rx));
+                    let host = alt_svc_origin.host().to_owned();
+                    session.spawn_single_flight_dial(key, Some(alt_svc_origin), host, udp_port, tx);
+                }
+            }
+        });
+    }
+
+    /// Opportunistically connects for an `Alt-Svc` upgrade with a short
+    /// Happy-Eyeballs wait budget so blocked or blackholed UDP never stalls
+    /// requests behind a multi-second QUIC timeout.
+    pub(crate) async fn try_connect_alt_svc(
+        &self,
+        alt_svc_origin: &AltSvcOrigin,
+        udp_port: u16,
+        cancellation: &CancellationToken,
+    ) -> Result<Option<h3::client::SendRequest<h3_quinn::OpenStreams, Bytes>>, Http3Error> {
+        let key = AltSvcOrigin::new(alt_svc_origin.host(), udp_port);
+        let mut waiter = {
+            let mut guard = self.pool.lock().await;
+            match guard.get(&key) {
+                Some(OriginPoolSlot::Connected(existing)) if !existing.is_closed() => {
+                    return Ok(Some(existing.sender.clone()));
+                }
+                Some(OriginPoolSlot::Connecting(rx)) => {
+                    if self.is_udp_suppressed() {
+                        return Err(Http3Error::ConnectTimeout(Duration::ZERO));
+                    }
+                    rx.clone()
+                }
+                _ => {
+                    if self.is_udp_suppressed() {
+                        return Err(Http3Error::ConnectTimeout(Duration::ZERO));
+                    }
+                    let (tx, rx) = watch::channel(ConnectAttemptState::Pending);
+                    guard.insert(key.clone(), OriginPoolSlot::Connecting(rx.clone()));
+                    self.spawn_single_flight_dial(
+                        key,
+                        Some(alt_svc_origin.clone()),
+                        alt_svc_origin.host().to_owned(),
+                        udp_port,
+                        tx,
+                    );
+                    rx
+                }
+            }
+        };
+
+        let fast_budget = (self.connect_timeout > ALT_SVC_FAST_UPGRADE_WAIT)
+            .then_some(tokio::time::Instant::now() + ALT_SVC_FAST_UPGRADE_WAIT);
+        loop {
+            match waiter.borrow().clone() {
+                ConnectAttemptState::Ready(connection) => {
+                    return Ok(Some(connection.sender));
+                }
+                ConnectAttemptState::Failed(message) => {
+                    return Err(Http3Error::CoalescedDialFailed(message));
+                }
+                ConnectAttemptState::Pending => {}
+            }
+            if let Some(deadline) = fast_budget {
+                tokio::select! {
+                    biased;
+                    () = cancellation.cancelled() => return Ok(None),
+                    () = tokio::time::sleep_until(deadline) => {
+                        return Err(Http3Error::ConnectTimeout(ALT_SVC_FAST_UPGRADE_WAIT));
+                    }
+                    changed = waiter.changed() => {
+                        if changed.is_err() {
+                            return Err(Http3Error::CoalescedDialFailed(
+                                "single-flight QUIC dial task terminated unexpectedly".to_owned(),
+                            ));
+                        }
+                    }
+                }
+            } else {
+                tokio::select! {
+                    biased;
+                    () = cancellation.cancelled() => return Ok(None),
+                    changed = waiter.changed() => {
+                        if changed.is_err() {
+                            return Err(Http3Error::CoalescedDialFailed(
+                                "single-flight QUIC dial task terminated unexpectedly".to_owned(),
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     pub(crate) async fn connect_origin(
         &self,
         host: &str,
@@ -808,7 +983,7 @@ impl Http3Session {
                 _ => {
                     let (tx, rx) = watch::channel(ConnectAttemptState::Pending);
                     guard.insert(key.clone(), OriginPoolSlot::Connecting(rx.clone()));
-                    self.spawn_single_flight_dial(key, host.to_owned(), udp_port, tx);
+                    self.spawn_single_flight_dial(key, None, host.to_owned(), udp_port, tx);
                     rx
                 }
             }
@@ -841,6 +1016,7 @@ impl Http3Session {
     fn spawn_single_flight_dial(
         &self,
         key: AltSvcOrigin,
+        alt_svc_origin: Option<AltSvcOrigin>,
         host: String,
         udp_port: u16,
         tx: watch::Sender<ConnectAttemptState>,
@@ -868,11 +1044,15 @@ impl Http3Session {
             .await;
             let outcome = match dial_result {
                 Ok(Ok(connection)) => {
+                    session.record_quic_success();
                     let mut pool = session.pool.lock().await;
                     pool.insert(key, OriginPoolSlot::Connected(connection.clone()));
                     ConnectAttemptState::Ready(connection)
                 }
                 Ok(Err(error)) => {
+                    if let Some(origin) = alt_svc_origin.as_ref() {
+                        session.alt_svc.record_failure(origin);
+                    }
                     let mut pool = session.pool.lock().await;
                     if matches!(pool.get(&key), Some(OriginPoolSlot::Connecting(_))) {
                         pool.remove(&key);
@@ -880,6 +1060,10 @@ impl Http3Session {
                     ConnectAttemptState::Failed(error.to_string())
                 }
                 Err(_) => {
+                    session.record_quic_timeout();
+                    if let Some(origin) = alt_svc_origin.as_ref() {
+                        session.alt_svc.record_failure(origin);
+                    }
                     let mut pool = session.pool.lock().await;
                     if matches!(pool.get(&key), Some(OriginPoolSlot::Connecting(_))) {
                         pool.remove(&key);
@@ -1531,7 +1715,7 @@ fn h3_progress_from_step(
     }
 }
 
-fn load_native_root_store() -> Result<RootCertStore, Http3Error> {
+pub(crate) fn load_native_root_store() -> Result<RootCertStore, Http3Error> {
     let loaded = rustls_native_certs::load_native_certs();
     let mut roots = RootCertStore::empty();
     let (_, ignored) = roots.add_parsable_certificates(loaded.certs);
@@ -1544,7 +1728,7 @@ fn load_native_root_store() -> Result<RootCertStore, Http3Error> {
     Ok(roots)
 }
 
-fn build_quic_client_config(roots: RootCertStore) -> Result<quinn::ClientConfig, Http3Error> {
+fn build_quic_client_config(roots: Arc<RootCertStore>) -> Result<quinn::ClientConfig, Http3Error> {
     let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let mut tls = ClientConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&rustls::version::TLS13])
@@ -2346,5 +2530,61 @@ mod tests {
             1,
             "60 concurrent same-origin requests must coalesce onto a single QUIC/HTTP3 connection"
         );
+    }
+
+    #[tokio::test]
+    async fn blocked_udp_origins_fall_back_fast_without_multi_second_quic_stalls() {
+        let pki = LoopbackPki::generate();
+        let blackhole_udp =
+            std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind blackhole UDP port");
+        let dead_udp_port = blackhole_udp
+            .local_addr()
+            .expect("blackhole local addr")
+            .port();
+        let h2_port =
+            spawn_https_h2_server(&pki, format!(r#"h3=":{dead_udp_port}"; ma=3600"#)).await;
+
+        // Even with a long 2-second QUIC timeout, opportunistic Alt-Svc
+        // upgrades must respect ALT_SVC_FAST_UPGRADE_WAIT (250ms) and fall back
+        // to the warm HTTP/2 connection instead of stalling for 2 seconds.
+        let session = NetworkSessionHyper::with_extra_roots_pem(
+            &tokio::runtime::Handle::current(),
+            None,
+            &pki.ca_pem,
+            Duration::from_secs(2),
+        )
+        .expect("NetworkSessionHyper with test CA");
+
+        // Request 1 seeds Alt-Svc and starts background QUIC warm-up.
+        let id1 = NetworkTaskIdentifier::new(NonZeroU64::new(501).expect("id"));
+        let req1 = Request::get(format!("https://localhost:{h2_port}/seed"))
+            .body(empty_request_body())
+            .expect("seed request");
+        let (task, _cancel) = session.data_task(id1, req1, HstsRequestPolicy::new(false, false));
+        let NetworkTaskStart::Receiving(task) = task.start().await.expect("H2 seed") else {
+            panic!("seed request did not receive");
+        };
+        assert_eq!(task.metadata().version(), Version::HTTP_2);
+        assert_eq!(collect_network_response(task).await, b"from-h2");
+
+        // Request 2 must fall back to HTTP/2 well before the 2-second QUIC timeout.
+        let started = Instant::now();
+        let id2 = NetworkTaskIdentifier::new(NonZeroU64::new(502).expect("id"));
+        let req2 = Request::get(format!("https://localhost:{h2_port}/fast-fallback"))
+            .body(empty_request_body())
+            .expect("fallback request");
+        let (task, _cancel) = session.data_task(id2, req2, HstsRequestPolicy::new(false, false));
+        let NetworkTaskStart::Receiving(task) = task.start().await.expect("fast H2 fallback")
+        else {
+            panic!("fallback request did not receive");
+        };
+        let elapsed = started.elapsed();
+        assert_eq!(task.metadata().version(), Version::HTTP_2);
+        assert_eq!(collect_network_response(task).await, b"from-h2");
+        assert!(
+            elapsed < Duration::from_millis(900),
+            "dead-UDP Alt-Svc fallback stalled for {elapsed:?} instead of respecting fast budget"
+        );
+        drop(blackhole_udp);
     }
 }

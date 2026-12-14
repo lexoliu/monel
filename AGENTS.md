@@ -22,7 +22,7 @@
 ## Architecture
 
 - Linux, Windows, macOS, and Android are day-one targets. iOS is excluded.
-- Use Zenwave (Hyper, rustls, HTTP/3, WebTransport) and Skyzen as the only production network stack, with zero native-tls or curl-backend.
+- Use Zenwave (`native-backend` with `compio` driver, HTTP/1.1, HTTP/2, HTTP/3, WebTransport, rustls) and Skyzen as the only production network stack, with zero native-tls, hyper-backend, or curl-backend.
 - Use Cherenkov and wgpu as the only production page renderer.
 - Integrate WaterKit directly for media and platform capabilities. Do not add a Monel-to-WaterKit wrapper crate.
 - H.264 and H.265 are hardware-codec-only. Do not add software decoding for these codecs.
