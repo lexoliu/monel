@@ -275,85 +275,6 @@ fn cmake_cache_has_mismatched_rust_toolchain(build_dir: &Path, channel: &str) ->
     false
 }
 
-fn is_stow_shim_value(value: &str) -> bool {
-    value.contains("stow-cc-launcher")
-        || value.contains("stow-cc")
-        || value.contains("stow-cxx")
-        || value.contains("stow-rustc-wrapper")
-        || value.contains("/stow/shims/")
-        || value.contains("\\stow\\shims\\")
-}
-
-fn is_stow_compiler_path(value: &str) -> bool {
-    value.contains("/stow/") || value.contains("\\stow\\")
-}
-
-fn should_strip_build_env_var(key: &str, value: &str) -> bool {
-    if key.starts_with("STOW_") {
-        return true;
-    }
-    if key == "COMPILER_PATH" {
-        return is_stow_compiler_path(value);
-    }
-    let is_compiler_or_wrapper = matches!(
-        key,
-        "CMAKE_C_COMPILER_LAUNCHER"
-            | "CMAKE_CXX_COMPILER_LAUNCHER"
-            | "RUSTC_WRAPPER"
-            | "CARGO_BUILD_RUSTC_WRAPPER"
-            | "CC"
-            | "CXX"
-    ) || key.starts_with("CC_")
-        || key.starts_with("CXX_")
-        || key.starts_with("CARGO_TARGET_");
-
-    is_compiler_or_wrapper && is_stow_shim_value(value)
-}
-
-fn sanitize_build_tool_env(command: &mut Command) {
-    for (key, value) in env::vars_os() {
-        let key_str = key.to_string_lossy();
-        let value_str = value.to_string_lossy();
-        if should_strip_build_env_var(&key_str, &value_str) {
-            command.env_remove(&key);
-        }
-    }
-}
-
-fn detect_stale_stow_cmake_cache_vars(build_dir: &Path) -> Vec<&'static str> {
-    let cache_path = build_dir.join("CMakeCache.txt");
-    let Ok(contents) = fs::read_to_string(cache_path) else {
-        return Vec::new();
-    };
-    detect_stale_stow_cmake_cache_vars_in_contents(&contents)
-}
-
-fn detect_stale_stow_cmake_cache_vars_in_contents(contents: &str) -> Vec<&'static str> {
-    let mut vars = Vec::new();
-    for line in contents.lines() {
-        let Some((lhs, rhs)) = line.split_once('=') else {
-            continue;
-        };
-        let key = lhs.split(':').next().unwrap_or("");
-        if !is_stow_shim_value(rhs.trim()) {
-            continue;
-        }
-        let canonical = match key {
-            "CMAKE_C_COMPILER_LAUNCHER" => Some("CMAKE_C_COMPILER_LAUNCHER"),
-            "CMAKE_CXX_COMPILER_LAUNCHER" => Some("CMAKE_CXX_COMPILER_LAUNCHER"),
-            "CMAKE_C_COMPILER" => Some("CMAKE_C_COMPILER"),
-            "CMAKE_CXX_COMPILER" => Some("CMAKE_CXX_COMPILER"),
-            _ => None,
-        };
-        if let Some(name) = canonical
-            && !vars.contains(&name)
-        {
-            vars.push(name);
-        }
-    }
-    vars
-}
-
 fn build_inputs_newer_than(root: &Path, artifact: &Path) -> bool {
     let Ok(artifact_mtime) = fs::metadata(artifact).and_then(|meta| meta.modified()) else {
         return true;
@@ -380,11 +301,7 @@ fn macos_minibrowser_executable(build_dir: &Path) -> PathBuf {
         .join("MiniBrowser")
 }
 
-fn apply_cmake_rust_toolchain_args(
-    cmake: &mut Command,
-    rust_toolchain: &str,
-    stale_stow_vars: &[&str],
-) {
+fn apply_cmake_rust_toolchain_args(cmake: &mut Command, rust_toolchain: &str) {
     cmake.args([
         format!("-DRust_TOOLCHAIN={rust_toolchain}"),
         "-URust_COMPILER_CACHED".to_owned(),
@@ -392,9 +309,6 @@ fn apply_cmake_rust_toolchain_args(
         "-UCORROSION_TOOLS_RUSTC".to_owned(),
         "-UCORROSION_TOOLS_CARGO".to_owned(),
     ]);
-    for var in stale_stow_vars {
-        cmake.arg(format!("-U{var}"));
-    }
 }
 
 fn run_checked(command: &mut Command, label: &str) -> Result<(), String> {
@@ -433,11 +347,8 @@ fn launch_platform(root: &Path, cli: &Cli, url: &Url) -> Result<(), String> {
         .iter()
         .any(|name| !bin_dir.join(name).is_file());
     let mismatched_toolchain = cmake_cache_has_mismatched_rust_toolchain(&build_dir, &rust_toolchain);
-    let stale_stow_vars = detect_stale_stow_cmake_cache_vars(&build_dir);
-    let needs_configure = cli.rebuild
-        || !build_dir.join("build.ninja").is_file()
-        || mismatched_toolchain
-        || !stale_stow_vars.is_empty();
+    let needs_configure =
+        cli.rebuild || !build_dir.join("build.ninja").is_file() || mismatched_toolchain;
     let needs_build = cli.rebuild
         || needs_configure
         || missing_binary
@@ -445,7 +356,6 @@ fn launch_platform(root: &Path, cli: &Cli, url: &Url) -> Result<(), String> {
 
     if needs_configure {
         let mut cmake = Command::new("cmake");
-        sanitize_build_tool_env(&mut cmake);
         cmake
             .current_dir(root)
             .arg("-S")
@@ -459,7 +369,7 @@ fn launch_platform(root: &Path, cli: &Cli, url: &Url) -> Result<(), String> {
                 "-DCMAKE_BUILD_TYPE=RelWithDebInfo",
                 "-DDEVELOPER_MODE=ON",
             ]);
-        apply_cmake_rust_toolchain_args(&mut cmake, &rust_toolchain, &stale_stow_vars);
+        apply_cmake_rust_toolchain_args(&mut cmake, &rust_toolchain);
         if env::var_os("CC").is_none()
             && env::var_os("CXX").is_none()
             && tool_on_path("clang")
@@ -475,7 +385,6 @@ fn launch_platform(root: &Path, cli: &Cli, url: &Url) -> Result<(), String> {
 
     if needs_build {
         let mut ninja = Command::new("ninja");
-        sanitize_build_tool_env(&mut ninja);
         ninja.arg("-C").arg(&build_dir).args(required_binaries);
         run_checked(&mut ninja, "Ninja build for Linux WebKit")?;
     }
@@ -545,11 +454,8 @@ fn launch_platform(root: &Path, cli: &Cli, url: &Url) -> Result<(), String> {
 
     let rust_toolchain = read_rust_toolchain_channel(root)?;
     let mismatched_toolchain = cmake_cache_has_mismatched_rust_toolchain(&build_dir, &rust_toolchain);
-    let stale_stow_vars = detect_stale_stow_cmake_cache_vars(&build_dir);
-    let needs_configure = cli.rebuild
-        || !build_dir.join("build.ninja").is_file()
-        || mismatched_toolchain
-        || !stale_stow_vars.is_empty();
+    let needs_configure =
+        cli.rebuild || !build_dir.join("build.ninja").is_file() || mismatched_toolchain;
     let needs_build = cli.rebuild
         || needs_configure
         || !mini_browser_bin.is_file()
@@ -557,7 +463,6 @@ fn launch_platform(root: &Path, cli: &Cli, url: &Url) -> Result<(), String> {
 
     if needs_configure {
         let mut cmake = Command::new("cmake");
-        sanitize_build_tool_env(&mut cmake);
         cmake
             .current_dir(root)
             .arg("-S")
@@ -570,13 +475,12 @@ fn launch_platform(root: &Path, cli: &Cli, url: &Url) -> Result<(), String> {
                 "-DPORT=Monel",
                 "-DCMAKE_BUILD_TYPE=RelWithDebInfo",
             ]);
-        apply_cmake_rust_toolchain_args(&mut cmake, &rust_toolchain, &stale_stow_vars);
+        apply_cmake_rust_toolchain_args(&mut cmake, &rust_toolchain);
         run_checked(&mut cmake, "CMake configure for macOS WebKit")?;
     }
 
     if needs_build {
         let mut ninja = Command::new("ninja");
-        sanitize_build_tool_env(&mut ninja);
         ninja.arg("-C").arg(&build_dir);
         run_checked(&mut ninja, "Ninja build for macOS WebKit")?;
     }
@@ -780,54 +684,6 @@ mod tests {
         ));
 
         let _ = fs::remove_dir_all(&build_dir);
-    }
-
-    #[test]
-    fn stow_env_sanitization_and_stale_cmake_cache_detection() {
-        assert!(should_strip_build_env_var(
-            "CMAKE_CXX_COMPILER_LAUNCHER",
-            "/Users/lexoliu/.cargo/stow/shims/e23824dda33649d7/stow-cc-launcher"
-        ));
-        assert!(should_strip_build_env_var(
-            "CC_aarch64_apple_darwin",
-            "/Users/lexoliu/.cargo/stow/shims/e23824dda33649d7/stow-cc"
-        ));
-        assert!(should_strip_build_env_var(
-            "RUSTC_WRAPPER",
-            "/Users/lexoliu/.cargo/stow/shims/e23824dda33649d7/stow-rustc-wrapper"
-        ));
-        assert!(should_strip_build_env_var("STOW_SESSION_ID", "abc"));
-        assert!(should_strip_build_env_var(
-            "COMPILER_PATH",
-            "/home/ubuntu/.local/share/stow/tools/mold/bin"
-        ));
-
-        assert!(!should_strip_build_env_var(
-            "CMAKE_CXX_COMPILER_LAUNCHER",
-            "/opt/homebrew/bin/ccache"
-        ));
-        assert!(!should_strip_build_env_var("CC", "clang"));
-        assert!(!should_strip_build_env_var("PATH", "/usr/bin:/bin"));
-
-        let poisoned = "\
-CMAKE_C_COMPILER:FILEPATH=/Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin/clang
-CMAKE_C_COMPILER_LAUNCHER:STRING=/Users/lexoliu/.cargo/stow/shims/e23824dda33649d7/stow-cc-launcher
-CMAKE_CXX_COMPILER_LAUNCHER:STRING=/Users/lexoliu/.cargo/stow/shims/e23824dda33649d7/stow-cc-launcher
-";
-        let detected = detect_stale_stow_cmake_cache_vars_in_contents(poisoned);
-        assert_eq!(
-            detected,
-            vec!["CMAKE_C_COMPILER_LAUNCHER", "CMAKE_CXX_COMPILER_LAUNCHER"]
-        );
-
-        let clean = "\
-CMAKE_C_COMPILER_LAUNCHER:STRING=/opt/homebrew/bin/ccache
-CMAKE_CXX_COMPILER_LAUNCHER:STRING=/opt/homebrew/bin/ccache
-";
-        assert_eq!(
-            detect_stale_stow_cmake_cache_vars_in_contents(clean),
-            Vec::<&str>::new()
-        );
     }
 
     #[test]
