@@ -506,6 +506,7 @@ mod ffi {
             premultiplied: bool,
         ) -> bool;
         fn unregister_cached_image(self: &RendererBridge, image_id: u64);
+        fn unregister_external_target(self: &RendererBridge, raw_handle: usize);
         fn take_submission_scene(self: &mut SceneBridge) -> Box<SceneBridge>;
         fn operation_count(self: &SceneBridge) -> usize;
         fn save(self: &mut SceneBridge);
@@ -621,6 +622,20 @@ mod ffi {
         fn draw_line(self: &mut SceneBridge, start: Point, end: Point);
         fn fill_ellipse(self: &mut SceneBridge, rect: Rect);
         fn stroke_ellipse(self: &mut SceneBridge, rect: Rect);
+        fn try_stroke_circular_arc(
+            self: &mut SceneBridge,
+            center: Point,
+            radius: f64,
+            start_angle: f64,
+            sweep_angle: f64,
+        ) -> bool;
+        fn try_fill_circular_pie(
+            self: &mut SceneBridge,
+            center: Point,
+            radius: f64,
+            start_angle: f64,
+            sweep_angle: f64,
+        ) -> bool;
         fn clear_rect(self: &mut SceneBridge, rect: Rect);
         fn begin_path(self: &mut SceneBridge);
         fn path_move_to(self: &mut SceneBridge, point: Point);
@@ -673,6 +688,24 @@ mod ffi {
             headroom: f32,
             preserve_contents: bool,
         );
+        fn render_external_image_with_color_space_async(
+            self: &mut RendererBridge,
+            scene: Box<SceneBridge>,
+            image: NativeImage,
+            output_space: ColorSpace,
+            headroom: f32,
+            preserve_contents: bool,
+        );
+        fn render_external_image_with_color_space_deferred(
+            self: &mut RendererBridge,
+            scene: Box<SceneBridge>,
+            image: NativeImage,
+            output_space: ColorSpace,
+            headroom: f32,
+            preserve_contents: bool,
+        );
+        fn flush_deferred_renders(self: &RendererBridge);
+        fn wait_for_submitted(self: &RendererBridge);
         fn wait_for_gpu_idle(self: &RendererBridge);
         #[cfg(target_os = "macos")]
         fn signal_metal_frame_completion(self: &mut RendererBridge) -> MetalFrameCompletion;
@@ -1188,6 +1221,28 @@ impl SceneBridge {
         self.scene.stroke_ellipse(rect.into());
     }
 
+    fn try_stroke_circular_arc(
+        &mut self,
+        center: ffi::Point,
+        radius: f64,
+        start_angle: f64,
+        sweep_angle: f64,
+    ) -> bool {
+        self.scene
+            .try_stroke_circular_arc(center.into(), radius, start_angle, sweep_angle)
+    }
+
+    fn try_fill_circular_pie(
+        &mut self,
+        center: ffi::Point,
+        radius: f64,
+        start_angle: f64,
+        sweep_angle: f64,
+    ) -> bool {
+        self.scene
+            .try_fill_circular_pie(center.into(), radius, start_angle, sweep_angle)
+    }
+
     fn clear_rect(&mut self, rect: ffi::Rect) {
         self.scene.clear_rect(rect.into());
     }
@@ -1297,6 +1352,10 @@ impl RendererBridge {
         self.runtime.unregister_cached_image(image_id);
     }
 
+    fn unregister_external_target(&self, raw_handle: usize) {
+        self.runtime.unregister_external_target(raw_handle);
+    }
+
     fn render_external_image(
         &mut self,
         scene: Box<SceneBridge>,
@@ -1331,8 +1390,8 @@ impl RendererBridge {
         let SceneBridge { scene } = *scene;
         let scene = scene.finish_submission();
         self.runtime
-            .render_with_color_space(
-                &scene,
+            .render_owned_with_color_space(
+                scene,
                 &target,
                 format,
                 color_space(output_space),
@@ -1436,8 +1495,8 @@ impl RendererBridge {
         let SceneBridge { scene } = *scene;
         let scene = scene.finish_submission();
         self.runtime
-            .render_with_color_space_pipelined(
-                &scene,
+            .render_owned_with_color_space_pipelined(
+                scene,
                 &target,
                 format,
                 color_space(output_space),
@@ -1445,6 +1504,76 @@ impl RendererBridge {
                 preserve_contents,
             )
             .expect("Cherenkov failed to render the WebCore HDR display list");
+    }
+
+    fn render_external_image_with_color_space_async(
+        &mut self,
+        scene: Box<SceneBridge>,
+        image: ffi::NativeImage,
+        output_space: ffi::ColorSpace,
+        headroom: f32,
+        preserve_contents: bool,
+    ) {
+        let target = unsafe {
+            self.runtime
+                .import_native_render_target(native_image(image))
+        };
+        let (target, format) = target;
+        let SceneBridge { scene } = *scene;
+        let scene = scene.finish_submission();
+        self.runtime
+            .render_owned_with_color_space_async(
+                scene,
+                &target,
+                format,
+                color_space(output_space),
+                headroom,
+                preserve_contents,
+            )
+            .expect("Cherenkov failed to enqueue the WebCore display list");
+    }
+
+    fn render_external_image_with_color_space_deferred(
+        &mut self,
+        scene: Box<SceneBridge>,
+        image: ffi::NativeImage,
+        output_space: ffi::ColorSpace,
+        headroom: f32,
+        preserve_contents: bool,
+    ) {
+        let raw_handle = image.native_handle;
+        let target = unsafe {
+            self.runtime
+                .import_native_render_target(native_image(image))
+        };
+        let (target, format) = target;
+        let SceneBridge { scene } = *scene;
+        let scene = scene.finish_submission();
+        unsafe {
+            self.runtime
+                .render_owned_with_color_space_deferred_with_native_handle(
+                    scene,
+                    &target,
+                    format,
+                    color_space(output_space),
+                    headroom,
+                    preserve_contents,
+                    raw_handle,
+                )
+        }
+        .expect("Cherenkov failed to defer the WebCore display list");
+    }
+
+    fn flush_deferred_renders(&self) {
+        self.runtime
+            .flush_deferred_renders()
+            .expect("Cherenkov failed while flushing deferred renders");
+    }
+
+    fn wait_for_submitted(&self) {
+        self.runtime
+            .wait_for_submitted()
+            .expect("Cherenkov failed while waiting for render submission");
     }
 
     fn wait_for_gpu_idle(&self) {

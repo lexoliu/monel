@@ -637,6 +637,31 @@ impl ExternalImageHandle {
         CFRetained::as_ptr(&self.surface)
     }
 
+    /// Returns the kernel `IOSurfaceID` for exact dependency checks.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn iosurface_id(&self) -> u32 {
+        self.surface.id()
+    }
+
+    /// Returns a stable `(raw_pointer, surface_id)` cache key for platforms
+    /// with kernel-unique surface identifiers.
+    #[must_use]
+    #[cfg_attr(not(target_os = "macos"), allow(clippy::unused_self))]
+    #[cfg_attr(target_os = "macos", allow(clippy::unnecessary_wraps))]
+    pub(crate) fn cache_key(&self) -> Option<(usize, u32)> {
+        #[cfg(target_os = "macos")]
+        {
+            Some((
+                CFRetained::as_ptr(&self.surface).as_ptr() as usize,
+                self.surface.id(),
+            ))
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            None
+        }
+    }
+
     /// Returns the retained `D3D12` shared handle.
     #[cfg(target_os = "windows")]
     #[must_use]
@@ -1645,6 +1670,17 @@ pub(crate) enum SceneOp {
         paint: Paint,
         blend: BlendMode,
     },
+    /// Analytic solid-sRGB circular arc (butt-cap stroke or filled pie wedge)
+    /// already lowered into device pixel coordinates.
+    CircularArc {
+        center: (f32, f32),
+        radius: f32,
+        half_width: f32,
+        start_angle: f32,
+        sweep_angle: f32,
+        srgb: [f32; 4],
+        filled: bool,
+    },
     /// Native Cherenkov analytic/silhouette shadow (`Draw::shadow`).
     Shadow {
         shape: SceneShape,
@@ -1894,16 +1930,35 @@ enum SavedStatePurpose {
 
 #[derive(Clone)]
 enum LayerKind {
-    Clip { shape: SceneShape, encoded: bool },
+    Clip {
+        shape: SceneShape,
+        transform: Affine,
+        encoded: bool,
+    },
     ImageMask(Rc<ImageMaskLayer>),
-    Transparency { restore_composite: SceneBlend },
-    FilteredTransparency { restore_composite: SceneBlend },
+    Transparency {
+        restore_composite: SceneBlend,
+    },
+    FilteredTransparency {
+        restore_composite: SceneBlend,
+    },
 }
 
 impl PartialEq for LayerKind {
     fn eq(&self, other: &Self) -> bool {
         match (self, other) {
-            (Self::Clip { shape: left, .. }, Self::Clip { shape: right, .. }) => left == right,
+            (
+                Self::Clip {
+                    shape: left,
+                    transform: left_tf,
+                    ..
+                },
+                Self::Clip {
+                    shape: right,
+                    transform: right_tf,
+                    ..
+                },
+            ) => left == right && left_tf == right_tf,
             (Self::ImageMask(left), Self::ImageMask(right)) => Rc::ptr_eq(left, right),
             (
                 Self::Transparency {
@@ -1938,6 +1993,7 @@ enum OpenScope {
     },
     Clip {
         shape: SceneShape,
+        transform: Affine,
         ops: Vec<SceneOp>,
     },
     Group {
@@ -2720,6 +2776,121 @@ impl CherenkovScene {
         self.operation_count += 1;
     }
 
+    /// Emits a fast-path solid sRGB butt-cap stroked circular arc if the
+    /// current state and transform allow exact analytic GPU rendering.
+    #[allow(clippy::cast_possible_truncation)]
+    pub fn try_stroke_circular_arc(
+        &mut self,
+        center: Point,
+        radius: f64,
+        start_angle: f64,
+        sweep_angle: f64,
+    ) -> bool {
+        if !self.state.composite.is_default()
+            || self.state.drop_shadow.is_some()
+            || self.state.style.is_some()
+            || !self.state.stroke_style.dash_pattern.is_empty()
+            || self.state.stroke_style.start_cap != Cap::Butt
+            || self.state.stroke_style.end_cap != Cap::Butt
+        {
+            return false;
+        }
+        let line_width = self.state.stroke_style.width;
+        if !radius.is_finite()
+            || radius <= 0.0
+            || !line_width.is_finite()
+            || line_width <= 0.0
+            || !start_angle.is_finite()
+            || !sweep_angle.is_finite()
+            || sweep_angle == 0.0
+            || !center.x.is_finite()
+            || !center.y.is_finite()
+        {
+            return false;
+        }
+        let PaintBrush::Solid(color) = self.state.stroke else {
+            return false;
+        };
+        if !matches!(color.space, ColorSpace::Srgb) {
+            return false;
+        }
+        let Some((scale, rotation)) = similarity_transform_scale_rotation(self.state.transform)
+        else {
+            return false;
+        };
+        let device_radius = radius * scale;
+        let device_half_width = 0.5 * line_width * scale;
+        if device_half_width >= device_radius {
+            return false;
+        }
+        let device_center = self.state.transform * center;
+        let alpha = (color.a * self.state.alpha).clamp(0.0, 1.0);
+        self.ensure_layers_encoded();
+        self.emit(SceneOp::CircularArc {
+            center: (device_center.x as f32, device_center.y as f32),
+            radius: device_radius as f32,
+            half_width: device_half_width as f32,
+            start_angle: (start_angle + rotation) as f32,
+            sweep_angle: sweep_angle as f32,
+            srgb: [color.r, color.g, color.b, alpha],
+            filled: false,
+        });
+        self.operation_count += 1;
+        true
+    }
+
+    /// Emits a fast-path solid sRGB filled circular pie wedge if the current
+    /// state and transform allow exact analytic GPU rendering.
+    #[allow(clippy::cast_possible_truncation)]
+    pub fn try_fill_circular_pie(
+        &mut self,
+        center: Point,
+        radius: f64,
+        start_angle: f64,
+        sweep_angle: f64,
+    ) -> bool {
+        if !self.state.composite.is_default()
+            || self.state.drop_shadow.is_some()
+            || self.state.style.is_some()
+        {
+            return false;
+        }
+        if !radius.is_finite()
+            || radius <= 0.0
+            || !start_angle.is_finite()
+            || !sweep_angle.is_finite()
+            || sweep_angle == 0.0
+            || !center.x.is_finite()
+            || !center.y.is_finite()
+        {
+            return false;
+        }
+        let PaintBrush::Solid(color) = self.state.fill else {
+            return false;
+        };
+        if !matches!(color.space, ColorSpace::Srgb) {
+            return false;
+        }
+        let Some((scale, rotation)) = similarity_transform_scale_rotation(self.state.transform)
+        else {
+            return false;
+        };
+        let device_center = self.state.transform * center;
+        let alpha = (color.a * self.state.alpha).clamp(0.0, 1.0);
+        self.ensure_layers_encoded();
+        self.emit(SceneOp::CircularArc {
+            center: (device_center.x as f32, device_center.y as f32),
+            radius: (radius * scale) as f32,
+            half_width: 0.0,
+            start_angle: (start_angle + rotation) as f32,
+            sweep_angle: sweep_angle as f32,
+            srgb: [color.r, color.g, color.b, alpha],
+            filled: true,
+        });
+        self.operation_count += 1;
+        true
+    }
+
     /// Fills a rounded rectangle analytically with independent corner radii.
     pub fn fill_rounded_rect(&mut self, rect: Rect, radii: RoundedRectRadii) {
         let shape = SceneShape::RoundedRect(RoundedRect::from_rect(rect, radii));
@@ -2813,7 +2984,10 @@ impl CherenkovScene {
         let clip_shape = SceneShape::RoundedRect(rounded).transformed(self.state.transform);
         let working = effective_color.to_working();
 
-        if blur_radius == 0.0 {
+        if blur_radius == 0.0
+            || filter_parameter((blur_radius / 2.0) * min_transform_scale(self.state.transform))
+                == 0.0
+        {
             self.emit(SceneOp::Clip {
                 shape: clip_shape,
                 children: vec![SceneOp::Fill {
@@ -2824,38 +2998,20 @@ impl CherenkovScene {
                 }],
             });
         } else {
-            let sigma = (blur_radius / 2.0) * min_transform_scale(self.state.transform);
-            let source_program = SceneProgram {
-                ops: vec![SceneOp::Fill {
-                    shape: SceneShape::from_path(source_shape, true),
-                    transform: source_transform,
-                    paint: Paint::Solid(working),
-                    blend: BlendMode::Normal,
-                }],
-            };
-            let (width, height) = self.extent.pixel_size();
-            let index = self.filtered_images.len();
-            self.filtered_images.push(FilteredImage {
-                width,
-                height,
-                program: source_program,
-                graph: ImageFilterGraph::linear(
-                    vec![ImageFilterOperation::GaussianBlur {
-                        sigma_x: filter_parameter(sigma),
-                        sigma_y: filter_parameter(sigma),
-                        edge_mode: 0,
-                    }],
-                    self.extent.rect(),
-                ),
-            });
+            let sigma =
+                filter_parameter((blur_radius / 2.0) * min_transform_scale(self.state.transform));
             self.emit(SceneOp::Clip {
                 shape: clip_shape,
-                children: vec![SceneOp::FilteredImage {
-                    index,
-                    clip: None,
-                    output_transform: Affine::IDENTITY,
-                    alpha: 1.0,
+                children: vec![SceneOp::Group {
+                    opacity: 1.0,
                     blend: SceneBlend::default(),
+                    blur_sigma: Some(sigma),
+                    children: vec![SceneOp::Fill {
+                        shape: SceneShape::from_path(source_shape, true),
+                        transform: source_transform,
+                        paint: Paint::Solid(working),
+                        blend: BlendMode::Normal,
+                    }],
                 }],
             });
         }
@@ -3462,6 +3618,18 @@ impl CherenkovScene {
             return;
         }
 
+        if matches!(shape, SceneShape::Rect(_) | SceneShape::RoundedRect(_))
+            && let Some((scale, _)) = similarity_transform_scale_rotation(shadow.transform)
+            && scale > 1e-6
+        {
+            self.emit(SceneOp::Shadow {
+                shape: shape.clone(),
+                transform: shadow.transform,
+                shadow: Shadow::new(shadow.sigma / scale, working),
+            });
+            return;
+        }
+
         let source_program = SceneProgram {
             ops: vec![SceneOp::Fill {
                 shape: shape.clone(),
@@ -3532,27 +3700,18 @@ impl CherenkovScene {
     }
 
     fn append_blurred_shadow(&mut self, source: SceneProgram, sigma: f64) {
-        let (width, height) = self.extent.pixel_size();
-        let index = self.filtered_images.len();
-        self.filtered_images.push(FilteredImage {
-            width,
-            height,
-            program: source,
-            graph: ImageFilterGraph::linear(
-                vec![ImageFilterOperation::GaussianBlur {
-                    sigma_x: filter_parameter(sigma),
-                    sigma_y: filter_parameter(sigma),
-                    edge_mode: 0,
-                }],
-                self.extent.rect(),
-            ),
-        });
-        self.emit(SceneOp::FilteredImage {
-            index,
-            clip: None,
-            output_transform: Affine::IDENTITY,
-            alpha: 1.0,
+        let sigma = filter_parameter(sigma);
+        if sigma <= 0.0 {
+            for op in source.ops {
+                self.emit(op);
+            }
+            return;
+        }
+        self.emit(SceneOp::Group {
+            opacity: 1.0,
             blend: SceneBlend::default(),
+            blur_sigma: Some(sigma),
+            children: source.ops,
         });
     }
 
@@ -3603,7 +3762,7 @@ impl CherenkovScene {
         clip_path.apply_affine(self.state.transform);
         let clip_shape = SceneShape::from_path(clip_path, false);
         self.ensure_layers_encoded();
-        if shadow.radius == 0.0 {
+        if shadow.radius == 0.0 || filter_parameter(sigma) == 0.0 {
             self.emit(SceneOp::Clip {
                 shape: clip_shape,
                 children: vec![SceneOp::Fill {
@@ -3614,37 +3773,18 @@ impl CherenkovScene {
                 }],
             });
         } else {
-            let source_program = SceneProgram {
-                ops: vec![SceneOp::Fill {
-                    shape: SceneShape::from_path(source_shape, true),
-                    transform: source_transform,
-                    paint: Paint::Solid(working),
-                    blend: BlendMode::Normal,
-                }],
-            };
-            let (width, height) = self.extent.pixel_size();
-            let index = self.filtered_images.len();
-            self.filtered_images.push(FilteredImage {
-                width,
-                height,
-                program: source_program,
-                graph: ImageFilterGraph::linear(
-                    vec![ImageFilterOperation::GaussianBlur {
-                        sigma_x: filter_parameter(sigma),
-                        sigma_y: filter_parameter(sigma),
-                        edge_mode: 0,
-                    }],
-                    self.extent.rect(),
-                ),
-            });
             self.emit(SceneOp::Clip {
                 shape: clip_shape,
-                children: vec![SceneOp::FilteredImage {
-                    index,
-                    clip: None,
-                    output_transform: Affine::IDENTITY,
-                    alpha: 1.0,
+                children: vec![SceneOp::Group {
+                    opacity: 1.0,
                     blend: SceneBlend::default(),
+                    blur_sigma: Some(filter_parameter(sigma)),
+                    children: vec![SceneOp::Fill {
+                        shape: SceneShape::from_path(source_shape, true),
+                        transform: source_transform,
+                        paint: Paint::Solid(working),
+                        blend: BlendMode::Normal,
+                    }],
                 }],
             });
         }
@@ -3717,6 +3857,44 @@ impl CherenkovScene {
     pub fn fill_path(&mut self, even_odd: bool) {
         let path = self.take_path();
         let shape = SceneShape::from_path(path, even_odd);
+        if self.state.drop_shadow.is_none()
+            && let SceneBlend::Native(blend) = self.state.composite
+            && !matches!(blend, BlendMode::Clear | BlendMode::Src)
+        {
+            match &self.state.fill {
+                PaintBrush::Solid(color) => {
+                    let working = color.multiply_alpha(self.state.alpha).to_working();
+                    let transform = self.state.transform;
+                    self.ensure_layers_encoded();
+                    self.emit(SceneOp::Fill {
+                        shape,
+                        transform,
+                        paint: Paint::Solid(working),
+                        blend,
+                    });
+                    self.operation_count += 1;
+                    return;
+                }
+                PaintBrush::Gradient { paint, transform } => {
+                    let geometry = self.current_paint_geometry();
+                    let brush_transform = geometry
+                        .corrected_brush_transform(Some(*transform))
+                        .unwrap_or(Affine::IDENTITY);
+                    let paint = apply_paint_alpha(paint.clone(), self.state.alpha)
+                        .transformed(brush_transform);
+                    self.ensure_layers_encoded();
+                    self.emit(SceneOp::Fill {
+                        shape,
+                        transform: geometry.shape_transform,
+                        paint,
+                        blend,
+                    });
+                    self.operation_count += 1;
+                    return;
+                }
+                PaintBrush::Pattern { .. } => {}
+            }
+        }
         self.draw_shape_shadow(&shape);
         let paint = self.state.fill.clone();
         self.fill_paint(&paint, &shape, self.state.composite);
@@ -3742,6 +3920,25 @@ impl CherenkovScene {
     pub fn stroke_path(&mut self) {
         let path = self.take_path();
         let shape = SceneShape::from_path(path, false);
+        if self.state.drop_shadow.is_none()
+            && let SceneBlend::Native(blend) = self.state.composite
+            && !matches!(blend, BlendMode::Clear | BlendMode::Src)
+            && let PaintBrush::Solid(color) = self.state.stroke
+        {
+            let working = color.multiply_alpha(self.state.alpha).to_working();
+            let transform = self.state.transform;
+            let stroke = self.state.stroke_style.clone();
+            self.ensure_layers_encoded();
+            self.emit(SceneOp::Stroke {
+                shape,
+                transform,
+                stroke,
+                paint: Paint::Solid(working),
+                blend,
+            });
+            self.operation_count += 1;
+            return;
+        }
         let stroke = self.state.stroke_style.clone();
         self.draw_stroke_shadow(&stroke, &shape);
         let paint = self.state.stroke.clone();
@@ -3768,8 +3965,17 @@ impl CherenkovScene {
     /// Panics when no path is active.
     pub fn clip_path(&mut self, even_odd: bool) {
         let mut path = self.take_path();
-        path.apply_affine(self.state.transform);
-        self.push_clip(SceneShape::from_path(path, even_odd));
+        let transform = self.state.transform;
+        let det = transform.determinant();
+        if transform != Affine::IDENTITY && det.is_finite() && det.abs() > 1e-12 {
+            // Preserve the local unrotated path alongside its clip transform so
+            // canonical path-mask caching and clip+fill-rect collapsing stay
+            // invariant under per-frame rotations (e.g. SVG clip-path particles).
+            self.push_clip_with_transform(SceneShape::from_path(path, even_odd), transform);
+        } else {
+            path.apply_affine(transform);
+            self.push_clip(SceneShape::from_path(path, even_odd));
+        }
         self.operation_count += 1;
     }
 
@@ -3848,6 +4054,29 @@ impl CherenkovScene {
     }
 
     fn clear_shape_with_geometry(&mut self, shape: &SceneShape, geometry: PaintGeometry) {
+        if self.layers.is_empty()
+            && self.filtered_transparency_layers.is_empty()
+            && self.scopes.len() == 1
+            && let SceneShape::Rect(rect) = shape
+        {
+            let coeffs = geometry.shape_transform.as_coeffs();
+            let axis_aligned = (coeffs[1].abs() <= 1e-6 && coeffs[2].abs() <= 1e-6)
+                || (coeffs[0].abs() <= 1e-6 && coeffs[3].abs() <= 1e-6);
+            if axis_aligned {
+                let p0 = geometry.shape_transform * Point::new(rect.x0, rect.y0);
+                let p1 = geometry.shape_transform * Point::new(rect.x1, rect.y1);
+                let covered = Rect::from_points(p0, p1);
+                let page = self.extent.rect();
+                if covered.x0 <= page.x0 + 1e-5
+                    && covered.y0 <= page.y0 + 1e-5
+                    && covered.x1 >= page.x1 - 1e-5
+                    && covered.y1 >= page.y1 - 1e-5
+                {
+                    self.scopes[0].ops_mut().clear();
+                    self.filtered_images.clear();
+                }
+            }
+        }
         self.ensure_layers_encoded();
         self.emit(SceneOp::Clear {
             shape: shape.clone(),
@@ -4193,20 +4422,31 @@ impl CherenkovScene {
     }
 
     fn push_clip(&mut self, shape: SceneShape) {
+        self.push_clip_with_transform(shape, Affine::IDENTITY);
+    }
+
+    fn push_clip_with_transform(&mut self, shape: SceneShape, transform: Affine) {
         self.layers.push(LayerKind::Clip {
             shape,
+            transform,
             encoded: false,
         });
     }
 
     fn ensure_layers_encoded(&mut self) {
         for layer in &mut self.layers {
-            if let LayerKind::Clip { shape, encoded } = layer {
+            if let LayerKind::Clip {
+                shape,
+                transform,
+                encoded,
+            } = layer
+            {
                 if *encoded {
                     continue;
                 }
                 self.scopes.push(OpenScope::Clip {
                     shape: shape.clone(),
+                    transform: *transform,
                     ops: Vec::new(),
                 });
                 *encoded = true;
@@ -4240,13 +4480,12 @@ impl CherenkovScene {
             OpenScope::Root { .. } => {
                 panic!("Cherenkov attempted to pop root scope");
             }
-            OpenScope::Clip { shape, ops } => {
-                if !ops.is_empty() {
-                    parent.ops_mut().push(SceneOp::Clip {
-                        shape,
-                        children: ops,
-                    });
-                }
+            OpenScope::Clip {
+                shape,
+                transform,
+                ops,
+            } => {
+                emit_closed_clip(parent.ops_mut(), shape, transform, ops);
             }
             OpenScope::Group {
                 opacity,
@@ -4327,13 +4566,12 @@ impl CherenkovScene {
             let parent = scopes.last_mut().expect("root scope missing");
             match closed {
                 OpenScope::Root { .. } => unreachable!(),
-                OpenScope::Clip { shape, ops } => {
-                    if !ops.is_empty() {
-                        parent.ops_mut().push(SceneOp::Clip {
-                            shape,
-                            children: ops,
-                        });
-                    }
+                OpenScope::Clip {
+                    shape,
+                    transform,
+                    ops,
+                } => {
+                    emit_closed_clip(parent.ops_mut(), shape, transform, ops);
                 }
                 OpenScope::Group {
                     opacity,
@@ -4372,6 +4610,61 @@ impl CherenkovScene {
     }
 }
 
+fn ops_support_transformed_clip(ops: &[SceneOp]) -> bool {
+    ops.iter().all(|op| match op {
+        SceneOp::Fill { blend, .. }
+        | SceneOp::Stroke { blend, .. }
+        | SceneOp::GlyphRun { blend, .. } => *blend == BlendMode::Normal,
+        SceneOp::CircularArc { .. } | SceneOp::Shadow { .. } => true,
+        SceneOp::Transform { children, .. } | SceneOp::Clip { children, .. } => {
+            ops_support_transformed_clip(children)
+        }
+        SceneOp::Group {
+            blend: SceneBlend::Native(BlendMode::Normal),
+            blur_sigma: None,
+            children,
+            ..
+        } => ops_support_transformed_clip(children),
+        _ => false,
+    })
+}
+
+fn emit_closed_clip(
+    parent_ops: &mut Vec<SceneOp>,
+    shape: SceneShape,
+    transform: Affine,
+    ops: Vec<SceneOp>,
+) {
+    if ops.is_empty() {
+        return;
+    }
+    if transform != Affine::IDENTITY {
+        let det = transform.determinant();
+        if det.is_finite() && det.abs() > 1e-12 && ops_support_transformed_clip(&ops) {
+            parent_ops.push(SceneOp::Transform {
+                transform,
+                children: vec![SceneOp::Clip {
+                    shape,
+                    children: vec![SceneOp::Transform {
+                        transform: transform.inverse(),
+                        children: ops,
+                    }],
+                }],
+            });
+            return;
+        }
+        parent_ops.push(SceneOp::Clip {
+            shape: shape.transformed(transform),
+            children: ops,
+        });
+        return;
+    }
+    parent_ops.push(SceneOp::Clip {
+        shape,
+        children: ops,
+    });
+}
+
 fn min_transform_scale(affine: Affine) -> f64 {
     let spectral_norm = affine.spectral_norm();
     if spectral_norm == 0.0 {
@@ -4379,6 +4672,22 @@ fn min_transform_scale(affine: Affine) -> f64 {
     } else {
         affine.determinant().abs() / spectral_norm
     }
+}
+
+/// Returns `(uniform_scale, rotation_radians)` when `affine` is a positive-
+/// determinant similarity transform (uniform scale + optional rotation +
+/// translation, no shear or reflection).
+pub(crate) fn similarity_transform_scale_rotation(affine: Affine) -> Option<(f64, f64)> {
+    let [a, b, c, d, _, _] = affine.as_coeffs();
+    let scale = a.hypot(b);
+    if !scale.is_finite() || scale <= 1e-9 {
+        return None;
+    }
+    let eps = 1e-5 * scale;
+    if (a - d).abs() > eps || (b + c).abs() > eps {
+        return None;
+    }
+    Some((scale, b.atan2(a)))
 }
 
 fn apply_paint_alpha(paint: Paint, alpha: f32) -> Paint {
@@ -5131,6 +5440,54 @@ mod tests {
             },
             Transform2d::IDENTITY,
         );
+    }
+
+    #[test]
+    fn full_extent_clear_discards_overwritten_ops_and_shadows_avoid_filtered_images() {
+        let extent = PageExtent::new(128.0, 128.0).expect("page extent");
+        let mut scene = CherenkovScene::new(extent);
+        scene.set_drop_shadow(
+            2.0,
+            4.0,
+            6.0,
+            Rgba8 {
+                red: 0,
+                green: 0,
+                blue: 0,
+                alpha: 128,
+            },
+            1.0,
+        );
+        scene.fill_rect(Rect::new(10.0, 10.0, 60.0, 40.0));
+        scene.draw_box_shadow(
+            Rect::new(10.0, 10.0, 60.0, 40.0),
+            kurbo::RoundedRectRadii::from_single_radius(4.0),
+            0.0,
+            -2.0,
+            2.0,
+            0.0,
+            ColorF32::srgb(0.0, 0.0, 0.0, 0.125),
+            true,
+        );
+        // Native Cherenkov shadows and inset blur groups never create FilteredImages.
+        let before_clear = scene.take_submission_scene().finish_submission();
+        assert_eq!(before_clear.filtered_image_count(), 0);
+
+        scene.clear_drop_shadow();
+        scene.fill_rect(Rect::new(0.0, 0.0, 50.0, 50.0));
+        scene.fill_rect(Rect::new(50.0, 50.0, 100.0, 100.0));
+        scene.clear_rect(Rect::new(0.0, 0.0, 128.0, 128.0));
+        scene.fill_rect(Rect::new(4.0, 4.0, 12.0, 12.0));
+        let after_clear = scene.finish_submission();
+        assert_eq!(after_clear.program.ops.len(), 2);
+        assert!(matches!(
+            after_clear.program.ops[0],
+            super::SceneOp::Clear { .. }
+        ));
+        assert!(matches!(
+            after_clear.program.ops[1],
+            super::SceneOp::Fill { .. }
+        ));
     }
 
     #[test]

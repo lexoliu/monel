@@ -2791,6 +2791,7 @@ fn estimate_program_bounds(ops: &[SceneOp]) -> ProgramBounds {
     acc
 }
 
+#[allow(clippy::too_many_lines)]
 fn estimate_op_bounds(op: &SceneOp) -> ProgramBounds {
     match op {
         SceneOp::Fill {
@@ -2824,6 +2825,17 @@ fn estimate_op_bounds(op: &SceneOp) -> ProgramBounds {
             let bounds =
                 transform_rect_bounds(shape_local_bounds(shape), *transform).inflate(pad, pad);
             ProgramBounds::Rect(bounds)
+        }
+        SceneOp::CircularArc {
+            center,
+            radius,
+            half_width,
+            ..
+        } => {
+            let ext = f64::from(*radius) + f64::from(*half_width) + 2.0;
+            let cx = f64::from(center.0);
+            let cy = f64::from(center.1);
+            ProgramBounds::Rect(Rect::new(cx - ext, cy - ext, cx + ext, cy + ext))
         }
         SceneOp::Shadow {
             shape,
@@ -2927,6 +2939,27 @@ fn translate_scene_op(op: &SceneOp, delta: Affine) -> SceneOp {
             paint: paint.clone(),
             blend: *blend,
         },
+        SceneOp::CircularArc {
+            center,
+            radius,
+            half_width,
+            start_angle,
+            sweep_angle,
+            srgb,
+            filled,
+        } => {
+            let shifted = delta * kurbo::Point::new(f64::from(center.0), f64::from(center.1));
+            #[allow(clippy::cast_possible_truncation)]
+            SceneOp::CircularArc {
+                center: (shifted.x as f32, shifted.y as f32),
+                radius: *radius,
+                half_width: *half_width,
+                start_angle: *start_angle,
+                sweep_angle: *sweep_angle,
+                srgb: *srgb,
+                filled: *filled,
+            }
+        }
         SceneOp::Shadow {
             shape,
             transform,
