@@ -3,9 +3,13 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::draw::{DrawOp, check_finite_f32, check_finite_f64, check_unit_f32, validate_draw_ops};
+use crate::draw::{
+    ColorSpace, DrawOp, check_finite_f32, check_finite_f64, check_unit_f32, validate_draw_ops,
+};
 use crate::error::ValidationError;
+use crate::layers::{LayerMutation, validate_commit_layer_tree_payload};
 use crate::{
+    GPU_SLOT_NAMESPACE_MASK, MAX_CANVAS_2D_BYTES, MAX_CANVAS_2D_DIM, MAX_DRAW_OPS_PER_FRAME,
     MAX_ERROR_BYTES, MAX_HEADER_NAME_BYTES, MAX_HEADER_VALUE_BYTES, MAX_HEADERS, MAX_KEY_BYTES,
     MAX_MESSAGE_BYTES, MAX_SCALE, MAX_SHM_LEASE_BYTES, MAX_TEXT_INPUT_BYTES, MAX_TITLE_BYTES,
     MAX_URL_BYTES, MAX_VIEWPORT_DIM, MAX_WS_DATA_BYTES, MAX_WS_HEADER_BYTES, MAX_WS_PROTOCOLS,
@@ -494,6 +498,25 @@ pub enum HostToEngine {
         #[serde(with = "crate::wire_bytes")]
         rgba: Vec<u8>,
     },
+    /// Delivers pixel readback data (or a diagnostic error) for a prior
+    /// [`EngineToHost::Canvas2DReadbackRequest`].
+    Canvas2DReadbackReply {
+        /// Owning page identifier.
+        page_id: u64,
+        /// Matching non-zero readback request correlation identifier.
+        request_id: u64,
+        /// `true` if GPU readback succeeded, `false` on error.
+        ok: bool,
+        /// Readback width in pixels (`0` when `!ok`).
+        width: u32,
+        /// Readback height in pixels (`0` when `!ok`).
+        height: u32,
+        /// Tightly packed pixel payload encoded as `MessagePack` `bin` (empty when `!ok`).
+        #[serde(with = "crate::wire_bytes")]
+        pixels: Vec<u8>,
+        /// Diagnostic error string (non-empty when `!ok`).
+        error: String,
+    },
     /// Announces host-side `WaterKit` media codec capabilities right after handshake.
     MediaCapabilities {
         /// Hardware H.264 decode availability.
@@ -652,6 +675,7 @@ impl HostToEngine {
             Self::FetchResponseComplete { .. } => "FetchResponseComplete",
             Self::FetchResponseFailed { .. } => "FetchResponseFailed",
             Self::CanvasReadbackReply { .. } => "CanvasReadbackReply",
+            Self::Canvas2DReadbackReply { .. } => "Canvas2DReadbackReply",
             Self::MediaCapabilities { .. } => "MediaCapabilities",
             Self::MediaAppendAck { .. } => "MediaAppendAck",
             Self::MediaStateUpdate { .. } => "MediaStateUpdate",
@@ -742,6 +766,7 @@ impl Validate for HostToEngine {
             | Self::FetchResponseComplete { .. }
             | Self::FetchResponseFailed { .. }
             | Self::CanvasReadbackReply { .. }
+            | Self::Canvas2DReadbackReply { .. }
             | Self::MediaCapabilities { .. }
             | Self::MediaAppendAck { .. }
             | Self::MediaStateUpdate { .. } => self.validate_host_reply(),
@@ -867,6 +892,23 @@ impl HostToEngine {
                 height,
                 rgba,
             } => validate_readback_reply(*request_id, *width, *height, rgba),
+            Self::Canvas2DReadbackReply {
+                page_id,
+                request_id,
+                ok,
+                width,
+                height,
+                pixels,
+                error,
+            } => validate_canvas2d_readback_reply(
+                *page_id,
+                *request_id,
+                *ok,
+                *width,
+                *height,
+                pixels,
+                error,
+            ),
             Self::MediaCapabilities { .. } => Ok(()),
             Self::MediaAppendAck {
                 player_id,
@@ -876,21 +918,14 @@ impl HostToEngine {
                 buffered,
                 error_message,
                 ..
-            } => {
-                check_non_zero_id(*player_id, "player_id")?;
-                check_non_zero_id(*request_id, "request_id")?;
-                check_finite_f64(*duration_s, "duration_s")?;
-                if *ready_state > 4 {
-                    return Err(ValidationError::OutOfRange {
-                        field: "ready_state",
-                        value: u64::from(*ready_state),
-                        min: 0,
-                        max: 4,
-                    });
-                }
-                validate_buffered_ranges(buffered)?;
-                check_bounded_len(error_message.len(), "error_message", MAX_ERROR_BYTES)
-            }
+            } => validate_media_append_ack(
+                *player_id,
+                *request_id,
+                *duration_s,
+                *ready_state,
+                buffered,
+                error_message,
+            ),
             Self::MediaStateUpdate {
                 player_id,
                 current_time_s,
@@ -899,21 +934,14 @@ impl HostToEngine {
                 buffered,
                 error_message,
                 ..
-            } => {
-                check_non_zero_id(*player_id, "player_id")?;
-                check_finite_f64(*current_time_s, "current_time_s")?;
-                check_finite_f64(*duration_s, "duration_s")?;
-                if *ready_state > 4 {
-                    return Err(ValidationError::OutOfRange {
-                        field: "ready_state",
-                        value: u64::from(*ready_state),
-                        min: 0,
-                        max: 4,
-                    });
-                }
-                validate_buffered_ranges(buffered)?;
-                check_bounded_len(error_message.len(), "error_message", MAX_ERROR_BYTES)
-            }
+            } => validate_media_state_update(
+                *player_id,
+                *current_time_s,
+                *duration_s,
+                *ready_state,
+                buffered,
+                error_message,
+            ),
             _ => unreachable!("validate_host_reply only called for reply variants"),
         }
     }
@@ -1127,6 +1155,106 @@ pub enum EngineToHost {
         /// Region height in pixels.
         height: u32,
     },
+    /// Creates a persistent GPU-backed Remote 2D Canvas in Process 1
+    /// (bound to disjoint slot `CANVAS_2D_IMAGE_ID_BASE | canvas_id`).
+    CreateCanvas2D {
+        /// Owning page identifier.
+        page_id: u64,
+        /// Engine-assigned non-zero canvas identifier (upper namespace nibble must be 0).
+        canvas_id: u64,
+        /// Canvas width in pixels (`1..=MAX_CANVAS_2D_DIM`).
+        width: u32,
+        /// Canvas height in pixels (`1..=MAX_CANVAS_2D_DIM`).
+        height: u32,
+        /// Backing pixel format.
+        format: ImagePixelFormat,
+        /// Backing color space.
+        color_space: ColorSpace,
+    },
+    /// Appends or resets GPU-rendered 2D Canvas draw operations encoded in Monel's
+    /// compact binary format (`packed_draw`).
+    Canvas2DCommitOps {
+        /// Owning page identifier.
+        page_id: u64,
+        /// Target Remote 2D Canvas identifier.
+        canvas_id: u64,
+        /// Strictly increasing per-canvas commit generation (`> 0`).
+        generation: u64,
+        /// `false` preserves prior canvas pixels (incremental); `true` clears first.
+        reset: bool,
+        /// Compact little-endian binary draw-op buffer (`<= MAX_MESSAGE_BYTES`).
+        #[serde(with = "crate::wire_bytes")]
+        packed_ops: Vec<u8>,
+        /// Exact number of draw operations encoded in `packed_ops`.
+        op_count: u32,
+    },
+    /// Uploads a raw pixel sub-rectangle into a Remote 2D Canvas (`putImageData`).
+    Canvas2DPutPixels {
+        /// Owning page identifier.
+        page_id: u64,
+        /// Target Remote 2D Canvas identifier.
+        canvas_id: u64,
+        /// Destination left pixel offset.
+        x: u32,
+        /// Destination top pixel offset.
+        y: u32,
+        /// Sub-rectangle width in pixels (`1..=MAX_CANVAS_2D_DIM`).
+        width: u32,
+        /// Sub-rectangle height in pixels (`1..=MAX_CANVAS_2D_DIM`).
+        height: u32,
+        /// Pixel format of `pixels`.
+        format: ImagePixelFormat,
+        /// Whether pixel alpha is premultiplied.
+        premultiplied: bool,
+        /// Tightly packed pixel bytes (`width * height * bpp`, encoded as `MessagePack` `bin`).
+        #[serde(with = "crate::wire_bytes")]
+        pixels: Vec<u8>,
+    },
+    /// Requests synchronous GPU pixel readback from a Remote 2D Canvas (`getImageData` / `toDataURL`).
+    Canvas2DReadbackRequest {
+        /// Owning page identifier.
+        page_id: u64,
+        /// Engine-assigned non-zero request correlation identifier.
+        request_id: u64,
+        /// Target Remote 2D Canvas identifier.
+        canvas_id: u64,
+        /// Source left pixel offset.
+        x: u32,
+        /// Source top pixel offset.
+        y: u32,
+        /// Region width in pixels (`1..=MAX_CANVAS_2D_DIM`).
+        width: u32,
+        /// Region height in pixels (`1..=MAX_CANVAS_2D_DIM`).
+        height: u32,
+        /// Requested output pixel format.
+        format: ImagePixelFormat,
+        /// Whether to unpremultiply alpha before returning pixels.
+        unpremultiplied: bool,
+    },
+    /// Destroys a Remote 2D Canvas and frees its GPU backing texture in Process 1.
+    DestroyCanvas2D {
+        /// Owning page identifier.
+        page_id: u64,
+        /// Remote 2D Canvas identifier to destroy.
+        canvas_id: u64,
+    },
+    /// Atomically commits mutations to a page's retained compositing layer tree.
+    CommitLayerTree {
+        /// Owning page identifier.
+        page_id: u64,
+        /// Strictly increasing per-page frame generation (`> 0`).
+        generation: u64,
+        /// Logical viewport width in pixels (`1..=MAX_VIEWPORT_DIM`).
+        viewport_width: u32,
+        /// Logical viewport height in pixels (`1..=MAX_VIEWPORT_DIM`).
+        viewport_height: u32,
+        /// Device scale factor (`0.0 < scale <= MAX_SCALE`).
+        scale: f32,
+        /// Ordered root layer identifiers (`<= MAX_LAYER_CHILDREN`).
+        root_layers: Vec<u64>,
+        /// Atomic layer mutations applied in order (`<= MAX_LAYER_MUTATIONS_PER_COMMIT`).
+        mutations: Vec<LayerMutation>,
+    },
     /// Delivers the result of a prior [`HostToEngine::EvalJs`] request.
     JsResult {
         /// Matching request correlation identifier.
@@ -1304,6 +1432,12 @@ impl EngineToHost {
             Self::CommitFrame { .. } => "CommitFrame",
             Self::CommitFramePacked { .. } => "CommitFramePacked",
             Self::CanvasReadbackRequest { .. } => "CanvasReadbackRequest",
+            Self::CreateCanvas2D { .. } => "CreateCanvas2D",
+            Self::Canvas2DCommitOps { .. } => "Canvas2DCommitOps",
+            Self::Canvas2DPutPixels { .. } => "Canvas2DPutPixels",
+            Self::Canvas2DReadbackRequest { .. } => "Canvas2DReadbackRequest",
+            Self::DestroyCanvas2D { .. } => "DestroyCanvas2D",
+            Self::CommitLayerTree { .. } => "CommitLayerTree",
             Self::JsResult { .. } => "JsResult",
             Self::FindResult { .. } => "FindResult",
             Self::OpenNewTab { .. } => "OpenNewTab",
@@ -1367,9 +1501,14 @@ impl Validate for EngineToHost {
                 shm_lease,
                 ..
             } => validate_register_image(*image_id, *width, *height, *format, pixels, *shm_lease),
-            Self::CommitFrame { .. } | Self::CommitFramePacked { .. } => {
-                self.validate_commit_frame_message()
-            }
+            Self::CommitFrame { .. }
+            | Self::CommitFramePacked { .. }
+            | Self::CommitLayerTree { .. } => self.validate_commit_frame_message(),
+            Self::CreateCanvas2D { .. }
+            | Self::Canvas2DCommitOps { .. }
+            | Self::Canvas2DPutPixels { .. }
+            | Self::Canvas2DReadbackRequest { .. }
+            | Self::DestroyCanvas2D { .. } => self.validate_canvas2d_message(),
             Self::CanvasReadbackRequest {
                 request_id,
                 page_id,
@@ -1448,7 +1587,92 @@ impl EngineToHost {
                 packed_ops,
                 *lease_id,
             ),
-            _ => unreachable!("validate_commit_frame_message only called for CommitFrame*"),
+            Self::CommitLayerTree {
+                page_id,
+                generation,
+                viewport_width,
+                viewport_height,
+                scale,
+                root_layers,
+                mutations,
+            } => {
+                validate_commit_layer_tree_header(
+                    *page_id,
+                    *generation,
+                    *viewport_width,
+                    *viewport_height,
+                    *scale,
+                )?;
+                validate_commit_layer_tree_payload(root_layers, mutations)
+            }
+            _ => unreachable!(
+                "validate_commit_frame_message only called for CommitFrame* and CommitLayerTree"
+            ),
+        }
+    }
+
+    fn validate_canvas2d_message(&self) -> Result<(), ValidationError> {
+        match self {
+            Self::CreateCanvas2D {
+                page_id,
+                canvas_id,
+                width,
+                height,
+                format,
+                ..
+            } => validate_create_canvas2d(*page_id, *canvas_id, *width, *height, *format),
+            Self::Canvas2DCommitOps {
+                page_id,
+                canvas_id,
+                generation,
+                packed_ops,
+                op_count,
+                ..
+            } => validate_canvas2d_commit_ops(
+                *page_id,
+                *canvas_id,
+                *generation,
+                packed_ops,
+                *op_count,
+            ),
+            Self::Canvas2DPutPixels {
+                page_id,
+                canvas_id,
+                x,
+                y,
+                width,
+                height,
+                format,
+                pixels,
+                ..
+            } => validate_canvas2d_put_pixels(
+                *page_id, *canvas_id, *x, *y, *width, *height, *format, pixels,
+            ),
+            Self::Canvas2DReadbackRequest {
+                page_id,
+                request_id,
+                canvas_id,
+                x,
+                y,
+                width,
+                height,
+                format,
+                ..
+            } => validate_canvas2d_readback_request(
+                *page_id,
+                *request_id,
+                *canvas_id,
+                *x,
+                *y,
+                *width,
+                *height,
+                *format,
+            ),
+            Self::DestroyCanvas2D { page_id, canvas_id } => {
+                check_non_zero_id(*page_id, "page_id")?;
+                check_canvas_id(*canvas_id)
+            }
+            _ => unreachable!("validate_canvas2d_message only called for Canvas2D variants"),
         }
     }
 
@@ -1693,6 +1917,255 @@ fn validate_commit_frame_packed(
     Ok(())
 }
 
+pub(crate) fn validate_commit_layer_tree_header(
+    page_id: u64,
+    generation: u64,
+    viewport_width: u32,
+    viewport_height: u32,
+    scale: f32,
+) -> Result<(), ValidationError> {
+    check_non_zero_id(page_id, "page_id")?;
+    check_non_zero_id(generation, "generation")?;
+    validate_viewport(viewport_width, viewport_height, scale, "commit_layer_tree")
+}
+
+pub(crate) fn validate_canvas2d_commit_ops_header(
+    page_id: u64,
+    canvas_id: u64,
+    generation: u64,
+    packed_ops: &[u8],
+    op_count: u32,
+) -> Result<(), ValidationError> {
+    check_non_zero_id(page_id, "page_id")?;
+    check_canvas_id(canvas_id)?;
+    check_non_zero_id(generation, "generation")?;
+    if (op_count as usize) > MAX_DRAW_OPS_PER_FRAME {
+        return Err(ValidationError::TooManyDrawOps {
+            count: op_count as usize,
+            max: MAX_DRAW_OPS_PER_FRAME,
+        });
+    }
+    check_bounded_len(packed_ops.len(), "packed_ops", MAX_MESSAGE_BYTES)
+}
+
+fn check_canvas_id(canvas_id: u64) -> Result<(), ValidationError> {
+    check_non_zero_id(canvas_id, "canvas_id")?;
+    if (canvas_id & GPU_SLOT_NAMESPACE_MASK) != 0 {
+        return Err(ValidationError::InvalidValue {
+            field: "canvas_id",
+            reason: "canvas_id must not set reserved GPU slot namespace bits",
+        });
+    }
+    Ok(())
+}
+
+fn validate_canvas2d_dimensions(
+    width: u32,
+    height: u32,
+    field: &'static str,
+) -> Result<(), ValidationError> {
+    if width == 0 || height == 0 || width > MAX_CANVAS_2D_DIM || height > MAX_CANVAS_2D_DIM {
+        return Err(ValidationError::InvalidDimensions {
+            field,
+            width,
+            height,
+            max: MAX_CANVAS_2D_DIM,
+        });
+    }
+    Ok(())
+}
+
+fn validate_create_canvas2d(
+    page_id: u64,
+    canvas_id: u64,
+    width: u32,
+    height: u32,
+    format: ImagePixelFormat,
+) -> Result<(), ValidationError> {
+    check_non_zero_id(page_id, "page_id")?;
+    check_canvas_id(canvas_id)?;
+    validate_canvas2d_dimensions(width, height, "canvas2d")?;
+    let total_bytes = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|px| px.checked_mul(format.bytes_per_pixel()))
+        .ok_or(ValidationError::InvalidDimensions {
+            field: "canvas2d",
+            width,
+            height,
+            max: MAX_CANVAS_2D_DIM,
+        })?;
+    if total_bytes > MAX_CANVAS_2D_BYTES {
+        return Err(ValidationError::LengthExceeded {
+            field: "canvas2d.bytes",
+            len: total_bytes,
+            max: MAX_CANVAS_2D_BYTES,
+        });
+    }
+    Ok(())
+}
+
+fn validate_canvas2d_commit_ops(
+    page_id: u64,
+    canvas_id: u64,
+    generation: u64,
+    packed_ops: &[u8],
+    op_count: u32,
+) -> Result<(), ValidationError> {
+    validate_canvas2d_commit_ops_header(page_id, canvas_id, generation, packed_ops, op_count)?;
+    let ops = crate::packed_draw::decode_packed_draw_ops(packed_ops)?;
+    if ops.len() != op_count as usize {
+        return Err(ValidationError::InvalidValue {
+            field: "op_count",
+            reason: "declared op_count does not match packed_ops entry count",
+        });
+    }
+    Ok(())
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "validates every field of Canvas2DPutPixels without duplicating structs"
+)]
+fn validate_canvas2d_put_pixels(
+    page_id: u64,
+    canvas_id: u64,
+    x: u32,
+    y: u32,
+    width: u32,
+    height: u32,
+    format: ImagePixelFormat,
+    pixels: &[u8],
+) -> Result<(), ValidationError> {
+    check_non_zero_id(page_id, "page_id")?;
+    check_canvas_id(canvas_id)?;
+    validate_canvas2d_region(x, y, width, height, "canvas2d_put_pixels")?;
+    check_bounded_len(pixels.len(), "pixels", MAX_MESSAGE_BYTES)?;
+    let expected = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|px| px.checked_mul(format.bytes_per_pixel()))
+        .ok_or(ValidationError::InvalidDimensions {
+            field: "canvas2d_put_pixels",
+            width,
+            height,
+            max: MAX_CANVAS_2D_DIM,
+        })?;
+    if pixels.len() != expected {
+        return Err(ValidationError::ByteLengthMismatch {
+            field: "pixels",
+            expected,
+            actual: pixels.len(),
+        });
+    }
+    Ok(())
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "validates every field of Canvas2DReadbackRequest without duplicating structs"
+)]
+fn validate_canvas2d_readback_request(
+    page_id: u64,
+    request_id: u64,
+    canvas_id: u64,
+    x: u32,
+    y: u32,
+    width: u32,
+    height: u32,
+    format: ImagePixelFormat,
+) -> Result<(), ValidationError> {
+    check_non_zero_id(page_id, "page_id")?;
+    check_non_zero_id(request_id, "request_id")?;
+    check_canvas_id(canvas_id)?;
+    validate_canvas2d_region(x, y, width, height, "canvas2d_readback")?;
+    let expected = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|px| px.checked_mul(format.bytes_per_pixel()))
+        .ok_or(ValidationError::InvalidDimensions {
+            field: "canvas2d_readback",
+            width,
+            height,
+            max: MAX_CANVAS_2D_DIM,
+        })?;
+    check_bounded_len(expected, "canvas2d_readback.bytes", MAX_CANVAS_2D_BYTES)
+}
+
+fn validate_canvas2d_readback_reply(
+    page_id: u64,
+    request_id: u64,
+    ok: bool,
+    width: u32,
+    height: u32,
+    pixels: &[u8],
+    error: &str,
+) -> Result<(), ValidationError> {
+    check_non_zero_id(page_id, "page_id")?;
+    check_non_zero_id(request_id, "request_id")?;
+    check_bounded_len(error.len(), "error", MAX_ERROR_BYTES)?;
+    check_bounded_len(pixels.len(), "pixels", MAX_MESSAGE_BYTES)?;
+    if ok {
+        validate_canvas2d_dimensions(width, height, "canvas2d_readback")?;
+        let px_count = (width as usize).checked_mul(height as usize).ok_or(
+            ValidationError::InvalidDimensions {
+                field: "canvas2d_readback",
+                width,
+                height,
+                max: MAX_CANVAS_2D_DIM,
+            },
+        )?;
+        let expected_4 = px_count.checked_mul(4);
+        let expected_8 = px_count.checked_mul(8);
+        if Some(pixels.len()) != expected_4 && Some(pixels.len()) != expected_8 {
+            return Err(ValidationError::ByteLengthMismatch {
+                field: "pixels",
+                expected: expected_4.unwrap_or(usize::MAX),
+                actual: pixels.len(),
+            });
+        }
+        Ok(())
+    } else {
+        if !pixels.is_empty() {
+            return Err(ValidationError::InvalidValue {
+                field: "pixels",
+                reason: "failed Canvas2DReadbackReply must not carry pixel bytes",
+            });
+        }
+        if error.is_empty() {
+            return Err(ValidationError::EmptyField { field: "error" });
+        }
+        Ok(())
+    }
+}
+
+fn validate_canvas2d_region(
+    x: u32,
+    y: u32,
+    width: u32,
+    height: u32,
+    field: &'static str,
+) -> Result<(), ValidationError> {
+    validate_canvas2d_dimensions(width, height, field)?;
+    let max_end = u64::from(MAX_CANVAS_2D_DIM);
+    let end_x = u64::from(x) + u64::from(width);
+    let end_y = u64::from(y) + u64::from(height);
+    if end_x > max_end {
+        return Err(ValidationError::OutOfRange {
+            field: "canvas2d.x + width",
+            value: end_x,
+            min: 1,
+            max: max_end,
+        });
+    }
+    if end_y > max_end {
+        return Err(ValidationError::OutOfRange {
+            field: "canvas2d.y + height",
+            value: end_y,
+            min: 1,
+            max: max_end,
+        });
+    }
+    Ok(())
+}
+
 fn validate_hello(protocol_version: u32, max_message_bytes: u32) -> Result<(), ValidationError> {
     if protocol_version != PROTOCOL_VERSION {
         return Err(ValidationError::UnsupportedVersion {
@@ -1795,6 +2268,52 @@ fn validate_find_result(
         });
     }
     Ok(())
+}
+
+fn validate_media_append_ack(
+    player_id: u64,
+    request_id: u64,
+    duration_s: f64,
+    ready_state: u8,
+    buffered: &[(f64, f64)],
+    error_message: &str,
+) -> Result<(), ValidationError> {
+    check_non_zero_id(player_id, "player_id")?;
+    check_non_zero_id(request_id, "request_id")?;
+    check_finite_f64(duration_s, "duration_s")?;
+    if ready_state > 4 {
+        return Err(ValidationError::OutOfRange {
+            field: "ready_state",
+            value: u64::from(ready_state),
+            min: 0,
+            max: 4,
+        });
+    }
+    validate_buffered_ranges(buffered)?;
+    check_bounded_len(error_message.len(), "error_message", MAX_ERROR_BYTES)
+}
+
+fn validate_media_state_update(
+    player_id: u64,
+    current_time_s: f64,
+    duration_s: f64,
+    ready_state: u8,
+    buffered: &[(f64, f64)],
+    error_message: &str,
+) -> Result<(), ValidationError> {
+    check_non_zero_id(player_id, "player_id")?;
+    check_finite_f64(current_time_s, "current_time_s")?;
+    check_finite_f64(duration_s, "duration_s")?;
+    if ready_state > 4 {
+        return Err(ValidationError::OutOfRange {
+            field: "ready_state",
+            value: u64::from(ready_state),
+            min: 0,
+            max: 4,
+        });
+    }
+    validate_buffered_ranges(buffered)?;
+    check_bounded_len(error_message.len(), "error_message", MAX_ERROR_BYTES)
 }
 
 fn validate_buffered_ranges(ranges: &[(f64, f64)]) -> Result<(), ValidationError> {
