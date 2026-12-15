@@ -126,8 +126,8 @@ pub const MAX_CANVAS_2D_DIM: u32 = 8_192;
 /// Maximum backing byte size of a single Remote 2D Canvas (`64 MiB`).
 pub const MAX_CANVAS_2D_BYTES: usize = 64 * 1024 * 1024;
 
-/// Maximum number of simultaneously active Remote 2D Canvases per page (`128`).
-pub const MAX_CANVASES_PER_PAGE: usize = 128;
+/// Maximum number of simultaneously active Remote 2D Canvases per page (`2048`).
+pub const MAX_CANVASES_PER_PAGE: usize = 2048;
 
 /// Maximum number of retained compositing layers active on a single page (`4096`).
 pub const MAX_LAYERS_PER_PAGE: usize = 4096;

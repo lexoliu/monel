@@ -359,7 +359,7 @@ enum RenderCommand {
         pixels: Vec<u8>,
         format: PixelFormat,
         premultiplied: bool,
-        reply: mpsc::Sender<Result<(), RenderRuntimeError>>,
+        reply: Option<mpsc::Sender<Result<(), RenderRuntimeError>>>,
     },
     ReadbackCanvas2D {
         canvas_id: u64,
@@ -1060,11 +1060,43 @@ impl RenderRuntime {
             pixels,
             format,
             premultiplied,
-            reply: reply_tx,
+            reply: Some(reply_tx),
         })?;
         reply_rx
             .recv()
             .map_err(|_| RenderRuntimeError::RenderThreadStopped)?
+    }
+
+    /// Enqueues a sub-rectangle pixel upload into Remote 2D Canvas `canvas_id`
+    /// in strict FIFO order without blocking on a render-thread acknowledgement.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RenderRuntimeError::RenderThreadStopped`] if the render thread
+    /// has stopped.
+    #[allow(clippy::too_many_arguments)]
+    pub fn put_canvas_2d_pixels_async(
+        &self,
+        canvas_id: u64,
+        x: u32,
+        y: u32,
+        width: u32,
+        height: u32,
+        pixels: Vec<u8>,
+        format: PixelFormat,
+        premultiplied: bool,
+    ) -> Result<(), RenderRuntimeError> {
+        self.send_command(RenderCommand::PutCanvas2DPixels {
+            canvas_id,
+            x,
+            y,
+            width,
+            height,
+            pixels,
+            format,
+            premultiplied,
+            reply: None,
+        })
     }
 
     /// Performs a synchronous GPU staging readback of `[x..x+width, y..y+height]`
@@ -3365,7 +3397,15 @@ impl RenderWorker {
                         format,
                         premultiplied,
                     );
-                    let _ = reply.send(result);
+                    if let Some(tx) = reply {
+                        let _ = tx.send(result);
+                    } else if let Err(err) = result {
+                        tracing::warn!(
+                            canvas_id,
+                            error = %err,
+                            "async put_canvas_2d_pixels failed"
+                        );
+                    }
                 }
                 RenderCommand::ReadbackCanvas2D {
                     canvas_id,
@@ -22954,6 +22994,45 @@ mod tests {
 
         runtime.destroy_canvas_2d(canvas_id);
         assert!(!runtime.has_cached_image(canvas_image_id));
+    }
+
+    #[test]
+    fn remote_canvas_2d_put_pixels_async_preserves_fifo_order() {
+        let runtime = RenderRuntime::new().expect("create real Cherenkov RenderRuntime");
+        let canvas_id = 8_u64;
+        runtime
+            .create_canvas_2d(canvas_id, 16, 16, PixelFormat::Rgba8, ColorSpace::Srgb)
+            .expect("create Remote 2D Canvas");
+
+        let mut red_patch = vec![0_u8; 4 * 4 * 4];
+        for px in red_patch.as_chunks_mut::<4>().0 {
+            *px = [255, 0, 0, 255];
+        }
+        let mut yellow_patch = vec![0_u8; 4 * 4 * 4];
+        for px in yellow_patch.as_chunks_mut::<4>().0 {
+            *px = [255, 255, 0, 255];
+        }
+        runtime
+            .put_canvas_2d_pixels_async(canvas_id, 0, 0, 4, 4, red_patch, PixelFormat::Rgba8, true)
+            .expect("enqueue first async put_canvas_2d_pixels");
+        runtime
+            .put_canvas_2d_pixels_async(
+                canvas_id,
+                0,
+                0,
+                4,
+                4,
+                yellow_patch,
+                PixelFormat::Rgba8,
+                true,
+            )
+            .expect("enqueue second async put_canvas_2d_pixels");
+
+        let rb = runtime
+            .readback_canvas_2d(canvas_id, 0, 0, 4, 4, PixelFormat::Rgba8, false)
+            .expect("readback after async put_canvas_2d_pixels");
+        assert_eq!(&rb[0..4], &[255, 255, 0, 255]);
+        runtime.destroy_canvas_2d(canvas_id);
     }
 
     fn build_initial_retained_layer_commit(canvas_id: u64) -> super::RetainedLayerCommit {

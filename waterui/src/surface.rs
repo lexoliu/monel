@@ -313,6 +313,12 @@ impl SceneReplaySink {
 
     /// Enqueues a raw pixel sub-rectangle upload (`putImageData`) into a
     /// persistent Remote 2D Canvas.
+    ///
+    /// Superseded earlier `PutPixels` commands for the same `canvas_id` whose
+    /// rectangle is identical to or completely contained within `(x, y, width,
+    /// height)` after the most recent `Create`/`CommitOps`/`Readback`/`Destroy`
+    /// barrier are coalesced away so backlogged `putImageData` loops stay O(1)
+    /// per canvas while preserving exact FIFO semantics across barriers.
     #[allow(clippy::too_many_arguments)]
     pub fn put_canvas_2d_pixels(
         &self,
@@ -330,6 +336,7 @@ impl SceneReplaySink {
                 error!("scene replay mailbox mutex poisoned during put_canvas_2d_pixels");
                 return;
             };
+            coalesce_canvas_2d_put_pixels(&mut inner.canvas_2d, canvas_id, x, y, width, height);
             inner.canvas_2d.push_back(Canvas2DCommand::PutPixels {
                 canvas_id,
                 x,
@@ -1211,7 +1218,7 @@ impl MonelGpuSurface {
                     premultiplied,
                 } => {
                     mutated = true;
-                    if let Err(err) = runtime.put_canvas_2d_pixels(
+                    if let Err(err) = runtime.put_canvas_2d_pixels_async(
                         canvas_id,
                         x,
                         y,
@@ -1482,6 +1489,78 @@ impl MonelGpuSurface {
         }
         frame.queue().submit([encoder.finish()]);
     }
+}
+
+/// Removes earlier queued `PutPixels` commands for `canvas_id` after its most
+/// recent `Create`/`CommitOps`/`Readback`/`Destroy` barrier whenever the older
+/// destination rectangle is identical to or completely contained inside
+/// `(x, y, width, height)`.
+fn coalesce_canvas_2d_put_pixels(
+    queue: &mut VecDeque<Canvas2DCommand>,
+    canvas_id: u64,
+    x: u32,
+    y: u32,
+    width: u32,
+    height: u32,
+) {
+    let mut barrier_idx = None;
+    for (idx, cmd) in queue.iter().enumerate().rev() {
+        let is_barrier = match cmd {
+            Canvas2DCommand::Create { canvas_id: id, .. }
+            | Canvas2DCommand::CommitOps { canvas_id: id, .. }
+            | Canvas2DCommand::Readback { canvas_id: id, .. }
+            | Canvas2DCommand::Destroy { canvas_id: id } => *id == canvas_id,
+            Canvas2DCommand::PutPixels { .. } => false,
+        };
+        if is_barrier {
+            barrier_idx = Some(idx);
+            break;
+        }
+    }
+
+    let start_idx = barrier_idx.map_or(0, |idx| idx + 1);
+    let mut index = 0_usize;
+    queue.retain(|cmd| {
+        let keep = if index < start_idx {
+            true
+        } else {
+            !matches!(
+                cmd,
+                Canvas2DCommand::PutPixels {
+                    canvas_id: id,
+                    x: old_x,
+                    y: old_y,
+                    width: old_w,
+                    height: old_h,
+                    ..
+                } if *id == canvas_id
+                    && rect_contains_subrect(x, y, width, height, *old_x, *old_y, *old_w, *old_h)
+            )
+        };
+        index += 1;
+        keep
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+const fn rect_contains_subrect(
+    outer_x: u32,
+    outer_y: u32,
+    outer_w: u32,
+    outer_h: u32,
+    inner_x: u32,
+    inner_y: u32,
+    inner_w: u32,
+    inner_h: u32,
+) -> bool {
+    let outer_right = outer_x as u64 + outer_w as u64;
+    let outer_bottom = outer_y as u64 + outer_h as u64;
+    let inner_right = inner_x as u64 + inner_w as u64;
+    let inner_bottom = inner_y as u64 + inner_h as u64;
+    outer_x <= inner_x
+        && outer_y <= inner_y
+        && inner_right <= outer_right
+        && inner_bottom <= outer_bottom
 }
 
 /// Strips superseded `CommitOps` and `PutPixels` entries for `canvas_id` from
@@ -2442,5 +2521,137 @@ mod tests {
             [RetainedLayerOp::Destroy { layer_id: 1 }]
         ));
         assert_eq!(work.retained_commits[1].1.root_layers, Vec::<u64>::new());
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "verifies 500 back-to-back PutPixels coalesce cleanly across CommitOps and Readback barriers"
+    )]
+    fn put_canvas_2d_pixels_coalesces_500_updates_while_preserving_commit_and_readback_barriers() {
+        let sink = SceneReplaySink::new();
+        let canvas_a = 1_u64;
+        let canvas_b = 2_u64;
+
+        sink.create_canvas_2d(canvas_a, 50, 50, PixelFormat::Rgba8, ColorSpace::Srgb);
+        // Queue a smaller subrect followed by 500 full-canvas PutPixels -> all coalesce to 1!
+        sink.put_canvas_2d_pixels(
+            canvas_a,
+            10,
+            10,
+            10,
+            10,
+            vec![1; 10 * 10 * 4],
+            PixelFormat::Rgba8,
+            true,
+        );
+        for i in 1..=500_u32 {
+            let tag = u8::try_from(i % 251).expect("tag fits u8");
+            sink.put_canvas_2d_pixels(
+                canvas_a,
+                0,
+                0,
+                50,
+                50,
+                vec![tag; 50 * 50 * 4],
+                PixelFormat::Rgba8,
+                true,
+            );
+        }
+
+        // CommitOps barrier must protect the pre-draw PutPixels.
+        sink.commit_canvas_2d_ops(canvas_a, make_cached_image_scene(1, 50, 50), false);
+        sink.put_canvas_2d_pixels(
+            canvas_a,
+            0,
+            0,
+            50,
+            50,
+            vec![77; 50 * 50 * 4],
+            PixelFormat::Rgba8,
+            true,
+        );
+
+        // Readback barrier must protect the pre-readback PutPixels.
+        let _rx =
+            sink.request_canvas_2d_readback(canvas_a, 0, 0, 50, 50, PixelFormat::Rgba8, false);
+        sink.put_canvas_2d_pixels(
+            canvas_b,
+            0,
+            0,
+            8,
+            8,
+            vec![99; 8 * 8 * 4],
+            PixelFormat::Rgba8,
+            true,
+        );
+        for i in 1..=500_u32 {
+            let tag = u8::try_from((i + 7) % 251).expect("tag fits u8");
+            sink.put_canvas_2d_pixels(
+                canvas_a,
+                0,
+                0,
+                50,
+                50,
+                vec![tag; 50 * 50 * 4],
+                PixelFormat::Rgba8,
+                true,
+            );
+        }
+
+        let work = sink.take_pending_updates(0, (50, 50));
+        // Expected FIFO:
+        // 0: Create(A)
+        // 1: PutPixels(A, tag=500%251=249)
+        // 2: CommitOps(A)
+        // 3: PutPixels(A, tag=77)
+        // 4: Readback(A)
+        // 5: PutPixels(B, tag=99)
+        // 6: PutPixels(A, tag=507%251=5)
+        assert_eq!(work.canvas_2d.len(), 7);
+        assert!(matches!(
+            work.canvas_2d[0],
+            Canvas2DCommand::Create { canvas_id: 1, .. }
+        ));
+        assert!(matches!(
+            &work.canvas_2d[1],
+            Canvas2DCommand::PutPixels {
+                canvas_id: 1,
+                pixels,
+                ..
+            } if pixels[0] == 249
+        ));
+        assert!(matches!(
+            work.canvas_2d[2],
+            Canvas2DCommand::CommitOps { canvas_id: 1, .. }
+        ));
+        assert!(matches!(
+            &work.canvas_2d[3],
+            Canvas2DCommand::PutPixels {
+                canvas_id: 1,
+                pixels,
+                ..
+            } if pixels[0] == 77
+        ));
+        assert!(matches!(
+            work.canvas_2d[4],
+            Canvas2DCommand::Readback { canvas_id: 1, .. }
+        ));
+        assert!(matches!(
+            &work.canvas_2d[5],
+            Canvas2DCommand::PutPixels {
+                canvas_id: 2,
+                pixels,
+                ..
+            } if pixels[0] == 99
+        ));
+        assert!(matches!(
+            &work.canvas_2d[6],
+            Canvas2DCommand::PutPixels {
+                canvas_id: 1,
+                pixels,
+                ..
+            } if pixels[0] == 5
+        ));
     }
 }
