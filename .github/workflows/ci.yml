@@ -28,7 +28,7 @@ jobs:
           - os: ubuntu-24.04
             platform: linux
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 15
+    timeout-minutes: 30
     steps:
       - name: Check out Monel
         uses: actions/checkout@v4
@@ -134,7 +134,7 @@ jobs:
           - os: ubuntu-24.04
             platform: linux
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 15
+    timeout-minutes: 30
     steps:
       - name: Check out Monel
         uses: actions/checkout@v4

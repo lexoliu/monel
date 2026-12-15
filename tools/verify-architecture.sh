@@ -239,11 +239,23 @@ for pid in $tree_pids; do
     wait "$pid"
 done
 
-# Build-time embedder binary audit (AGENTS.md): verify memory-safe `monel`
-# embedder artifact links zero C/C++/WebKit/Cherenkov/Vello/Skia/Cairo/Soup/Curl symbols.
+# Build-time embedder binary audit (AGENTS.md): build all Process-1 safe crates in
+# one Cargo invocation so feature unification is shared, then verify zero forbidden
+# C/C++/WebKit/Vello/Skia/Cairo/Soup/Curl symbols.
+build_messages=$(mktemp)
+trap 'rm -f "$metadata_file" "$build_messages"' EXIT HUP INT TERM
+cargo build \
+    -p monel \
+    -p monel-engine \
+    -p monel-ipc \
+    -p monel-sandbox \
+    -p monel-waterui \
+    -p monel-browser-app \
+    --manifest-path "$repository_root/Cargo.toml" \
+    --message-format=json >"$build_messages"
+
 monel_rlib=$(
-    cargo build -p monel --manifest-path "$repository_root/Cargo.toml" --message-format=json \
-    | jq -r 'select(.reason == "compiler-artifact" and .target.name == "monel") | .filenames[] | select(endswith(".rlib"))' \
+    jq -r 'select(.reason == "compiler-artifact" and .target.name == "monel") | .filenames[] | select(endswith(".rlib"))' "$build_messages" \
     | tail -n 1
 )
 if [ -z "$monel_rlib" ] || [ ! -f "$monel_rlib" ]; then
@@ -258,8 +270,7 @@ fi
 
 for safe_crate in monel-engine monel-ipc monel-sandbox monel-waterui monel-browser-app; do
     artifact=$(
-        cargo build -p "$safe_crate" --manifest-path "$repository_root/Cargo.toml" --message-format=json \
-        | jq -r --arg name "$safe_crate" 'select(.reason == "compiler-artifact" and .package_id != null and (.target.name == $name or .target.name == ($name | gsub("-"; "_")))) | .filenames[] | select(endswith(".rlib") or (contains(".") | not))' \
+        jq -r --arg name "$safe_crate" 'select(.reason == "compiler-artifact" and .package_id != null and (.target.name == $name or .target.name == ($name | gsub("-"; "_")))) | .filenames[] | select(endswith(".rlib") or (contains(".") | not))' "$build_messages" \
         | tail -n 1
     )
     if [ -z "$artifact" ] || [ ! -f "$artifact" ]; then
