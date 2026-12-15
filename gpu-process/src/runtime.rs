@@ -4,6 +4,7 @@
 #[cfg(target_os = "macos")]
 use std::sync::atomic::AtomicU64;
 use std::{
+    borrow::Cow,
     collections::{HashMap, HashSet, VecDeque},
     num::{NonZeroU32, NonZeroUsize},
     sync::{
@@ -44,8 +45,8 @@ use crate::{
     renderer::{PageTexture, RenderSize},
     scene::{
         ColorSpace, ExternalImage, FilterImageSource, FilteredImage, ImageFilterNode,
-        ImageFilterOperation, NativeImageDescriptor, PixelFormat, PositionedGlyph, Rgba8,
-        SceneBlend, SceneOp, SceneProgram, SceneShape, SceneSubmission, VariationSetting,
+        ImageFilterOperation, NativeImageDescriptor, PageExtent, PixelFormat, PositionedGlyph,
+        Rgba8, SceneBlend, SceneOp, SceneProgram, SceneShape, SceneSubmission, VariationSetting,
         similarity_transform_scale_rotation,
     },
 };
@@ -4507,6 +4508,7 @@ impl RenderWorker {
     fn collect_retained_layer_blur_map(
         &mut self,
         storage_space: BlendSpace,
+        effective_scale: f32,
     ) -> HashMap<u32, FilterId> {
         let mut blur_sigmas = Vec::new();
         for node in self.retained_layers.nodes.values() {
@@ -4514,7 +4516,10 @@ impl RenderWorker {
                 && sigma.is_finite()
                 && sigma > 0.0
             {
-                blur_sigmas.push(sigma);
+                let scaled_sigma = sigma * effective_scale;
+                if scaled_sigma.is_finite() && scaled_sigma > 0.0 {
+                    blur_sigmas.push(scaled_sigma);
+                }
             }
         }
         let mut blur_map = HashMap::new();
@@ -4577,7 +4582,6 @@ impl RenderWorker {
                 target_format,
                 output_space,
                 effective_scale,
-                max_dim,
             )
         {
             #[cfg(test)]
@@ -4598,7 +4602,6 @@ impl RenderWorker {
             output_space,
             storage_space,
             effective_scale,
-            max_dim,
         )
     }
 
@@ -4611,9 +4614,8 @@ impl RenderWorker {
         output_space: ColorSpace,
         storage_space: BlendSpace,
         effective_scale: f32,
-        max_dim: u32,
     ) -> Result<(), RenderRuntimeError> {
-        let blur_map = self.collect_retained_layer_blur_map(storage_space);
+        let blur_map = self.collect_retained_layer_blur_map(storage_space, effective_scale);
         let dims = (target_size.width.get(), target_size.height.get());
         let cached = Self::acquire_surface(
             &self.engine,
@@ -4675,7 +4677,6 @@ impl RenderWorker {
                     &[],
                     root_transform,
                     effective_scale,
-                    max_dim,
                     layer_source_kind,
                     &mut visited,
                     &mut ctx,
@@ -4712,7 +4713,6 @@ impl RenderWorker {
         target_format: PixelFormat,
         output_space: ColorSpace,
         scale: f32,
-        max_dim: u32,
     ) -> bool {
         if !target
             .usage()
@@ -4745,8 +4745,6 @@ impl RenderWorker {
                 root_transform,
                 target_rect,
                 1.0,
-                scale,
-                max_dim,
                 target_rect,
                 target_size,
                 target_format,
@@ -4808,7 +4806,7 @@ impl RenderWorker {
         target_format: PixelFormat,
         default_wgpu_fmt: wgpu::TextureFormat,
         current_frame: u64,
-    ) -> Vec<(u64, Arc<SceneSubmission>, u32, u32, bool)> {
+    ) -> Vec<(u64, Arc<SceneSubmission>, f64, f64, u32, u32, bool)> {
         let mut work = Vec::new();
         let mut stack: Vec<u64> = self.retained_layers.root_layers.clone();
         let mut visited = HashSet::new();
@@ -4836,13 +4834,23 @@ impl RenderWorker {
             else {
                 continue;
             };
+            let Some((logical_w, logical_h)) =
+                retained_picture_logical_size(*content_size, node.properties.bounds)
+            else {
+                continue;
+            };
             let Some((phys_w, phys_h)) =
                 retained_picture_phys_size(*content_size, node.properties.bounds, scale, max_dim)
             else {
                 continue;
             };
-            if try_extract_passthrough_cached_image(submission, phys_w, phys_h, &self.cached_images)
-                .is_some()
+            if try_extract_passthrough_cached_image(
+                submission,
+                logical_w,
+                logical_h,
+                &self.cached_images,
+            )
+            .is_some()
             {
                 node.content_dirty = false;
                 if node.cached_texture.is_some() {
@@ -4865,6 +4873,8 @@ impl RenderWorker {
                 work.push((
                     layer_id,
                     Arc::clone(submission),
+                    logical_w,
+                    logical_h,
                     phys_w,
                     phys_h,
                     use_sdr_direct,
@@ -4904,7 +4914,7 @@ impl RenderWorker {
             current_frame,
         );
 
-        for (layer_id, submission, phys_w, phys_h, use_sdr_direct) in work {
+        for (layer_id, submission, logical_w, logical_h, phys_w, phys_h, use_sdr_direct) in work {
             let (wgpu_fmt, layer_fmt, layer_space) = if use_sdr_direct {
                 (
                     wgpu::TextureFormat::Rgba8Unorm,
@@ -4936,8 +4946,15 @@ impl RenderWorker {
                     false,
                 ),
             };
-            self.render_submission(
+            let scaled_submission = scale_submission_for_retained_layer(
                 &submission,
+                logical_w,
+                logical_h,
+                phys_w,
+                phys_h,
+            );
+            self.render_submission(
+                &scaled_submission,
                 texture.texture(),
                 size,
                 layer_fmt,
@@ -10688,12 +10705,7 @@ struct PassthroughCachedImage {
     nearest: bool,
 }
 
-fn retained_picture_phys_size(
-    content_size: [u32; 2],
-    bounds: Rect,
-    scale: f32,
-    max_dim: u32,
-) -> Option<(u32, u32)> {
+fn retained_picture_logical_size(content_size: [u32; 2], bounds: Rect) -> Option<(f64, f64)> {
     let logical_w = if content_size[0] > 0 {
         f64::from(content_size[0])
     } else {
@@ -10704,9 +10716,19 @@ fn retained_picture_phys_size(
     } else {
         bounds.height()
     };
-    if logical_w <= 0.0 || logical_h <= 0.0 {
+    if !logical_w.is_finite() || !logical_h.is_finite() || logical_w <= 0.0 || logical_h <= 0.0 {
         return None;
     }
+    Some((logical_w, logical_h))
+}
+
+fn retained_picture_phys_size(
+    content_size: [u32; 2],
+    bounds: Rect,
+    scale: f32,
+    max_dim: u32,
+) -> Option<(u32, u32)> {
+    let (logical_w, logical_h) = retained_picture_logical_size(content_size, bounds)?;
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     let phys_w = (logical_w * f64::from(scale))
         .round()
@@ -10718,10 +10740,64 @@ fn retained_picture_phys_size(
     Some((phys_w, phys_h))
 }
 
-fn try_extract_passthrough_cached_image(
+fn scale_group_blur_sigmas_in_place(ops: &mut [SceneOp], sigma_scale: f32) {
+    for op in ops {
+        match op {
+            SceneOp::Group {
+                blur_sigma,
+                children,
+                ..
+            } => {
+                if let Some(sigma) = blur_sigma {
+                    *sigma *= sigma_scale;
+                }
+                scale_group_blur_sigmas_in_place(children, sigma_scale);
+            }
+            SceneOp::Clip { children, .. }
+            | SceneOp::Transform { children, .. }
+            | SceneOp::ImageMask { children, .. } => {
+                scale_group_blur_sigmas_in_place(children, sigma_scale);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn scale_submission_for_retained_layer(
     submission: &SceneSubmission,
+    logical_w: f64,
+    logical_h: f64,
     phys_w: u32,
     phys_h: u32,
+) -> Cow<'_, SceneSubmission> {
+    let sx = f64::from(phys_w) / logical_w;
+    let sy = f64::from(phys_h) / logical_h;
+    if (sx - 1.0).abs() <= 1e-6 && (sy - 1.0).abs() <= 1e-6 {
+        return Cow::Borrowed(submission);
+    }
+    let mut children = submission.program.ops.clone();
+    #[allow(clippy::cast_possible_truncation)]
+    let sigma_scale = (sx.hypot(sy) / std::f64::consts::SQRT_2) as f32;
+    if sigma_scale.is_finite() && sigma_scale > 0.0 && (sigma_scale - 1.0).abs() > 1e-6 {
+        scale_group_blur_sigmas_in_place(&mut children, sigma_scale);
+    }
+    let extent = PageExtent::new(f64::from(phys_w), f64::from(phys_h)).unwrap_or(submission.extent);
+    Cow::Owned(SceneSubmission {
+        extent,
+        program: SceneProgram {
+            ops: vec![SceneOp::Transform {
+                transform: Affine::scale_non_uniform(sx, sy),
+                children,
+            }],
+        },
+        filtered_images: submission.filtered_images.clone(),
+    })
+}
+
+fn try_extract_passthrough_cached_image(
+    submission: &SceneSubmission,
+    logical_w: f64,
+    logical_h: f64,
     cached_images: &CachedImageCache,
 ) -> Option<PassthroughCachedImage> {
     if !submission.filtered_images.is_empty() {
@@ -10730,7 +10806,7 @@ fn try_extract_passthrough_cached_image(
     let mut ops = submission.program.ops.as_slice();
     let mut active_transform = Affine::IDENTITY;
     let mut active_alpha = 1.0_f32;
-    let mut active_clip = Rect::new(0.0, 0.0, f64::from(phys_w), f64::from(phys_h));
+    let mut active_clip = Rect::new(0.0, 0.0, logical_w, logical_h);
 
     loop {
         if ops.len() != 1 {
@@ -10913,8 +10989,6 @@ fn collect_retained_picture_direct_blit(
     layer_to_device: Affine,
     node_clip: Rect,
     effective_alpha: f32,
-    scale: f32,
-    max_dim: u32,
     target_rect: Rect,
     target_size: RenderSize,
     target_format: PixelFormat,
@@ -10948,13 +11022,12 @@ fn collect_retained_picture_direct_blit(
             effective_alpha,
         );
     }
-    let Some((phys_w, phys_h)) =
-        retained_picture_phys_size(content_size, local_bounds, scale, max_dim)
+    let Some((logical_w, logical_h)) = retained_picture_logical_size(content_size, local_bounds)
     else {
         return Some(());
     };
     let Some(passthrough) =
-        try_extract_passthrough_cached_image(submission, phys_w, phys_h, cached_images)
+        try_extract_passthrough_cached_image(submission, logical_w, logical_h, cached_images)
     else {
         return Some(());
     };
@@ -10962,8 +11035,8 @@ fn collect_retained_picture_direct_blit(
     let (pipeline, opaque_src) =
         select_retained_blit_pipeline(target_format, output_space, blit.source_kind)?;
     let pic_to_local = Affine::scale_non_uniform(
-        local_bounds.width() / f64::from(phys_w),
-        local_bounds.height() / f64::from(phys_h),
+        local_bounds.width() / logical_w,
+        local_bounds.height() / logical_h,
     );
     let pic_to_device = layer_to_device * pic_to_local;
     let image_to_device = pic_to_device * passthrough.image_to_picture;
@@ -11054,8 +11127,6 @@ fn collect_retained_direct_blit_content(
     layer_to_device: Affine,
     node_clip: Rect,
     effective_alpha: f32,
-    scale: f32,
-    max_dim: u32,
     target_rect: Rect,
     target_size: RenderSize,
     target_format: PixelFormat,
@@ -11080,8 +11151,6 @@ fn collect_retained_direct_blit_content(
             layer_to_device,
             node_clip,
             effective_alpha,
-            scale,
-            max_dim,
             target_rect,
             target_size,
             target_format,
@@ -11154,8 +11223,6 @@ fn collect_retained_direct_blit_node(
     parent_to_device: Affine,
     active_clip: Rect,
     parent_alpha: f32,
-    scale: f32,
-    max_dim: u32,
     target_rect: Rect,
     target_size: RenderSize,
     target_format: PixelFormat,
@@ -11222,8 +11289,6 @@ fn collect_retained_direct_blit_node(
         layer_to_device,
         node_clip,
         effective_alpha,
-        scale,
-        max_dim,
         target_rect,
         target_size,
         target_format,
@@ -11239,8 +11304,6 @@ fn collect_retained_direct_blit_node(
             child_to_device,
             node_clip,
             effective_alpha,
-            scale,
-            max_dim,
             target_rect,
             target_size,
             target_format,
@@ -11262,7 +11325,6 @@ fn emit_retained_layer_node(
     parent_clips: &[SceneShape],
     parent_to_device: Affine,
     scale: f32,
-    max_dim: u32,
     layer_source_kind: u32,
     visited: &mut HashSet<u64>,
     ctx: &mut LoweringContext<'_>,
@@ -11306,6 +11368,8 @@ fn emit_retained_layer_node(
     };
     let blur_sigma = props
         .blur_sigma
+        .filter(|sigma| sigma.is_finite() && *sigma > 0.0)
+        .map(|sigma| sigma * scale)
         .filter(|sigma| sigma.is_finite() && *sigma > 0.0);
 
     let mut sorted_children = node.children.clone();
@@ -11335,8 +11399,6 @@ fn emit_retained_layer_node(
                 node,
                 local_bounds,
                 layer_to_device,
-                scale,
-                max_dim,
                 layer_source_kind,
                 surface,
                 tx,
@@ -11354,7 +11416,6 @@ fn emit_retained_layer_node(
                     &[],
                     child_to_device,
                     scale,
-                    max_dim,
                     layer_source_kind,
                     visited,
                     ctx,
@@ -11552,8 +11613,6 @@ fn emit_retained_layer_content(
     node: &RetainedLayerNode,
     local_bounds: Rect,
     layer_to_device: Affine,
-    scale: f32,
-    max_dim: u32,
     layer_source_kind: u32,
     surface: &Surface<Gpu>,
     tx: &mut cherenkov::Transaction<'_, Gpu>,
@@ -11592,18 +11651,18 @@ fn emit_retained_layer_content(
                     ctx,
                     nested,
                 );
-            } else if let Some((phys_w, phys_h)) =
-                retained_picture_phys_size(*content_size, local_bounds, scale, max_dim)
+            } else if let Some((logical_w, logical_h)) =
+                retained_picture_logical_size(*content_size, local_bounds)
                 && let Some(passthrough) = try_extract_passthrough_cached_image(
                     submission,
-                    phys_w,
-                    phys_h,
+                    logical_w,
+                    logical_h,
                     ctx.cached_images,
                 )
             {
                 let pic_to_local = Affine::scale_non_uniform(
-                    local_bounds.width() / f64::from(phys_w),
-                    local_bounds.height() / f64::from(phys_h),
+                    local_bounds.width() / logical_w,
+                    local_bounds.height() / logical_h,
                 );
                 let pic_to_device = layer_to_device * pic_to_local;
                 let passthrough_clip =
@@ -24391,6 +24450,300 @@ mod tests {
             .expect("readback after Rgba16F retained layer render");
         assert_eq!(rb, vec![0, 255, 0, 255]);
 
+        runtime.clear_retained_layers();
+        runtime.destroy_canvas_2d(canvas_id);
+    }
+
+    #[test]
+    fn retained_layers_retina_scale_2x_fills_viewport_and_aligns_children() {
+        use std::sync::Arc;
+
+        use super::{
+            RetainedLayerCommit, RetainedLayerContent, RetainedLayerOp, RetainedLayerProps,
+            canvas_2d_image_id,
+        };
+        use crate::scene::{CachedImageDraw, Transform2d};
+
+        let Ok(runtime) = RenderRuntime::new() else {
+            return;
+        };
+
+        // Logical 160x120 root Picture layer with distinct colors in all 4 quadrants.
+        let mut root_scene = CherenkovScene::new(PageExtent::new(160.0, 120.0).expect("extent"));
+        // Top-left (0..80, 0..60): red
+        root_scene.fill_rect_with_color(
+            Rect::new(0.0, 0.0, 80.0, 60.0),
+            Rgba8 {
+                red: 255,
+                green: 0,
+                blue: 0,
+                alpha: 255,
+            },
+        );
+        // Top-right (80..160, 0..60): green
+        root_scene.fill_rect_with_color(
+            Rect::new(80.0, 0.0, 160.0, 60.0),
+            Rgba8 {
+                red: 0,
+                green: 255,
+                blue: 0,
+                alpha: 255,
+            },
+        );
+        // Bottom-left (0..80, 60..120): blue
+        root_scene.fill_rect_with_color(
+            Rect::new(0.0, 60.0, 80.0, 120.0),
+            Rgba8 {
+                red: 0,
+                green: 0,
+                blue: 255,
+                alpha: 255,
+            },
+        );
+        // Bottom-right (80..160, 60..120): yellow
+        root_scene.fill_rect_with_color(
+            Rect::new(80.0, 60.0, 160.0, 120.0),
+            Rgba8 {
+                red: 255,
+                green: 255,
+                blue: 0,
+                alpha: 255,
+            },
+        );
+        let root_submission = Arc::new(root_scene.finish_submission());
+
+        // Positioned composited child Picture layer at logical (100, 70), size 40x30:
+        // left half cyan, right half magenta — verifies child content fills its full 80x60
+        // physical bounds rather than shrinking to its top-left 40x30 corner.
+        let mut child_scene = CherenkovScene::new(PageExtent::new(40.0, 30.0).expect("extent"));
+        child_scene.fill_rect_with_color(
+            Rect::new(0.0, 0.0, 20.0, 30.0),
+            Rgba8 {
+                red: 0,
+                green: 255,
+                blue: 255,
+                alpha: 255,
+            },
+        );
+        child_scene.fill_rect_with_color(
+            Rect::new(20.0, 0.0, 40.0, 30.0),
+            Rgba8 {
+                red: 255,
+                green: 0,
+                blue: 255,
+                alpha: 255,
+            },
+        );
+        let child_submission = Arc::new(child_scene.finish_submission());
+
+        // Single-CachedImage passthrough child Picture layer at logical (10, 70), size 40x30:
+        // filled with solid white via Remote 2D Canvas so try_extract_passthrough_cached_image
+        // takes the zero-copy path.
+        let canvas_id = 777;
+        runtime
+            .create_canvas_2d(canvas_id, 40, 30, PixelFormat::Rgba8, ColorSpace::Srgb)
+            .expect("create passthrough canvas");
+        let mut canvas_scene = CherenkovScene::new(PageExtent::new(40.0, 30.0).expect("extent"));
+        canvas_scene.fill_rect_with_color(
+            Rect::new(0.0, 0.0, 40.0, 30.0),
+            Rgba8 {
+                red: 255,
+                green: 255,
+                blue: 255,
+                alpha: 255,
+            },
+        );
+        runtime
+            .commit_canvas_2d_ops(canvas_id, &canvas_scene.finish_submission(), true)
+            .expect("commit passthrough canvas");
+
+        let mut pass_scene = CherenkovScene::new(PageExtent::new(40.0, 30.0).expect("extent"));
+        pass_scene.draw_cached_image(CachedImageDraw {
+            image_id: canvas_2d_image_id(canvas_id),
+            destination: Rect::new(0.0, 0.0, 40.0, 30.0),
+            image_transform: Transform2d {
+                a: 1.0,
+                b: 0.0,
+                c: 0.0,
+                d: 1.0,
+                e: 0.0,
+                f: 0.0,
+            },
+            interpolation_quality: 1,
+            composite_operator: 2,
+            blend_mode: 1,
+            is_opaque: true,
+        });
+        let pass_submission = Arc::new(pass_scene.finish_submission());
+
+        runtime
+            .apply_retained_layer_commit(&RetainedLayerCommit {
+                viewport_width: 160,
+                viewport_height: 120,
+                scale: 2.0,
+                root_layers: vec![1],
+                mutations: vec![
+                    RetainedLayerOp::Create {
+                        layer_id: 1,
+                        parent_id: None,
+                        properties: RetainedLayerProps {
+                            bounds: Rect::new(0.0, 0.0, 160.0, 120.0),
+                            ..RetainedLayerProps::default()
+                        },
+                    },
+                    RetainedLayerOp::UpdateContent {
+                        layer_id: 1,
+                        content: RetainedLayerContent::Picture {
+                            submission: root_submission,
+                            content_size: [160, 120],
+                        },
+                    },
+                    RetainedLayerOp::Create {
+                        layer_id: 2,
+                        parent_id: Some(1),
+                        properties: RetainedLayerProps {
+                            bounds: Rect::new(100.0, 70.0, 140.0, 100.0),
+                            ..RetainedLayerProps::default()
+                        },
+                    },
+                    RetainedLayerOp::UpdateContent {
+                        layer_id: 2,
+                        content: RetainedLayerContent::Picture {
+                            submission: child_submission,
+                            content_size: [40, 30],
+                        },
+                    },
+                    RetainedLayerOp::Create {
+                        layer_id: 3,
+                        parent_id: Some(1),
+                        properties: RetainedLayerProps {
+                            bounds: Rect::new(10.0, 70.0, 50.0, 100.0),
+                            ..RetainedLayerProps::default()
+                        },
+                    },
+                    RetainedLayerOp::UpdateContent {
+                        layer_id: 3,
+                        content: RetainedLayerContent::Picture {
+                            submission: pass_submission,
+                            content_size: [40, 30],
+                        },
+                    },
+                ],
+            })
+            .expect("apply 2x retained commit");
+
+        // First render at 1x to also verify dynamic 1.0 -> 2.0 HiDPI scale switching
+        // re-rasterizes cached layer textures without requiring a new content commit.
+        let target_1x = PageTexture::new_with_format(
+            runtime.device(),
+            RenderSize {
+                width: NonZeroU32::new(160).expect("nonzero"),
+                height: NonZeroU32::new(120).expect("nonzero"),
+            },
+            Some("retina_test_1x"),
+            wgpu::TextureFormat::Rgba16Float,
+        );
+        runtime
+            .render_retained_layers(
+                &target_1x,
+                PixelFormat::Rgba16F,
+                ColorSpace::LinearDisplayP3,
+                1.0,
+            )
+            .expect("render 1x");
+
+        let target_2x = PageTexture::new_with_format(
+            runtime.device(),
+            RenderSize {
+                width: NonZeroU32::new(320).expect("nonzero"),
+                height: NonZeroU32::new(240).expect("nonzero"),
+            },
+            Some("retina_test_2x"),
+            wgpu::TextureFormat::Rgba16Float,
+        );
+
+        let verify_2x_pixels = |pixels: &[[f32; 4]], label: &str| {
+            let at = |x: usize, y: usize| pixels[y * 320 + x];
+            // Note: sRGB primaries converted into LinearDisplayP3 have small off-diagonal
+            // components (e.g. sRGB pure green -> Display-P3 ~ [0.177, 0.967, 0.072]).
+            // Root top-left (red): physical (20, 20)
+            let tl = at(20, 20);
+            assert!(
+                tl[0] > 0.7 && tl[1] < 0.1 && tl[2] < 0.1 && tl[3] > 0.95,
+                "{label}: expected red in top-left quadrant, got {tl:?}"
+            );
+            // Root top-right (green): physical (300, 20) — beyond x=160!
+            let tr = at(300, 20);
+            assert!(
+                tr[1] > 0.85 && tr[0] < 0.25 && tr[2] < 0.15 && tr[3] > 0.95,
+                "{label}: expected green in top-right quadrant at (300,20), got {tr:?}"
+            );
+            // Root bottom-left (blue): physical (140, 220) — beyond y=120!
+            let bl = at(140, 220);
+            assert!(
+                bl[2] > 0.85 && bl[0] < 0.1 && bl[1] < 0.1 && bl[3] > 0.95,
+                "{label}: expected blue in bottom-left quadrant at (140,220), got {bl:?}"
+            );
+            // Root bottom-right (yellow): physical (300, 220) — previously completely blank!
+            let br = at(300, 220);
+            assert!(
+                br[0] > 0.85 && br[1] > 0.85 && br[2] < 0.15 && br[3] > 0.95,
+                "{label}: expected yellow in bottom-right quadrant at (300,220), got {br:?}"
+            );
+            // Positioned child Picture at logical (100..140, 70..100) => physical (200..280, 140..200).
+            // Left half cyan at (220, 185); right half magenta at (260, 185) — bottom-right of child!
+            let child_l = at(220, 185);
+            assert!(
+                child_l[0] < 0.25 && child_l[1] > 0.85 && child_l[2] > 0.85 && child_l[3] > 0.95,
+                "{label}: expected cyan in child Picture left half at (220,185), got {child_l:?}"
+            );
+            let child_r = at(260, 185);
+            assert!(
+                child_r[0] > 0.7 && child_r[1] < 0.15 && child_r[2] > 0.85 && child_r[3] > 0.95,
+                "{label}: expected magenta in child Picture right half at (260,185), got {child_r:?}"
+            );
+            // Passthrough CachedImage child at logical (10..50, 70..100) => physical (20..100, 140..200).
+            // Check bottom-right interior at (90, 190) — previously shrank to (20..60, 140..170)!
+            let pass_br = at(90, 190);
+            assert!(
+                pass_br[0] > 0.85 && pass_br[1] > 0.85 && pass_br[2] > 0.85 && pass_br[3] > 0.95,
+                "{label}: expected white in passthrough child bottom-right at (90,190), got {pass_br:?}"
+            );
+        };
+
+        // 1) Fast direct-blit retained compositor path at 2x Retina.
+        runtime.set_force_cherenkov_retained_for_test(false);
+        let direct_before = runtime.retained_direct_blit_count_for_test();
+        runtime
+            .render_retained_layers(
+                &target_2x,
+                PixelFormat::Rgba16F,
+                ColorSpace::LinearDisplayP3,
+                2.0,
+            )
+            .expect("render 2x direct-blit");
+        assert_eq!(
+            runtime.retained_direct_blit_count_for_test(),
+            direct_before + 1,
+            "expected 2x retained render to use direct-blit fast path"
+        );
+        let direct_pixels = readback_rgba16f(runtime.device(), runtime.queue(), &target_2x);
+        verify_2x_pixels(&direct_pixels, "direct_2x");
+
+        // 2) Full Cherenkov Surface<Gpu> compositor fallback path at 2x Retina.
+        runtime.set_force_cherenkov_retained_for_test(true);
+        runtime
+            .render_retained_layers(
+                &target_2x,
+                PixelFormat::Rgba16F,
+                ColorSpace::LinearDisplayP3,
+                2.0,
+            )
+            .expect("render 2x cherenkov fallback");
+        let cherenkov_pixels = readback_rgba16f(runtime.device(), runtime.queue(), &target_2x);
+        verify_2x_pixels(&cherenkov_pixels, "cherenkov_2x");
+
+        runtime.set_force_cherenkov_retained_for_test(false);
         runtime.clear_retained_layers();
         runtime.destroy_canvas_2d(canvas_id);
     }
