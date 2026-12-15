@@ -10102,9 +10102,11 @@ fn lower_ops_into_layer(
                             ctx.producers.push(producer);
                         },
                     );
+                    index += 1;
                     continue;
                 }
                 let Some(cherenkov_id) = ctx.cached_images.get_id(*image_id) else {
+                    index += 1;
                     continue;
                 };
                 let paint = Paint::Image(ImagePattern {
@@ -23942,5 +23944,147 @@ mod tests {
 
         runtime.clear_retained_layers();
         runtime.unregister_cached_image(video_image_id);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn mixed_picture_with_remote_canvas_gpu_texture_renders_rgba16f_linear_p3() {
+        use std::sync::Arc;
+
+        use super::{
+            RetainedLayerCommit, RetainedLayerContent, RetainedLayerOp, RetainedLayerProps,
+            canvas_2d_image_id,
+        };
+        use crate::scene::{CachedImageDraw, Transform2d};
+
+        let runtime = RenderRuntime::new().expect("create real Cherenkov RenderRuntime");
+        let canvas_id = 77_u64;
+        runtime
+            .create_canvas_2d(canvas_id, 64, 64, PixelFormat::Rgba8, ColorSpace::Srgb)
+            .expect("create remote canvas 2d");
+
+        let mut canvas_scene = CherenkovScene::new(PageExtent::new(64.0, 64.0).expect("extent"));
+        canvas_scene.fill_rect_with_color(
+            Rect::new(0.0, 0.0, 32.0, 32.0),
+            Rgba8 {
+                red: 255,
+                green: 0,
+                blue: 0,
+                alpha: 255,
+            },
+        );
+        runtime
+            .commit_canvas_2d_ops(canvas_id, &canvas_scene.finish_submission(), true)
+            .expect("commit canvas ops");
+
+        // Build a mixed Picture layer (background FillRect + Remote Canvas2D GpuTexture)
+        // rendered into an Rgba16F / LinearDisplayP3 target — the exact MonelGpuSurface path
+        // that executes `lower_ops_into_layer` on `SceneOp::CachedImage` with `GpuTexture`.
+        let mut page = CherenkovScene::new(PageExtent::new(128.0, 128.0).expect("extent"));
+        page.fill_rect_with_color(
+            Rect::new(0.0, 0.0, 128.0, 128.0),
+            Rgba8 {
+                red: 0,
+                green: 0,
+                blue: 255,
+                alpha: 255,
+            },
+        );
+        page.draw_cached_image(CachedImageDraw {
+            image_id: canvas_2d_image_id(canvas_id),
+            destination: Rect::new(16.0, 16.0, 80.0, 80.0),
+            image_transform: Transform2d {
+                a: 1.0,
+                b: 0.0,
+                c: 0.0,
+                d: 1.0,
+                e: 16.0,
+                f: 16.0,
+            },
+            interpolation_quality: 1,
+            composite_operator: 2,
+            blend_mode: 1,
+            is_opaque: false,
+        });
+        let submission = Arc::new(page.finish_submission());
+        runtime
+            .apply_retained_layer_commit(&RetainedLayerCommit {
+                viewport_width: 128,
+                viewport_height: 128,
+                scale: 1.0,
+                root_layers: vec![1],
+                mutations: vec![
+                    RetainedLayerOp::Create {
+                        layer_id: 1,
+                        parent_id: None,
+                        properties: RetainedLayerProps {
+                            bounds: Rect::new(0.0, 0.0, 128.0, 128.0),
+                            ..RetainedLayerProps::default()
+                        },
+                    },
+                    RetainedLayerOp::UpdateContent {
+                        layer_id: 1,
+                        content: RetainedLayerContent::Picture {
+                            submission,
+                            content_size: [128, 128],
+                        },
+                    },
+                ],
+            })
+            .expect("apply retained commit");
+
+        let target = PageTexture::new_with_format(
+            runtime.device(),
+            RenderSize {
+                width: NonZeroU32::new(128).expect("nonzero"),
+                height: NonZeroU32::new(128).expect("nonzero"),
+            },
+            Some("mixed_canvas_rgba16f"),
+            wgpu::TextureFormat::Rgba16Float,
+        );
+        runtime
+            .render_retained_layers(
+                &target,
+                PixelFormat::Rgba16F,
+                ColorSpace::LinearDisplayP3,
+                1.0,
+            )
+            .expect("render mixed picture with Remote Canvas2D into Rgba16F LinearDisplayP3");
+
+        let pixels = readback_rgba16f(runtime.device(), runtime.queue(), &target);
+        // Inside red quadrant of the embedded Remote Canvas2D (16 + 10, 16 + 10) = (26, 26)
+        let red_px = pixels[26 * 128 + 26];
+        assert!(
+            red_px[0] > 0.7 && red_px[1] < 0.15 && red_px[2] < 0.15 && red_px[3] > 0.95,
+            "expected red canvas pixel in Rgba16F LinearDisplayP3, got {red_px:?}"
+        );
+        // Background outside the canvas at (4, 4) must remain blue
+        let bg_px = pixels[4 * 128 + 4];
+        assert!(
+            bg_px[2] > 0.7 && bg_px[0] < 0.15 && bg_px[1] < 0.15 && bg_px[3] > 0.95,
+            "expected blue background pixel in Rgba16F LinearDisplayP3, got {bg_px:?}"
+        );
+
+        // Subsequent GPU readback on the same canvas must complete immediately without stall.
+        let mut canvas_scene2 = CherenkovScene::new(PageExtent::new(64.0, 64.0).expect("extent"));
+        canvas_scene2.fill_rect_with_color(
+            Rect::new(0.0, 0.0, 32.0, 32.0),
+            Rgba8 {
+                red: 0,
+                green: 255,
+                blue: 0,
+                alpha: 255,
+            },
+        );
+        runtime
+            .commit_canvas_2d_ops(canvas_id, &canvas_scene2.finish_submission(), false)
+            .expect("second canvas ops commit");
+        let rb = runtime
+            .readback_canvas_2d(canvas_id, 10, 10, 1, 1, PixelFormat::Rgba8, false)
+            .expect("readback after Rgba16F retained layer render");
+        assert_eq!(rb, vec![0, 255, 0, 255]);
+
+        runtime.clear_retained_layers();
+        runtime.destroy_canvas_2d(canvas_id);
     }
 }

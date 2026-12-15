@@ -6,7 +6,9 @@ pub mod store;
 pub mod ui;
 
 use std::path::PathBuf;
+use std::sync::Once;
 
+use tracing_subscriber::EnvFilter;
 use waterui::app::{App, AppMenuBar, Windows};
 use waterui::prelude::*;
 
@@ -32,6 +34,15 @@ pub fn app_with_options(
     store_path: PathBuf,
     initial_url: Option<&str>,
 ) -> App<impl Windows + use<>, impl AppMenuBar + use<>> {
+    static TRACING_INIT: Once = Once::new();
+    TRACING_INIT.call_once(|| {
+        let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("warn"));
+        let _ = tracing_subscriber::fmt()
+            .with_env_filter(filter)
+            .with_target(true)
+            .try_init();
+    });
+
     let state = BrowserState::load_with_store(store_path, initial_url);
 
     let scheme = state
