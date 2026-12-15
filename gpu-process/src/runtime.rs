@@ -2666,10 +2666,37 @@ struct Canvas2DSlot {
 
 const RETAINED_LAYER_CACHE_MAX_BYTES: usize = 256 * 1024 * 1024;
 
+fn collect_ops_referenced_images(ops: &[SceneOp], out: &mut Vec<u64>) {
+    for op in ops {
+        match op {
+            SceneOp::CachedImage { image_id, .. } => out.push(*image_id),
+            SceneOp::Transform { children, .. }
+            | SceneOp::Clip { children, .. }
+            | SceneOp::Group { children, .. }
+            | SceneOp::ImageMask { children, .. } => {
+                collect_ops_referenced_images(children, out);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn collect_submission_referenced_images(submission: &SceneSubmission) -> Vec<u64> {
+    let mut ids = Vec::new();
+    collect_ops_referenced_images(&submission.program.ops, &mut ids);
+    for filtered in &submission.filtered_images {
+        collect_ops_referenced_images(&filtered.program.ops, &mut ids);
+    }
+    ids.sort_unstable();
+    ids.dedup();
+    ids
+}
+
 struct RetainedLayerNode {
     properties: RetainedLayerProps,
     children: Vec<u64>,
     content: RetainedLayerContent,
+    referenced_images: Vec<u64>,
     content_dirty: bool,
     cached_texture: Option<PageTexture>,
     cached_blit: Option<CachedImageBlit>,
@@ -2774,6 +2801,14 @@ impl RetainedLayerTree {
         }
     }
 
+    fn invalidate_layers_referencing_image(&mut self, image_id: u64) {
+        for node in self.nodes.values_mut() {
+            if node.referenced_images.binary_search(&image_id).is_ok() {
+                node.content_dirty = true;
+            }
+        }
+    }
+
     fn apply_commit(&mut self, commit: RetainedLayerCommit) {
         self.viewport_width = commit.viewport_width;
         self.viewport_height = commit.viewport_height;
@@ -2793,6 +2828,7 @@ impl RetainedLayerTree {
                             properties,
                             children: Vec::new(),
                             content: RetainedLayerContent::None,
+                            referenced_images: Vec::new(),
                             content_dirty: false,
                             cached_texture: None,
                             cached_blit: None,
@@ -2830,8 +2866,16 @@ impl RetainedLayerTree {
                 }
                 RetainedLayerOp::UpdateContent { layer_id, content } => {
                     if let Some(node) = self.nodes.get_mut(&layer_id) {
+                        let referenced_images = match &content {
+                            RetainedLayerContent::Picture { submission, .. } => {
+                                collect_submission_referenced_images(submission)
+                            }
+                            RetainedLayerContent::None
+                            | RetainedLayerContent::ExternalSlot { .. } => Vec::new(),
+                        };
                         let is_picture = matches!(content, RetainedLayerContent::Picture { .. });
                         node.content = content;
+                        node.referenced_images = referenced_images;
                         node.content_dirty = is_picture;
                         if !is_picture {
                             self.cached_bytes = self.cached_bytes.saturating_sub(node.cached_bytes);
@@ -3167,9 +3211,13 @@ impl RenderWorker {
                     ) {
                         tracing::error!("Monel async cached image registration failed: {error}");
                     }
+                    self.retained_layers
+                        .invalidate_layers_referencing_image(image_id);
                 }
                 RenderCommand::UnregisterCachedImage { image_id } => {
                     self.cached_images.remove(image_id);
+                    self.retained_layers
+                        .invalidate_layers_referencing_image(image_id);
                 }
                 RenderCommand::MarkCachedImageEvicted { image_id } => {
                     self.cached_images.record_evicted(image_id);
@@ -4256,6 +4304,8 @@ impl RenderWorker {
         if let Some(slot) = self.canvas_slots.get_mut(&canvas_id) {
             slot.has_rendered = true;
         }
+        self.retained_layers
+            .invalidate_layers_referencing_image(canvas_2d_image_id(canvas_id));
         Ok(())
     }
 
@@ -4321,6 +4371,9 @@ impl RenderWorker {
             },
         );
         slot.has_rendered = true;
+        let image_id = slot.image_id;
+        self.retained_layers
+            .invalidate_layers_referencing_image(image_id);
         Ok(())
     }
 
@@ -4423,11 +4476,14 @@ impl RenderWorker {
     }
 
     fn handle_destroy_canvas_2d(&mut self, canvas_id: u64) {
-        if let Some(slot) = self.canvas_slots.remove(&canvas_id) {
-            self.cached_images.remove(slot.image_id);
+        let image_id = if let Some(slot) = self.canvas_slots.remove(&canvas_id) {
+            slot.image_id
         } else {
-            self.cached_images.remove(canvas_2d_image_id(canvas_id));
-        }
+            canvas_2d_image_id(canvas_id)
+        };
+        self.cached_images.remove(image_id);
+        self.retained_layers
+            .invalidate_layers_referencing_image(image_id);
     }
 
     fn collect_retained_layer_blur_map(
@@ -23755,5 +23811,136 @@ mod tests {
         // Frame 4: both layers visible -> neither current-frame layer is evicted.
         render_and_check(update_opacities(1.0, 1.0), 4, 2 * 64 * 64 * 4, None);
         runtime.clear_retained_layers();
+    }
+
+    fn mixed_fill_and_cached_image_scene(video_image_id: u64) -> crate::scene::SceneSubmission {
+        use crate::scene::{CachedImageDraw, CherenkovScene, PageExtent, Transform2d};
+
+        let mut scene = CherenkovScene::new(PageExtent::new(64.0, 64.0).expect("extent"));
+        scene.set_fill_color(Rgba8 {
+            red: 16,
+            green: 16,
+            blue: 16,
+            alpha: 255,
+        });
+        scene.fill_rect(Rect::new(0.0, 0.0, 64.0, 64.0));
+        scene.draw_cached_image(CachedImageDraw {
+            image_id: video_image_id,
+            destination: Rect::new(8.0, 8.0, 24.0, 24.0),
+            image_transform: Transform2d {
+                a: 1.0,
+                b: 0.0,
+                c: 0.0,
+                d: 1.0,
+                e: 8.0,
+                f: 8.0,
+            },
+            interpolation_quality: 1,
+            composite_operator: 2,
+            blend_mode: 1,
+            is_opaque: false,
+        });
+        scene.finish_submission()
+    }
+
+    #[test]
+    fn retained_layer_picture_invalidates_only_layers_referencing_updated_image() {
+        use std::sync::Arc;
+
+        use super::{
+            RetainedLayerCommit, RetainedLayerContent, RetainedLayerOp, RetainedLayerProps,
+        };
+
+        let runtime = RenderRuntime::new().expect("create real Cherenkov RenderRuntime");
+        let video_image_id = 0x8000_0001_u64;
+        let upload_frame = |rgba: [u8; 4]| {
+            runtime
+                .replace_cached_image_owned(
+                    video_image_id,
+                    16,
+                    16,
+                    [rgba; 16 * 16].as_flattened().to_vec(),
+                    PixelFormat::Rgba8,
+                    ColorSpace::Srgb,
+                    true,
+                )
+                .expect("replace video frame")
+        };
+        upload_frame([255, 0, 0, 255]);
+
+        let mut mutations = vec![
+            RetainedLayerOp::Create {
+                layer_id: 1,
+                parent_id: None,
+                properties: RetainedLayerProps {
+                    bounds: Rect::new(0.0, 0.0, 64.0, 64.0),
+                    z_order: 0,
+                    ..RetainedLayerProps::default()
+                },
+            },
+            RetainedLayerOp::UpdateContent {
+                layer_id: 1,
+                content: RetainedLayerContent::Picture {
+                    submission: Arc::new(mixed_fill_and_cached_image_scene(video_image_id)),
+                    content_size: [64, 64],
+                },
+            },
+        ];
+        mutations.extend(make_solid_picture_ops(
+            2,
+            None,
+            RetainedLayerProps {
+                bounds: Rect::new(64.0, 0.0, 128.0, 64.0),
+                z_order: 1,
+                ..RetainedLayerProps::default()
+            },
+            [64, 64],
+            Rgba8 {
+                red: 0,
+                green: 0,
+                blue: 255,
+                alpha: 255,
+            },
+        ));
+        runtime
+            .apply_retained_layer_commit(&RetainedLayerCommit {
+                viewport_width: 128,
+                viewport_height: 64,
+                scale: 1.0,
+                root_layers: vec![1, 2],
+                mutations,
+            })
+            .expect("apply initial commit");
+
+        let target = PageTexture::new(
+            runtime.device(),
+            RenderSize {
+                width: NonZeroU32::new(128).expect("nonzero"),
+                height: NonZeroU32::new(64).expect("nonzero"),
+            },
+            Some("retained_live_video_invalidation"),
+        );
+        runtime
+            .render_retained_layers(&target, PixelFormat::Rgba8, ColorSpace::Srgb, 1.0)
+            .expect("render frame 1");
+        assert_eq!(runtime.retained_layer_rasterize_count_for_test(), 2);
+        let px1 = readback_rgba8(runtime.device(), runtime.queue(), &target);
+        let video_idx = (16 * 128 + 16) * 4;
+        let sibling_idx = (16 * 128 + 96) * 4;
+        assert_eq!(&px1[video_idx..video_idx + 4], &[255, 0, 0, 255]);
+        assert_eq!(&px1[sibling_idx..sibling_idx + 4], &[0, 0, 255, 255]);
+
+        // Update video image in place WITHOUT a new CommitLayerTree: only layer 1 re-rasterizes.
+        upload_frame([0, 255, 0, 255]);
+        runtime
+            .render_retained_layers(&target, PixelFormat::Rgba8, ColorSpace::Srgb, 1.0)
+            .expect("render frame 2");
+        assert_eq!(runtime.retained_layer_rasterize_count_for_test(), 3);
+        let px2 = readback_rgba8(runtime.device(), runtime.queue(), &target);
+        assert_eq!(&px2[video_idx..video_idx + 4], &[0, 255, 0, 255]);
+        assert_eq!(&px2[sibling_idx..sibling_idx + 4], &[0, 0, 255, 255]);
+
+        runtime.clear_retained_layers();
+        runtime.unregister_cached_image(video_image_id);
     }
 }

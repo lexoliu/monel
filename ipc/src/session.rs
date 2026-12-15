@@ -986,6 +986,11 @@ impl ProtocolSession {
             }
         }
         self.require_page_mut(page_id)?.last_frame_generation = generation;
+        // Flat CommitFrame / CommitFramePacked supersedes the page's retained
+        // layer tree (matching SceneReplaySink::submit_scene and Process 2's
+        // flat-fallback reset), so a subsequent CommitLayerTree must recreate
+        // layers with Create rather than updating stale layer IDs.
+        self.layer_trees.remove(&page_id);
         Ok(summary)
     }
 

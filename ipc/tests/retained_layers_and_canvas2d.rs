@@ -923,3 +923,124 @@ fn protocol_session_enforces_max_layers_per_page_and_crash_cleanup() {
     assert_eq!(session.page_layer_count(1), 0);
     assert!(session.canvas(1, 10).is_none());
 }
+
+fn commit_layer_tree_create_and_update(
+    session: &mut ProtocolSession,
+    generation: u64,
+    layer_id: u64,
+    include_create: bool,
+) -> Result<(), SessionError> {
+    let (packed_ops, op_count) = sample_rect_packed_ops();
+    let mut mutations = Vec::new();
+    if include_create {
+        mutations.push(LayerMutation::Create {
+            layer_id,
+            parent_id: None,
+            properties: sample_layer_properties(),
+        });
+    }
+    mutations.push(LayerMutation::UpdateContent {
+        layer_id,
+        content: LayerContentKind::PicturePacked {
+            packed_ops,
+            op_count,
+            content_size: [1280, 720],
+        },
+    });
+    session
+        .on_engine_message(&EngineToHost::CommitLayerTree {
+            page_id: 1,
+            generation,
+            viewport_width: 1280,
+            viewport_height: 720,
+            scale: 2.0,
+            root_layers: vec![layer_id],
+            mutations,
+        })
+        .map(|_| ())
+}
+
+#[test]
+fn flat_commit_frame_clears_retained_layers_and_requires_recreate() {
+    let mut session = active_session_with_page_one();
+    let (packed_ops, _) = sample_rect_packed_ops();
+
+    commit_layer_tree_create_and_update(&mut session, 1, 19, true)
+        .expect("initial CommitLayerTree creates L19");
+    assert_eq!(session.page_layer_count(1), 1);
+
+    // Rejected CommitFramePacked (stale generation) must not clear retained layers.
+    assert!(matches!(
+        session.on_engine_message(&EngineToHost::CommitFramePacked {
+            page_id: 1,
+            generation: 1,
+            width: 1280,
+            height: 720,
+            scale: 2.0,
+            packed_ops: packed_ops.clone(),
+            lease_id: None,
+        }),
+        Err(SessionError::StaleFrameGeneration {
+            page_id: 1,
+            last: 1,
+            actual: 1
+        })
+    ));
+    assert_eq!(session.page_layer_count(1), 1);
+
+    // Valid flat CommitFramePacked clears page 1's retained layer tree.
+    session
+        .on_engine_message(&EngineToHost::CommitFramePacked {
+            page_id: 1,
+            generation: 2,
+            width: 1280,
+            height: 720,
+            scale: 2.0,
+            packed_ops,
+            lease_id: None,
+        })
+        .expect("flat CommitFramePacked succeeds");
+    assert_eq!(session.page_layer_count(1), 0);
+
+    // Stale UpdateContent(L19) without Create must be rejected.
+    assert!(matches!(
+        commit_layer_tree_create_and_update(&mut session, 3, 19, false),
+        Err(SessionError::UnknownLayer {
+            page_id: 1,
+            layer_id: 19
+        })
+    ));
+    assert_eq!(session.page(1).expect("page 1").last_frame_generation, 2);
+
+    // Fresh CommitLayerTree recreating L19 with Create + UpdateContent succeeds.
+    commit_layer_tree_create_and_update(&mut session, 3, 19, true)
+        .expect("fresh CommitLayerTree recreates L19");
+    assert_eq!(session.page_layer_count(1), 1);
+    assert_eq!(session.page(1).expect("page 1").last_frame_generation, 3);
+
+    // Unpacked CommitFrame also clears retained layers and requires Create.
+    session
+        .on_engine_message(&EngineToHost::CommitFrame {
+            page_id: 1,
+            generation: 4,
+            width: 1280,
+            height: 720,
+            scale: 2.0,
+            ops: vec![DrawOp::FillRect {
+                rect: RectF64::new(0.0, 0.0, 64.0, 64.0),
+            }],
+            lease_id: None,
+        })
+        .expect("flat CommitFrame succeeds");
+    assert_eq!(session.page_layer_count(1), 0);
+    assert!(matches!(
+        commit_layer_tree_create_and_update(&mut session, 5, 19, false),
+        Err(SessionError::UnknownLayer {
+            page_id: 1,
+            layer_id: 19
+        })
+    ));
+    commit_layer_tree_create_and_update(&mut session, 5, 19, true)
+        .expect("fresh CommitLayerTree after CommitFrame recreates L19");
+    assert_eq!(session.page_layer_count(1), 1);
+}
