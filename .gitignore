@@ -1,6 +1,6 @@
 /build/
 /build-webkit-linux/
-/target/
+target/
 /test-results/
 /third_party/speedometer-3.1/
 compile_commands.json

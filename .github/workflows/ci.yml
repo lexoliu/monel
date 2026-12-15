@@ -28,7 +28,7 @@ jobs:
           - os: ubuntu-24.04
             platform: linux
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 15
+    timeout-minutes: 30
     steps:
       - name: Check out Monel
         uses: actions/checkout@v4
@@ -94,6 +94,9 @@ jobs:
             libva-dev
           clang++ --version
           ld.lld --version
+          # Ubuntu 24.04 restricts unprivileged user namespaces via AppArmor by default,
+          # blocking heel::Sandbox integration tests.
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
 
       - name: Check formatting
         run: tools/format.sh --check
@@ -111,6 +114,10 @@ jobs:
           cargo test \
             -p monel \
             -p monel-browser \
+            -p monel-browser-app \
+            -p monel-ipc \
+            -p monel-sandbox \
+            -p monel-waterui \
             -p monel-network \
             -p monel-platform \
             -p monel-process \
@@ -130,7 +137,7 @@ jobs:
           - os: ubuntu-24.04
             platform: linux
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 15
+    timeout-minutes: 30
     steps:
       - name: Check out Monel
         uses: actions/checkout@v4

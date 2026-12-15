@@ -31,6 +31,11 @@ CATEGORY_MAP: dict[str, str] = {
     "websockets": "websockets",
     "WebCryptoAPI": "WebCryptoAPI",
     "cookies": "cookies",
+    "IndexedDB": "IndexedDB",
+    "service-workers": "service-workers",
+    "webstorage": "webstorage",
+    "media-source": "media-source",
+    "webrtc": "webrtc",
 }
 
 EXCLUDED_DIRS = {"resources", "support", "tools", "reference", "references"}
@@ -40,11 +45,49 @@ WPT_SUBDOMAINS = {
     "www",
     "www1",
     "www2",
+    "www1.www",
+    "www2.www",
+    "www1.www2",
+    "www2.www1",
     "xn--n8j6ds53lwwkrqhv28a",
     "xn--lve-6lad",
+    "\u00e9l\u00e8ve",
+    "\u5929\u6c17\u306e\u826f\u3044\u65e5",
 }
 
 SYNTHETIC_TESTHARNESSREPORT_JS = """(function () {
+  function monelDeleteAllCookies() {
+    var parts = document.cookie ? document.cookie.split(';') : [];
+    for (var i = 0; i < parts.length; i++) {
+      var name = parts[i].split('=')[0].trim();
+      if (name) {
+        document.cookie = name + '=; expires=Thu, 01 Jan 1970 00:00:00 GMT; path=/';
+        document.cookie = name + '=; expires=Thu, 01 Jan 1970 00:00:00 GMT; path=/cookies/attributes/';
+        document.cookie = name + '=; expires=Thu, 01 Jan 1970 00:00:00 GMT; path=/cookies/';
+      }
+    }
+    return Promise.resolve();
+  }
+  function monelGetAllCookies() {
+    var parts = document.cookie ? document.cookie.split(';') : [];
+    var out = [];
+    for (var i = 0; i < parts.length; i++) {
+      var item = parts[i].trim();
+      if (!item) continue;
+      var eq = item.indexOf('=');
+      out.push({ name: eq >= 0 ? item.slice(0, eq) : item, value: eq >= 0 ? item.slice(eq + 1) : '' });
+    }
+    return Promise.resolve(out);
+  }
+  if (window.test_driver_internal) {
+    window.test_driver_internal.delete_all_cookies = monelDeleteAllCookies;
+    window.test_driver_internal.get_all_cookies = monelGetAllCookies;
+    window.test_driver_internal.get_named_cookie = function (name) {
+      return monelGetAllCookies().then(function (all) {
+        return all.find(function (c) { return c.name === name; }) || null;
+      });
+    };
+  }
   if (typeof window.add_completion_callback === "function" && !window.__monelWptHooked) {
     window.__monelWptHooked = true;
     window.add_completion_callback(function (tests, harnessStatus) {
@@ -379,10 +422,31 @@ def start_wptserve_cluster(wpt_root: Path, browser_host: str) -> WptServerCluste
             response.headers.set("Cache-Control", "no-store")
             return 200, [], payload
 
+        def synthetic_testdriver_vendor(_request: Any, response: Any) -> Any:
+            payload = (
+                "(function () {\n"
+                "  if (!window.test_driver_internal) return;\n"
+                "  window.test_driver_internal.delete_all_cookies = function () {\n"
+                "    var parts = document.cookie ? document.cookie.split(';') : [];\n"
+                "    for (var i = 0; i < parts.length; i++) {\n"
+                "      var name = parts[i].split('=')[0].trim();\n"
+                "      if (name) {\n"
+                "        document.cookie = name + '=; expires=Thu, 01 Jan 1970 00:00:00 GMT; path=/';\n"
+                "      }\n"
+                "    }\n"
+                "    return Promise.resolve();\n"
+                "  };\n"
+                "})();\n"
+            ).encode("utf-8")
+            response.headers.set("Content-Type", "application/javascript; charset=utf-8")
+            response.headers.set("Cache-Control", "no-store")
+            return 200, [], payload
+
         routes_builder = wpt_serve.RoutesBuilder()
         routes_builder.add_mount_point("/", str(wpt_root))
         routes = [
             ("GET", "/resources/testharnessreport.js", synthetic_testharnessreport),
+            ("GET", "/resources/testdriver-vendor.js", synthetic_testdriver_vendor),
             *routes_builder.get_routes(),
         ]
 
@@ -707,7 +771,7 @@ def render_markdown(report: dict[str, Any]) -> str:
 def parse_args(argv: list[str]) -> argparse.Namespace:
     root = repo_root()
     default_wpt = root / "WebKit" / "LayoutTests" / "imported" / "w3c" / "web-platform-tests"
-    default_runner = root / "build-webkit-linux" / "bin" / "MonelLinuxRunner"
+    default_runner = root / "target" / "release" / "monel_runner"
     default_json = root / "test-results" / "wpt-report.json"
     default_md = root / "test-results" / "wpt-report.md"
 

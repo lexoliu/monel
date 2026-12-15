@@ -2,7 +2,7 @@
 
 This document specifies the exact C++ and CMake changes required in the Monel WebKit fork (`lexoliu/WebKit`, branch `monel`, pinned submodule commit `6086bcee6a385b628dee89c69638e1863f05fca6`, upstream base `ed12ae04be1437210d092774dd2033e051e15be3`) to migrate from Vello (`USE(VELLO)`) to Cherenkov (`USE(CHERENKOV)`).
 
-All CXX bridge types and signatures in this guide match the Monel migration specification (`migration-plan.md` Section 3.1) and `crates/monel-bridge/src/lib.rs`.
+All CXX bridge types and signatures in this guide match the Monel migration specification (`migration-plan.md` Section 3.1) and `bridge/src/lib.rs`.
 
 ## 1. Complete Inventory of Vello/Monel Graphics Files in `lexoliu/WebKit@6086bcee`
 
@@ -218,5 +218,5 @@ Phase B updates:
 
 1. Verify zero remaining `USE(VELLO)`, `USE_VELLO`, `Vello*`, or `vello` references in `Source/` and `Tools/` of `lexoliu/WebKit`.
 2. Verify `OptionsMonel.cmake` (`SET_AND_EXPOSE_TO_BUILD(USE_CHERENKOV ON)`) matches `CMakeLists.txt` (`USE_CHERENKOV=1`).
-3. Verify `monel::PixelFormat` and `monel::ColorSpace` discriminants match `crates/monel-bridge/src/lib.rs` 1:1.
+3. Verify `monel::PixelFormat` and `monel::ColorSpace` discriminants match `bridge/src/lib.rs` 1:1.
 4. Build `MonelBridgeSmoke` (`cmake -S . -B build -G Ninja && cmake --build build && ctest --test-dir build --output-on-failure`) against the updated `monel-bridge` crate, then build the WebKit fork on macOS/Windows and run canvas/HDR/shadow/text layout tests.

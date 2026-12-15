@@ -3,10 +3,23 @@ set -eu
 
 repository_root=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
 
+if [ -d "$repository_root/crates" ]; then
+    echo "A banned crates/ directory exists in the Monel repository root" >&2
+    exit 1
+fi
+
+workspace_dirs=$(
+    for d in src acceptance bridge browser browser-app engine frame gpu-process ipc network platform platforms process sandbox ui-process waterui; do
+        if [ -d "$repository_root/$d" ]; then
+            printf '%s\n' "$repository_root/$d"
+        fi
+    done
+)
+
+# shellcheck disable=SC2086
 if rg -n '\.\./water(kit|ui)' \
     "$repository_root/Cargo.toml" \
-    "$repository_root/crates" \
-    "$repository_root/platforms" \
+    $workspace_dirs \
     "$repository_root/.cargo"; then
     echo "Relative sibling paths ../waterkit or ../waterui are forbidden in manifests" >&2
     exit 1
@@ -88,27 +101,27 @@ if LC_ALL=C grep -n '[^ -~	]' "$repository_root/docs/research-and-roadmap.md"; t
     exit 1
 fi
 
-if find "$repository_root/crates" "$repository_root/platforms" \
+# shellcheck disable=SC2086
+if find $workspace_dirs \
     -type d -iname '*ios*' -print -quit | grep -q .; then
     echo "An iOS directory exists in the Monel product tree" >&2
     exit 1
 fi
 
-if rg -n -i 'monel-waterkit|webkitgtk|libsoup|libcurl|cairo-rs|skia-safe' \
-    "$repository_root/Cargo.toml" \
-    "$repository_root/crates" \
-    "$repository_root/platforms"; then
-    echo "A forbidden wrapper, renderer, or network backend is present" >&2
-    exit 1
-fi
+# shellcheck disable=SC2086
+    if rg -n -i -g '!Water.lock' 'monel-waterkit|webkitgtk|libsoup|libcurl|cairo-rs|skia-safe' \
+        "$repository_root/Cargo.toml" \
+        $workspace_dirs; then
+        echo "A forbidden wrapper, renderer, or network backend is present" >&2
+        exit 1
+    fi
 
-if rg -n -i -g 'Cargo.toml' '\b(vello|vello_encoding|vello_shaders|peniko)\b' \
-    "$repository_root/Cargo.toml" \
-    "$repository_root/crates" \
-    "$repository_root/platforms"; then
-    echo "A forbidden Vello or Peniko dependency is declared in Cargo manifests" >&2
-    exit 1
-fi
+    # shellcheck disable=SC2086
+    if rg -n -i -g 'Cargo.toml' '\b(vello|vello_encoding|vello_shaders|peniko)\b' \
+        $workspace_dirs; then
+        echo "A forbidden Vello or Peniko dependency is declared in Cargo manifests" >&2
+        exit 1
+    fi
 
 metadata_file=$(mktemp)
 trap 'rm -f "$metadata_file"' EXIT HUP INT TERM
@@ -189,7 +202,7 @@ check_target_trees() {
     check_gpu_tree "$target" "media" --no-default-features --features media
     check_gpu_tree "$target" "all-features" --all-features
 
-    isolated_tree=$(cargo tree --offline -p monel -p monel-browser -p monel-network -p monel-ui-process --all-features --target "$target" --prefix none)
+    isolated_tree=$(cargo tree --offline -p monel -p monel-browser -p monel-ipc -p monel-network -p monel-sandbox -p monel-ui-process --all-features --target "$target" --prefix none)
     if echo "$isolated_tree" | grep -E "$forbidden_tree_pattern"; then
         echo "Isolated embedder/network/UI crates contain a forbidden crate on $target" >&2
         exit 1
@@ -200,6 +213,16 @@ check_target_trees() {
     fi
     if echo "$isolated_tree" | grep -E "$bridge_tree_pattern"; then
         echo "Isolated embedder/network/UI crates must never link C++ bridge crates on $target" >&2
+        exit 1
+    fi
+
+    waterui_tree=$(cargo tree --offline -p monel-engine -p monel-waterui -p monel-browser-app --all-features --target "$target" --prefix none)
+    if echo "$waterui_tree" | grep -E "$forbidden_tree_pattern"; then
+        echo "WaterUI embedder crates contain a forbidden crate on $target" >&2
+        exit 1
+    fi
+    if echo "$waterui_tree" | grep -E "$bridge_tree_pattern"; then
+        echo "WaterUI embedder crates must never link C++ bridge crates on $target" >&2
         exit 1
     fi
 }
@@ -216,11 +239,23 @@ for pid in $tree_pids; do
     wait "$pid"
 done
 
-# Build-time embedder binary audit (AGENTS.md): verify memory-safe `monel`
-# embedder artifact links zero C/C++/WebKit/Cherenkov/Vello/Skia/Cairo/Soup/Curl symbols.
+# Build-time embedder binary audit (AGENTS.md): build all Process-1 safe crates in
+# one Cargo invocation so feature unification is shared, then verify zero forbidden
+# C/C++/WebKit/Vello/Skia/Cairo/Soup/Curl symbols.
+build_messages=$(mktemp)
+trap 'rm -f "$metadata_file" "$build_messages"' EXIT HUP INT TERM
+cargo build \
+    -p monel \
+    -p monel-engine \
+    -p monel-ipc \
+    -p monel-sandbox \
+    -p monel-waterui \
+    -p monel-browser-app \
+    --manifest-path "$repository_root/Cargo.toml" \
+    --message-format=json >"$build_messages"
+
 monel_rlib=$(
-    cargo build -p monel --manifest-path "$repository_root/Cargo.toml" --message-format=json \
-    | jq -r 'select(.reason == "compiler-artifact" and .target.name == "monel") | .filenames[] | select(endswith(".rlib"))' \
+    jq -r 'select(.reason == "compiler-artifact" and .target.name == "monel") | .filenames[] | select(endswith(".rlib"))' "$build_messages" \
     | tail -n 1
 )
 if [ -z "$monel_rlib" ] || [ ! -f "$monel_rlib" ]; then
@@ -232,3 +267,19 @@ if nm -u "$monel_rlib" 2>/dev/null \
     echo "Embedder $monel_rlib contains forbidden C++ or unsafe library symbols" >&2
     exit 1
 fi
+
+for safe_crate in monel-engine monel-ipc monel-sandbox monel-waterui monel-browser-app; do
+    artifact=$(
+        jq -r --arg name "$safe_crate" 'select(.reason == "compiler-artifact" and .package_id != null and (.target.name == $name or .target.name == ($name | gsub("-"; "_")))) | .filenames[] | select(endswith(".rlib") or (contains(".") | not))' "$build_messages" \
+        | tail -n 1
+    )
+    if [ -z "$artifact" ] || [ ! -f "$artifact" ]; then
+        echo "Failed to locate built $safe_crate artifact for binary audit" >&2
+        exit 1
+    fi
+    if nm -u "$artifact" 2>/dev/null \
+        | grep -E '(_ZN5monel|_ZN7WebCore|_ZN6WebKit|_ZN3WTF|_ZN3JSC|monel::|WebCore::|WebKit::|WTF::|JSC::|cxxbridge|vello|peniko|skia_safe|SkCanvas|SkSurface|SkPaint|cairo_|soup_|curl_|webkit_)'; then
+        echo "Process 1 artifact $artifact contains forbidden C++ or WebKit symbols" >&2
+        exit 1
+    fi
+done
