@@ -94,6 +94,9 @@ jobs:
             libva-dev
           clang++ --version
           ld.lld --version
+          # Ubuntu 24.04 restricts unprivileged user namespaces via AppArmor by default,
+          # blocking heel::Sandbox integration tests.
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
 
       - name: Check formatting
         run: tools/format.sh --check

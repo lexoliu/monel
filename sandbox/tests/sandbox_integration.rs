@@ -242,6 +242,11 @@ async fn sandbox_denies_reading_user_home_and_ssh() {
     init_tracing();
 
     let home = user_home_dir();
+    let home_secret = tempfile::NamedTempFile::new_in(&home).expect("create home secret file");
+    std::fs::write(home_secret.path(), "top-secret-home").expect("write home secret");
+    let home_secret_path =
+        std::fs::canonicalize(home_secret.path()).expect("canonical home secret");
+
     let outside_dir = tempfile::tempdir().expect("create outside tempdir");
     let outside_secret = outside_dir.path().join("outside-secret.txt");
     std::fs::write(&outside_secret, "top-secret-outside").expect("write outside secret");
@@ -253,10 +258,26 @@ async fn sandbox_denies_reading_user_home_and_ssh() {
     let allowed_asset = std::fs::canonicalize(&allowed_asset).expect("canonical allowed asset");
 
     let current_exe = std::env::current_exe().expect("test binary path");
+    let canonical_exe = std::fs::canonicalize(&current_exe).unwrap_or_else(|_| current_exe.clone());
+    let canonical_home = std::fs::canonicalize(&home).unwrap_or_else(|_| PathBuf::from(&home));
+    // On macOS Seatbelt, ancestor directories of the granted test binary receive
+    // literal directory-traversal access when `target/` lives under `$HOME` (e.g.
+    // `/Users/runner/work/...`). Files inside `$HOME` and `~/.ssh` remain denied.
+    let expect_home_readdir_denied =
+        !(cfg!(target_os = "macos") && canonical_exe.starts_with(&canonical_home));
+
     let config = WebCoreSandboxConfig::builder(&current_exe)
         .args(["--ignored", "--exact", "probe_read_isolation"])
         .read_only_path(&allowed_asset)
         .env("MONEL_PROBE_HOME", &home)
+        .env(
+            "MONEL_PROBE_HOME_SECRET",
+            home_secret_path.to_string_lossy(),
+        )
+        .env(
+            "MONEL_PROBE_EXPECT_HOME_READDIR_DENIED",
+            if expect_home_readdir_denied { "1" } else { "0" },
+        )
         .env("MONEL_PROBE_OUTSIDE", outside_secret.to_string_lossy())
         .env("MONEL_PROBE_ALLOWED", allowed_asset.to_string_lossy())
         .build();
@@ -292,20 +313,37 @@ async fn sandbox_denies_reading_user_home_and_ssh() {
 #[ignore = "executed inside sandbox by sandbox_denies_reading_user_home_and_ssh"]
 fn probe_read_isolation() {
     let home = PathBuf::from(std::env::var("MONEL_PROBE_HOME").expect("MONEL_PROBE_HOME set"));
+    let home_secret = PathBuf::from(
+        std::env::var("MONEL_PROBE_HOME_SECRET").expect("MONEL_PROBE_HOME_SECRET set"),
+    );
+    let expect_home_readdir_denied =
+        std::env::var("MONEL_PROBE_EXPECT_HOME_READDIR_DENIED").as_deref() != Ok("0");
     let outside =
         PathBuf::from(std::env::var("MONEL_PROBE_OUTSIDE").expect("MONEL_PROBE_OUTSIDE set"));
     let allowed =
         PathBuf::from(std::env::var("MONEL_PROBE_ALLOWED").expect("MONEL_PROBE_ALLOWED set"));
 
-    // 1. Reading user home directory must be denied.
-    let home_err = std::fs::read_dir(&home).expect_err("reading home directory must be denied");
+    // 1. Reading files inside user home must always be denied, and listing home itself
+    // must be denied whenever the test binary is not located under `$HOME` on macOS.
+    let home_secret_err =
+        std::fs::read(&home_secret).expect_err("reading file inside home must be denied");
     assert!(
         matches!(
-            home_err.kind(),
+            home_secret_err.kind(),
             ErrorKind::PermissionDenied | ErrorKind::NotFound
         ),
-        "unexpected error reading home directory: {home_err:?}"
+        "unexpected error reading file inside home: {home_secret_err:?}"
     );
+    if expect_home_readdir_denied {
+        let home_err = std::fs::read_dir(&home).expect_err("reading home directory must be denied");
+        assert!(
+            matches!(
+                home_err.kind(),
+                ErrorKind::PermissionDenied | ErrorKind::NotFound
+            ),
+            "unexpected error reading home directory: {home_err:?}"
+        );
+    }
 
     // 2. Reading ~/.ssh must be denied (EACCES or ENOENT).
     let ssh_path = home.join(".ssh");
