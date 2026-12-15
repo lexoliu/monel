@@ -7,6 +7,7 @@
 use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use monel_engine::{SandboxedEngineConfig, SandboxedWebCoreBackend, discover_webcore_executable};
@@ -14,10 +15,16 @@ use monel_gpu_process::renderer::{PageTexture, RenderSize, readback_rgba8};
 use monel_gpu_process::runtime::RenderRuntime;
 use monel_gpu_process::scene::{ColorSpace, PixelFormat, SceneSubmission};
 use monel_sandbox::WebCoreSandboxConfig;
+use monel_waterui::surface::DrainedFrame;
 use monel_waterui::{
     BackendEngineStatus, BackendEvent, BackendUpdate, JsEvalReply, MonelConfig, MonelEngineBackend,
     MonelEngineSink, SceneReplaySink,
 };
+
+enum LastRenderedFrame {
+    Flat(SceneSubmission),
+    RetainedLayers { scale: f32 },
+}
 
 struct Args {
     url: String,
@@ -249,9 +256,13 @@ async fn run_session(args: &Args, exe: &Path) -> u8 {
         return 1;
     }
 
-    let mut gpu: Option<RenderRuntime> = if args.render_frames {
+    let mut gpu: Option<Arc<RenderRuntime>> = if args.render_frames {
         match RenderRuntime::new() {
-            Ok(g) => Some(g),
+            Ok(g) => {
+                let shared = Arc::new(g);
+                scene_sink.attach_runtime(Arc::clone(&shared));
+                Some(shared)
+            }
             Err(err) => {
                 eprintln!("monel-runner: failed to initialize Cherenkov GPU runtime: {err}");
                 backend.shutdown();
@@ -265,7 +276,7 @@ async fn run_session(args: &Args, exe: &Path) -> u8 {
     let mut page_loaded = false;
     let mut eval_ran = false;
     let mut last_gen = 0_u64;
-    let mut last_sub: Option<SceneSubmission> = None;
+    let mut last_frame: Option<LastRenderedFrame> = None;
     let reusable_target: Option<PageTexture> = gpu.as_ref().and_then(|runtime| {
         let (Some(w), Some(h)) = (NonZeroU32::new(args.width), NonZeroU32::new(args.height)) else {
             return None;
@@ -280,6 +291,7 @@ async fn run_session(args: &Args, exe: &Path) -> u8 {
         ))
     });
     let loop_started = Instant::now();
+    let mut last_wait_js_check: Option<Instant> = None;
 
     // Wait for initial load or timeout.
     while Instant::now() < deadline {
@@ -301,20 +313,37 @@ async fn run_session(args: &Args, exe: &Path) -> u8 {
         }
 
         if let Some(runtime) = gpu.as_ref() {
-            if let Some(sub) =
-                scene_sink.drain_into_runtime(runtime, &mut last_gen, (args.width, args.height))
-            {
-                if let Some(target) = reusable_target.as_ref() {
-                    let _ = runtime.render_with_color_space(
-                        &sub,
-                        target,
-                        PixelFormat::Rgba8,
-                        ColorSpace::Srgb,
-                        1.0,
-                        false,
-                    );
+            if let Some(drained) = scene_sink.drain_frame_into_runtime(
+                runtime,
+                &mut last_gen,
+                (args.width, args.height),
+            ) {
+                match drained {
+                    DrainedFrame::Flat(sub) => {
+                        if let Some(target) = reusable_target.as_ref() {
+                            let _ = runtime.render_with_color_space(
+                                &sub,
+                                target,
+                                PixelFormat::Rgba8,
+                                ColorSpace::Srgb,
+                                1.0,
+                                false,
+                            );
+                        }
+                        last_frame = Some(LastRenderedFrame::Flat(sub));
+                    }
+                    DrainedFrame::RetainedLayers { scale } => {
+                        if let Some(target) = reusable_target.as_ref() {
+                            let _ = runtime.render_retained_layers(
+                                target,
+                                PixelFormat::Rgba8,
+                                ColorSpace::Srgb,
+                                scale,
+                            );
+                        }
+                        last_frame = Some(LastRenderedFrame::RetainedLayers { scale });
+                    }
                 }
-                last_sub = Some(sub);
             }
         } else {
             scene_sink.discard_pending_resources();
@@ -330,23 +359,30 @@ async fn run_session(args: &Args, exe: &Path) -> u8 {
                 eval_ran = true;
             }
             if let Some(wait_script) = args.wait_js.as_deref() {
-                let rem = deadline.saturating_duration_since(Instant::now());
-                if rem.is_zero() {
-                    break;
-                }
-                if let Ok(res) =
-                    eval_js_with_timeout(&backend, wait_script, rem.min(Duration::from_secs(2)))
-                        .await
-                    && is_js_truthy(&res)
-                {
-                    break;
+                let should_check = last_wait_js_check
+                    .is_none_or(|prev| prev.elapsed() >= Duration::from_millis(200));
+                if should_check {
+                    last_wait_js_check = Some(Instant::now());
+                    let rem = deadline.saturating_duration_since(Instant::now());
+                    if rem.is_zero() {
+                        break;
+                    }
+                    if let Ok(res) =
+                        eval_js_with_timeout(&backend, wait_script, rem.min(Duration::from_secs(2)))
+                            .await
+                        && is_js_truthy(&res)
+                    {
+                        break;
+                    }
                 }
             } else {
                 break;
             }
         }
 
-        let poll_ms = if loop_started.elapsed() < Duration::from_secs(2) {
+        let poll_ms = if args.render_frames {
+            16
+        } else if loop_started.elapsed() < Duration::from_secs(2) {
             35
         } else {
             250
@@ -374,14 +410,19 @@ async fn run_session(args: &Args, exe: &Path) -> u8 {
     }
 
     if let Some(png_path) = args.screenshot.as_deref()
-        && let Some(runtime) = gpu.take()
+        && let Some(runtime) = gpu.as_ref()
     {
-        if let Some(sub) =
-            scene_sink.drain_into_runtime(&runtime, &mut last_gen, (args.width, args.height))
+        if let Some(drained) =
+            scene_sink.drain_frame_into_runtime(runtime, &mut last_gen, (args.width, args.height))
         {
-            last_sub = Some(sub);
+            last_frame = Some(match drained {
+                DrainedFrame::Flat(sub) => LastRenderedFrame::Flat(sub),
+                DrainedFrame::RetainedLayers { scale } => {
+                    LastRenderedFrame::RetainedLayers { scale }
+                }
+            });
         }
-        if let Some(sub) = last_sub.as_ref()
+        if let Some(frame) = last_frame.as_ref()
             && let (Some(w), Some(h)) = (NonZeroU32::new(args.width), NonZeroU32::new(args.height))
         {
             let size = RenderSize {
@@ -389,17 +430,23 @@ async fn run_session(args: &Args, exe: &Path) -> u8 {
                 height: h,
             };
             let target = PageTexture::new(runtime.device(), size, Some("monel-runner-shot"));
-            if runtime
-                .render_with_color_space(
+            let rendered = match frame {
+                LastRenderedFrame::Flat(sub) => runtime.render_with_color_space(
                     sub,
                     &target,
                     PixelFormat::Rgba8,
                     ColorSpace::Srgb,
                     1.0,
                     false,
-                )
-                .is_ok()
-            {
+                ),
+                LastRenderedFrame::RetainedLayers { scale } => runtime.render_retained_layers(
+                    &target,
+                    PixelFormat::Rgba8,
+                    ColorSpace::Srgb,
+                    *scale,
+                ),
+            };
+            if rendered.is_ok() {
                 let rgba = readback_rgba8(runtime.device(), runtime.queue(), &target);
                 write_png(png_path, args.width, args.height, &rgba);
             }
@@ -420,6 +467,10 @@ async fn run_session(args: &Args, exe: &Path) -> u8 {
     } else {
         0
     };
+
+    if let Some(runtime) = gpu.take() {
+        scene_sink.detach_runtime(&runtime);
+    }
 
     backend.shutdown();
     exit_code

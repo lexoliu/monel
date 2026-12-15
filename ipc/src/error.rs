@@ -387,7 +387,7 @@ pub enum SessionError {
         reason: &'static str,
     },
 
-    /// `CommitFrame` carried a frame generation less than or equal to the last committed generation.
+    /// `CommitFrame` or `CommitLayerTree` carried a frame generation less than or equal to the last committed generation.
     #[error("non-monotonic frame generation {actual} for page {page_id} (last committed {last})")]
     StaleFrameGeneration {
         /// Page identifier.
@@ -396,5 +396,95 @@ pub enum SessionError {
         last: u64,
         /// Received frame generation.
         actual: u64,
+    },
+
+    /// Active Remote 2D Canvas count exceeded [`crate::MAX_CANVASES_PER_PAGE`].
+    #[error("active Remote 2D Canvas limit {max} reached on page {page_id}")]
+    TooManyCanvases {
+        /// Page identifier.
+        page_id: u64,
+        /// Maximum active canvases per page.
+        max: usize,
+    },
+
+    /// Attempted to create a Remote 2D Canvas with an already-active `canvas_id` on the page.
+    #[error("canvas {canvas_id} already exists on page {page_id}")]
+    DuplicateCanvas {
+        /// Page identifier.
+        page_id: u64,
+        /// Conflicting canvas identifier.
+        canvas_id: u64,
+    },
+
+    /// Referenced a Remote 2D Canvas that is not active on the page.
+    #[error("unknown or destroyed canvas {canvas_id} on page {page_id}")]
+    UnknownCanvas {
+        /// Page identifier.
+        page_id: u64,
+        /// Unknown canvas identifier.
+        canvas_id: u64,
+    },
+
+    /// `Canvas2DCommitOps` carried a generation less than or equal to the last committed generation.
+    #[error(
+        "non-monotonic canvas generation {actual} for canvas {canvas_id} on page {page_id} (last committed {last})"
+    )]
+    StaleCanvasGeneration {
+        /// Page identifier.
+        page_id: u64,
+        /// Canvas identifier.
+        canvas_id: u64,
+        /// Last accepted canvas generation.
+        last: u64,
+        /// Received canvas generation.
+        actual: u64,
+    },
+
+    /// A `Canvas2DPutPixels` or `Canvas2DReadbackRequest` rectangle fell outside the canvas bounds.
+    #[error(
+        "region ({x},{y} {width}x{height}) exceeds canvas {canvas_id} bounds {canvas_width}x{canvas_height}"
+    )]
+    CanvasBoundsExceeded {
+        /// Canvas identifier.
+        canvas_id: u64,
+        /// Region X offset.
+        x: u32,
+        /// Region Y offset.
+        y: u32,
+        /// Region width.
+        width: u32,
+        /// Region height.
+        height: u32,
+        /// Backing canvas width.
+        canvas_width: u32,
+        /// Backing canvas height.
+        canvas_height: u32,
+    },
+
+    /// Active retained layer count exceeded [`crate::MAX_LAYERS_PER_PAGE`].
+    #[error("active retained layer limit {max} reached on page {page_id}")]
+    TooManyLayers {
+        /// Page identifier.
+        page_id: u64,
+        /// Maximum active layers per page.
+        max: usize,
+    },
+
+    /// Attempted to create a layer with an already-active `layer_id` on the page.
+    #[error("layer {layer_id} already exists on page {page_id}")]
+    DuplicateLayer {
+        /// Page identifier.
+        page_id: u64,
+        /// Conflicting layer identifier.
+        layer_id: u64,
+    },
+
+    /// Referenced a layer identifier that is not active on the page.
+    #[error("unknown or destroyed layer {layer_id} on page {page_id}")]
+    UnknownLayer {
+        /// Page identifier.
+        page_id: u64,
+        /// Unknown layer identifier.
+        layer_id: u64,
     },
 }

@@ -7,9 +7,10 @@ use std::collections::BTreeMap;
 use kurbo::{Point, Rect, RoundedRectRadii};
 use monel_gpu_process::scene::{
     CachedImageDraw, CherenkovScene, ColorF32 as GpuColorF32, ColorSpace as GpuColorSpace,
-    GradientDefinition, GradientGeometry, GradientStop as GpuGradientStop, PageExtent, PixelFormat,
-    PositionedGlyph as GpuPositionedGlyph, Rgba8, SceneConfigurationError, SceneSubmission,
-    StrokeCap as GpuStrokeCap, StrokeJoin as GpuStrokeJoin, Transform2d as GpuTransform2d,
+    GradientDefinition, GradientGeometry, GradientStop as GpuGradientStop, InterpolationQuality,
+    PageExtent, PixelFormat, PositionedGlyph as GpuPositionedGlyph, RetainedLayerProps, Rgba8,
+    SceneConfigurationError, SceneSubmission, StrokeCap as GpuStrokeCap,
+    StrokeJoin as GpuStrokeJoin, Transform2d as GpuTransform2d,
     VariationSetting as GpuVariationSetting,
 };
 use monel_ipc::draw::{
@@ -269,6 +270,40 @@ pub const fn ipc_pixel_format_to_gpu(format: ImagePixelFormat) -> PixelFormat {
         ImagePixelFormat::Rgb10 => PixelFormat::Rgb10,
         ImagePixelFormat::Rgb10A8 => PixelFormat::Rgb10A8,
         ImagePixelFormat::Rgba16F => PixelFormat::Rgba16F,
+    }
+}
+
+/// Converts an IPC [`ColorSpace`] into Cherenkov's [`GpuColorSpace`].
+pub const fn ipc_color_space_to_gpu(space: ColorSpace) -> GpuColorSpace {
+    to_gpu_color_space(space)
+}
+
+/// Converts an IPC [`ImageSampling`] filter into Cherenkov's [`InterpolationQuality`].
+pub const fn ipc_sampling_to_gpu(sampling: ImageSampling) -> InterpolationQuality {
+    match sampling {
+        ImageSampling::Nearest => InterpolationQuality::Nearest,
+        ImageSampling::Linear => InterpolationQuality::Linear,
+        ImageSampling::Cubic => InterpolationQuality::Cubic,
+    }
+}
+
+/// Converts validated IPC [`monel_ipc::LayerProperties`] into GPU-process
+/// [`RetainedLayerProps`].
+pub fn translate_layer_properties(props: &monel_ipc::LayerProperties) -> RetainedLayerProps {
+    RetainedLayerProps {
+        bounds: to_kurbo_rect(props.bounds),
+        anchor_point: props.anchor_point,
+        transform: to_gpu_transform(props.transform),
+        scroll_offset: props.scroll_offset,
+        opacity: props.opacity,
+        blend_mode: props.blend_mode.to_webcore(),
+        masks_to_bounds: props.masks_to_bounds,
+        rounded_clip: props
+            .rounded_clip
+            .map(|(rect, radii)| (to_kurbo_rect(rect), to_kurbo_radii(radii))),
+        blur_sigma: props.blur_sigma,
+        backdrop_blur_sigma: props.backdrop_blur_sigma,
+        z_order: props.z_order,
     }
 }
 
@@ -1614,6 +1649,73 @@ mod tests {
         assert!(
             bot_fade[0] > 235 && bot_fade[1] > 220 && bot_fade[2] > 220,
             "bottom of gradient-masked box must fade out to near-white, got {bot_fade:?}"
+        );
+    }
+
+    #[test]
+    fn translate_layer_properties_and_sampling_preserve_all_fields() {
+        let props = monel_ipc::LayerProperties {
+            bounds: RectF64 {
+                x: 10.0,
+                y: 20.0,
+                width: 100.0,
+                height: 50.0,
+            },
+            anchor_point: [0.5, 0.25],
+            transform: Transform2d {
+                a: 1.0,
+                b: 0.0,
+                c: 0.0,
+                d: 1.0,
+                e: 12.0,
+                f: 34.0,
+            },
+            scroll_offset: [5.0, 15.0],
+            opacity: 0.75,
+            blend_mode: BlendMode::Multiply,
+            masks_to_bounds: true,
+            rounded_clip: Some((
+                RectF64 {
+                    x: 0.0,
+                    y: 0.0,
+                    width: 100.0,
+                    height: 50.0,
+                },
+                CornerRadii {
+                    top_left: 4.0,
+                    top_right: 6.0,
+                    bottom_right: 8.0,
+                    bottom_left: 10.0,
+                },
+            )),
+            blur_sigma: Some(3.0),
+            backdrop_blur_sigma: Some(6.0),
+            z_order: -2,
+        };
+        let gpu = translate_layer_properties(&props);
+        assert_eq!(gpu.bounds, Rect::new(10.0, 20.0, 110.0, 70.0));
+        assert_eq!(gpu.anchor_point, [0.5, 0.25]);
+        assert!((gpu.transform.e - 12.0).abs() < f64::EPSILON);
+        assert!((gpu.transform.f - 34.0).abs() < f64::EPSILON);
+        assert_eq!(gpu.scroll_offset, [5.0, 15.0]);
+        assert!((gpu.opacity - 0.75).abs() < f32::EPSILON);
+        assert_eq!(gpu.blend_mode, BlendMode::Multiply.to_webcore());
+        assert!(gpu.masks_to_bounds);
+        assert!(gpu.rounded_clip.is_some());
+        assert_eq!(gpu.blur_sigma, Some(3.0));
+        assert_eq!(gpu.backdrop_blur_sigma, Some(6.0));
+        assert_eq!(gpu.z_order, -2);
+        assert_eq!(
+            ipc_sampling_to_gpu(ImageSampling::Nearest),
+            InterpolationQuality::Nearest
+        );
+        assert_eq!(
+            ipc_sampling_to_gpu(ImageSampling::Linear),
+            InterpolationQuality::Linear
+        );
+        assert_eq!(
+            ipc_sampling_to_gpu(ImageSampling::Cubic),
+            InterpolationQuality::Cubic
         );
     }
 }

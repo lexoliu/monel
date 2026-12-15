@@ -40,7 +40,7 @@ fn linear_to_srgb_channel(v: f32) -> f32 {
     return 1.055 * pow(c, 1.0 / 2.4) - 0.055;
 }
 
-fn srgb_premul_to_p3_premul(c: vec4<f32>) -> vec4<f32> {
+fn srgb_premul_to_linear_p3_premul(c: vec4<f32>) -> vec4<f32> {
     let a = clamp(c.a, 0.0, 1.0);
     if a <= 1e-6 {
         return vec4<f32>(0.0);
@@ -56,6 +56,30 @@ fn srgb_premul_to_p3_premul(c: vec4<f32>) -> vec4<f32> {
         0.0331942 * lin.r + 0.9668058 * lin.g,
         0.0170826 * lin.r + 0.0723974 * lin.g + 0.9105199 * lin.b,
     );
+    return vec4<f32>(p3_lin * a, a);
+}
+
+fn p3_premul_to_linear_p3_premul(c: vec4<f32>) -> vec4<f32> {
+    let a = clamp(c.a, 0.0, 1.0);
+    if a <= 1e-6 {
+        return vec4<f32>(0.0);
+    }
+    let straight = clamp(c.rgb / a, vec3<f32>(0.0), vec3<f32>(1.0));
+    let lin = vec3<f32>(
+        srgb_to_linear_channel(straight.r),
+        srgb_to_linear_channel(straight.g),
+        srgb_to_linear_channel(straight.b),
+    );
+    return vec4<f32>(lin * a, a);
+}
+
+fn srgb_premul_to_p3_premul(c: vec4<f32>) -> vec4<f32> {
+    let p3_lin_premul = srgb_premul_to_linear_p3_premul(c);
+    let a = p3_lin_premul.a;
+    if a <= 1e-6 {
+        return vec4<f32>(0.0);
+    }
+    let p3_lin = p3_lin_premul.rgb / a;
     let p3_enc = vec3<f32>(
         linear_to_srgb_channel(p3_lin.r),
         linear_to_srgb_channel(p3_lin.g),
@@ -81,6 +105,35 @@ fn fs_premul_srgb_to_p3(in: VsOut) -> @location(0) vec4<f32> {
     }
     let p3 = srgb_premul_to_p3_premul(c);
     return clamp(p3 * in.alpha, vec4<f32>(0.0), vec4<f32>(1.0));
+}
+
+@fragment
+fn fs_premul_linear_p3(in: VsOut) -> @location(0) vec4<f32> {
+    var c = textureSample(src_tex, src_sampler, in.uv);
+    if in.opaque_src > 0.5 {
+        c.a = 1.0;
+    }
+    return vec4<f32>(c.rgb * in.alpha, clamp(c.a * in.alpha, 0.0, 1.0));
+}
+
+@fragment
+fn fs_premul_srgb_to_linear_p3(in: VsOut) -> @location(0) vec4<f32> {
+    var c = textureSample(src_tex, src_sampler, in.uv);
+    if in.opaque_src > 0.5 {
+        c.a = 1.0;
+    }
+    let p3_lin = srgb_premul_to_linear_p3_premul(c);
+    return vec4<f32>(p3_lin.rgb * in.alpha, clamp(p3_lin.a * in.alpha, 0.0, 1.0));
+}
+
+@fragment
+fn fs_premul_p3_to_linear_p3(in: VsOut) -> @location(0) vec4<f32> {
+    var c = textureSample(src_tex, src_sampler, in.uv);
+    if in.opaque_src > 0.5 {
+        c.a = 1.0;
+    }
+    let p3_lin = p3_premul_to_linear_p3_premul(c);
+    return vec4<f32>(p3_lin.rgb * in.alpha, clamp(p3_lin.a * in.alpha, 0.0, 1.0));
 }
 
 @fragment

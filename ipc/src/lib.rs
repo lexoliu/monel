@@ -13,6 +13,7 @@
 pub mod draw;
 pub mod error;
 pub mod framing;
+pub mod layers;
 pub mod lease;
 pub mod messages;
 pub mod packed_draw;
@@ -107,6 +108,45 @@ pub const MAX_WS_HEADER_BYTES: usize = 1024;
 /// Maximum UTF-8 byte length of a `WebSocket` close reason string.
 pub const MAX_WS_REASON_BYTES: usize = 1024;
 
+/// Bit prefix for Remote 2D Canvas GPU slots (`CANVAS_2D_IMAGE_ID_BASE | canvas_id`).
+pub const CANVAS_2D_IMAGE_ID_BASE: u64 = 0x2000_0000_0000_0000;
+
+/// Bit prefix for Remote 3D / WebGL / WebGPU GPU slots (`GPU_3D_IMAGE_ID_BASE | surface_id`).
+pub const GPU_3D_IMAGE_ID_BASE: u64 = 0x4000_0000_0000_0000;
+
+/// Bit prefix for host-decoded media video slots (`VIDEO_IMAGE_ID_BASE | player_id`).
+pub const VIDEO_IMAGE_ID_BASE: u64 = 0x8000_0000_0000_0000;
+
+/// Upper-nibble mask separating disjoint GPU texture slot namespaces.
+pub const GPU_SLOT_NAMESPACE_MASK: u64 = 0xF000_0000_0000_0000;
+
+/// Maximum width or height in pixels of a Remote 2D Canvas (`8192`).
+pub const MAX_CANVAS_2D_DIM: u32 = 8_192;
+
+/// Maximum backing byte size of a single Remote 2D Canvas (`64 MiB`).
+pub const MAX_CANVAS_2D_BYTES: usize = 64 * 1024 * 1024;
+
+/// Maximum number of simultaneously active Remote 2D Canvases per page (`2048`).
+pub const MAX_CANVASES_PER_PAGE: usize = 2048;
+
+/// Maximum number of retained compositing layers active on a single page (`4096`).
+pub const MAX_LAYERS_PER_PAGE: usize = 4096;
+
+/// Maximum number of [`LayerMutation`] items permitted in a single `CommitLayerTree` (`2048`).
+pub const MAX_LAYER_MUTATIONS_PER_COMMIT: usize = 2048;
+
+/// Maximum number of direct children permitted on one layer or in `root_layers` (`4096`).
+pub const MAX_LAYER_CHILDREN: usize = 4096;
+
+/// Maximum Gaussian blur or backdrop-blur sigma permitted on a retained layer (`256.0`).
+pub const MAX_LAYER_BLUR_SIGMA: f32 = 256.0;
+
+/// Computes the disjoint GPU image slot identifier (`0x2000_0000_0000_0000 | canvas_id`)
+/// for a Remote 2D Canvas.
+pub const fn canvas_2d_image_id(canvas_id: u64) -> u64 {
+    CANVAS_2D_IMAGE_ID_BASE | (canvas_id & !GPU_SLOT_NAMESPACE_MASK)
+}
+
 /// Semantic and explicit-bounds validation enforced on every IPC message prior to dispatch.
 pub trait Validate {
     /// Validates all fields and protocol invariants of `self`.
@@ -130,6 +170,7 @@ pub use framing::{
     read_frame_async_with_limit, read_frame_with_limit, write_frame, write_frame_async,
     write_frame_async_with_limit, write_frame_with_limit,
 };
+pub use layers::{LayerContentKind, LayerMutation, LayerProperties, validate_layer_tree_acyclic};
 pub use lease::{LeaseKind, LeaseMetadata, LeaseTable, LeaseToken};
 pub use messages::{
     CursorKind, EngineToHost, HostToEngine, ImagePixelFormat, MODIFIER_ALT, MODIFIER_CAPS_LOCK,
@@ -154,4 +195,6 @@ pub use phase2::{
     transition_remote_sdp, validate_ice_candidate_payload, validate_sdp_payload,
     write_phase2_frame,
 };
-pub use session::{CrashRevocationReport, PageSessionState, ProtocolSession, SessionState};
+pub use session::{
+    Canvas2DSessionState, CrashRevocationReport, PageSessionState, ProtocolSession, SessionState,
+};

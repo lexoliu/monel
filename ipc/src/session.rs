@@ -4,12 +4,18 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-use crate::draw::{SceneReplay, SceneReplaySummary};
-use crate::error::SessionError;
+use crate::draw::{ColorSpace, SceneReplay, SceneReplaySummary};
+use crate::error::{SessionError, ValidationError};
 use crate::framing::IpcEnvelope;
+use crate::layers::{
+    LayerContentKind, LayerMutation, validate_layer_content_header, validate_layer_tree_acyclic,
+};
 use crate::lease::{LeaseKind, LeaseMetadata, LeaseTable};
-use crate::messages::{EngineToHost, HostToEngine};
-use crate::{MAX_ACTIVE_PAGES, PROTOCOL_VERSION, Validate};
+use crate::messages::{EngineToHost, HostToEngine, ImagePixelFormat};
+use crate::{
+    MAX_ACTIVE_PAGES, MAX_CANVASES_PER_PAGE, MAX_LAYER_CHILDREN, MAX_LAYER_MUTATIONS_PER_COMMIT,
+    MAX_LAYERS_PER_PAGE, PROTOCOL_VERSION, Validate, canvas_2d_image_id,
+};
 
 struct CommitFrameOutcome {
     summary: SceneReplaySummary,
@@ -72,6 +78,41 @@ pub struct PageSessionState {
     pub last_frame_generation: u64,
 }
 
+/// Tracked per-canvas state for a Remote 2D Canvas inside [`ProtocolSession`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Canvas2DSessionState {
+    /// Owning page identifier.
+    pub page_id: u64,
+    /// Remote 2D Canvas identifier.
+    pub canvas_id: u64,
+    /// Canvas width in pixels.
+    pub width: u32,
+    /// Canvas height in pixels.
+    pub height: u32,
+    /// Backing pixel format.
+    pub format: ImagePixelFormat,
+    /// Backing color space.
+    pub color_space: ColorSpace,
+    /// Highest committed canvas op generation (`0` before first commit).
+    pub last_generation: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Canvas2DReadbackTrack {
+    page_id: u64,
+    canvas_id: u64,
+    width: u32,
+    height: u32,
+    format: ImagePixelFormat,
+}
+
+#[derive(Debug, Clone, Default)]
+struct PageLayerTreeState {
+    root_layers: Vec<u64>,
+    children_by_layer: BTreeMap<u64, Vec<u64>>,
+    parent_by_layer: BTreeMap<u64, Option<u64>>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct FetchTrack {
     page_id: u64,
@@ -101,10 +142,13 @@ const MAX_COMPLETED_FETCH_HISTORY: usize = 1024;
 pub struct ProtocolSession {
     state: SessionState,
     pages: BTreeMap<u64, PageSessionState>,
+    canvases: BTreeMap<(u64, u64), Canvas2DSessionState>,
+    layer_trees: BTreeMap<u64, PageLayerTreeState>,
     pending_fetches: BTreeMap<u64, FetchTrack>,
     completed_fetches: VecDeque<u64>,
     pending_js: BTreeMap<u64, u64>,
     pending_readbacks: BTreeMap<u64, u64>,
+    pending_canvas2d_readbacks: BTreeMap<u64, Canvas2DReadbackTrack>,
     registered_fonts: BTreeSet<u64>,
     registered_images: BTreeSet<u64>,
     leases: LeaseTable,
@@ -124,10 +168,13 @@ impl ProtocolSession {
         Self {
             state: SessionState::AwaitingHello,
             pages: BTreeMap::new(),
+            canvases: BTreeMap::new(),
+            layer_trees: BTreeMap::new(),
             pending_fetches: BTreeMap::new(),
             completed_fetches: VecDeque::new(),
             pending_js: BTreeMap::new(),
             pending_readbacks: BTreeMap::new(),
+            pending_canvas2d_readbacks: BTreeMap::new(),
             registered_fonts: BTreeSet::new(),
             registered_images: BTreeSet::new(),
             leases: LeaseTable::new(),
@@ -192,6 +239,18 @@ impl ProtocolSession {
     /// Unregisters a previously registered Process-1 host-uploaded image ID.
     pub fn unregister_host_image(&mut self, image_id: u64) {
         self.registered_images.remove(&image_id);
+    }
+
+    /// Returns tracked state for a Remote 2D Canvas on `page_id`, if active.
+    pub fn canvas(&self, page_id: u64, canvas_id: u64) -> Option<&Canvas2DSessionState> {
+        self.canvases.get(&(page_id, canvas_id))
+    }
+
+    /// Returns the number of active retained layers on `page_id`.
+    pub fn page_layer_count(&self, page_id: u64) -> usize {
+        self.layer_trees
+            .get(&page_id)
+            .map_or(0, |tree| tree.children_by_layer.len())
     }
 
     /// Validates a framed host->engine envelope (version, monotonic `seq`, and state transition).
@@ -376,13 +435,29 @@ impl ProtocolSession {
                 self.apply_host_fetch_response(*request_id, msg)?;
             }
             HostToEngine::CanvasReadbackReply { request_id, .. } => {
-                if self.pending_readbacks.remove(request_id).is_none() {
-                    return Err(SessionError::UnknownRequest {
+                self.pending_readbacks
+                    .remove(request_id)
+                    .ok_or(SessionError::UnknownRequest {
                         kind: "canvas_readback",
                         request_id: *request_id,
-                    });
-                }
+                    })?;
             }
+            HostToEngine::Canvas2DReadbackReply {
+                page_id,
+                request_id,
+                ok,
+                width,
+                height,
+                pixels,
+                ..
+            } => self.apply_host_canvas2d_readback_reply(
+                *page_id,
+                *request_id,
+                *ok,
+                *width,
+                *height,
+                pixels,
+            )?,
             HostToEngine::MediaCapabilities { .. }
             | HostToEngine::MediaAppendAck { .. }
             | HostToEngine::MediaStateUpdate { .. }
@@ -434,11 +509,69 @@ impl ProtocolSession {
         if self.pages.remove(&page_id).is_none() {
             return Err(SessionError::UnknownPage { page_id });
         }
+        let closed_canvas_ids: Vec<u64> = self
+            .canvases
+            .keys()
+            .filter_map(|&(pid, cid)| (pid == page_id).then_some(cid))
+            .collect();
+        for canvas_id in closed_canvas_ids {
+            self.canvases.remove(&(page_id, canvas_id));
+            self.cleanup_canvas_image_slot(canvas_id);
+        }
+        self.layer_trees.remove(&page_id);
         self.pending_fetches
             .retain(|_, track| track.page_id != page_id);
         self.pending_js.retain(|_, pid| *pid != page_id);
         self.pending_readbacks.retain(|_, pid| *pid != page_id);
+        self.pending_canvas2d_readbacks
+            .retain(|_, track| track.page_id != page_id);
         let _ = self.leases.revoke_page(page_id);
+        Ok(())
+    }
+
+    fn apply_host_canvas2d_readback_reply(
+        &mut self,
+        page_id: u64,
+        request_id: u64,
+        ok: bool,
+        width: u32,
+        height: u32,
+        pixels: &[u8],
+    ) -> Result<(), SessionError> {
+        let Some(&track) = self.pending_canvas2d_readbacks.get(&request_id) else {
+            return Err(SessionError::UnknownRequest {
+                kind: "canvas2d_readback",
+                request_id,
+            });
+        };
+        if track.page_id != page_id {
+            return Err(SessionError::UnknownPage { page_id });
+        }
+        if ok {
+            if width != track.width || height != track.height {
+                return Err(SessionError::Validation(
+                    ValidationError::InvalidDimensions {
+                        field: "canvas2d_readback",
+                        width,
+                        height,
+                        max: crate::MAX_CANVAS_2D_DIM,
+                    },
+                ));
+            }
+            let expected = (width as usize)
+                .saturating_mul(height as usize)
+                .saturating_mul(track.format.bytes_per_pixel());
+            if pixels.len() != expected {
+                return Err(SessionError::Validation(
+                    ValidationError::ByteLengthMismatch {
+                        field: "pixels",
+                        expected,
+                        actual: pixels.len(),
+                    },
+                ));
+            }
+        }
+        self.pending_canvas2d_readbacks.remove(&request_id);
         Ok(())
     }
 
@@ -531,6 +664,9 @@ impl ProtocolSession {
     ) -> Result<(Option<SceneReplaySummary>, Option<Vec<crate::draw::DrawOp>>), SessionError> {
         if let Some(outcome) = self.try_handle_commit_frame(msg)? {
             return Ok((Some(outcome.summary), outcome.unpacked_ops));
+        }
+        if self.try_handle_canvas_or_layer_commit(msg)? {
+            return Ok((None, None));
         }
 
         msg.validate()?;
@@ -727,11 +863,19 @@ impl ProtocolSession {
                     });
                 }
             }
+            EngineToHost::CreateCanvas2D { .. }
+            | EngineToHost::Canvas2DPutPixels { .. }
+            | EngineToHost::Canvas2DReadbackRequest { .. }
+            | EngineToHost::DestroyCanvas2D { .. } => {
+                self.apply_engine_canvas2d_message(msg)?;
+            }
             EngineToHost::Ready { .. }
             | EngineToHost::Error { .. }
-            | EngineToHost::CommitFramePacked { .. } => {
+            | EngineToHost::CommitFramePacked { .. }
+            | EngineToHost::Canvas2DCommitOps { .. }
+            | EngineToHost::CommitLayerTree { .. } => {
                 unreachable!(
-                    "Ready, Error, and CommitFramePacked are handled before apply_active_engine_message"
+                    "Ready, Error, CommitFramePacked, Canvas2DCommitOps, and CommitLayerTree are handled earlier"
                 )
             }
         }
@@ -842,6 +986,11 @@ impl ProtocolSession {
             }
         }
         self.require_page_mut(page_id)?.last_frame_generation = generation;
+        // Flat CommitFrame / CommitFramePacked supersedes the page's retained
+        // layer tree (matching SceneReplaySink::submit_scene and Process 2's
+        // flat-fallback reset), so a subsequent CommitLayerTree must recreate
+        // layers with Create rather than updating stale layer IDs.
+        self.layer_trees.remove(&page_id);
         Ok(summary)
     }
 
@@ -858,12 +1007,15 @@ impl ProtocolSession {
             .into_keys()
             .collect();
         let aborted_js_requests = std::mem::take(&mut self.pending_js).into_keys().collect();
-        let aborted_readbacks = std::mem::take(&mut self.pending_readbacks)
-            .into_keys()
-            .collect();
+        self.canvases.clear();
+        self.layer_trees.clear();
         self.completed_fetches.clear();
         self.registered_fonts.clear();
         self.registered_images.clear();
+        let mut aborted_readbacks: Vec<u64> = std::mem::take(&mut self.pending_readbacks)
+            .into_keys()
+            .collect();
+        aborted_readbacks.extend(std::mem::take(&mut self.pending_canvas2d_readbacks).into_keys());
         CrashRevocationReport {
             revoked_leases,
             closed_pages,
@@ -871,6 +1023,412 @@ impl ProtocolSession {
             aborted_js_requests,
             aborted_readbacks,
         }
+    }
+
+    fn try_handle_canvas_or_layer_commit(
+        &mut self,
+        msg: &EngineToHost,
+    ) -> Result<bool, SessionError> {
+        match msg {
+            EngineToHost::Canvas2DCommitOps {
+                page_id,
+                canvas_id,
+                generation,
+                packed_ops,
+                op_count,
+                ..
+            } => {
+                crate::messages::validate_canvas2d_commit_ops_header(
+                    *page_id,
+                    *canvas_id,
+                    *generation,
+                    packed_ops,
+                    *op_count,
+                )?;
+                self.require_active(msg.variant_name())?;
+                self.apply_canvas2d_commit_ops(
+                    *page_id,
+                    *canvas_id,
+                    *generation,
+                    packed_ops,
+                    *op_count,
+                )?;
+                Ok(true)
+            }
+            EngineToHost::CommitLayerTree {
+                page_id,
+                generation,
+                viewport_width,
+                viewport_height,
+                scale,
+                root_layers,
+                mutations,
+            } => {
+                crate::messages::validate_commit_layer_tree_header(
+                    *page_id,
+                    *generation,
+                    *viewport_width,
+                    *viewport_height,
+                    *scale,
+                )?;
+                self.require_active(msg.variant_name())?;
+                self.apply_commit_layer_tree(
+                    *page_id,
+                    *generation,
+                    *viewport_width,
+                    *viewport_height,
+                    *scale,
+                    root_layers,
+                    mutations,
+                )?;
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
+    }
+
+    fn apply_engine_canvas2d_message(&mut self, msg: &EngineToHost) -> Result<(), SessionError> {
+        match msg {
+            EngineToHost::CreateCanvas2D {
+                page_id,
+                canvas_id,
+                width,
+                height,
+                format,
+                color_space,
+            } => self.apply_create_canvas2d(
+                *page_id,
+                *canvas_id,
+                *width,
+                *height,
+                *format,
+                *color_space,
+            )?,
+            EngineToHost::Canvas2DPutPixels {
+                page_id,
+                canvas_id,
+                x,
+                y,
+                width,
+                height,
+                ..
+            } => {
+                self.require_page(*page_id)?;
+                let canvas = self.require_canvas(*page_id, *canvas_id)?;
+                check_canvas_subrect(*canvas, *x, *y, *width, *height)?;
+            }
+            EngineToHost::Canvas2DReadbackRequest {
+                page_id,
+                request_id,
+                canvas_id,
+                x,
+                y,
+                width,
+                height,
+                format,
+                ..
+            } => {
+                self.require_page(*page_id)?;
+                let canvas = self.require_canvas(*page_id, *canvas_id)?;
+                check_canvas_subrect(*canvas, *x, *y, *width, *height)?;
+                if self.pending_canvas2d_readbacks.contains_key(request_id) {
+                    return Err(SessionError::DuplicateRequest {
+                        kind: "canvas2d_readback",
+                        request_id: *request_id,
+                    });
+                }
+                self.pending_canvas2d_readbacks.insert(
+                    *request_id,
+                    Canvas2DReadbackTrack {
+                        page_id: *page_id,
+                        canvas_id: *canvas_id,
+                        width: *width,
+                        height: *height,
+                        format: *format,
+                    },
+                );
+            }
+            EngineToHost::DestroyCanvas2D { page_id, canvas_id } => {
+                self.require_page(*page_id)?;
+                if self.canvases.remove(&(*page_id, *canvas_id)).is_none() {
+                    return Err(SessionError::UnknownCanvas {
+                        page_id: *page_id,
+                        canvas_id: *canvas_id,
+                    });
+                }
+                self.pending_canvas2d_readbacks.retain(|_, track| {
+                    !(track.page_id == *page_id && track.canvas_id == *canvas_id)
+                });
+                self.cleanup_canvas_image_slot(*canvas_id);
+            }
+            _ => unreachable!("apply_engine_canvas2d_message only called for Canvas2D variants"),
+        }
+        Ok(())
+    }
+
+    fn apply_create_canvas2d(
+        &mut self,
+        page_id: u64,
+        canvas_id: u64,
+        width: u32,
+        height: u32,
+        format: ImagePixelFormat,
+        color_space: ColorSpace,
+    ) -> Result<(), SessionError> {
+        self.require_page(page_id)?;
+        if self.canvases.contains_key(&(page_id, canvas_id)) {
+            return Err(SessionError::DuplicateCanvas { page_id, canvas_id });
+        }
+        let page_canvas_count = self
+            .canvases
+            .keys()
+            .filter(|&&(pid, _)| pid == page_id)
+            .count();
+        if page_canvas_count >= MAX_CANVASES_PER_PAGE {
+            return Err(SessionError::TooManyCanvases {
+                page_id,
+                max: MAX_CANVASES_PER_PAGE,
+            });
+        }
+        self.canvases.insert(
+            (page_id, canvas_id),
+            Canvas2DSessionState {
+                page_id,
+                canvas_id,
+                width,
+                height,
+                format,
+                color_space,
+                last_generation: 0,
+            },
+        );
+        self.registered_images.insert(canvas_2d_image_id(canvas_id));
+        Ok(())
+    }
+
+    fn apply_canvas2d_commit_ops(
+        &mut self,
+        page_id: u64,
+        canvas_id: u64,
+        generation: u64,
+        packed_ops: &[u8],
+        op_count: u32,
+    ) -> Result<(), SessionError> {
+        self.require_page(page_id)?;
+        let last_gen = self.require_canvas(page_id, canvas_id)?.last_generation;
+        if generation <= last_gen {
+            return Err(SessionError::StaleCanvasGeneration {
+                page_id,
+                canvas_id,
+                last: last_gen,
+                actual: generation,
+            });
+        }
+        let ops = crate::packed_draw::decode_packed_draw_ops_raw(packed_ops)?;
+        if ops.len() != op_count as usize {
+            return Err(SessionError::Validation(ValidationError::InvalidValue {
+                field: "op_count",
+                reason: "declared op_count does not match packed_ops entry count",
+            }));
+        }
+        let _ = SceneReplay::validate_ops_with_resources(
+            &ops,
+            &self.registered_fonts,
+            &self.registered_images,
+        )?;
+        if let Some(canvas) = self.canvases.get_mut(&(page_id, canvas_id)) {
+            canvas.last_generation = generation;
+        }
+        Ok(())
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "mirrors CommitLayerTree fields directly for atomic transactional validation"
+    )]
+    fn apply_commit_layer_tree(
+        &mut self,
+        page_id: u64,
+        generation: u64,
+        viewport_width: u32,
+        viewport_height: u32,
+        scale: f32,
+        root_layers: &[u64],
+        mutations: &[LayerMutation],
+    ) -> Result<(), SessionError> {
+        let last_gen = self.require_page(page_id)?.last_frame_generation;
+        if generation <= last_gen {
+            return Err(SessionError::StaleFrameGeneration {
+                page_id,
+                last: last_gen,
+                actual: generation,
+            });
+        }
+        if mutations.len() > MAX_LAYER_MUTATIONS_PER_COMMIT {
+            return Err(SessionError::Validation(ValidationError::LengthExceeded {
+                field: "commit_layer_tree.mutations",
+                len: mutations.len(),
+                max: MAX_LAYER_MUTATIONS_PER_COMMIT,
+            }));
+        }
+
+        // Stage mutations onto a clone so a rejected commit never mutates live page state.
+        let mut staged = self.layer_trees.get(&page_id).cloned().unwrap_or_default();
+        for mutation in mutations {
+            self.apply_staged_layer_mutation(page_id, &mut staged, mutation)?;
+        }
+        validate_layer_tree_acyclic(root_layers, &staged.children_by_layer)?;
+        staged.root_layers = root_layers.to_vec();
+
+        self.layer_trees.insert(page_id, staged);
+        let page = self.require_page_mut(page_id)?;
+        page.width = viewport_width;
+        page.height = viewport_height;
+        page.scale = scale;
+        page.last_frame_generation = generation;
+        Ok(())
+    }
+
+    fn apply_staged_layer_mutation(
+        &self,
+        page_id: u64,
+        staged: &mut PageLayerTreeState,
+        mutation: &LayerMutation,
+    ) -> Result<(), SessionError> {
+        match mutation {
+            LayerMutation::Create {
+                layer_id,
+                parent_id,
+                ..
+            } => {
+                mutation.validate()?;
+                if staged.children_by_layer.contains_key(layer_id) {
+                    return Err(SessionError::DuplicateLayer {
+                        page_id,
+                        layer_id: *layer_id,
+                    });
+                }
+                if staged.children_by_layer.len() >= MAX_LAYERS_PER_PAGE {
+                    return Err(SessionError::TooManyLayers {
+                        page_id,
+                        max: MAX_LAYERS_PER_PAGE,
+                    });
+                }
+                if let Some(pid) = parent_id {
+                    let parent_children = staged.children_by_layer.get_mut(pid).ok_or(
+                        SessionError::UnknownLayer {
+                            page_id,
+                            layer_id: *pid,
+                        },
+                    )?;
+                    if parent_children.len() >= MAX_LAYER_CHILDREN {
+                        return Err(SessionError::Validation(ValidationError::LengthExceeded {
+                            field: "layer.children",
+                            len: parent_children.len() + 1,
+                            max: MAX_LAYER_CHILDREN,
+                        }));
+                    }
+                    parent_children.push(*layer_id);
+                }
+                staged.children_by_layer.insert(*layer_id, Vec::new());
+                staged.parent_by_layer.insert(*layer_id, *parent_id);
+            }
+            LayerMutation::SetChildren {
+                parent_id,
+                children,
+            } => {
+                mutation.validate()?;
+                apply_staged_set_children(page_id, staged, *parent_id, children)?;
+            }
+            LayerMutation::UpdateProperties { layer_id, .. } => {
+                mutation.validate()?;
+                if !staged.children_by_layer.contains_key(layer_id) {
+                    return Err(SessionError::UnknownLayer {
+                        page_id,
+                        layer_id: *layer_id,
+                    });
+                }
+            }
+            LayerMutation::UpdateContent { layer_id, content } => {
+                self.validate_staged_layer_content(page_id, staged, *layer_id, content)?;
+            }
+            LayerMutation::Destroy { layer_id } => {
+                mutation.validate()?;
+                apply_staged_destroy_layer(page_id, staged, *layer_id)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_staged_layer_content(
+        &self,
+        page_id: u64,
+        staged: &PageLayerTreeState,
+        layer_id: u64,
+        content: &LayerContentKind,
+    ) -> Result<(), SessionError> {
+        if layer_id == 0 {
+            return Err(SessionError::Validation(ValidationError::ZeroIdentifier {
+                field: "layer.layer_id",
+            }));
+        }
+        if !staged.children_by_layer.contains_key(&layer_id) {
+            return Err(SessionError::UnknownLayer { page_id, layer_id });
+        }
+        match content {
+            LayerContentKind::None => Ok(()),
+            LayerContentKind::PicturePacked {
+                packed_ops,
+                op_count,
+                content_size,
+            } => {
+                validate_layer_content_header(packed_ops, *op_count, *content_size)?;
+                let ops = crate::packed_draw::decode_packed_draw_ops_raw(packed_ops)?;
+                if ops.len() != *op_count as usize {
+                    return Err(SessionError::Validation(ValidationError::InvalidValue {
+                        field: "layer.content.op_count",
+                        reason: "declared op_count does not match packed_ops entry count",
+                    }));
+                }
+                let _ = SceneReplay::validate_ops_with_resources(
+                    &ops,
+                    &self.registered_fonts,
+                    &self.registered_images,
+                )?;
+                Ok(())
+            }
+            LayerContentKind::ExternalSlot { image_id, .. } => {
+                content.validate()?;
+                if !self.registered_images.contains(image_id) {
+                    return Err(SessionError::Validation(
+                        ValidationError::UnregisteredResource {
+                            index: 0,
+                            resource_kind: "image",
+                            id: *image_id,
+                        },
+                    ));
+                }
+                Ok(())
+            }
+        }
+    }
+
+    fn cleanup_canvas_image_slot(&mut self, canvas_id: u64) {
+        let still_active = self.canvases.keys().any(|&(_, cid)| cid == canvas_id);
+        if !still_active {
+            self.registered_images
+                .remove(&canvas_2d_image_id(canvas_id));
+        }
+    }
+
+    fn require_canvas(
+        &self,
+        page_id: u64,
+        canvas_id: u64,
+    ) -> Result<&Canvas2DSessionState, SessionError> {
+        self.canvases
+            .get(&(page_id, canvas_id))
+            .ok_or(SessionError::UnknownCanvas { page_id, canvas_id })
     }
 
     fn record_completed_fetch(&mut self, request_id: u64) {
@@ -914,4 +1472,94 @@ impl ProtocolSession {
             .get_mut(&page_id)
             .ok_or(SessionError::UnknownPage { page_id })
     }
+}
+
+fn check_canvas_subrect(
+    canvas: Canvas2DSessionState,
+    x: u32,
+    y: u32,
+    width: u32,
+    height: u32,
+) -> Result<(), SessionError> {
+    let end_x = u64::from(x) + u64::from(width);
+    let end_y = u64::from(y) + u64::from(height);
+    if end_x > u64::from(canvas.width) || end_y > u64::from(canvas.height) {
+        return Err(SessionError::CanvasBoundsExceeded {
+            canvas_id: canvas.canvas_id,
+            x,
+            y,
+            width,
+            height,
+            canvas_width: canvas.width,
+            canvas_height: canvas.height,
+        });
+    }
+    Ok(())
+}
+
+fn apply_staged_set_children(
+    page_id: u64,
+    staged: &mut PageLayerTreeState,
+    parent_id: u64,
+    children: &[u64],
+) -> Result<(), SessionError> {
+    if !staged.children_by_layer.contains_key(&parent_id) {
+        return Err(SessionError::UnknownLayer {
+            page_id,
+            layer_id: parent_id,
+        });
+    }
+    for &child_id in children {
+        if !staged.children_by_layer.contains_key(&child_id) {
+            return Err(SessionError::UnknownLayer {
+                page_id,
+                layer_id: child_id,
+            });
+        }
+    }
+    if let Some(old_children) = staged.children_by_layer.get(&parent_id).cloned() {
+        for old_child in old_children {
+            if let Some(slot) = staged.parent_by_layer.get_mut(&old_child)
+                && *slot == Some(parent_id)
+            {
+                *slot = None;
+            }
+        }
+    }
+    for &child_id in children {
+        if let Some(prev_parent) = staged.parent_by_layer.get(&child_id).copied().flatten()
+            && prev_parent != parent_id
+            && let Some(prev_children) = staged.children_by_layer.get_mut(&prev_parent)
+        {
+            prev_children.retain(|&id| id != child_id);
+        }
+        staged.parent_by_layer.insert(child_id, Some(parent_id));
+    }
+    staged
+        .children_by_layer
+        .insert(parent_id, children.to_vec());
+    Ok(())
+}
+
+fn apply_staged_destroy_layer(
+    page_id: u64,
+    staged: &mut PageLayerTreeState,
+    layer_id: u64,
+) -> Result<(), SessionError> {
+    let Some(removed_children) = staged.children_by_layer.remove(&layer_id) else {
+        return Err(SessionError::UnknownLayer { page_id, layer_id });
+    };
+    if let Some(parent_id) = staged.parent_by_layer.remove(&layer_id).flatten()
+        && let Some(siblings) = staged.children_by_layer.get_mut(&parent_id)
+    {
+        siblings.retain(|&id| id != layer_id);
+    }
+    for child_id in removed_children {
+        if let Some(slot) = staged.parent_by_layer.get_mut(&child_id)
+            && *slot == Some(layer_id)
+        {
+            *slot = None;
+        }
+    }
+    Ok(())
 }
