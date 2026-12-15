@@ -4806,7 +4806,7 @@ impl RenderWorker {
         target_format: PixelFormat,
         default_wgpu_fmt: wgpu::TextureFormat,
         current_frame: u64,
-    ) -> Vec<(u64, Arc<SceneSubmission>, f64, f64, u32, u32, bool)> {
+    ) -> Vec<DirtyRetainedLayerWork> {
         let mut work = Vec::new();
         let mut stack: Vec<u64> = self.retained_layers.root_layers.clone();
         let mut visited = HashSet::new();
@@ -4870,20 +4870,21 @@ impl RenderWorker {
                 || node.cached_size != Some((phys_w, phys_h))
                 || node.cached_format != Some(node_wgpu_fmt)
             {
-                work.push((
+                work.push(DirtyRetainedLayerWork {
                     layer_id,
-                    Arc::clone(submission),
+                    submission: Arc::clone(submission),
                     logical_w,
                     logical_h,
                     phys_w,
                     phys_h,
                     use_sdr_direct,
-                ));
+                });
             }
         }
         work
     }
 
+    #[allow(clippy::too_many_lines)]
     fn rasterize_dirty_retained_layers(
         &mut self,
         scale: f32,
@@ -4914,7 +4915,16 @@ impl RenderWorker {
             current_frame,
         );
 
-        for (layer_id, submission, logical_w, logical_h, phys_w, phys_h, use_sdr_direct) in work {
+        for DirtyRetainedLayerWork {
+            layer_id,
+            submission,
+            logical_w,
+            logical_h,
+            phys_w,
+            phys_h,
+            use_sdr_direct,
+        } in work
+        {
             let (wgpu_fmt, layer_fmt, layer_space) = if use_sdr_direct {
                 (
                     wgpu::TextureFormat::Rgba8Unorm,
@@ -7494,7 +7504,7 @@ fn validate_fonts(
             | SceneOp::Transform { children, .. }
             | SceneOp::Group { children, .. }
             | SceneOp::ImageMask { children, .. } => {
-                validate_fonts(children, fonts, rejected_fonts)?
+                validate_fonts(children, fonts, rejected_fonts)?;
             }
             _ => {}
         }
@@ -10695,6 +10705,16 @@ fn retained_layer_local_affine(props: &RetainedLayerProps) -> Affine {
     Affine::translate((props.bounds.x0 + ax, props.bounds.y0 + ay))
         * local
         * Affine::translate((-ax, -ay))
+}
+
+struct DirtyRetainedLayerWork {
+    layer_id: u64,
+    submission: Arc<SceneSubmission>,
+    logical_w: f64,
+    logical_h: f64,
+    phys_w: u32,
+    phys_h: u32,
+    use_sdr_direct: bool,
 }
 
 struct PassthroughCachedImage {
@@ -24455,6 +24475,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn retained_layers_retina_scale_2x_fills_viewport_and_aligns_children() {
         use std::sync::Arc;
 
