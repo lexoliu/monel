@@ -291,6 +291,7 @@ async fn run_session(args: &Args, exe: &Path) -> u8 {
         ))
     });
     let loop_started = Instant::now();
+    let mut last_wait_js_check: Option<Instant> = None;
 
     // Wait for initial load or timeout.
     while Instant::now() < deadline {
@@ -358,23 +359,30 @@ async fn run_session(args: &Args, exe: &Path) -> u8 {
                 eval_ran = true;
             }
             if let Some(wait_script) = args.wait_js.as_deref() {
-                let rem = deadline.saturating_duration_since(Instant::now());
-                if rem.is_zero() {
-                    break;
-                }
-                if let Ok(res) =
-                    eval_js_with_timeout(&backend, wait_script, rem.min(Duration::from_secs(2)))
-                        .await
-                    && is_js_truthy(&res)
-                {
-                    break;
+                let should_check = last_wait_js_check
+                    .is_none_or(|prev| prev.elapsed() >= Duration::from_millis(200));
+                if should_check {
+                    last_wait_js_check = Some(Instant::now());
+                    let rem = deadline.saturating_duration_since(Instant::now());
+                    if rem.is_zero() {
+                        break;
+                    }
+                    if let Ok(res) =
+                        eval_js_with_timeout(&backend, wait_script, rem.min(Duration::from_secs(2)))
+                            .await
+                        && is_js_truthy(&res)
+                    {
+                        break;
+                    }
                 }
             } else {
                 break;
             }
         }
 
-        let poll_ms = if loop_started.elapsed() < Duration::from_secs(2) {
+        let poll_ms = if args.render_frames {
+            16
+        } else if loop_started.elapsed() < Duration::from_secs(2) {
             35
         } else {
             250

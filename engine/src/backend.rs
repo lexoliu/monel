@@ -1770,12 +1770,8 @@ impl HostActor {
                 op_count,
                 ..
             } => {
-                self.handle_canvas_2d_commit_ops(
-                    canvas_id,
-                    generation,
-                    reset,
-                    &packed_ops,
-                    op_count,
+                self.coalesce_and_commit_canvas_2d_ops(
+                    live, canvas_id, generation, reset, packed_ops, op_count,
                 )?;
             }
             EngineToHost::Canvas2DPutPixels {
@@ -1835,6 +1831,59 @@ impl HostActor {
             _ => {}
         }
         Ok(())
+    }
+
+    /// Coalesces back-to-back `Canvas2DCommitOps` envelopes for `canvas_id`
+    /// where the newer commit has `reset == true`, validating each superseded
+    /// envelope through `ProtocolSession` while skipping redundant `packed_ops`
+    /// decoding and scene translation.
+    fn coalesce_and_commit_canvas_2d_ops(
+        &self,
+        live: &mut ActiveSession,
+        canvas_id: u64,
+        mut generation: u64,
+        mut reset: bool,
+        mut packed_ops: Vec<u8>,
+        mut op_count: u32,
+    ) -> Result<(), String> {
+        while let Ok(next_item) = live.engine_rx.try_recv() {
+            match next_item {
+                Ok(next_env)
+                    if matches!(
+                        next_env.payload,
+                        EngineToHost::Canvas2DCommitOps {
+                            canvas_id: next_canvas_id,
+                            reset: true,
+                            ..
+                        } if next_canvas_id == canvas_id
+                    ) =>
+                {
+                    let _ = live
+                        .session
+                        .on_engine_envelope_take_ops(&next_env)
+                        .map_err(|err| format!("IPC protocol violation from engine: {err}"))?;
+                    self.sync_lease_count(&live.session);
+                    if let EngineToHost::Canvas2DCommitOps {
+                        generation: next_generation,
+                        reset: next_reset,
+                        packed_ops: next_packed_ops,
+                        op_count: next_op_count,
+                        ..
+                    } = next_env.payload
+                    {
+                        generation = next_generation;
+                        reset = next_reset;
+                        packed_ops = next_packed_ops;
+                        op_count = next_op_count;
+                    }
+                }
+                other => {
+                    live.deferred_envelope = Some(other);
+                    break;
+                }
+            }
+        }
+        self.handle_canvas_2d_commit_ops(canvas_id, generation, reset, &packed_ops, op_count)
     }
 
     fn handle_canvas_2d_commit_ops(

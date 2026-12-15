@@ -1,7 +1,7 @@
 //! Zero-copy GPU rendering surface bridging `monel-gpu-process` Cherenkov
 //! scenes onto `WaterUI`'s [`GpuView`] (`GpuContent`).
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::num::NonZeroU32;
 use std::sync::{Arc, Mutex};
 
@@ -9,7 +9,9 @@ use bytemuck::{Pod, Zeroable};
 use cherenkov_gpu::interop::SharedDevice;
 use monel_gpu_process::renderer::{PageTexture, RenderSize};
 use monel_gpu_process::runtime::RenderRuntime;
-use monel_gpu_process::scene::{ColorSpace, PixelFormat, RetainedLayerCommit, SceneSubmission};
+use monel_gpu_process::scene::{
+    ColorSpace, PixelFormat, RetainedLayerCommit, RetainedLayerOp, SceneSubmission,
+};
 use tracing::{error, trace, warn};
 use waterui::graphics::gpu::{Context, Frame, GpuContent, RedrawHandle};
 
@@ -283,12 +285,20 @@ impl SceneReplaySink {
 
     /// Enqueues an incremental (`reset == false`) or full-clear (`reset == true`)
     /// Cherenkov draw submission onto a persistent Remote 2D Canvas.
+    ///
+    /// When `reset == true`, earlier queued `CommitOps` and `PutPixels` for the
+    /// same `canvas_id` after its most recent `Create`/`Readback`/`Destroy`
+    /// barrier are coalesced away while preserving all other canvases and
+    /// barriers in exact FIFO order.
     pub fn commit_canvas_2d_ops(&self, canvas_id: u64, submission: SceneSubmission, reset: bool) {
         let redraw = {
             let Ok(mut inner) = self.inner.lock() else {
                 error!("scene replay mailbox mutex poisoned during commit_canvas_2d_ops");
                 return;
             };
+            if reset {
+                coalesce_canvas_2d_after_barrier(&mut inner.canvas_2d, canvas_id, true);
+            }
             inner.canvas_2d.push_back(Canvas2DCommand::CommitOps {
                 canvas_id,
                 submission,
@@ -377,12 +387,15 @@ impl SceneReplaySink {
         rx
     }
 
-    /// Enqueues destruction of a persistent Remote 2D Canvas and its GPU slot.
+    /// Enqueues destruction of a persistent Remote 2D Canvas and its GPU slot,
+    /// stripping superseded queued `CommitOps` and `PutPixels` for `canvas_id`
+    /// after its most recent `Readback` barrier.
     pub fn destroy_canvas_2d(&self, canvas_id: u64) {
         let redraw = {
             let Ok(mut inner) = self.inner.lock() else {
                 return;
             };
+            coalesce_canvas_2d_after_barrier(&mut inner.canvas_2d, canvas_id, false);
             inner
                 .canvas_2d
                 .push_back(Canvas2DCommand::Destroy { canvas_id });
@@ -395,6 +408,11 @@ impl SceneReplaySink {
 
     /// Enqueues an atomic retained compositing layer tree commit, switching the
     /// active render mode to retained-layer composition and waking redraw.
+    ///
+    /// Superseded `UpdateProperties`, `UpdateContent`, and `SetChildren`
+    /// mutations for the same `layer_id` in earlier queued commits are coalesced
+    /// up to any `Create`/`Destroy` barrier for that layer, keeping queued
+    /// memory bounded at O(live layers) even under heavy backlogs.
     pub fn submit_retained_layer_commit(&self, generation: u64, commit: RetainedLayerCommit) {
         let redraw = {
             let Ok(mut inner) = self.inner.lock() else {
@@ -406,6 +424,7 @@ impl SceneReplaySink {
             } else {
                 1.0
             };
+            coalesce_retained_layer_commits(&mut inner.retained_commits, &commit);
             inner.retained_commits.push_back((generation, commit));
             inner.active_mode = ActiveRenderMode::RetainedLayers;
             inner.has_retained_state = true;
@@ -1170,7 +1189,9 @@ impl MonelGpuSurface {
                     reset,
                 } => {
                     mutated = true;
-                    if let Err(err) = runtime.commit_canvas_2d_ops(canvas_id, &submission, reset) {
+                    if let Err(err) =
+                        runtime.commit_canvas_2d_ops_async(canvas_id, submission, reset)
+                    {
                         warn!(
                             canvas_id,
                             reset,
@@ -1242,7 +1263,7 @@ impl MonelGpuSurface {
             runtime.clear_retained_layers();
         }
         for (generation, commit) in work.retained_commits.drain(..) {
-            if let Err(err) = runtime.apply_retained_layer_commit(&commit) {
+            if let Err(err) = runtime.apply_retained_layer_commit_async(commit) {
                 warn!(
                     generation,
                     error = %err,
@@ -1461,6 +1482,143 @@ impl MonelGpuSurface {
         }
         frame.queue().submit([encoder.finish()]);
     }
+}
+
+/// Strips superseded `CommitOps` and `PutPixels` entries for `canvas_id` from
+/// `queue` after the most recent barrier for `canvas_id` (`Create`/`Readback`/
+/// `Destroy` when `stop_at_create_destroy` is true, or `Readback` only when
+/// destroying), preserving exact FIFO order for all barriers and other canvases.
+fn coalesce_canvas_2d_after_barrier(
+    queue: &mut VecDeque<Canvas2DCommand>,
+    canvas_id: u64,
+    stop_at_create_destroy: bool,
+) {
+    let mut barrier_idx = None;
+    for (idx, cmd) in queue.iter().enumerate().rev() {
+        let is_barrier = match cmd {
+            Canvas2DCommand::Readback { canvas_id: id, .. } => *id == canvas_id,
+            Canvas2DCommand::Create { canvas_id: id, .. }
+            | Canvas2DCommand::Destroy { canvas_id: id } => {
+                stop_at_create_destroy && *id == canvas_id
+            }
+            Canvas2DCommand::CommitOps { .. } | Canvas2DCommand::PutPixels { .. } => false,
+        };
+        if is_barrier {
+            barrier_idx = Some(idx);
+            break;
+        }
+    }
+
+    let start_idx = barrier_idx.map_or(0, |idx| idx + 1);
+    let mut index = 0_usize;
+    queue.retain(|cmd| {
+        let keep = if index < start_idx {
+            true
+        } else {
+            !matches!(
+                cmd,
+                Canvas2DCommand::CommitOps { canvas_id: id, .. }
+                    | Canvas2DCommand::PutPixels { canvas_id: id, .. }
+                    if *id == canvas_id
+            )
+        };
+        index += 1;
+        keep
+    });
+}
+
+/// Coalesces superseded non-barrier mutations (`UpdateProperties`,
+/// `UpdateContent`, `SetChildren`) in earlier queued retained-layer commits
+/// when overwritten by `incoming`, stopping per `layer_id` at any `Create` or
+/// `Destroy` barrier and dropping earlier commits whose `mutations` become
+/// empty (their `root_layers`/`viewport`/`scale` are superseded by `incoming`).
+fn coalesce_retained_layer_commits(
+    queued: &mut VecDeque<(u64, RetainedLayerCommit)>,
+    incoming: &RetainedLayerCommit,
+) {
+    if queued.is_empty() {
+        return;
+    }
+
+    let mut superseded_props = HashSet::new();
+    let mut superseded_content = HashSet::new();
+    let mut superseded_children = HashSet::new();
+    let mut incoming_barrier = HashSet::new();
+
+    for op in &incoming.mutations {
+        match op {
+            RetainedLayerOp::Create { layer_id, .. } => {
+                incoming_barrier.insert(*layer_id);
+            }
+            RetainedLayerOp::Destroy { layer_id } => {
+                if incoming_barrier.insert(*layer_id) {
+                    superseded_props.insert(*layer_id);
+                    superseded_content.insert(*layer_id);
+                    superseded_children.insert(*layer_id);
+                }
+            }
+            RetainedLayerOp::UpdateProperties { layer_id, .. } => {
+                if !incoming_barrier.contains(layer_id) {
+                    superseded_props.insert(*layer_id);
+                }
+            }
+            RetainedLayerOp::UpdateContent { layer_id, .. } => {
+                if !incoming_barrier.contains(layer_id) {
+                    superseded_content.insert(*layer_id);
+                }
+            }
+            RetainedLayerOp::SetChildren { parent_id, .. } => {
+                if !incoming_barrier.contains(parent_id) {
+                    superseded_children.insert(*parent_id);
+                }
+            }
+        }
+    }
+
+    if !superseded_props.is_empty()
+        || !superseded_content.is_empty()
+        || !superseded_children.is_empty()
+    {
+        for (_, prev) in queued.iter_mut().rev() {
+            if superseded_props.is_empty()
+                && superseded_content.is_empty()
+                && superseded_children.is_empty()
+            {
+                break;
+            }
+            let old_ops = std::mem::take(&mut prev.mutations);
+            let mut kept_rev = Vec::with_capacity(old_ops.len());
+            for op in old_ops.into_iter().rev() {
+                let keep = match &op {
+                    RetainedLayerOp::Create { layer_id, .. }
+                    | RetainedLayerOp::Destroy { layer_id } => {
+                        superseded_props.remove(layer_id);
+                        superseded_content.remove(layer_id);
+                        superseded_children.remove(layer_id);
+                        true
+                    }
+                    RetainedLayerOp::UpdateProperties { layer_id, .. } => {
+                        !superseded_props.contains(layer_id)
+                    }
+                    RetainedLayerOp::UpdateContent { layer_id, .. } => {
+                        !superseded_content.contains(layer_id)
+                    }
+                    RetainedLayerOp::SetChildren { parent_id, .. } => {
+                        !superseded_children.contains(parent_id)
+                    }
+                };
+                if keep {
+                    kept_rev.push(op);
+                }
+            }
+            kept_rev.reverse();
+            prev.mutations = kept_rev;
+        }
+    }
+
+    // Earlier commits with no remaining mutations only carried stale
+    // `root_layers`/`viewport`/`scale`, which `incoming` supersedes.
+    queued.retain(|(_, prev)| !prev.mutations.is_empty());
 }
 
 /// Advances smooth scroll interpolation by `delta_secs`. Returns `(next, still_animating)`.
@@ -2058,5 +2216,231 @@ mod tests {
             "shifted layer must paint green at (40,32), got {:?}",
             &px2[at2..at2 + 4]
         );
+    }
+
+    #[test]
+    fn commit_canvas_2d_ops_coalesces_500_resets_while_preserving_readback_barriers() {
+        let sink = SceneReplaySink::new();
+        let canvas_a = 1_u64;
+        let canvas_b = 2_u64;
+
+        sink.create_canvas_2d(canvas_a, 32, 32, PixelFormat::Rgba8, ColorSpace::Srgb);
+        for i in 1..=500_u64 {
+            sink.commit_canvas_2d_ops(canvas_a, make_cached_image_scene(i, 32, 32), true);
+        }
+        // Interleave a PutPixels and an incremental op on canvas_a, then another reset=true.
+        sink.put_canvas_2d_pixels(
+            canvas_a,
+            0,
+            0,
+            2,
+            2,
+            vec![255; 16],
+            PixelFormat::Rgba8,
+            true,
+        );
+        sink.commit_canvas_2d_ops(canvas_a, make_cached_image_scene(501, 32, 32), false);
+        sink.commit_canvas_2d_ops(canvas_a, make_cached_image_scene(502, 32, 32), true);
+
+        // Readback barrier must protect commit #502 from subsequent resets.
+        let _rx =
+            sink.request_canvas_2d_readback(canvas_a, 0, 0, 32, 32, PixelFormat::Rgba8, false);
+        sink.commit_canvas_2d_ops(canvas_b, make_cached_image_scene(999, 16, 16), false);
+        for i in 600..1100_u64 {
+            sink.commit_canvas_2d_ops(canvas_a, make_cached_image_scene(i, 32, 32), true);
+        }
+
+        {
+            let inner = sink.inner.lock().expect("lock mailbox");
+            // Expected FIFO: [Create(A), CommitOps(A, #502), Readback(A), CommitOps(B), CommitOps(A, #1099)].
+            assert_eq!(inner.canvas_2d.len(), 5);
+            assert!(matches!(
+                inner.canvas_2d[0],
+                Canvas2DCommand::Create { canvas_id: 1, .. }
+            ));
+            assert!(matches!(
+                inner.canvas_2d[1],
+                Canvas2DCommand::CommitOps {
+                    canvas_id: 1,
+                    reset: true,
+                    ..
+                }
+            ));
+            assert!(matches!(
+                inner.canvas_2d[2],
+                Canvas2DCommand::Readback { canvas_id: 1, .. }
+            ));
+            assert!(matches!(
+                inner.canvas_2d[3],
+                Canvas2DCommand::CommitOps {
+                    canvas_id: 2,
+                    reset: false,
+                    ..
+                }
+            ));
+            assert!(matches!(
+                inner.canvas_2d[4],
+                Canvas2DCommand::CommitOps {
+                    canvas_id: 1,
+                    reset: true,
+                    ..
+                }
+            ));
+        }
+
+        // Destroying canvas_a must drop CommitOps(A, #1099) after Readback(A)
+        // while preserving CommitOps(A, #502) before Readback(A) and CommitOps(B).
+        sink.destroy_canvas_2d(canvas_a);
+        let work = sink.take_pending_updates(0, (32, 32));
+        assert_eq!(work.canvas_2d.len(), 5);
+        assert!(matches!(
+            work.canvas_2d[0],
+            Canvas2DCommand::Create { canvas_id: 1, .. }
+        ));
+        assert!(matches!(
+            work.canvas_2d[1],
+            Canvas2DCommand::CommitOps { canvas_id: 1, .. }
+        ));
+        assert!(matches!(
+            work.canvas_2d[2],
+            Canvas2DCommand::Readback { canvas_id: 1, .. }
+        ));
+        assert!(matches!(
+            work.canvas_2d[3],
+            Canvas2DCommand::CommitOps { canvas_id: 2, .. }
+        ));
+        assert!(matches!(
+            work.canvas_2d[4],
+            Canvas2DCommand::Destroy { canvas_id: 1 }
+        ));
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "verifies O(1) coalescing across 500 retained layer updates and Destroy barriers"
+    )]
+    fn submit_retained_layer_commit_coalesces_500_updates_to_o1_memory() {
+        use kurbo::Rect;
+        use monel_gpu_process::scene::{RetainedLayerContent, RetainedLayerProps, Transform2d};
+
+        let sink = SceneReplaySink::new();
+        let make_props = |tx: f64| RetainedLayerProps {
+            bounds: Rect::new(0.0, 0.0, 32.0, 32.0),
+            anchor_point: [0.0, 0.0],
+            transform: Transform2d {
+                a: 1.0,
+                b: 0.0,
+                c: 0.0,
+                d: 1.0,
+                e: tx,
+                f: 0.0,
+            },
+            scroll_offset: [0.0, 0.0],
+            opacity: 1.0,
+            blend_mode: 1,
+            masks_to_bounds: false,
+            rounded_clip: None,
+            blur_sigma: None,
+            backdrop_blur_sigma: None,
+            z_order: 0,
+        };
+
+        sink.submit_retained_layer_commit(
+            1,
+            RetainedLayerCommit {
+                viewport_width: 128,
+                viewport_height: 128,
+                scale: 1.0,
+                root_layers: vec![1],
+                mutations: vec![
+                    RetainedLayerOp::Create {
+                        layer_id: 1,
+                        parent_id: None,
+                        properties: make_props(0.0),
+                    },
+                    RetainedLayerOp::UpdateContent {
+                        layer_id: 1,
+                        content: RetainedLayerContent::Picture {
+                            submission: Arc::new(make_cached_image_scene(1, 32, 32)),
+                            content_size: [32, 32],
+                        },
+                    },
+                ],
+            },
+        );
+
+        for i in 1..=500_u32 {
+            let mut mutations = vec![RetainedLayerOp::UpdateProperties {
+                layer_id: 1,
+                properties: make_props(f64::from(i)),
+            }];
+            if i % 10 == 0 {
+                mutations.push(RetainedLayerOp::UpdateContent {
+                    layer_id: 1,
+                    content: RetainedLayerContent::Picture {
+                        submission: Arc::new(make_cached_image_scene(u64::from(i), 32, 32)),
+                        content_size: [32, 32],
+                    },
+                });
+            }
+            sink.submit_retained_layer_commit(
+                u64::from(i) + 1,
+                RetainedLayerCommit {
+                    viewport_width: 128,
+                    viewport_height: 128,
+                    scale: 1.0,
+                    root_layers: vec![1],
+                    mutations,
+                },
+            );
+        }
+
+        {
+            let inner = sink.inner.lock().expect("lock mailbox");
+            // Only the initial Create commit and the single latest UpdateProperties+UpdateContent
+            // commit remain queued (O(1) memory across 500 commits).
+            assert_eq!(inner.retained_commits.len(), 2);
+            assert_eq!(inner.retained_commits[0].1.mutations.len(), 1);
+            assert!(matches!(
+                inner.retained_commits[0].1.mutations[0],
+                RetainedLayerOp::Create { layer_id: 1, .. }
+            ));
+            assert_eq!(inner.retained_commits[1].1.mutations.len(), 2);
+            assert!(matches!(
+                &inner.retained_commits[1].1.mutations[0],
+                RetainedLayerOp::UpdateProperties {
+                    layer_id: 1,
+                    properties
+                } if (properties.transform.e - 500.0).abs() < f64::EPSILON
+            ));
+            assert!(matches!(
+                inner.retained_commits[1].1.mutations[1],
+                RetainedLayerOp::UpdateContent { layer_id: 1, .. }
+            ));
+        }
+
+        // Destroy(1) strips earlier non-barrier updates after Create(1), leaving [Create(1), Destroy(1)].
+        sink.submit_retained_layer_commit(
+            600,
+            RetainedLayerCommit {
+                viewport_width: 128,
+                viewport_height: 128,
+                scale: 1.0,
+                root_layers: Vec::new(),
+                mutations: vec![RetainedLayerOp::Destroy { layer_id: 1 }],
+            },
+        );
+        let work = sink.take_pending_updates(0, (128, 128));
+        assert_eq!(work.retained_commits.len(), 2);
+        assert!(matches!(
+            work.retained_commits[0].1.mutations.as_slice(),
+            [RetainedLayerOp::Create { layer_id: 1, .. }]
+        ));
+        assert!(matches!(
+            work.retained_commits[1].1.mutations.as_slice(),
+            [RetainedLayerOp::Destroy { layer_id: 1 }]
+        ));
+        assert_eq!(work.retained_commits[1].1.root_layers, Vec::<u64>::new());
     }
 }
