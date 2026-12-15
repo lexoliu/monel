@@ -492,6 +492,122 @@ def run_with_monel(
     return extract_json_payload(proc.stdout)
 
 
+def run_with_webkitgtk(
+    spec: SuiteSpec,
+    url: str,
+    size: str,
+    timeout_ms: int,
+) -> dict[str, Any]:
+    width_s, _, height_s = size.partition("x")
+    width = int(width_s or "1280")
+    height = int(height_s or "800")
+    wall_timeout_s = max(30.0, (timeout_ms / 1000.0) + 15.0)
+
+    helper_code = """
+import json, sys, time
+import gi
+gi.require_version("Gtk", "4.0")
+gi.require_version("WebKit", "6.0")
+from gi.repository import GLib, Gtk, WebKit
+
+cfg = json.loads(sys.stdin.read())
+result = {"payload": None, "error": None}
+started = time.monotonic()
+deadline = started + (cfg["timeout_ms"] / 1000.0)
+eval_sent = {"done": False}
+poll_inflight = {"busy": False}
+
+app = Gtk.Application(application_id="cool.lexo.monel.webkitgtk_bench")
+
+def finish(payload=None, error=None):
+    result["payload"] = payload
+    result["error"] = error
+    app.quit()
+
+def on_activate(gtk_app):
+    win = Gtk.ApplicationWindow(application=gtk_app)
+    win.set_default_size(cfg["width"], cfg["height"])
+    wv = WebKit.WebView()
+    settings = wv.get_settings()
+    settings.set_enable_javascript(True)
+    settings.set_javascript_can_open_windows_automatically(True)
+    win.set_child(wv)
+    win.present()
+
+    def on_dump(view, res, _data):
+        try:
+            val = view.evaluate_javascript_finish(res)
+            finish(payload=val.to_string())
+        except Exception as exc:
+            finish(error=f"dump_js failed: {exc}")
+
+    def on_wait(view, res, _data):
+        poll_inflight["busy"] = False
+        try:
+            val = view.evaluate_javascript_finish(res)
+            if val is not None and val.to_boolean():
+                view.evaluate_javascript(cfg["dump_js"], -1, None, None, None, on_dump, None)
+        except Exception:
+            pass
+
+    def on_tick():
+        if time.monotonic() > deadline:
+            finish(error=f"WebKitGTK benchmark timed out after {cfg['timeout_ms']} ms")
+            return False
+        if eval_sent["done"] and not poll_inflight["busy"]:
+            poll_inflight["busy"] = True
+            wv.evaluate_javascript(cfg["wait_js"], -1, None, None, None, on_wait, None)
+        return True
+
+    def on_load_changed(view, event):
+        if event == WebKit.LoadEvent.FINISHED and not eval_sent["done"]:
+            eval_sent["done"] = True
+            view.evaluate_javascript(cfg["eval_js"], -1, None, None, None, None, None)
+
+    wv.connect("load-changed", on_load_changed)
+    GLib.timeout_add(250, on_tick)
+    wv.load_uri(cfg["url"])
+
+app.connect("activate", on_activate)
+app.run(None)
+if result["error"]:
+    print(result["error"], file=sys.stderr)
+    sys.exit(1)
+if not result["payload"]:
+    print("WebKitGTK exited without benchmark payload", file=sys.stderr)
+    sys.exit(1)
+print(result["payload"])
+"""
+    cfg = json.dumps(
+        {
+            "url": url,
+            "width": width,
+            "height": height,
+            "timeout_ms": timeout_ms,
+            "eval_js": spec.eval_js,
+            "wait_js": spec.wait_js,
+            "dump_js": spec.dump_js,
+        }
+    )
+    cmd = [sys.executable, "-c", helper_code]
+    if not os.environ.get("DISPLAY") and shutil.which("xvfb-run"):
+        cmd = ["xvfb-run", "-a", "-s", f"-screen 0 {width}x{height}x24", *cmd]
+    proc = subprocess.run(
+        cmd,
+        input=cfg,
+        capture_output=True,
+        text=True,
+        timeout=wall_timeout_s,
+        check=False,
+    )
+    if proc.returncode != 0:
+        raise RuntimeError(
+            f"WebKitGTK runner failed for {spec.name} (exit {proc.returncode}): "
+            f"{(proc.stderr or proc.stdout).strip()[:400]}"
+        )
+    return extract_json_payload(proc.stdout)
+
+
 def run_with_chrome(
     chrome_bin: Path,
     spec: SuiteSpec,
@@ -637,7 +753,7 @@ def render_markdown(report: dict[str, Any]) -> str:
 
 def parse_args(argv: list[str]) -> argparse.Namespace:
     root = repo_root()
-    default_runner = root / "build-webkit-linux" / "bin" / "MonelLinuxRunner"
+    default_runner = root / "target" / "release" / "monel_runner"
     default_motionmark = root / "WebKit" / "PerformanceTests" / "MotionMark"
     default_speedometer = root / "third_party" / "speedometer-3.1"
     default_jetstream = root / "WebKit" / "PerformanceTests" / "JetStream2"
@@ -655,7 +771,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     )
     parser.add_argument(
         "--runner",
-        choices=["monel", "chrome"],
+        choices=["monel", "webkitgtk", "chrome"],
         default="monel",
         help="Target browser runner (default: monel).",
     )
@@ -747,6 +863,8 @@ def main(argv: list[str]) -> int:
         if not runner_path.is_file():
             print(f"ERROR: MonelLinuxRunner binary not found: {runner_path}", file=sys.stderr)
             return 2
+    elif args.runner == "webkitgtk":
+        runner_path = Path("webkitgtk-6.0")
     else:
         try:
             runner_path = find_chrome_binary(args.chrome_bin)
@@ -763,6 +881,8 @@ def main(argv: list[str]) -> int:
         try:
             if args.runner == "monel":
                 payload = run_with_monel(runner_path, spec, url, args.size, args.timeout_ms)
+            elif args.runner == "webkitgtk":
+                payload = run_with_webkitgtk(spec, url, args.size, args.timeout_ms)
             else:
                 payload = run_with_chrome(runner_path, spec, url, args.size, args.timeout_ms)
         except Exception as exc:

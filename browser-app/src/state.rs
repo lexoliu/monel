@@ -750,6 +750,11 @@ impl BrowserState {
             MonelEvent::Loaded { url, title } => {
                 self.record_history(url.as_str(), title.as_str());
             }
+            MonelEvent::NewTabRequested { url } => {
+                if !url.is_empty() {
+                    self.new_tab(Some(url.as_str()));
+                }
+            }
             MonelEvent::DownloadRequested {
                 url,
                 suggested_filename,

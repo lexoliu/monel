@@ -158,6 +158,16 @@ pub enum MonelEvent {
     EngineCrashed(Str),
     /// The auxiliary engine process restarted after a crash.
     EngineRestarted,
+    /// A navigation committed (including HTTP redirects and SPA history updates).
+    Committed {
+        /// Final committed URL.
+        url: Str,
+    },
+    /// The page requested opening a URL in a new tab/window.
+    NewTabRequested {
+        /// Target URL.
+        url: Str,
+    },
     /// A download was requested by the page.
     DownloadRequested {
         /// Download URL.

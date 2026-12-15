@@ -1,11 +1,25 @@
 //! Zenwave (`native-backend` + `compio` driver), QUIC/HTTP/3, WebTransport,
-//! and rustls production transport for the `WebKit` `NetworkProcess`.
+//! WebRTC brokering, and rustls production transport for the `WebKit` `NetworkProcess`.
+
+#![forbid(unsafe_code)]
 
 pub mod encoding;
 pub mod hsts;
 pub mod http3;
+#[forbid(unsafe_code)]
+pub mod webrtc_broker;
 pub mod websocket;
 pub mod webtransport;
+
+pub use webrtc_broker::{
+    BundlePolicy, DataChannelConfig, DataChannelEvent, DataChannelId, DataChannelPayload,
+    DataChannelSnapshot, DataChannelState, IceAddress, IceCandidateType, IceGatheringState,
+    IcePolicy, IceProtocol, IceServerConfig, IceTcpType, IceTransportPolicy, MediaDirection,
+    PageRevocationReport, ParsedIceCandidate, ParsedSdp, PeerConnectionConfig, PeerConnectionId,
+    PeerConnectionSnapshot, PeerConnectionState, SdpMediaKind, SdpMediaSection, SdpType,
+    SignalingState, WebRtcBroker, WebRtcError, WebRtcPeerEvent, validate_ice_candidate,
+    validate_sdp,
+};
 
 use std::{
     convert::Infallible,

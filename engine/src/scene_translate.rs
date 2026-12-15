@@ -307,21 +307,14 @@ impl TrackedGraphicsState {
     }
 }
 
-/// Validates `ops` via [`validate_draw_ops`] and translates every operation
-/// losslessly into a [`CherenkovScene`] submission ready for GPU execution.
-///
-/// # Errors
-///
-/// Returns [`SceneTranslateError`] when viewport parameters are out of range,
-/// display-list validation fails, or any glyph/image/video operation references
-/// an unregistered resource.
-pub fn translate_frame(
-    width: u32,
-    height: u32,
-    scale: f32,
-    ops: &[DrawOp],
-    resources: &SceneResourceTable,
-) -> Result<TranslatedFrame, SceneTranslateError> {
+#[derive(Default)]
+struct TranslateScratch {
+    state_stack: Vec<TrackedGraphicsState>,
+    glyphs: Vec<GpuPositionedGlyph>,
+    variations: Vec<GpuVariationSetting>,
+}
+
+fn validate_frame_viewport(width: u32, height: u32, scale: f32) -> Result<(), SceneTranslateError> {
     if width == 0 || height == 0 || width > MAX_VIEWPORT_DIM || height > MAX_VIEWPORT_DIM {
         return Err(SceneTranslateError::InvalidViewport {
             width,
@@ -338,9 +331,57 @@ pub fn translate_frame(
             reason: "scale must be finite and in (0.0, MAX_SCALE]",
         });
     }
+    Ok(())
+}
 
+/// Validates `ops` via [`validate_draw_ops`] and translates every operation
+/// losslessly into a [`CherenkovScene`] submission ready for GPU execution.
+///
+/// # Errors
+///
+/// Returns [`SceneTranslateError`] when viewport parameters are out of range,
+/// display-list validation fails, or any glyph/image/video operation references
+/// an unregistered resource.
+pub fn translate_frame(
+    width: u32,
+    height: u32,
+    scale: f32,
+    ops: &[DrawOp],
+    resources: &SceneResourceTable,
+) -> Result<TranslatedFrame, SceneTranslateError> {
+    validate_frame_viewport(width, height, scale)?;
     let summary = validate_draw_ops(ops)?;
+    translate_prevalidated_frame_inner(width, height, scale, ops, resources, summary)
+}
 
+/// Translates a display list that was already validated by
+/// `monel_ipc::ProtocolSession` (carrying its [`SceneReplaySummary`]) without
+/// running a redundant second [`validate_draw_ops`] pass.
+///
+/// # Errors
+///
+/// Returns [`SceneTranslateError`] when viewport parameters are out of range or
+/// any glyph/image/video operation references an unregistered resource.
+pub fn translate_prevalidated_frame(
+    width: u32,
+    height: u32,
+    scale: f32,
+    ops: &[DrawOp],
+    resources: &SceneResourceTable,
+    summary: SceneReplaySummary,
+) -> Result<TranslatedFrame, SceneTranslateError> {
+    validate_frame_viewport(width, height, scale)?;
+    translate_prevalidated_frame_inner(width, height, scale, ops, resources, summary)
+}
+
+fn translate_prevalidated_frame_inner(
+    width: u32,
+    height: u32,
+    scale: f32,
+    ops: &[DrawOp],
+    resources: &SceneResourceTable,
+    summary: SceneReplaySummary,
+) -> Result<TranslatedFrame, SceneTranslateError> {
     let physical_width = (f64::from(width) * f64::from(scale)).max(1.0);
     let physical_height = (f64::from(height) * f64::from(scale)).max(1.0);
     let extent = PageExtent::new(physical_width, physical_height)?;
@@ -351,7 +392,11 @@ pub fn translate_frame(
     }
 
     let mut state = TrackedGraphicsState::default();
-    let mut state_stack: Vec<TrackedGraphicsState> = Vec::new();
+    let mut scratch = TranslateScratch {
+        state_stack: Vec::with_capacity(summary.max_stack_depth.min(64)),
+        glyphs: Vec::new(),
+        variations: Vec::new(),
+    };
 
     for (op_index, op) in ops.iter().enumerate() {
         translate_op(
@@ -360,7 +405,7 @@ pub fn translate_frame(
             resources,
             &mut scene,
             &mut state,
-            &mut state_stack,
+            &mut scratch,
         )?;
     }
 
@@ -377,7 +422,7 @@ fn translate_op(
     resources: &SceneResourceTable,
     scene: &mut CherenkovScene,
     state: &mut TrackedGraphicsState,
-    state_stack: &mut Vec<TrackedGraphicsState>,
+    scratch: &mut TranslateScratch,
 ) -> Result<(), SceneTranslateError> {
     match op {
         DrawOp::Save
@@ -395,7 +440,7 @@ fn translate_op(
         | DrawOp::ClearDropShadow
         | DrawOp::BeginTransparencyLayer { .. }
         | DrawOp::EndTransparencyLayer => {
-            translate_state_op(op, scene, state, state_stack);
+            translate_state_op(op, scene, state, &mut scratch.state_stack);
             Ok(())
         }
         DrawOp::FillRect { .. }
@@ -428,11 +473,12 @@ fn translate_op(
                     blend_mode: BlendMode::Normal,
                     drop_shadow: Some(shadow),
                 };
-                let result = translate_draw_call_op(op_index, op, resources, scene, isolated_state);
+                let result =
+                    translate_draw_call_op(op_index, op, resources, scene, isolated_state, scratch);
                 scene.end_transparency_layer();
                 result
             } else {
-                translate_draw_call_op(op_index, op, resources, scene, *state)
+                translate_draw_call_op(op_index, op, resources, scene, *state, scratch)
             }
         }
     }
@@ -550,6 +596,7 @@ fn translate_draw_call_op(
     resources: &SceneResourceTable,
     scene: &mut CherenkovScene,
     state: TrackedGraphicsState,
+    scratch: &mut TranslateScratch,
 ) -> Result<(), SceneTranslateError> {
     match op {
         DrawOp::FillRect { rect } => scene.fill_rect(to_kurbo_rect(*rect)),
@@ -585,6 +632,7 @@ fn translate_draw_call_op(
                 variations,
                 *synthetic_oblique_skew,
                 *synthetic_bold_px,
+                scratch,
             )?;
         }
         DrawOp::DrawImage {
@@ -657,30 +705,34 @@ fn translate_draw_glyphs(
     variations: &[monel_ipc::draw::VariationSetting],
     synthetic_oblique_skew: f32,
     synthetic_bold_px: f32,
+    scratch: &mut TranslateScratch,
 ) -> Result<(), SceneTranslateError> {
     if resources.font(font_id).is_none() {
         return Err(SceneTranslateError::UnregisteredFont { op_index, font_id });
     }
-    let gpu_glyphs: Vec<GpuPositionedGlyph> = glyphs
-        .iter()
-        .map(|glyph| GpuPositionedGlyph {
+    if glyphs.is_empty() {
+        return Ok(());
+    }
+    scratch.glyphs.clear();
+    scratch
+        .glyphs
+        .extend(glyphs.iter().map(|glyph| GpuPositionedGlyph {
             glyph_id: glyph.glyph_id,
             x: glyph.x,
             y: glyph.y,
-        })
-        .collect();
-    let gpu_variations: Vec<GpuVariationSetting> = variations
-        .iter()
-        .map(|variation| GpuVariationSetting {
+        }));
+    scratch.variations.clear();
+    scratch
+        .variations
+        .extend(variations.iter().map(|variation| GpuVariationSetting {
             tag: variation.tag,
             value: variation.value,
-        })
-        .collect();
+        }));
     scene.draw_glyph_run(
         font_id,
         font_size,
-        &gpu_glyphs,
-        &gpu_variations,
+        &scratch.glyphs,
+        &scratch.variations,
         synthetic_oblique_skew,
         synthetic_bold_px,
     );
@@ -1351,5 +1403,217 @@ mod tests {
         let err =
             translate_frame(800, 600, f32::NAN, &[], &resources).expect_err("NaN scale must fail");
         assert!(matches!(err, SceneTranslateError::InvalidViewport { .. }));
+    }
+
+    #[test]
+    fn translate_prevalidated_frame_matches_translate_frame() {
+        let mut resources = SceneResourceTable::new();
+        resources.register_font(11, 0x1111, 0);
+        let ops = vec![
+            DrawOp::Save,
+            DrawOp::SetFillColor {
+                color: ColorF32::srgb(0.1, 0.2, 0.3, 1.0),
+            },
+            DrawOp::DrawGlyphs {
+                font_id: 11,
+                font_size: 16.0,
+                glyphs: vec![
+                    PositionedGlyph {
+                        glyph_id: 1,
+                        x: 0.0,
+                        y: 12.0,
+                    },
+                    PositionedGlyph {
+                        glyph_id: 2,
+                        x: 10.0,
+                        y: 12.0,
+                    },
+                ],
+                variations: vec![VariationSetting {
+                    tag: u32::from_be_bytes(*b"wght"),
+                    value: 0.25,
+                }],
+                synthetic_oblique_skew: 0.0,
+                synthetic_bold_px: 0.0,
+            },
+            DrawOp::DrawGlyphs {
+                font_id: 11,
+                font_size: 14.0,
+                glyphs: vec![PositionedGlyph {
+                    glyph_id: 3,
+                    x: 4.0,
+                    y: 28.0,
+                }],
+                variations: Vec::new(),
+                synthetic_oblique_skew: 0.0,
+                synthetic_bold_px: 0.0,
+            },
+            DrawOp::Restore,
+        ];
+        let summary = validate_draw_ops(&ops).expect("validate ops");
+        let full = translate_frame(800, 600, 2.0, &ops, &resources).expect("translate_frame");
+        let fast = translate_prevalidated_frame(800, 600, 2.0, &ops, &resources, summary)
+            .expect("translate_prevalidated_frame");
+        assert_eq!(full.summary, fast.summary);
+        assert_eq!(full.submission.extent(), fast.submission.extent());
+    }
+
+    fn destination_in_mask_test_ops() -> Vec<DrawOp> {
+        vec![
+            // White page background.
+            DrawOp::SetFillColor {
+                color: ColorF32::srgb(1.0, 1.0, 1.0, 1.0),
+            },
+            DrawOp::FillRect {
+                rect: RectF64::new(0.0, 0.0, 120.0, 60.0),
+            },
+            // Case 1 (Wikipedia icon CSS mask-image): blue icon rect [10..50, 10..50]
+            // masked with a centered black bar [15..45, 25..35] via DestinationIn layer.
+            DrawOp::Save,
+            DrawOp::ClipRect {
+                rect: RectF64::new(10.0, 10.0, 40.0, 40.0),
+            },
+            DrawOp::BeginTransparencyLayer {
+                opacity: 1.0,
+                composite_operator: CompositeOperator::SourceOver,
+                blend_mode: BlendMode::Normal,
+                blur_sigma: None,
+            },
+            DrawOp::SetFillColor {
+                color: ColorF32::srgb(0.2, 0.4, 0.8, 1.0),
+            },
+            DrawOp::FillRect {
+                rect: RectF64::new(10.0, 10.0, 40.0, 40.0),
+            },
+            DrawOp::SetCompositeMode {
+                operator: CompositeOperator::DestinationIn,
+                blend_mode: BlendMode::Normal,
+            },
+            DrawOp::BeginTransparencyLayer {
+                opacity: 1.0,
+                composite_operator: CompositeOperator::DestinationIn,
+                blend_mode: BlendMode::Normal,
+                blur_sigma: None,
+            },
+            DrawOp::SetFillColor {
+                color: ColorF32::srgb(0.0, 0.0, 0.0, 1.0),
+            },
+            DrawOp::FillRect {
+                rect: RectF64::new(15.0, 25.0, 30.0, 10.0),
+            },
+            DrawOp::EndTransparencyLayer,
+            DrawOp::EndTransparencyLayer,
+            DrawOp::Restore,
+            // Case 2 (YouTube description fade-out mask-image: linear-gradient(black, transparent)):
+            // red content rect [70..110, 10..50] faded vertically from opaque at y=10 to transparent at y=50.
+            DrawOp::Save,
+            DrawOp::ClipRect {
+                rect: RectF64::new(70.0, 10.0, 40.0, 40.0),
+            },
+            DrawOp::BeginTransparencyLayer {
+                opacity: 1.0,
+                composite_operator: CompositeOperator::SourceOver,
+                blend_mode: BlendMode::Normal,
+                blur_sigma: None,
+            },
+            DrawOp::SetFillColor {
+                color: ColorF32::srgb(0.8, 0.1, 0.1, 1.0),
+            },
+            DrawOp::FillRect {
+                rect: RectF64::new(70.0, 10.0, 40.0, 40.0),
+            },
+            DrawOp::SetCompositeMode {
+                operator: CompositeOperator::DestinationIn,
+                blend_mode: BlendMode::Normal,
+            },
+            DrawOp::BeginTransparencyLayer {
+                opacity: 1.0,
+                composite_operator: CompositeOperator::DestinationIn,
+                blend_mode: BlendMode::Normal,
+                blur_sigma: None,
+            },
+            DrawOp::FillLinearGradient {
+                rect: RectF64::new(70.0, 10.0, 40.0, 40.0),
+                start_x: 70.0,
+                start_y: 10.0,
+                end_x: 70.0,
+                end_y: 50.0,
+                spread: GradientSpread::Pad,
+                stops: vec![
+                    GradientStop {
+                        offset: 0.0,
+                        color: ColorF32::srgb(0.0, 0.0, 0.0, 1.0),
+                    },
+                    GradientStop {
+                        offset: 1.0,
+                        color: ColorF32::srgb(0.0, 0.0, 0.0, 0.0),
+                    },
+                ],
+            },
+            DrawOp::EndTransparencyLayer,
+            DrawOp::EndTransparencyLayer,
+            DrawOp::Restore,
+        ]
+    }
+
+    #[test]
+    fn destination_in_mask_layers_preserve_content_and_gradient_fade() {
+        use std::num::NonZeroU32;
+
+        use monel_gpu_process::renderer::{PageTexture, RenderSize, readback_rgba8};
+        use monel_gpu_process::runtime::RenderRuntime;
+
+        let resources = SceneResourceTable::new();
+        let ops = destination_in_mask_test_ops();
+
+        let translated = translate_frame(120, 60, 1.0, &ops, &resources)
+            .expect("translate DestinationIn mask display list");
+        let runtime = RenderRuntime::new().expect("create real Cherenkov RenderRuntime");
+        let target = PageTexture::new(
+            runtime.device(),
+            RenderSize {
+                width: NonZeroU32::new(120).expect("nonzero width"),
+                height: NonZeroU32::new(60).expect("nonzero height"),
+            },
+            Some("destination_in_mask_layers"),
+        );
+        runtime
+            .render(&translated.submission, &target, PixelFormat::Rgba8, false)
+            .expect("render DestinationIn mask display list");
+        let pixels = readback_rgba8(runtime.device(), runtime.queue(), &target);
+        let px = |x: usize, y: usize| -> [u8; 4] {
+            let i = (y * 120 + x) * 4;
+            [pixels[i], pixels[i + 1], pixels[i + 2], pixels[i + 3]]
+        };
+
+        // Case 1: inside mask bar (30, 30) keeps icon blue (NOT black!), outside mask bar (30, 15) reveals white.
+        let inside_icon = px(30, 30);
+        assert!(
+            inside_icon[2] > 180 && inside_icon[0] < 80,
+            "masked icon interior must preserve blue icon color, got {inside_icon:?}"
+        );
+        assert_eq!(
+            px(30, 15),
+            [255, 255, 255, 255],
+            "unmasked icon margin must reveal white background"
+        );
+
+        // Case 2: top of fade (90, 12) stays red (NOT black!), middle (90, 30) fades smoothly toward white,
+        // bottom (90, 48) fades near white.
+        let top_fade = px(90, 12);
+        let mid_fade = px(90, 30);
+        let bot_fade = px(90, 48);
+        assert!(
+            top_fade[0] > 180 && top_fade[1] < 60 && top_fade[2] < 60,
+            "top of gradient-masked box must keep red content (not black mask), got {top_fade:?}"
+        );
+        assert!(
+            mid_fade[0] > 180 && mid_fade[1] > 100 && mid_fade[1] < 210,
+            "middle of gradient-masked box must blend red toward white, got {mid_fade:?}"
+        );
+        assert!(
+            bot_fade[0] > 235 && bot_fade[1] > 220 && bot_fade[2] > 220,
+            "bottom of gradient-masked box must fade out to near-white, got {bot_fade:?}"
+        );
     }
 }

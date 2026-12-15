@@ -16,6 +16,8 @@ use crate::types::{
 };
 
 type EventListener = Rc<dyn Fn(MonelEvent)>;
+type ImeCaretRect = (f32, f32, f32, f32);
+type ImeCaretCell = Rc<std::cell::Cell<Option<ImeCaretRect>>>;
 
 /// Reactive control and state proxy for a [`crate::MonelView`] instance.
 ///
@@ -38,6 +40,7 @@ pub struct MonelProxy {
     engine_status: Binding<EngineStatus>,
     zoom: Binding<f32>,
     find_matches: Binding<(u32, u32)>,
+    ime_caret: ImeCaretCell,
     event_listeners: Rc<RefCell<Vec<EventListener>>>,
 }
 
@@ -81,6 +84,7 @@ impl MonelProxy {
             engine_status: binding(EngineStatus::Starting),
             zoom: Binding::f32(clamp_zoom(config.initial_zoom)),
             find_matches: binding((0_u32, 0_u32)),
+            ime_caret: Rc::new(std::cell::Cell::new(None)),
             event_listeners: Rc::new(RefCell::new(Vec::new())),
         };
 
@@ -118,6 +122,7 @@ impl MonelProxy {
             engine_status: binding(EngineStatus::Starting),
             zoom: Binding::f32(clamp_zoom(config.initial_zoom)),
             find_matches: binding((0_u32, 0_u32)),
+            ime_caret: Rc::new(std::cell::Cell::new(None)),
             event_listeners: Rc::new(RefCell::new(Vec::new())),
         };
 
@@ -196,6 +201,21 @@ impl MonelProxy {
     #[must_use]
     pub fn find_matches(&self) -> Computed<(u32, u32)> {
         self.find_matches.clone().computed()
+    }
+
+    /// Returns the active editable text caret rectangle in logical viewport
+    /// coordinates for platform IME candidate positioning (`None` when no text
+    /// input is focused).
+    #[must_use]
+    pub fn ime_caret(&self) -> Option<waterui::graphics::gpu::Rect> {
+        self.ime_caret.get().map(|(x, y, w, h)| {
+            waterui::graphics::gpu::Rect::new(
+                f64::from(x),
+                f64::from(y),
+                f64::from(x + w.max(2.0)),
+                f64::from(y + h.max(16.0)),
+            )
+        })
     }
 
     /// Returns the [`SceneReplaySink`] attached to the underlying GPU surface.
@@ -407,6 +427,9 @@ impl MonelProxy {
                 if self.find_matches.snapshot() != (active, total) {
                     self.find_matches.set((active, total));
                 }
+            }
+            BackendUpdate::ImeCaret(caret) => {
+                self.ime_caret.set(caret);
             }
             BackendUpdate::Event(event) => {
                 self.dispatch_event(&event.into());

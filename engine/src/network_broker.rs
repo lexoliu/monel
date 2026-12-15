@@ -778,6 +778,22 @@ async fn stream_http_response(
             |ct| extract_mime_type(ct, "application/octet-stream"),
         );
 
+    if crate::avif_transcode::should_attempt_avif_transcode(status, &mime_type, final_url) {
+        stream_avif_transcoded_response(
+            request_id,
+            status,
+            response_headers,
+            mime_type,
+            receiving,
+            final_url,
+            chunk_size,
+            cancel_token,
+            reply_tx,
+        )
+        .await;
+        return;
+    }
+
     let head = HostToEngine::FetchResponseHead {
         request_id,
         status,
@@ -789,7 +805,23 @@ async fn stream_http_response(
         return;
     }
 
-    let mut current = receiving;
+    stream_http_body_remaining(request_id, receiving, chunk_size, cancel_token, reply_tx).await;
+}
+
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+async fn stream_avif_transcoded_response(
+    request_id: u64,
+    status: u16,
+    mut response_headers: Vec<(String, String)>,
+    mime_type: String,
+    mut current: monel_network::NetworkDataTaskHyper<monel_network::Receiving>,
+    final_url: &Url,
+    chunk_size: usize,
+    cancel_token: &CancellationToken,
+    reply_tx: &mpsc::UnboundedSender<HostToEngine>,
+) {
+    let mut buffered = Vec::new();
+
     loop {
         let next_result = tokio::select! {
             biased;
@@ -798,19 +830,169 @@ async fn stream_http_response(
         };
         match next_result {
             Ok(NetworkTaskProgress::Frame(NetworkResponseFrame::Data(data), next_task)) => {
-                for slice in data.chunks(chunk_size) {
-                    if !slice.is_empty()
-                        && !send_if_active(
-                            cancel_token,
-                            reply_tx,
-                            HostToEngine::FetchResponseChunk {
-                                request_id,
-                                data: slice.to_vec(),
-                            },
-                        )
-                    {
+                if buffered.len().saturating_add(data.len())
+                    > crate::avif_transcode::MAX_AVIF_TRANSCODE_BYTES
+                {
+                    // Flush original head + buffered data + current chunk, then stream rest.
+                    let head = HostToEngine::FetchResponseHead {
+                        request_id,
+                        status,
+                        final_url: clamp_utf8(final_url.as_str(), MAX_URL_BYTES),
+                        headers: response_headers,
+                        mime_type: clamp_utf8(&mime_type, MAX_MIME_TYPE_BYTES),
+                    };
+                    if !send_if_active(cancel_token, reply_tx, head) {
                         return;
                     }
+                    if !send_bytes_chunked(
+                        request_id,
+                        &buffered,
+                        chunk_size,
+                        cancel_token,
+                        reply_tx,
+                    ) || !send_bytes_chunked(
+                        request_id,
+                        &data,
+                        chunk_size,
+                        cancel_token,
+                        reply_tx,
+                    ) {
+                        return;
+                    }
+                    stream_http_body_remaining(
+                        request_id,
+                        next_task,
+                        chunk_size,
+                        cancel_token,
+                        reply_tx,
+                    )
+                    .await;
+                    return;
+                }
+                buffered.extend_from_slice(&data);
+                current = next_task;
+            }
+            Ok(NetworkTaskProgress::Frame(NetworkResponseFrame::Trailers(_), next_task)) => {
+                current = next_task;
+            }
+            Ok(NetworkTaskProgress::Completed(_)) => break,
+            Ok(NetworkTaskProgress::Cancelled(_)) => return,
+            Err(failure) => {
+                send_failed(
+                    cancel_token,
+                    reply_tx,
+                    request_id,
+                    &failure.error().to_string(),
+                );
+                return;
+            }
+        }
+    }
+
+    if cancel_token.is_cancelled() {
+        return;
+    }
+
+    let transcode_input = buffered;
+    let transcode_outcome = tokio::task::spawn_blocking(move || {
+        match crate::avif_transcode::transcode_avif_to_png(&transcode_input) {
+            Ok(png) => Ok(png),
+            Err(err) => Err((err, transcode_input)),
+        }
+    })
+    .await;
+
+    let (final_mime, final_bytes) = match transcode_outcome {
+        Ok(Ok(png_bytes)) => {
+            response_headers.retain(|(name, _)| {
+                !name.eq_ignore_ascii_case("content-type")
+                    && !name.eq_ignore_ascii_case("content-length")
+            });
+            response_headers.push(("content-type".to_owned(), "image/png".to_owned()));
+            response_headers.push(("content-length".to_owned(), png_bytes.len().to_string()));
+            ("image/png".to_owned(), png_bytes)
+        }
+        Ok(Err((err, orig))) => {
+            debug!(
+                request_id,
+                url = %final_url,
+                error = %err,
+                "AVIF transcode skipped; forwarding original image bytes"
+            );
+            (mime_type, orig)
+        }
+        Err(join_err) => {
+            send_failed(
+                cancel_token,
+                reply_tx,
+                request_id,
+                &format!("AVIF transcode task failed: {join_err}"),
+            );
+            return;
+        }
+    };
+
+    let head = HostToEngine::FetchResponseHead {
+        request_id,
+        status,
+        final_url: clamp_utf8(final_url.as_str(), MAX_URL_BYTES),
+        headers: response_headers,
+        mime_type: clamp_utf8(&final_mime, MAX_MIME_TYPE_BYTES),
+    };
+    if !send_if_active(cancel_token, reply_tx, head) {
+        return;
+    }
+    if !send_bytes_chunked(request_id, &final_bytes, chunk_size, cancel_token, reply_tx) {
+        return;
+    }
+    let _ = send_if_active(
+        cancel_token,
+        reply_tx,
+        HostToEngine::FetchResponseComplete { request_id },
+    );
+}
+
+fn send_bytes_chunked(
+    request_id: u64,
+    bytes: &[u8],
+    chunk_size: usize,
+    cancel_token: &CancellationToken,
+    reply_tx: &mpsc::UnboundedSender<HostToEngine>,
+) -> bool {
+    for slice in bytes.chunks(chunk_size) {
+        if !slice.is_empty()
+            && !send_if_active(
+                cancel_token,
+                reply_tx,
+                HostToEngine::FetchResponseChunk {
+                    request_id,
+                    data: slice.to_vec(),
+                },
+            )
+        {
+            return false;
+        }
+    }
+    true
+}
+
+async fn stream_http_body_remaining(
+    request_id: u64,
+    mut current: monel_network::NetworkDataTaskHyper<monel_network::Receiving>,
+    chunk_size: usize,
+    cancel_token: &CancellationToken,
+    reply_tx: &mpsc::UnboundedSender<HostToEngine>,
+) {
+    loop {
+        let next_result = tokio::select! {
+            biased;
+            () = cancel_token.cancelled() => return,
+            result = current.next() => result,
+        };
+        match next_result {
+            Ok(NetworkTaskProgress::Frame(NetworkResponseFrame::Data(data), next_task)) => {
+                if !send_bytes_chunked(request_id, &data, chunk_size, cancel_token, reply_tx) {
+                    return;
                 }
                 current = next_task;
             }

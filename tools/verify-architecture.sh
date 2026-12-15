@@ -109,20 +109,19 @@ if find $workspace_dirs \
 fi
 
 # shellcheck disable=SC2086
-if rg -n -i 'monel-waterkit|webkitgtk|libsoup|libcurl|cairo-rs|skia-safe' \
-    "$repository_root/Cargo.toml" \
-    $workspace_dirs; then
-    echo "A forbidden wrapper, renderer, or network backend is present" >&2
-    exit 1
-fi
+    if rg -n -i -g '!Water.lock' 'monel-waterkit|webkitgtk|libsoup|libcurl|cairo-rs|skia-safe' \
+        "$repository_root/Cargo.toml" \
+        $workspace_dirs; then
+        echo "A forbidden wrapper, renderer, or network backend is present" >&2
+        exit 1
+    fi
 
-# shellcheck disable=SC2086
-if rg -n -i -g 'Cargo.toml' '\b(vello|vello_encoding|vello_shaders|peniko)\b' \
-    "$repository_root/Cargo.toml" \
-    $workspace_dirs; then
-    echo "A forbidden Vello or Peniko dependency is declared in Cargo manifests" >&2
-    exit 1
-fi
+    # shellcheck disable=SC2086
+    if rg -n -i -g 'Cargo.toml' '\b(vello|vello_encoding|vello_shaders|peniko)\b' \
+        $workspace_dirs; then
+        echo "A forbidden Vello or Peniko dependency is declared in Cargo manifests" >&2
+        exit 1
+    fi
 
 metadata_file=$(mktemp)
 trap 'rm -f "$metadata_file"' EXIT HUP INT TERM

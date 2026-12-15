@@ -125,6 +125,40 @@ impl WebSocketCommands {
         self.try_send(WebSocketCommand::Close { code, reason })
     }
 
+    /// Queues one UTF-8 text message without panicking on backpressure or closure.
+    ///
+    /// # Errors
+    ///
+    /// Returns a static diagnostic if the socket is closed or its command queue is full.
+    pub fn try_send_text_str(&self, text: String) -> Result<(), &'static str> {
+        self.try_send_checked(WebSocketCommand::Text(text.into_bytes()))
+    }
+
+    /// Queues one binary message without panicking on backpressure or closure.
+    ///
+    /// # Errors
+    ///
+    /// Returns a static diagnostic if the socket is closed or its command queue is full.
+    pub fn try_send_binary(&self, data: Vec<u8>) -> Result<(), &'static str> {
+        self.try_send_checked(WebSocketCommand::Binary(data))
+    }
+
+    /// Queues one RFC 6455 close frame without panicking on forbidden codes or backpressure.
+    ///
+    /// # Errors
+    ///
+    /// Returns a static diagnostic if `code` is forbidden on the wire, the socket is
+    /// already closed, or the command queue is full.
+    pub fn try_close(&self, code: u16, reason: String) -> Result<(), &'static str> {
+        if code == 0 && !reason.is_empty() {
+            return Err("WebSocket close reason requires a non-zero close code");
+        }
+        if code != 0 && !CloseCode::from(code).is_allowed() {
+            return Err("forbidden WebSocket close status code");
+        }
+        self.try_send_checked(WebSocketCommand::Close { code, reason })
+    }
+
     /// Cancels transport immediately and consumes no queued fallback path.
     pub fn cancel(&self) {
         self.cancellation.cancel();
@@ -136,6 +170,16 @@ impl WebSocketCommands {
             Err(mpsc::error::TrySendError::Closed(_)) => false,
             Err(mpsc::error::TrySendError::Full(_)) => {
                 panic!("WebSocket command queue exceeded its bounded capacity")
+            }
+        }
+    }
+
+    fn try_send_checked(&self, command: WebSocketCommand) -> Result<(), &'static str> {
+        match self.sender.try_send(command) {
+            Ok(()) => Ok(()),
+            Err(mpsc::error::TrySendError::Closed(_)) => Err("WebSocket connection is closed"),
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                Err("WebSocket outbound command queue is full")
             }
         }
     }
@@ -156,7 +200,8 @@ pub struct CreatedWebSocket {
     cancellation: CancellationToken,
 }
 
-/// Builds a rustls-only WebSocket using native platform roots.
+/// Builds a rustls-only WebSocket using native platform roots plus any PEM CA
+/// certificates configured via `SSL_CERT_FILE`.
 ///
 /// # Errors
 ///
@@ -171,20 +216,33 @@ pub fn create(
     url: &str,
     headers: &HeaderMap,
 ) -> Result<(CreatedWebSocket, WebSocketCommands), WebSocketError> {
+    create_with_capacity(url, headers, COMMAND_CAPACITY)
+}
+
+/// Builds a rustls-only WebSocket with an explicit outbound command-queue
+/// capacity, trusting native platform roots plus any PEM CA bundle in
+/// `SSL_CERT_FILE`.
+///
+/// # Errors
+///
+/// Returns an error when the request is malformed or no usable trust roots can
+/// be loaded.
+///
+/// # Panics
+///
+/// Panics when the selected `rustls` cryptography provider cannot construct
+/// its documented default protocol-version set.
+pub fn create_with_capacity(
+    url: &str,
+    headers: &HeaderMap,
+    command_capacity: usize,
+) -> Result<(CreatedWebSocket, WebSocketCommands), WebSocketError> {
     let mut request = url.into_client_request()?;
     for (name, value) in headers {
         request.headers_mut().append(name, value.clone());
     }
 
-    let certificates = rustls_native_certs::load_native_certs();
-    let mut roots = RootCertStore::empty();
-    let (_, ignored) = roots.add_parsable_certificates(certificates.certs);
-    if roots.is_empty() {
-        return Err(WebSocketError::NativeTrust {
-            errors: certificates.errors,
-        });
-    }
-    tracing::debug!(ignored, "loaded native roots for WebSocket transport");
+    let roots = load_websocket_root_store()?;
     let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let tls = ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
@@ -192,7 +250,7 @@ pub fn create(
         .with_root_certificates(roots)
         .with_no_client_auth();
     let connector = Connector::Rustls(Arc::new(tls));
-    let (sender, commands) = mpsc::channel(COMMAND_CAPACITY);
+    let (sender, commands) = mpsc::channel(command_capacity.max(1));
     let cancellation = CancellationToken::new();
     Ok((
         CreatedWebSocket {
@@ -206,6 +264,52 @@ pub fn create(
             cancellation,
         },
     ))
+}
+
+fn load_websocket_root_store() -> Result<RootCertStore, WebSocketError> {
+    let certificates = rustls_native_certs::load_native_certs();
+    let mut roots = RootCertStore::empty();
+    let (_, ignored) = roots.add_parsable_certificates(certificates.certs);
+
+    if let Some(ssl_cert_file) = std::env::var_os("SSL_CERT_FILE")
+        && !ssl_cert_file.is_empty()
+    {
+        match std::fs::read(&ssl_cert_file) {
+            Ok(pem_bytes) => match crate::http3::parse_pem_certificates(&pem_bytes) {
+                Ok(extra_certs) => {
+                    let (added, skipped) = roots.add_parsable_certificates(extra_certs);
+                    tracing::debug!(
+                        added,
+                        skipped,
+                        path = ?ssl_cert_file,
+                        "loaded SSL_CERT_FILE roots for WebSocket transport"
+                    );
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        path = ?ssl_cert_file,
+                        error = %err,
+                        "failed to parse PEM certificates from SSL_CERT_FILE for WebSocket"
+                    );
+                }
+            },
+            Err(err) => {
+                tracing::warn!(
+                    path = ?ssl_cert_file,
+                    error = %err,
+                    "failed to read SSL_CERT_FILE for WebSocket"
+                );
+            }
+        }
+    }
+
+    if roots.is_empty() {
+        return Err(WebSocketError::NativeTrust {
+            errors: certificates.errors,
+        });
+    }
+    tracing::debug!(ignored, "loaded native roots for WebSocket transport");
+    Ok(roots)
 }
 
 /// Drives the handshake and all bidirectional messages on one task.
@@ -266,7 +370,7 @@ pub async fn drive(created: CreatedWebSocket, events: async_channel::Sender<WebS
                     Some(Ok(tungstenite::Message::Ping(_) | tungstenite::Message::Pong(_))) => continue,
                     Some(Ok(tungstenite::Message::Frame(_))) => panic!("tungstenite exposed a raw frame from its message stream"),
                     Some(Err(error)) => WebSocketEvent::Failed(error.to_string()),
-                    None => WebSocketEvent::Closed { code: 1005, reason: String::new() },
+                    None => WebSocketEvent::Closed { code: 1006, reason: String::new() },
                 };
                 let terminal = event.is_terminal();
                 if events.send(event).await.is_err() || terminal {

@@ -39,8 +39,8 @@ fn vs_main(@builtin(vertex_index) vertex_index: u32) -> VertexOutput {
 @fragment
 fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     let sample_uv = in.uv + uniforms.scroll_uv;
-    if (sample_uv.x < 0.0 || sample_uv.x > 1.0 || sample_uv.y < 0.0 || sample_uv.y > 1.0) {
-        return vec4<f32>(0.06, 0.07, 0.09, 1.0);
-    }
-    return textureSample(page_texture, page_sampler, sample_uv);
+    let clamped_uv = clamp(sample_uv, vec2<f32>(0.0, 0.0), vec2<f32>(1.0, 1.0));
+    let sampled = textureSample(page_texture, page_sampler, clamped_uv);
+    let in_bounds = sample_uv.x >= 0.0 && sample_uv.x <= 1.0 && sample_uv.y >= 0.0 && sample_uv.y <= 1.0;
+    return select(vec4<f32>(0.06, 0.07, 0.09, 1.0), sampled, in_bounds);
 }

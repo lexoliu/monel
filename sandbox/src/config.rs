@@ -621,22 +621,40 @@ fn detect_adjacent_library_dirs(executable: &Path) -> Vec<PathBuf> {
     if let Ok(entries) = std::fs::read_dir(exe_dir) {
         for entry in entries.flatten() {
             let path = entry.path();
-            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-                continue;
-            };
             #[cfg(target_os = "macos")]
-            if (name.ends_with(".framework") && path.is_dir())
-                || (name.ends_with(".dylib") && path.is_file())
+            if (path
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("framework"))
+                && path.is_dir())
+                || (path
+                    .extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("dylib"))
+                    && path.is_file())
             {
                 candidates.push(path);
             }
             #[cfg(target_os = "windows")]
-            if name.to_ascii_lowercase().ends_with(".dll") && path.is_file() {
+            if path
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("dll"))
+                && path.is_file()
+            {
                 candidates.push(path);
             }
             #[cfg(target_os = "linux")]
-            if (name.ends_with(".so") || name.contains(".so.")) && path.is_file() {
-                candidates.push(path);
+            {
+                let has_versioned_so = path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|name| name.contains(".so."));
+                if (path
+                    .extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("so"))
+                    || has_versioned_so)
+                    && path.is_file()
+                {
+                    candidates.push(path);
+                }
             }
         }
     }
@@ -647,7 +665,7 @@ fn detect_adjacent_library_dirs(executable: &Path) -> Vec<PathBuf> {
 /// Compile-time selected platform runtime library and font grants required by `WebCore`.
 #[cfg(target_os = "linux")]
 fn platform_system_grants() -> Vec<(PathBuf, Access)> {
-    vec![
+    let mut grants = vec![
         // System runtime libraries and dynamic linker cache.
         (PathBuf::from("/lib"), Access::READ | Access::EXEC),
         (PathBuf::from("/lib64"), Access::READ | Access::EXEC),
@@ -658,29 +676,54 @@ fn platform_system_grants() -> Vec<(PathBuf, Access)> {
         (PathBuf::from("/usr/share/fonts"), Access::READ),
         (PathBuf::from("/usr/local/share/fonts"), Access::READ),
         (PathBuf::from("/etc/fonts"), Access::READ),
-    ]
+    ];
+    if let Some(home) = std::env::var_os("HOME") {
+        let home = PathBuf::from(home);
+        grants.push((home.join(".local/share/fonts"), Access::READ));
+        grants.push((home.join(".fonts"), Access::READ));
+    }
+    grants
 }
 
 /// Compile-time selected platform grants on macOS.
 ///
 /// System libraries are handled automatically by `heel` SBPL profiles; we grant read-only
-/// access to system font directories so `WebCore` can shape text synchronously.
+/// access to system and user font directories so `WebCore` can shape text synchronously
+/// without falling back to `LastResort` when `CoreText` resolves a user-installed font.
 #[cfg(target_os = "macos")]
 fn platform_system_grants() -> Vec<(PathBuf, Access)> {
-    vec![
+    let mut grants = vec![
         (PathBuf::from("/System/Library/Fonts"), Access::READ),
         (PathBuf::from("/Library/Fonts"), Access::READ),
-    ]
+        (PathBuf::from("/System/Library/AssetsV2"), Access::READ),
+        (
+            PathBuf::from("/System/Library/PrivateFrameworks/FontServices.framework"),
+            Access::READ,
+        ),
+    ];
+    if let Some(home) = std::env::var_os("HOME") {
+        grants.push((PathBuf::from(home).join("Library/Fonts"), Access::READ));
+    }
+    grants
 }
 
 /// Compile-time selected platform grants on Windows.
 ///
 /// System DLLs are handled automatically by `heel` `AppContainer`; we grant read-only access
-/// to the system Fonts directory when `SystemRoot` is present.
+/// to system and per-user Fonts directories when present.
 #[cfg(target_os = "windows")]
 fn platform_system_grants() -> Vec<(PathBuf, Access)> {
-    std::env::var_os("SystemRoot")
-        .map_or_default(|root| vec![(PathBuf::from(root).join("Fonts"), Access::READ)])
+    let mut grants = Vec::new();
+    if let Some(root) = std::env::var_os("SystemRoot") {
+        grants.push((PathBuf::from(root).join("Fonts"), Access::READ));
+    }
+    if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA") {
+        grants.push((
+            PathBuf::from(local_app_data).join("Microsoft\\Windows\\Fonts"),
+            Access::READ,
+        ));
+    }
+    grants
 }
 
 /// Fallback platform grant list for non-desktop Unix targets (such as Android).

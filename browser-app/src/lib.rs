@@ -19,7 +19,10 @@ pub use store::{
 
 /// Builds the `WaterUI` Monel browser application with default profile storage.
 pub fn app(env: Environment) -> App<impl Windows, impl AppMenuBar> {
-    app_with_options(env, default_store_path(), None)
+    let initial_url = std::env::var("MONEL_INITIAL_URL")
+        .ok()
+        .filter(|url| !url.trim().is_empty());
+    app_with_options(env, default_store_path(), initial_url.as_deref())
 }
 
 /// Builds the `WaterUI` Monel browser application with an explicit profile store
@@ -28,7 +31,7 @@ pub fn app_with_options(
     mut env: Environment,
     store_path: PathBuf,
     initial_url: Option<&str>,
-) -> App<impl Windows, impl AppMenuBar> {
+) -> App<impl Windows + use<>, impl AppMenuBar + use<>> {
     let state = BrowserState::load_with_store(store_path, initial_url);
 
     let scheme = state

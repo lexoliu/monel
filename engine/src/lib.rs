@@ -10,9 +10,14 @@
 
 #![forbid(unsafe_code)]
 
+pub mod avif_transcode;
 pub mod backend;
+pub mod media_broker;
 pub mod network_broker;
+pub mod phase2_adapters;
+pub mod phase2_broker;
 pub mod scene_translate;
+pub mod ws_broker;
 
 use std::path::PathBuf;
 
@@ -25,10 +30,20 @@ pub use backend::{
 pub use network_broker::{
     FETCH_CHUNK_MAX_BYTES, FetchRequestInput, NetworkBroker, NetworkBrokerConfig, parse_data_url,
 };
+pub use phase2_adapters::{
+    GPU3D_IMAGE_ID_BASE, Gpu3dBridgeAdapter, WebRtcBrokerAdapter, gpu3d_image_id_for_context,
+};
+pub use phase2_broker::{
+    Gpu3dExecutor, Gpu3dExecutorError, Gpu3dPresentedFrame, Phase2Broker, Phase2BrokerConfig,
+    Phase2BrokerError, Phase2BrokerRevocationReport, QueuedSwMessage, RtcExecutorError,
+    RtcPeerExecutor, StateOnlyRtcPeerExecutor, SwFetchInterceptor, TrackedGpu3dContextInfo,
+    TrackedRtcPeerInfo, UnconfiguredGpu3dExecutor, ZenwaveFallbackSwInterceptor,
+};
 pub use scene_translate::{
     RegisteredFontInfo, RegisteredImageInfo, RegisteredVideoPlaneInfo, SceneResourceTable,
-    SceneTranslateError, TranslatedFrame, translate_frame,
+    SceneTranslateError, TranslatedFrame, translate_frame, translate_prevalidated_frame,
 };
+pub use ws_broker::{MAX_ACTIVE_WEBSOCKETS, WebSocketBroker};
 
 /// Top-level errors produced while configuring or running the `monel-engine` host runtime.
 #[derive(Debug, Error)]

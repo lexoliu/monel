@@ -2,7 +2,7 @@
 //! active page tracking, request correlation, frame replay validation, lease discipline,
 //! and crash revocation.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use crate::draw::{SceneReplay, SceneReplaySummary};
 use crate::error::SessionError;
@@ -10,6 +10,11 @@ use crate::framing::IpcEnvelope;
 use crate::lease::{LeaseKind, LeaseMetadata, LeaseTable};
 use crate::messages::{EngineToHost, HostToEngine};
 use crate::{MAX_ACTIVE_PAGES, PROTOCOL_VERSION, Validate};
+
+struct CommitFrameOutcome {
+    summary: SceneReplaySummary,
+    unpacked_ops: Option<Vec<crate::draw::DrawOp>>,
+}
 
 /// Lifecycle state of one IPC session between the host and an engine process.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -88,6 +93,8 @@ pub struct CrashRevocationReport {
     pub aborted_readbacks: Vec<u64>,
 }
 
+const MAX_COMPLETED_FETCH_HISTORY: usize = 1024;
+
 /// Validates every host and engine message against the IPC protocol state machine,
 /// [`SceneReplay`] display-list invariants, and [`LeaseTable`] capability rules.
 #[derive(Debug)]
@@ -95,6 +102,7 @@ pub struct ProtocolSession {
     state: SessionState,
     pages: BTreeMap<u64, PageSessionState>,
     pending_fetches: BTreeMap<u64, FetchTrack>,
+    completed_fetches: VecDeque<u64>,
     pending_js: BTreeMap<u64, u64>,
     pending_readbacks: BTreeMap<u64, u64>,
     registered_fonts: BTreeSet<u64>,
@@ -117,6 +125,7 @@ impl ProtocolSession {
             state: SessionState::AwaitingHello,
             pages: BTreeMap::new(),
             pending_fetches: BTreeMap::new(),
+            completed_fetches: VecDeque::new(),
             pending_js: BTreeMap::new(),
             pending_readbacks: BTreeMap::new(),
             registered_fonts: BTreeSet::new(),
@@ -172,6 +181,19 @@ impl ProtocolSession {
         self.registered_images.contains(&image_id)
     }
 
+    /// Registers a Process-1 host-uploaded image ID (such as a decoded video frame)
+    /// so subsequent `CommitFrame` `OpDrawImage` commands referencing it pass validation.
+    pub fn register_host_image(&mut self, image_id: u64) {
+        if image_id != 0 {
+            self.registered_images.insert(image_id);
+        }
+    }
+
+    /// Unregisters a previously registered Process-1 host-uploaded image ID.
+    pub fn unregister_host_image(&mut self, image_id: u64) {
+        self.registered_images.remove(&image_id);
+    }
+
     /// Validates a framed host->engine envelope (version, monotonic `seq`, and state transition).
     ///
     /// # Errors
@@ -214,6 +236,22 @@ impl ProtocolSession {
         &mut self,
         envelope: &IpcEnvelope<EngineToHost>,
     ) -> Result<Option<SceneReplaySummary>, SessionError> {
+        self.on_engine_envelope_take_ops(envelope)
+            .map(|(summary, _)| summary)
+    }
+
+    /// Validates a framed engine->host envelope and, for
+    /// [`EngineToHost::CommitFramePacked`], returns the decoded [`crate::draw::DrawOp`]
+    /// list so callers avoid decoding `packed_ops` a second time.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SessionError`] on wrong version, non-monotonic sequence, validation
+    /// failure, malformed packed ops, or out-of-state event.
+    pub fn on_engine_envelope_take_ops(
+        &mut self,
+        envelope: &IpcEnvelope<EngineToHost>,
+    ) -> Result<(Option<SceneReplaySummary>, Option<Vec<crate::draw::DrawOp>>), SessionError> {
         if envelope.version != PROTOCOL_VERSION {
             return Err(SessionError::UnsupportedVersion {
                 expected: PROTOCOL_VERSION,
@@ -229,9 +267,9 @@ impl ProtocolSession {
                 actual: envelope.seq,
             });
         }
-        let summary = self.on_engine_message(&envelope.payload)?;
+        let result = self.on_engine_message_take_ops(&envelope.payload)?;
         self.last_engine_seq = Some(envelope.seq);
-        Ok(summary)
+        Ok(result)
     }
 
     /// Validates and applies one [`HostToEngine`] message against the session state machine.
@@ -345,6 +383,14 @@ impl ProtocolSession {
                     });
                 }
             }
+            HostToEngine::MediaCapabilities { .. }
+            | HostToEngine::MediaAppendAck { .. }
+            | HostToEngine::MediaStateUpdate { .. }
+            | HostToEngine::Phase2 { .. }
+            | HostToEngine::WsOpened { .. }
+            | HostToEngine::WsMessage { .. }
+            | HostToEngine::WsError { .. }
+            | HostToEngine::WsClosed { .. } => {}
             HostToEngine::ReleaseLease { lease_id } => {
                 self.leases.release_by_id(*lease_id)?;
             }
@@ -447,6 +493,7 @@ impl ProtocolSession {
                     });
                 }
                 self.pending_fetches.remove(&request_id);
+                self.record_completed_fetch(request_id);
             }
             HostToEngine::FetchResponseFailed { .. } => {
                 if self.pending_fetches.remove(&request_id).is_none() {
@@ -455,6 +502,7 @@ impl ProtocolSession {
                         request_id,
                     });
                 }
+                self.record_completed_fetch(request_id);
             }
             _ => unreachable!("apply_host_fetch_response only called for fetch responses"),
         }
@@ -473,6 +521,18 @@ impl ProtocolSession {
         &mut self,
         msg: &EngineToHost,
     ) -> Result<Option<SceneReplaySummary>, SessionError> {
+        self.on_engine_message_take_ops(msg)
+            .map(|(summary, _)| summary)
+    }
+
+    fn on_engine_message_take_ops(
+        &mut self,
+        msg: &EngineToHost,
+    ) -> Result<(Option<SceneReplaySummary>, Option<Vec<crate::draw::DrawOp>>), SessionError> {
+        if let Some(outcome) = self.try_handle_commit_frame(msg)? {
+            return Ok((Some(outcome.summary), outcome.unpacked_ops));
+        }
+
         msg.validate()?;
 
         match msg {
@@ -490,7 +550,7 @@ impl ProtocolSession {
                     negotiated_max_message_bytes,
                     engine_name: engine_name.clone(),
                 };
-                return Ok(None);
+                return Ok((None, None));
             }
             EngineToHost::Error { .. } => {
                 if matches!(
@@ -502,13 +562,95 @@ impl ProtocolSession {
                         state: self.state.label(),
                     });
                 }
-                return Ok(None);
+                return Ok((None, None));
             }
             _ => {}
         }
 
         self.require_active(msg.variant_name())?;
         self.apply_active_engine_message(msg)
+            .map(|summary| (summary, None))
+    }
+
+    fn try_handle_commit_frame(
+        &mut self,
+        msg: &EngineToHost,
+    ) -> Result<Option<CommitFrameOutcome>, SessionError> {
+        match msg {
+            EngineToHost::CommitFrame {
+                page_id,
+                generation,
+                width,
+                height,
+                scale,
+                ops,
+                lease_id,
+            } => {
+                crate::messages::validate_commit_frame_header(
+                    *page_id,
+                    *generation,
+                    *width,
+                    *height,
+                    *scale,
+                    *lease_id,
+                )?;
+                self.require_active(msg.variant_name())?;
+                let summary = self.apply_commit_frame(
+                    *page_id,
+                    *generation,
+                    *width,
+                    *height,
+                    ops,
+                    *lease_id,
+                )?;
+                Ok(Some(CommitFrameOutcome {
+                    summary,
+                    unpacked_ops: None,
+                }))
+            }
+            EngineToHost::CommitFramePacked {
+                page_id,
+                generation,
+                width,
+                height,
+                scale,
+                packed_ops,
+                lease_id,
+            } => {
+                crate::messages::validate_commit_frame_header(
+                    *page_id,
+                    *generation,
+                    *width,
+                    *height,
+                    *scale,
+                    *lease_id,
+                )?;
+                if packed_ops.len() > crate::MAX_MESSAGE_BYTES {
+                    return Err(SessionError::Validation(
+                        crate::error::ValidationError::LengthExceeded {
+                            field: "packed_ops",
+                            len: packed_ops.len(),
+                            max: crate::MAX_MESSAGE_BYTES,
+                        },
+                    ));
+                }
+                let ops = crate::packed_draw::decode_packed_draw_ops_raw(packed_ops)?;
+                self.require_active(msg.variant_name())?;
+                let summary = self.apply_commit_frame(
+                    *page_id,
+                    *generation,
+                    *width,
+                    *height,
+                    &ops,
+                    *lease_id,
+                )?;
+                Ok(Some(CommitFrameOutcome {
+                    summary,
+                    unpacked_ops: Some(ops),
+                }))
+            }
+            _ => Ok(None),
+        }
     }
 
     fn apply_active_engine_message(
@@ -524,54 +666,31 @@ impl ProtocolSession {
             | EngineToHost::NavigationFailed { page_id, .. }
             | EngineToHost::CursorChanged { page_id, .. }
             | EngineToHost::DownloadRequested { page_id, .. }
-            | EngineToHost::FindResult { page_id, .. } => {
+            | EngineToHost::FindResult { page_id, .. }
+            | EngineToHost::OpenNewTab { page_id, .. }
+            | EngineToHost::ImeCaretChanged { page_id, .. }
+            | EngineToHost::MediaCreate { page_id, .. }
+            | EngineToHost::WsConnect { page_id, .. } => {
                 self.require_page(*page_id)?;
             }
-            EngineToHost::FetchRequest {
-                request_id,
-                page_id,
-                ..
-            } => {
-                self.require_page(*page_id)?;
-                if self.pending_fetches.contains_key(request_id) {
-                    return Err(SessionError::DuplicateRequest {
-                        kind: "fetch",
-                        request_id: *request_id,
-                    });
-                }
-                self.pending_fetches.insert(
-                    *request_id,
-                    FetchTrack {
-                        page_id: *page_id,
-                        head_received: false,
-                    },
-                );
+            EngineToHost::MediaDestroy { .. }
+            | EngineToHost::MediaAppendBytes { .. }
+            | EngineToHost::MediaSetTimestampOffset { .. }
+            | EngineToHost::MediaSetDuration { .. }
+            | EngineToHost::MediaRemoveRange { .. }
+            | EngineToHost::MediaAbortBuffer { .. }
+            | EngineToHost::MediaEndOfStream { .. }
+            | EngineToHost::MediaControl { .. }
+            | EngineToHost::WsSend { .. }
+            | EngineToHost::WsClose { .. } => {}
+            EngineToHost::Phase2 { payload } => {
+                self.require_page(payload.page_id())?;
             }
-            EngineToHost::FetchCancel { request_id } => {
-                if self.pending_fetches.remove(request_id).is_none() {
-                    return Err(SessionError::UnknownRequest {
-                        kind: "fetch",
-                        request_id: *request_id,
-                    });
-                }
+            EngineToHost::FetchRequest { .. } | EngineToHost::FetchCancel { .. } => {
+                self.apply_engine_fetch_message(msg)?;
             }
-            EngineToHost::RegisterFont {
-                font_id, shm_lease, ..
-            } => {
-                if let Some(slice) = shm_lease {
-                    self.leases.ensure_engine_shm_slice(*slice, None)?;
-                }
-                self.registered_fonts.insert(*font_id);
-            }
-            EngineToHost::RegisterImage {
-                image_id,
-                shm_lease,
-                ..
-            } => {
-                if let Some(slice) = shm_lease {
-                    self.leases.ensure_engine_shm_slice(*slice, None)?;
-                }
-                self.registered_images.insert(*image_id);
+            EngineToHost::RegisterFont { .. } | EngineToHost::RegisterImage { .. } => {
+                self.apply_engine_resource_message(msg)?;
             }
             EngineToHost::CommitFrame {
                 page_id,
@@ -608,11 +727,77 @@ impl ProtocolSession {
                     });
                 }
             }
-            EngineToHost::Ready { .. } | EngineToHost::Error { .. } => {
-                unreachable!("Ready and Error are handled before require_active")
+            EngineToHost::Ready { .. }
+            | EngineToHost::Error { .. }
+            | EngineToHost::CommitFramePacked { .. } => {
+                unreachable!(
+                    "Ready, Error, and CommitFramePacked are handled before apply_active_engine_message"
+                )
             }
         }
         Ok(None)
+    }
+
+    fn apply_engine_fetch_message(&mut self, msg: &EngineToHost) -> Result<(), SessionError> {
+        match msg {
+            EngineToHost::FetchRequest {
+                request_id,
+                page_id,
+                ..
+            } => {
+                self.require_page(*page_id)?;
+                if self.pending_fetches.contains_key(request_id) {
+                    return Err(SessionError::DuplicateRequest {
+                        kind: "fetch",
+                        request_id: *request_id,
+                    });
+                }
+                self.pending_fetches.insert(
+                    *request_id,
+                    FetchTrack {
+                        page_id: *page_id,
+                        head_received: false,
+                    },
+                );
+            }
+            EngineToHost::FetchCancel { request_id } => {
+                if self.pending_fetches.remove(request_id).is_none()
+                    && !self.take_completed_fetch(*request_id)
+                {
+                    return Err(SessionError::UnknownRequest {
+                        kind: "fetch",
+                        request_id: *request_id,
+                    });
+                }
+            }
+            _ => unreachable!("apply_engine_fetch_message only called for fetch messages"),
+        }
+        Ok(())
+    }
+
+    fn apply_engine_resource_message(&mut self, msg: &EngineToHost) -> Result<(), SessionError> {
+        match msg {
+            EngineToHost::RegisterFont {
+                font_id, shm_lease, ..
+            } => {
+                if let Some(slice) = shm_lease {
+                    self.leases.ensure_engine_shm_slice(*slice, None)?;
+                }
+                self.registered_fonts.insert(*font_id);
+            }
+            EngineToHost::RegisterImage {
+                image_id,
+                shm_lease,
+                ..
+            } => {
+                if let Some(slice) = shm_lease {
+                    self.leases.ensure_engine_shm_slice(*slice, None)?;
+                }
+                self.registered_images.insert(*image_id);
+            }
+            _ => unreachable!("apply_engine_resource_message only called for resource messages"),
+        }
+        Ok(())
     }
 
     fn apply_commit_frame(
@@ -676,6 +861,7 @@ impl ProtocolSession {
         let aborted_readbacks = std::mem::take(&mut self.pending_readbacks)
             .into_keys()
             .collect();
+        self.completed_fetches.clear();
         self.registered_fonts.clear();
         self.registered_images.clear();
         CrashRevocationReport {
@@ -684,6 +870,26 @@ impl ProtocolSession {
             aborted_fetches,
             aborted_js_requests,
             aborted_readbacks,
+        }
+    }
+
+    fn record_completed_fetch(&mut self, request_id: u64) {
+        if self.completed_fetches.len() >= MAX_COMPLETED_FETCH_HISTORY {
+            self.completed_fetches.pop_front();
+        }
+        self.completed_fetches.push_back(request_id);
+    }
+
+    fn take_completed_fetch(&mut self, request_id: u64) -> bool {
+        if let Some(pos) = self
+            .completed_fetches
+            .iter()
+            .position(|&id| id == request_id)
+        {
+            self.completed_fetches.remove(pos);
+            true
+        } else {
+            false
         }
     }
 

@@ -8,12 +8,13 @@ use monel_ipc::{
     CornerRadii, CursorKind, DrawOp, EngineToHost, FillRule, FrameReader, FrameWriter,
     GradientSpread, GradientStop, HostToEngine, ImagePixelFormat, ImageSampling, IpcEnvelope,
     IpcError, LeaseError, LeaseKind, LeaseTable, MAX_ACTIVE_LEASES, MAX_DRAW_OPS_PER_FRAME,
-    MAX_MESSAGE_BYTES, MAX_SHM_LEASE_BYTES, MAX_URL_BYTES, MAX_VIEWPORT_DIM, MODIFIER_CONTROL,
-    MODIFIER_SHIFT, PROTOCOL_VERSION, PathElement, PointerButtonKind, PositionedGlyph,
-    ProtocolSession, RectF64, SceneReplay, SessionError, SessionState, ShmSliceRef, StrokeCap,
-    StrokeJoin, StrokeStyle, Transform2d, Validate, ValidationError, VariationSetting,
-    VideoPlaneFormat, decode_envelope_with_limit, encode_envelope_with_limit, read_frame,
-    read_frame_async, read_frame_with_limit, validate_draw_ops, write_frame, write_frame_async,
+    MAX_HEADER_VALUE_BYTES, MAX_MESSAGE_BYTES, MAX_SHM_LEASE_BYTES, MAX_URL_BYTES,
+    MAX_VIEWPORT_DIM, MODIFIER_CONTROL, MODIFIER_SHIFT, PROTOCOL_VERSION, PathElement,
+    PointerButtonKind, PositionedGlyph, ProtocolSession, RectF64, SceneReplay, SessionError,
+    SessionState, ShmSliceRef, StrokeCap, StrokeJoin, StrokeStyle, Transform2d, Validate,
+    ValidationError, VariationSetting, VideoPlaneFormat, decode_envelope_with_limit,
+    encode_envelope_with_limit, read_frame, read_frame_async, read_frame_with_limit,
+    validate_draw_ops, write_frame, write_frame_async,
 };
 
 fn sample_state_and_clip_ops() -> Vec<DrawOp> {
@@ -274,6 +275,9 @@ fn sample_host_navigation_and_input_messages() -> Vec<HostToEngine> {
             y: 340.25,
             delta_x: 0.0,
             delta_y: -48.0,
+            precise: true,
+            phase: 2,
+            momentum_phase: 0,
         },
         HostToEngine::Key {
             page_id: 1,
@@ -1397,5 +1401,673 @@ fn protocol_session_crash_revokes_leases_and_blocks_further_commands() {
             message: "Navigate",
             state: "Failed"
         })
+    ));
+}
+
+#[test]
+fn phase2_engine_envelope_roundtrip() {
+    use monel_ipc::phase2::{
+        Gpu3dApiKind, Gpu3dCreateContext, LocalStorageRequest, Phase2EngineToHost, RtcCreatePeer,
+        RtcIceTransportPolicy, StorageOriginKey, SwRegister, SwUpdateViaCache,
+    };
+
+    let origin = StorageOriginKey::from_url_str("https://example.com/app").expect("valid origin");
+
+    let engine_msgs = vec![
+        EngineToHost::Phase2 {
+            payload: Box::new(Phase2EngineToHost::LocalStorage(LocalStorageRequest::Set {
+                request_id: 1,
+                page_id: 1,
+                origin: origin.clone(),
+                key: "theme".to_owned(),
+                value: "dark".to_owned(),
+            })),
+        },
+        EngineToHost::Phase2 {
+            payload: Box::new(Phase2EngineToHost::SwRegister(SwRegister {
+                request_id: 2,
+                page_id: 1,
+                origin: origin.clone(),
+                scope: "https://example.com/".to_owned(),
+                script_url: "https://example.com/sw.js".to_owned(),
+                update_via_cache: SwUpdateViaCache::Imports,
+            })),
+        },
+        EngineToHost::Phase2 {
+            payload: Box::new(Phase2EngineToHost::Gpu3dCreateContext(Gpu3dCreateContext {
+                request_id: 3,
+                page_id: 1,
+                context_id: 10,
+                api: Gpu3dApiKind::WebGpu,
+                width: 64,
+                height: 64,
+                alpha: true,
+                depth: false,
+                stencil: false,
+                antialias: false,
+            })),
+        },
+        EngineToHost::Phase2 {
+            payload: Box::new(Phase2EngineToHost::RtcCreatePeer(RtcCreatePeer {
+                request_id: 4,
+                page_id: 1,
+                peer_id: 20,
+                origin,
+                ice_servers: Vec::new(),
+                ice_transport_policy: RtcIceTransportPolicy::All,
+            })),
+        },
+    ];
+
+    for (idx, msg) in engine_msgs.into_iter().enumerate() {
+        assert_eq!(msg.variant_name(), "Phase2");
+        msg.validate().expect("valid EngineToHost::Phase2");
+        let env = IpcEnvelope::new((idx + 1) as u64, msg.clone());
+        let encoded = encode_envelope_with_limit(&env, MAX_MESSAGE_BYTES)
+            .expect("encode EngineToHost::Phase2");
+        let decoded: IpcEnvelope<EngineToHost> =
+            decode_envelope_with_limit(&encoded, MAX_MESSAGE_BYTES)
+                .expect("decode EngineToHost::Phase2");
+        assert_eq!(decoded, env);
+    }
+}
+
+#[test]
+fn phase2_host_envelope_roundtrip() {
+    use monel_ipc::phase2::{
+        Gpu3dReply, LocalStorageReply, Phase2HostToEngine, RtcEvent, RtcSignalingState, SwReply,
+    };
+
+    let host_msgs = vec![
+        HostToEngine::Phase2 {
+            payload: Box::new(Phase2HostToEngine::LocalStorageReply(
+                LocalStorageReply::Updated {
+                    request_id: 1,
+                    page_id: 1,
+                    total_bytes: 9,
+                },
+            )),
+        },
+        HostToEngine::Phase2 {
+            payload: Box::new(Phase2HostToEngine::SwReply(SwReply::Unregistered {
+                request_id: 2,
+                page_id: 1,
+                removed: true,
+            })),
+        },
+        HostToEngine::Phase2 {
+            payload: Box::new(Phase2HostToEngine::Gpu3dReply(Gpu3dReply::FramePresented {
+                request_id: 3,
+                page_id: 1,
+                context_id: 10,
+                frame_generation: 1,
+                target_image_id: 0x4000_0000_0000_000A,
+                width: 64,
+                height: 64,
+                rgba8: Vec::new(),
+            })),
+        },
+        HostToEngine::Phase2 {
+            payload: Box::new(Phase2HostToEngine::RtcEvent(RtcEvent::PeerCreated {
+                request_id: 4,
+                page_id: 1,
+                peer_id: 20,
+                signaling_state: RtcSignalingState::Stable,
+            })),
+        },
+    ];
+
+    for (idx, msg) in host_msgs.into_iter().enumerate() {
+        assert_eq!(msg.variant_name(), "Phase2");
+        msg.validate().expect("valid HostToEngine::Phase2");
+        let env = IpcEnvelope::new((idx + 1) as u64, msg.clone());
+        let encoded = encode_envelope_with_limit(&env, MAX_MESSAGE_BYTES)
+            .expect("encode HostToEngine::Phase2");
+        let decoded: IpcEnvelope<HostToEngine> =
+            decode_envelope_with_limit(&encoded, MAX_MESSAGE_BYTES)
+                .expect("decode HostToEngine::Phase2");
+        assert_eq!(decoded, env);
+    }
+}
+
+#[test]
+fn phase2_validation_and_session_rules() {
+    use monel_ipc::phase2::{
+        Gpu3dApiKind, Gpu3dCreateContext, Phase2EngineToHost, Phase2HostToEngine,
+        Phase2ValidationError, SwReply,
+    };
+
+    // Invalid Phase 2 payload fails Validate with ValidationError::Phase2.
+    let bad = EngineToHost::Phase2 {
+        payload: Box::new(Phase2EngineToHost::Gpu3dCreateContext(Gpu3dCreateContext {
+            request_id: 0,
+            page_id: 1,
+            context_id: 1,
+            api: Gpu3dApiKind::WebGl2,
+            width: 64,
+            height: 64,
+            alpha: true,
+            depth: false,
+            stencil: false,
+            antialias: false,
+        })),
+    };
+    assert!(matches!(
+        bad.validate(),
+        Err(ValidationError::Phase2(
+            Phase2ValidationError::ZeroIdentifier { .. }
+        ))
+    ));
+
+    // Phase 2 is rejected before Active state.
+    let mut unready = ProtocolSession::new();
+    let valid_engine = EngineToHost::Phase2 {
+        payload: Box::new(Phase2EngineToHost::Gpu3dCreateContext(Gpu3dCreateContext {
+            request_id: 1,
+            page_id: 1,
+            context_id: 7,
+            api: Gpu3dApiKind::WebGpu,
+            width: 32,
+            height: 32,
+            alpha: true,
+            depth: false,
+            stencil: false,
+            antialias: false,
+        })),
+    };
+    assert!(matches!(
+        unready.on_engine_message(&valid_engine),
+        Err(SessionError::OutOfState {
+            message: "Phase2",
+            ..
+        })
+    ));
+
+    // Active session requires a valid existing page_id on EngineToHost::Phase2.
+    let mut session = establish_active_session_with_page_one();
+    let wrong_page = EngineToHost::Phase2 {
+        payload: Box::new(Phase2EngineToHost::Gpu3dCreateContext(Gpu3dCreateContext {
+            request_id: 1,
+            page_id: 99,
+            context_id: 7,
+            api: Gpu3dApiKind::WebGpu,
+            width: 32,
+            height: 32,
+            alpha: true,
+            depth: false,
+            stencil: false,
+            antialias: false,
+        })),
+    };
+    assert!(matches!(
+        session.on_engine_message(&wrong_page),
+        Err(SessionError::UnknownPage { page_id: 99 })
+    ));
+
+    // Valid EngineToHost::Phase2 and HostToEngine::Phase2 pass in Active state.
+    session
+        .on_engine_message(&valid_engine)
+        .expect("active EngineToHost::Phase2 accepted");
+    session
+        .on_host_message(&HostToEngine::Phase2 {
+            payload: Box::new(Phase2HostToEngine::SwReply(SwReply::Unregistered {
+                request_id: 1,
+                page_id: 1,
+                removed: false,
+            })),
+        })
+        .expect("active HostToEngine::Phase2 accepted");
+}
+
+#[test]
+fn websocket_ipc_roundtrip() {
+    let engine_msgs = [
+        EngineToHost::WsConnect {
+            ws_id: 1,
+            page_id: 1,
+            url: "wss://web-platform.test:8443/echo".to_owned(),
+            protocols: vec!["chat".to_owned(), "superchat".to_owned()],
+        },
+        EngineToHost::WsSend {
+            ws_id: 1,
+            binary: false,
+            data: b"hello ws".to_vec(),
+        },
+        EngineToHost::WsSend {
+            ws_id: 1,
+            binary: true,
+            data: vec![0xDE, 0xAD, 0xBE, 0xEF],
+        },
+        EngineToHost::WsClose {
+            ws_id: 1,
+            code: 1000,
+            reason: "done".to_owned(),
+        },
+    ];
+    for (idx, msg) in engine_msgs.iter().enumerate() {
+        msg.validate().expect("valid Ws* EngineToHost");
+        let env = IpcEnvelope::new((idx + 1) as u64, msg.clone());
+        let encoded = encode_envelope_with_limit(&env, MAX_MESSAGE_BYTES).expect("encode ws");
+        let decoded: IpcEnvelope<EngineToHost> =
+            decode_envelope_with_limit(&encoded, MAX_MESSAGE_BYTES).expect("decode ws");
+        assert_eq!(decoded, env);
+    }
+
+    let host_msgs = [
+        HostToEngine::WsOpened {
+            ws_id: 1,
+            protocol: "chat".to_owned(),
+            extensions: String::new(),
+        },
+        HostToEngine::WsMessage {
+            ws_id: 1,
+            binary: true,
+            data: vec![1, 2, 3],
+        },
+        HostToEngine::WsError {
+            ws_id: 1,
+            message: "TLS handshake failed".to_owned(),
+        },
+        HostToEngine::WsClosed {
+            ws_id: 1,
+            clean: true,
+            code: 1000,
+            reason: "normal".to_owned(),
+        },
+    ];
+    for (idx, msg) in host_msgs.iter().enumerate() {
+        msg.validate().expect("valid Ws* HostToEngine");
+        let env = IpcEnvelope::new((idx + 1) as u64, msg.clone());
+        let encoded = encode_envelope_with_limit(&env, MAX_MESSAGE_BYTES).expect("encode ws host");
+        let decoded: IpcEnvelope<HostToEngine> =
+            decode_envelope_with_limit(&encoded, MAX_MESSAGE_BYTES).expect("decode ws host");
+        assert_eq!(decoded, env);
+    }
+}
+
+#[test]
+fn websocket_ipc_validation_and_session_rules() {
+    use monel_ipc::{MAX_WS_DATA_BYTES, MAX_WS_PROTOCOLS, MAX_WS_REASON_BYTES};
+
+    assert!(matches!(
+        EngineToHost::WsConnect {
+            ws_id: 0,
+            page_id: 1,
+            url: "ws://localhost/echo".to_owned(),
+            protocols: Vec::new(),
+        }
+        .validate(),
+        Err(ValidationError::ZeroIdentifier { field: "ws_id" })
+    ));
+    assert!(matches!(
+        EngineToHost::WsConnect {
+            ws_id: 1,
+            page_id: 1,
+            url: "https://example.com/not-ws".to_owned(),
+            protocols: Vec::new(),
+        }
+        .validate(),
+        Err(ValidationError::InvalidValue { field: "url", .. })
+    ));
+    assert!(matches!(
+        EngineToHost::WsConnect {
+            ws_id: 1,
+            page_id: 1,
+            url: "ws://localhost/echo".to_owned(),
+            protocols: vec!["p".to_owned(); MAX_WS_PROTOCOLS + 1],
+        }
+        .validate(),
+        Err(ValidationError::LengthExceeded {
+            field: "protocols",
+            ..
+        })
+    ));
+    assert!(matches!(
+        EngineToHost::WsSend {
+            ws_id: 1,
+            binary: true,
+            data: vec![0; MAX_WS_DATA_BYTES + 1],
+        }
+        .validate(),
+        Err(ValidationError::LengthExceeded { field: "data", .. })
+    ));
+    assert!(matches!(
+        EngineToHost::WsClose {
+            ws_id: 1,
+            code: 1000,
+            reason: "x".repeat(MAX_WS_REASON_BYTES + 1),
+        }
+        .validate(),
+        Err(ValidationError::LengthExceeded {
+            field: "reason",
+            ..
+        })
+    ));
+
+    let connect = EngineToHost::WsConnect {
+        ws_id: 1,
+        page_id: 1,
+        url: "ws://localhost/echo".to_owned(),
+        protocols: Vec::new(),
+    };
+    let mut unready = ProtocolSession::new();
+    assert!(matches!(
+        unready.on_engine_message(&connect),
+        Err(SessionError::OutOfState {
+            message: "WsConnect",
+            ..
+        })
+    ));
+    let mut session = establish_active_session_with_page_one();
+    assert!(matches!(
+        session.on_engine_message(&EngineToHost::WsConnect {
+            ws_id: 1,
+            page_id: 42,
+            url: "ws://localhost/echo".to_owned(),
+            protocols: Vec::new(),
+        }),
+        Err(SessionError::UnknownPage { page_id: 42 })
+    ));
+    session
+        .on_engine_message(&connect)
+        .expect("active WsConnect accepted");
+    session
+        .on_host_message(&HostToEngine::WsOpened {
+            ws_id: 1,
+            protocol: String::new(),
+            extensions: String::new(),
+        })
+        .expect("active WsOpened accepted");
+}
+
+#[test]
+fn packed_draw_ops_roundtrip_all_24_opcodes_and_enums() {
+    use monel_ipc::{decode_packed_draw_ops, encode_packed_draw_ops};
+
+    let mut ops = sample_all_draw_ops();
+    // Cover blur_sigma: None as well as all ColorSpace / BlendMode / CompositeOperator /
+    // StrokeCap / StrokeJoin / ImageSampling / VideoPlaneFormat / GradientSpread values.
+    ops.push(DrawOp::BeginTransparencyLayer {
+        opacity: 0.5,
+        composite_operator: CompositeOperator::PlusDarker,
+        blend_mode: BlendMode::PlusLighter,
+        blur_sigma: None,
+    });
+    for space in [
+        ColorSpace::Srgb,
+        ColorSpace::LinearSrgb,
+        ColorSpace::DisplayP3,
+        ColorSpace::LinearDisplayP3,
+        ColorSpace::Rec2020,
+        ColorSpace::ExtendedSrgb,
+        ColorSpace::ExtendedLinearSrgb,
+    ] {
+        ops.push(DrawOp::SetFillColor {
+            color: ColorF32 {
+                r: 0.25,
+                g: 0.5,
+                b: 0.75,
+                a: 1.0,
+                space,
+            },
+        });
+    }
+    for (cap, join) in [
+        (StrokeCap::Butt, StrokeJoin::Miter),
+        (StrokeCap::Round, StrokeJoin::Round),
+        (StrokeCap::Square, StrokeJoin::Bevel),
+    ] {
+        ops.push(DrawOp::SetStrokeStyle {
+            style: StrokeStyle {
+                width: 1.5,
+                cap,
+                join,
+                miter_limit: 4.0,
+                dash_pattern: vec![2.0, 4.0],
+                dash_offset: 0.5,
+            },
+        });
+    }
+    for raw_op in 0..=13_u8 {
+        let operator = CompositeOperator::from_webcore(raw_op).expect("valid operator");
+        ops.push(DrawOp::SetCompositeMode {
+            operator,
+            blend_mode: BlendMode::from_webcore((raw_op % 18) + 1).expect("valid blend"),
+        });
+    }
+    for raw_blend in 1..=18_u8 {
+        ops.push(DrawOp::SetCompositeMode {
+            operator: CompositeOperator::SourceOver,
+            blend_mode: BlendMode::from_webcore(raw_blend).expect("valid blend"),
+        });
+    }
+    ops.push(DrawOp::EndTransparencyLayer);
+
+    let packed = encode_packed_draw_ops(&ops);
+    let decoded = decode_packed_draw_ops(&packed).expect("decode all 24 packed opcodes");
+    assert_eq!(decoded, ops);
+
+    // Every strict prefix must fail cleanly with truncation error.
+    for cut in [0, 1, 3, 4, 5, packed.len() / 2, packed.len() - 1] {
+        assert!(
+            decode_packed_draw_ops(&packed[..cut]).is_err(),
+            "truncated prefix of len {cut} must fail"
+        );
+    }
+
+    // Trailing byte must fail cleanly.
+    let mut with_trailing = packed;
+    with_trailing.push(0);
+    assert!(matches!(
+        decode_packed_draw_ops(&with_trailing),
+        Err(ValidationError::InvalidValue {
+            field: "packed_ops",
+            ..
+        })
+    ));
+}
+
+#[test]
+fn packed_draw_ops_reject_unknown_tags_oversized_counts_and_bad_values() {
+    use monel_ipc::decode_packed_draw_ops;
+
+    // Oversized op_count rejected immediately without OOM.
+    let huge_count = (u32::try_from(MAX_DRAW_OPS_PER_FRAME).unwrap() + 1).to_le_bytes();
+    assert!(matches!(
+        decode_packed_draw_ops(&huge_count),
+        Err(ValidationError::TooManyDrawOps { .. })
+    ));
+
+    // Unknown opcode tag 24.
+    let mut bad_op = Vec::new();
+    bad_op.extend_from_slice(&1_u32.to_le_bytes());
+    bad_op.push(24);
+    assert!(matches!(
+        decode_packed_draw_ops(&bad_op),
+        Err(ValidationError::InvalidValue {
+            field: "packed_ops.op_tag",
+            ..
+        })
+    ));
+
+    // Invalid has_blur == 2 in BeginTransparencyLayer (tag 13).
+    let mut bad_blur = Vec::new();
+    bad_blur.extend_from_slice(&1_u32.to_le_bytes());
+    bad_blur.push(13);
+    bad_blur.extend_from_slice(&1.0_f32.to_le_bytes());
+    bad_blur.push(2); // SourceOver
+    bad_blur.push(0); // Normal
+    bad_blur.push(2); // invalid has_blur
+    assert!(matches!(
+        decode_packed_draw_ops(&bad_blur),
+        Err(ValidationError::InvalidValue {
+            field: "layer.has_blur",
+            ..
+        })
+    ));
+
+    // Invalid ColorSpace == 7 in SetFillColor (tag 6).
+    let mut bad_space = Vec::new();
+    bad_space.extend_from_slice(&1_u32.to_le_bytes());
+    bad_space.push(6);
+    for _ in 0..4 {
+        bad_space.extend_from_slice(&1.0_f32.to_le_bytes());
+    }
+    bad_space.push(7);
+    assert!(matches!(
+        decode_packed_draw_ops(&bad_space),
+        Err(ValidationError::InvalidValue {
+            field: "color.space",
+            ..
+        })
+    ));
+
+    // Unbalanced Save without Restore fails validate_draw_ops.
+    let mut unbalanced = Vec::new();
+    unbalanced.extend_from_slice(&1_u32.to_le_bytes());
+    unbalanced.push(0); // Save
+    assert!(matches!(
+        decode_packed_draw_ops(&unbalanced),
+        Err(ValidationError::UnbalancedStateStack { .. })
+    ));
+}
+
+#[test]
+fn commit_frame_packed_envelope_and_session_rules() {
+    use monel_ipc::encode_packed_draw_ops;
+
+    let ops = sample_all_draw_ops();
+    let packed_ops = encode_packed_draw_ops(&ops);
+    let msg = EngineToHost::CommitFramePacked {
+        page_id: 1,
+        generation: 1,
+        width: 800,
+        height: 600,
+        scale: 2.0,
+        packed_ops,
+        lease_id: Some(77),
+    };
+    assert_eq!(msg.variant_name(), "CommitFramePacked");
+    msg.validate().expect("CommitFramePacked validates");
+
+    let env = IpcEnvelope::new(10, msg.clone());
+    let encoded =
+        encode_envelope_with_limit(&env, MAX_MESSAGE_BYTES).expect("encode CommitFramePacked");
+    let decoded: IpcEnvelope<EngineToHost> =
+        decode_envelope_with_limit(&encoded, MAX_MESSAGE_BYTES).expect("decode CommitFramePacked");
+    assert_eq!(decoded, env);
+
+    let mut session = establish_active_session_with_page_one();
+    session
+        .on_engine_message(&EngineToHost::RegisterFont {
+            font_id: 11,
+            content_hash: 123,
+            face_index: 0,
+            sfnt_bytes: vec![0, 1, 0, 0],
+            shm_lease: None,
+        })
+        .expect("RegisterFont accepted");
+    session
+        .on_engine_message(&EngineToHost::RegisterImage {
+            image_id: 22,
+            width: 2,
+            height: 2,
+            format: ImagePixelFormat::Rgba8,
+            premultiplied: true,
+            pixels: vec![0xFF; 16],
+            shm_lease: None,
+        })
+        .expect("RegisterImage accepted");
+
+    let (summary, decoded_ops) = session
+        .on_engine_envelope_take_ops(&env)
+        .expect("CommitFramePacked accepted by ProtocolSession");
+    assert_eq!(summary.expect("summary").op_count, ops.len());
+    assert_eq!(decoded_ops.expect("decoded ops"), ops);
+    assert!(session.leases().is_active(77));
+    assert!(session.leases().is_active(33));
+
+    // Stale generation is rejected identically to CommitFrame.
+    let stale = IpcEnvelope::new(11, msg);
+    assert!(matches!(
+        session.on_engine_envelope(&stale),
+        Err(SessionError::StaleFrameGeneration {
+            page_id: 1,
+            last: 1,
+            actual: 1
+        })
+    ));
+}
+
+#[test]
+fn fetch_request_accepts_64kib_url_and_large_headers_but_rejects_oversized() {
+    let prefix = "https://data.bilibili.com/log/web?payload=";
+    let url_64kib = format!("{prefix}{}", "a".repeat(65_536 - prefix.len()));
+    assert_eq!(url_64kib.len(), 65_536);
+
+    let req_64kib = EngineToHost::FetchRequest {
+        request_id: 1,
+        page_id: 1,
+        method: "GET".to_owned(),
+        url: url_64kib,
+        headers: vec![("cookie".to_owned(), "k=".to_owned() + &"v".repeat(32_766))],
+        body: Vec::new(),
+    };
+    req_64kib
+        .validate()
+        .expect("65,536-byte FetchRequest URL and 32 KiB header must succeed");
+
+    let mut session = establish_active_session_with_page_one();
+    session
+        .on_engine_message(&req_64kib)
+        .expect("ProtocolSession accepts 65,536-byte FetchRequest URL");
+
+    let url_at_limit = format!("{prefix}{}", "b".repeat(MAX_URL_BYTES - prefix.len()));
+    assert_eq!(url_at_limit.len(), MAX_URL_BYTES);
+    EngineToHost::FetchRequest {
+        request_id: 2,
+        page_id: 1,
+        method: "GET".to_owned(),
+        url: url_at_limit,
+        headers: vec![("cookie".to_owned(), "c".repeat(MAX_HEADER_VALUE_BYTES))],
+        body: Vec::new(),
+    }
+    .validate()
+    .expect("URL at MAX_URL_BYTES and header at MAX_HEADER_VALUE_BYTES must succeed");
+
+    let url_over_limit = format!("{prefix}{}", "c".repeat(MAX_URL_BYTES + 1 - prefix.len()));
+    assert_eq!(url_over_limit.len(), MAX_URL_BYTES + 1);
+    assert!(matches!(
+        EngineToHost::FetchRequest {
+            request_id: 3,
+            page_id: 1,
+            method: "GET".to_owned(),
+            url: url_over_limit,
+            headers: Vec::new(),
+            body: Vec::new(),
+        }
+        .validate(),
+        Err(ValidationError::LengthExceeded {
+            field: "url",
+            len,
+            max: MAX_URL_BYTES,
+        }) if len == MAX_URL_BYTES + 1
+    ));
+
+    assert!(matches!(
+        EngineToHost::FetchRequest {
+            request_id: 4,
+            page_id: 1,
+            method: "GET".to_owned(),
+            url: "https://example.com/".to_owned(),
+            headers: vec![("cookie".to_owned(), "x".repeat(MAX_HEADER_VALUE_BYTES + 1))],
+            body: Vec::new(),
+        }
+        .validate(),
+        Err(ValidationError::LengthExceeded {
+            field: "header.value",
+            len,
+            max: MAX_HEADER_VALUE_BYTES,
+        }) if len == MAX_HEADER_VALUE_BYTES + 1
     ));
 }

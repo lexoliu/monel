@@ -10,6 +10,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use monel_gpu_process::scene::ColorSpace as GpuColorSpace;
+use monel_ipc::phase2::{Gpu3dReply, Phase2EngineToHost, Phase2HostToEngine, StorageOriginKey};
 use monel_ipc::{
     AsyncFrameReader, CrashRevocationReport, CursorKind, EngineToHost, HostToEngine, IpcEnvelope,
     IpcError, MAX_MESSAGE_BYTES, MAX_SCALE, MAX_VIEWPORT_DIM, MODIFIER_ALT, MODIFIER_CONTROL,
@@ -22,16 +23,23 @@ use monel_sandbox::{
 };
 use monel_waterui::{
     BackendEngineStatus, BackendEvent, JsEvalReply, MonelConfig, MonelEngineBackend,
-    MonelEngineSink, MonelError, MonelInputEvent, MonelKeyModifiers, MonelPointerButton,
-    MonelScrollUnit, SandboxMode as UiSandboxMode, clamp_zoom,
+    MonelEngineSink, MonelError, MonelGesturePhase, MonelInputEvent, MonelKeyModifiers,
+    MonelPointerButton, MonelScrollPhase, MonelScrollUnit, SandboxMode as UiSandboxMode,
+    clamp_zoom,
 };
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 use tracing::{debug, error, info, trace, warn};
 use url::Url;
 
 use crate::EngineError;
+use crate::media_broker::{MediaBroker, MediaBrokerEvent, MediaBrokerOutput, MediaCapabilities};
 use crate::network_broker::{FetchRequestInput, NetworkBroker, NetworkBrokerConfig};
-use crate::scene_translate::{SceneResourceTable, ipc_pixel_format_to_gpu, translate_frame};
+use crate::phase2_adapters::{Gpu3dBridgeAdapter, WebRtcBrokerAdapter, gpu3d_image_id_for_context};
+use crate::phase2_broker::{Phase2Broker, Phase2BrokerConfig, ZenwaveFallbackSwInterceptor};
+use crate::scene_translate::{
+    SceneResourceTable, ipc_pixel_format_to_gpu, translate_prevalidated_frame,
+};
+use crate::ws_broker::WebSocketBroker;
 
 /// Environment variable overriding automatic `MonelWebCore` executable discovery.
 pub const MONEL_WEBCORE_BIN_ENV: &str = "MONEL_WEBCORE_BIN";
@@ -166,6 +174,9 @@ pub struct SandboxedEngineConfig {
     pub handshake_timeout: Duration,
     /// Optional handler for `EngineToHost::CanvasReadbackRequest`.
     pub readback_handler: Option<CanvasReadbackHandler>,
+    /// Optional persistence directory for Process-1 Phase 2 storage
+    /// (`localStorage`, `IndexedDB`, and `ServiceWorker` registrations).
+    pub phase2_data_dir: Option<PathBuf>,
 }
 
 impl std::fmt::Debug for SandboxedEngineConfig {
@@ -176,6 +187,7 @@ impl std::fmt::Debug for SandboxedEngineConfig {
             .field("initial_viewport", &self.initial_viewport)
             .field("handshake_timeout", &self.handshake_timeout)
             .field("has_readback_handler", &self.readback_handler.is_some())
+            .field("phase2_data_dir", &self.phase2_data_dir)
             .finish()
     }
 }
@@ -208,6 +220,7 @@ impl SandboxedEngineConfig {
             ),
             handshake_timeout: DEFAULT_HANDSHAKE_TIMEOUT,
             readback_handler: None,
+            phase2_data_dir: None,
         }
     }
 
@@ -244,6 +257,14 @@ impl SandboxedEngineConfig {
     #[must_use]
     pub fn readback_handler(mut self, handler: CanvasReadbackHandler) -> Self {
         self.readback_handler = Some(handler);
+        self
+    }
+
+    /// Overrides the Process-1 persistence directory for Phase 2 origin-scoped
+    /// `localStorage`, `IndexedDB`, and `ServiceWorker` state.
+    #[must_use]
+    pub fn phase2_data_dir(mut self, data_dir: impl Into<PathBuf>) -> Self {
+        self.phase2_data_dir = Some(data_dir.into());
         self
     }
 }
@@ -495,9 +516,31 @@ impl MonelEngineBackend for SandboxedWebCoreBackend {
         sink.set_secure(parsed_url.scheme() == "https");
         sink.set_engine_status(BackendEngineStatus::Starting);
 
+        let phase2_data_dir = self
+            .engine_config
+            .phase2_data_dir
+            .clone()
+            .unwrap_or_else(|| std::env::temp_dir().join("monel-phase2-storage"));
+        let phase2_broker = Phase2Broker::with_executors(
+            Phase2BrokerConfig::new(phase2_data_dir),
+            Arc::new(Gpu3dBridgeAdapter::new()),
+            Arc::new(ZenwaveFallbackSwInterceptor),
+            Arc::new(WebRtcBrokerAdapter::new()),
+        )
+        .map_err(|err| MonelError::Backend(format!("phase2 broker init failed: {err}")))?;
+        let phase2_req_tx = spawn_phase2_worker(&handle, phase2_broker.clone());
+
+        let (media_broker, media_event_rx) = MediaBroker::spawn();
+        let ws_broker = WebSocketBroker::new(handle.clone());
         let actor = HostActor {
             supervisor: EngineSupervisor::new(sandbox_config),
             network_broker,
+            media_broker,
+            media_event_rx,
+            phase2_broker,
+            phase2_req_tx,
+            active_gpu3d_image_ids: BTreeSet::new(),
+            ws_broker,
             sink,
             shared: Arc::clone(&self.shared),
             command_rx,
@@ -639,26 +682,63 @@ impl MonelEngineBackend for SandboxedWebCoreBackend {
 struct ActiveSession {
     session: ProtocolSession,
     stdin: TokioEngineStdin,
-    reader: AsyncFrameReader<TokioEngineStdout>,
+    engine_rx: mpsc::Receiver<Result<IpcEnvelope<EngineToHost>, monel_ipc::IpcError>>,
+    deferred_envelope: Option<Result<IpcEnvelope<EngineToHost>, monel_ipc::IpcError>>,
+    reader_task: tokio::task::JoinHandle<()>,
     next_host_seq: u64,
     max_message_bytes: usize,
     active_fetch_ids: BTreeSet<u64>,
     fetch_reply_tx: mpsc::UnboundedSender<HostToEngine>,
     fetch_reply_rx: mpsc::UnboundedReceiver<HostToEngine>,
+    phase2_reply_tx: mpsc::UnboundedSender<Phase2HostToEngine>,
+    phase2_reply_rx: mpsc::UnboundedReceiver<Phase2HostToEngine>,
+    ws_reply_tx: mpsc::UnboundedSender<HostToEngine>,
+    ws_reply_rx: mpsc::UnboundedReceiver<HostToEngine>,
+}
+
+impl Drop for ActiveSession {
+    fn drop(&mut self) {
+        self.reader_task.abort();
+    }
 }
 
 impl ActiveSession {
     fn new(stdin: TokioEngineStdin, stdout: TokioEngineStdout) -> Self {
         let (fetch_reply_tx, fetch_reply_rx) = mpsc::unbounded_channel();
+        let (phase2_reply_tx, phase2_reply_rx) = mpsc::unbounded_channel();
+        let (ws_reply_tx, ws_reply_rx) = mpsc::unbounded_channel();
+        let (engine_tx, engine_rx) = mpsc::channel(64);
+        let reader_task = tokio::spawn(async move {
+            let mut reader = AsyncFrameReader::new(stdout);
+            loop {
+                match reader.read_frame::<EngineToHost>().await {
+                    Ok(envelope) => {
+                        if engine_tx.send(Ok(envelope)).await.is_err() {
+                            break;
+                        }
+                    }
+                    Err(err) => {
+                        let _ = engine_tx.send(Err(err)).await;
+                        break;
+                    }
+                }
+            }
+        });
         Self {
             session: ProtocolSession::new(),
             stdin,
-            reader: AsyncFrameReader::new(stdout),
+            engine_rx,
+            deferred_envelope: None,
+            reader_task,
             next_host_seq: 1,
             max_message_bytes: MAX_MESSAGE_BYTES,
             active_fetch_ids: BTreeSet::new(),
             fetch_reply_tx,
             fetch_reply_rx,
+            phase2_reply_tx,
+            phase2_reply_rx,
+            ws_reply_tx,
+            ws_reply_rx,
         }
     }
 
@@ -674,9 +754,55 @@ impl ActiveSession {
     }
 }
 
+enum Phase2WorkerCommand {
+    Request {
+        payload: Box<Phase2EngineToHost>,
+        reply_tx: mpsc::UnboundedSender<Phase2HostToEngine>,
+    },
+    RevokeAll {
+        done: Option<oneshot::Sender<()>>,
+    },
+}
+
+fn spawn_phase2_worker(
+    handle: &tokio::runtime::Handle,
+    broker: Phase2Broker,
+) -> mpsc::UnboundedSender<Phase2WorkerCommand> {
+    let (tx, mut rx) = mpsc::unbounded_channel::<Phase2WorkerCommand>();
+    handle.spawn_blocking(move || {
+        while let Some(cmd) = rx.blocking_recv() {
+            match cmd {
+                Phase2WorkerCommand::Request { payload, reply_tx } => {
+                    let reply = broker.handle_message(&payload);
+                    let _ = reply_tx.send(reply);
+                }
+                Phase2WorkerCommand::RevokeAll { done } => {
+                    let report = broker.revoke_all_pages();
+                    debug!(
+                        revoked_pages = report.revoked_pages.len(),
+                        revoked_gpu3d_contexts = report.revoked_gpu3d_contexts.len(),
+                        revoked_rtc_peers = report.revoked_rtc_peers.len(),
+                        "revoked Phase 2 broker resources"
+                    );
+                    if let Some(done_tx) = done {
+                        let _ = done_tx.send(());
+                    }
+                }
+            }
+        }
+    });
+    tx
+}
+
 struct HostActor {
     supervisor: EngineSupervisor,
     network_broker: NetworkBroker,
+    media_broker: MediaBroker,
+    media_event_rx: mpsc::UnboundedReceiver<MediaBrokerEvent>,
+    phase2_broker: Phase2Broker,
+    phase2_req_tx: mpsc::UnboundedSender<Phase2WorkerCommand>,
+    active_gpu3d_image_ids: BTreeSet<u64>,
+    ws_broker: WebSocketBroker,
     sink: MonelEngineSink,
     shared: Arc<Mutex<SharedState>>,
     command_rx: mpsc::UnboundedReceiver<HostCommand>,
@@ -825,18 +951,19 @@ impl HostActor {
             return Err(self.terminate_and_format_stderr(&err).await);
         }
 
-        let ready_result = tokio::time::timeout(
-            self.handshake_timeout,
-            live.reader.read_frame::<EngineToHost>(),
-        )
-        .await;
+        let ready_result =
+            tokio::time::timeout(self.handshake_timeout, live.engine_rx.recv()).await;
         let ready_envelope = match ready_result {
-            Ok(Ok(env)) => env,
-            Ok(Err(ipc_err)) => {
+            Ok(Some(Ok(env))) => env,
+            Ok(Some(Err(ipc_err))) => {
                 let reason = format!("IPC handshake failed: {ipc_err}");
                 return Err(self
                     .reap_or_terminate_stderr(&reason, !is_disconnect(&ipc_err))
                     .await);
+            }
+            Ok(None) => {
+                let reason = "IPC handshake failed: engine reader channel closed".to_owned();
+                return Err(self.reap_or_terminate_stderr(&reason, false).await);
             }
             Err(_) => {
                 let reason = format!(
@@ -877,6 +1004,11 @@ impl HostActor {
         live: &mut ActiveSession,
         is_restart: bool,
     ) -> Result<(), String> {
+        let media_caps = MediaCapabilities::probe();
+        if let Err(err) = live.send(media_caps.into_ipc()).await {
+            return Err(self.terminate_and_format_stderr(&err).await);
+        }
+
         let (width, height, scale) = self.viewport;
         if let Err(err) = live
             .send(HostToEngine::CreatePage {
@@ -908,12 +1040,14 @@ impl HostActor {
         }
 
         let load_cmd = if let Some((html, base_url)) = self.current_html.clone() {
+            self.bind_page_origin_from_url(PRIMARY_PAGE_ID, &base_url);
             HostToEngine::LoadHtml {
                 page_id: PRIMARY_PAGE_ID,
                 html,
                 base_url,
             }
         } else {
+            self.bind_page_origin_from_url(PRIMARY_PAGE_ID, &self.current_url);
             HostToEngine::Navigate {
                 page_id: PRIMARY_PAGE_ID,
                 url: self.current_url.clone(),
@@ -928,6 +1062,12 @@ impl HostActor {
 
     async fn run_active_session(&mut self, live: &mut ActiveSession) -> LoopAction {
         loop {
+            if let Some(frame) = live.deferred_envelope.take() {
+                if let Some(action) = self.process_engine_rx_item(live, Some(frame)).await {
+                    return action;
+                }
+                continue;
+            }
             tokio::select! {
                 biased;
                 cmd = self.command_rx.recv() => {
@@ -954,28 +1094,73 @@ impl HostActor {
                         };
                     }
                 }
-                frame = live.reader.read_frame::<EngineToHost>() => {
-                    match frame {
-                        Ok(envelope) => {
-                            if let Err(reason) = self.handle_engine_envelope(live, envelope).await {
-                                return LoopAction::Failed {
-                                    reason,
-                                    kill_child: true,
-                                };
-                            }
-                        }
-                        Err(ipc_err) => {
-                            let kill_child = !is_disconnect(&ipc_err);
-                            let reason = if kill_child {
-                                format!("malformed or oversized IPC frame from engine: {ipc_err}")
-                            } else {
-                                format!("engine IPC pipe closed unexpectedly: {ipc_err}")
-                            };
-                            return LoopAction::Failed { reason, kill_child };
-                        }
+                phase2_reply = live.phase2_reply_rx.recv() => {
+                    if let Some(reply) = phase2_reply
+                        && let Err(reason) = self.apply_phase2_reply(live, reply).await
+                    {
+                        return LoopAction::Failed {
+                            reason,
+                            kill_child: true,
+                        };
+                    }
+                }
+                ws_msg = live.ws_reply_rx.recv() => {
+                    if let Some(msg) = ws_msg
+                        && let Err(reason) = live.send(msg).await
+                    {
+                        return LoopAction::Failed {
+                            reason,
+                            kill_child: true,
+                        };
+                    }
+                }
+                media_event = self.media_event_rx.recv() => {
+                    if let Some(event) = media_event
+                        && let Err(reason) = self.handle_media_broker_event(live, event).await
+                    {
+                        return LoopAction::Failed {
+                            reason,
+                            kill_child: true,
+                        };
+                    }
+                }
+                frame = live.engine_rx.recv() => {
+                    if let Some(action) = self.process_engine_rx_item(live, frame).await {
+                        return action;
                     }
                 }
             }
+        }
+    }
+
+    async fn process_engine_rx_item(
+        &mut self,
+        live: &mut ActiveSession,
+        frame: Option<Result<IpcEnvelope<EngineToHost>, monel_ipc::IpcError>>,
+    ) -> Option<LoopAction> {
+        match frame {
+            Some(Ok(envelope)) => {
+                if let Err(reason) = self.handle_engine_envelope(live, envelope).await {
+                    return Some(LoopAction::Failed {
+                        reason,
+                        kill_child: true,
+                    });
+                }
+                None
+            }
+            Some(Err(ipc_err)) => {
+                let kill_child = !is_disconnect(&ipc_err);
+                let reason = if kill_child {
+                    format!("malformed or oversized IPC frame from engine: {ipc_err}")
+                } else {
+                    format!("engine IPC pipe closed unexpectedly: {ipc_err}")
+                };
+                Some(LoopAction::Failed { reason, kill_child })
+            }
+            None => Some(LoopAction::Failed {
+                reason: "engine IPC pipe closed unexpectedly".to_owned(),
+                kill_child: false,
+            }),
         }
     }
 
@@ -988,6 +1173,7 @@ impl HostActor {
             HostCommand::Navigate(url) => {
                 self.current_url.clone_from(&url);
                 self.current_html = None;
+                self.bind_page_origin_from_url(PRIMARY_PAGE_ID, &url);
                 live.send(HostToEngine::Navigate {
                     page_id: PRIMARY_PAGE_ID,
                     url,
@@ -997,6 +1183,7 @@ impl HostActor {
             HostCommand::LoadHtml { html, base_url } => {
                 self.current_url.clone_from(&base_url);
                 self.current_html = Some((html.clone(), base_url.clone()));
+                self.bind_page_origin_from_url(PRIMARY_PAGE_ID, &base_url);
                 live.send(HostToEngine::LoadHtml {
                     page_id: PRIMARY_PAGE_ID,
                     html,
@@ -1048,22 +1235,7 @@ impl HostActor {
                 .await?;
             }
             HostCommand::EvalJs { script, reply } => {
-                let request_id = self.next_js_request_id;
-                self.next_js_request_id = self.next_js_request_id.saturating_add(1).max(1);
-                self.pending_js.insert(request_id, reply);
-                if let Err(err) = live
-                    .send(HostToEngine::EvalJs {
-                        page_id: PRIMARY_PAGE_ID,
-                        request_id,
-                        script,
-                    })
-                    .await
-                {
-                    if let Some(pending) = self.pending_js.remove(&request_id) {
-                        pending.resolve(Err(MonelError::Backend(err.clone())));
-                    }
-                    return Err(err);
-                }
+                self.dispatch_eval_js(live, script, reply).await?;
             }
             HostCommand::Input(event) => {
                 self.dispatch_input_to_engine(live, event).await?;
@@ -1079,6 +1251,31 @@ impl HostActor {
                 self.sync_resource_counts();
             }
             HostCommand::Restart | HostCommand::Shutdown => {}
+        }
+        Ok(())
+    }
+
+    async fn dispatch_eval_js(
+        &mut self,
+        live: &mut ActiveSession,
+        script: String,
+        reply: JsEvalReply,
+    ) -> Result<(), String> {
+        let request_id = self.next_js_request_id;
+        self.next_js_request_id = self.next_js_request_id.saturating_add(1).max(1);
+        self.pending_js.insert(request_id, reply);
+        if let Err(err) = live
+            .send(HostToEngine::EvalJs {
+                page_id: PRIMARY_PAGE_ID,
+                request_id,
+                script,
+            })
+            .await
+        {
+            if let Some(pending) = self.pending_js.remove(&request_id) {
+                pending.resolve(Err(MonelError::Backend(err.clone())));
+            }
+            return Err(err);
         }
         Ok(())
     }
@@ -1137,8 +1334,9 @@ impl HostActor {
         live: &mut ActiveSession,
         envelope: IpcEnvelope<EngineToHost>,
     ) -> Result<(), String> {
-        live.session
-            .on_engine_envelope(&envelope)
+        let (summary, decoded_packed_ops) = live
+            .session
+            .on_engine_envelope_take_ops(&envelope)
             .map_err(|err| format!("IPC protocol violation from engine: {err}"))?;
 
         self.sync_lease_count(&live.session);
@@ -1156,6 +1354,8 @@ impl HostActor {
             | EngineToHost::CursorChanged { .. }
             | EngineToHost::DownloadRequested { .. }
             | EngineToHost::FindResult { .. }
+            | EngineToHost::OpenNewTab { .. }
+            | EngineToHost::ImeCaretChanged { .. }
             | EngineToHost::JsResult { .. }
             | EngineToHost::Error { .. } => {
                 self.handle_engine_ui_event(envelope.payload);
@@ -1188,52 +1388,123 @@ impl HostActor {
                 self.network_broker.cancel(request_id);
                 Ok(())
             }
-            other => self.handle_engine_render_event(live, other).await,
+            EngineToHost::MediaCreate { .. }
+            | EngineToHost::MediaDestroy { .. }
+            | EngineToHost::MediaAppendBytes { .. }
+            | EngineToHost::MediaSetTimestampOffset { .. }
+            | EngineToHost::MediaSetDuration { .. }
+            | EngineToHost::MediaRemoveRange { .. }
+            | EngineToHost::MediaAbortBuffer { .. }
+            | EngineToHost::MediaEndOfStream { .. }
+            | EngineToHost::MediaControl { .. } => {
+                self.handle_engine_media_event(envelope.payload);
+                Ok(())
+            }
+            EngineToHost::Phase2 { payload } => {
+                let _ = self.phase2_req_tx.send(Phase2WorkerCommand::Request {
+                    payload,
+                    reply_tx: live.phase2_reply_tx.clone(),
+                });
+                Ok(())
+            }
+            EngineToHost::WsConnect { .. }
+            | EngineToHost::WsSend { .. }
+            | EngineToHost::WsClose { .. } => {
+                self.handle_engine_ws_event(live, envelope.payload);
+                Ok(())
+            }
+            other => {
+                self.handle_engine_render_event(live, other, summary, decoded_packed_ops)
+                    .await
+            }
+        }
+    }
+
+    fn handle_engine_ws_event(&self, live: &ActiveSession, payload: EngineToHost) {
+        match payload {
+            EngineToHost::WsConnect {
+                ws_id,
+                page_id,
+                url,
+                protocols,
+            } => {
+                self.ws_broker
+                    .connect(ws_id, page_id, &url, &protocols, live.ws_reply_tx.clone());
+            }
+            EngineToHost::WsSend {
+                ws_id,
+                binary,
+                data,
+            } => {
+                self.ws_broker.send(ws_id, binary, data, &live.ws_reply_tx);
+            }
+            EngineToHost::WsClose {
+                ws_id,
+                code,
+                reason,
+            } => {
+                self.ws_broker.close(ws_id, code, reason, &live.ws_reply_tx);
+            }
+            _ => {}
+        }
+    }
+
+    fn handle_engine_media_event(&self, payload: EngineToHost) {
+        match payload {
+            EngineToHost::MediaCreate {
+                player_id, page_id, ..
+            } => self.media_broker.create_player(player_id, page_id),
+            EngineToHost::MediaDestroy { player_id } => self.media_broker.destroy_player(player_id),
+            EngineToHost::MediaAppendBytes {
+                player_id,
+                track_id,
+                request_id,
+                data,
+            } => self
+                .media_broker
+                .append_bytes(player_id, track_id, request_id, data),
+            EngineToHost::MediaSetTimestampOffset {
+                player_id,
+                track_id,
+                offset_s,
+            } => self
+                .media_broker
+                .set_timestamp_offset(player_id, track_id, offset_s),
+            EngineToHost::MediaSetDuration {
+                player_id,
+                duration_s,
+            } => self.media_broker.set_duration(player_id, duration_s),
+            EngineToHost::MediaRemoveRange {
+                player_id,
+                track_id,
+                start_s,
+                end_s,
+            } => self
+                .media_broker
+                .remove_range(player_id, track_id, start_s, end_s),
+            EngineToHost::MediaAbortBuffer {
+                player_id,
+                track_id,
+            } => self.media_broker.abort_buffer(player_id, track_id),
+            EngineToHost::MediaEndOfStream { player_id } => {
+                self.media_broker.end_of_stream(player_id);
+            }
+            EngineToHost::MediaControl { player_id, action } => {
+                self.media_broker.control(player_id, action);
+            }
+            _ => {}
         }
     }
 
     fn handle_engine_ui_event(&mut self, payload: EngineToHost) {
         match payload {
-            EngineToHost::NavigationStarted { url, .. } => {
-                self.current_url.clone_from(&url);
-                self.sink
-                    .emit_event(BackendEvent::WillNavigate { url: url.clone() });
-                self.sink.set_loading(true);
-                self.sink.set_url(url.clone());
-                self.sink.set_secure(url.starts_with("https://"));
-            }
-            EngineToHost::NavigationCommitted {
-                url,
-                can_go_back,
-                can_go_forward,
-                ..
-            } => {
-                self.current_url.clone_from(&url);
-                self.sink.set_url(url.clone());
-                self.sink.set_secure(url.starts_with("https://"));
-                self.sink.set_navigation_state(can_go_back, can_go_forward);
-            }
-            EngineToHost::LoadProgress { progress, .. } => self.sink.set_progress(progress),
-            EngineToHost::TitleChanged { title, .. } => {
-                self.current_title.clone_from(&title);
-                self.sink.set_title(title);
-            }
-            EngineToHost::NavigationFinished { url, .. } => {
-                self.current_url.clone_from(&url);
-                self.sink.set_url(url.clone());
-                self.sink.set_secure(url.starts_with("https://"));
-                self.sink.set_progress(1.0);
-                self.sink.set_loading(false);
-                self.sink.emit_event(BackendEvent::Loaded {
-                    url,
-                    title: self.current_title.clone(),
-                });
-            }
-            EngineToHost::NavigationFailed { url, error, .. } => {
-                self.sink.set_loading(false);
-                self.sink.emit_event(BackendEvent::Error(format!(
-                    "navigation failed for {url}: {error}"
-                )));
+            EngineToHost::NavigationStarted { .. }
+            | EngineToHost::NavigationCommitted { .. }
+            | EngineToHost::LoadProgress { .. }
+            | EngineToHost::TitleChanged { .. }
+            | EngineToHost::NavigationFinished { .. }
+            | EngineToHost::NavigationFailed { .. } => {
+                self.handle_engine_navigation_event(payload);
             }
             EngineToHost::CursorChanged { cursor, .. } => {
                 if let Ok(mut state) = self.shared.lock() {
@@ -1251,6 +1522,20 @@ impl HostActor {
                     url,
                     suggested_filename: suggested,
                 });
+            }
+            EngineToHost::OpenNewTab { url, .. } => {
+                self.sink.emit_event(BackendEvent::NewTabRequested { url });
+            }
+            EngineToHost::ImeCaretChanged {
+                editing,
+                x,
+                y,
+                width,
+                height,
+                ..
+            } => {
+                self.sink
+                    .set_ime_caret(editing.then_some((x, y, width, height)));
             }
             EngineToHost::JsResult {
                 request_id,
@@ -1287,11 +1572,133 @@ impl HostActor {
         }
     }
 
+    fn handle_engine_navigation_event(&mut self, payload: EngineToHost) {
+        match payload {
+            EngineToHost::NavigationStarted { page_id, url } => {
+                self.current_url.clone_from(&url);
+                self.bind_page_origin_from_url(page_id, &url);
+                self.sink
+                    .emit_event(BackendEvent::WillNavigate { url: url.clone() });
+                self.sink.set_loading(true);
+                self.sink.set_url(url.clone());
+                self.sink.set_secure(url.starts_with("https://"));
+            }
+            EngineToHost::NavigationCommitted {
+                page_id,
+                url,
+                can_go_back,
+                can_go_forward,
+            } => {
+                self.current_url.clone_from(&url);
+                self.bind_page_origin_from_url(page_id, &url);
+                self.sink.set_url(url.clone());
+                self.sink.set_secure(url.starts_with("https://"));
+                self.sink.set_navigation_state(can_go_back, can_go_forward);
+                self.sink.emit_event(BackendEvent::Committed { url });
+            }
+            EngineToHost::LoadProgress { progress, .. } => self.sink.set_progress(progress),
+            EngineToHost::TitleChanged { title, .. } => {
+                self.current_title.clone_from(&title);
+                self.sink.set_title(title);
+            }
+            EngineToHost::NavigationFinished { page_id, url } => {
+                self.current_url.clone_from(&url);
+                self.bind_page_origin_from_url(page_id, &url);
+                self.sink.set_url(url.clone());
+                self.sink.set_secure(url.starts_with("https://"));
+                self.sink.set_progress(1.0);
+                self.sink.set_loading(false);
+                self.sink.emit_event(BackendEvent::Loaded {
+                    url,
+                    title: self.current_title.clone(),
+                });
+            }
+            EngineToHost::NavigationFailed { url, error, .. } => {
+                self.sink.set_loading(false);
+                self.sink.emit_event(BackendEvent::Error(format!(
+                    "navigation failed for {url}: {error}"
+                )));
+            }
+            _ => {}
+        }
+    }
+
     async fn handle_engine_render_event(
         &mut self,
         live: &mut ActiveSession,
         payload: EngineToHost,
+        summary: Option<monel_ipc::draw::SceneReplaySummary>,
+        decoded_packed_ops: Option<Vec<monel_ipc::draw::DrawOp>>,
     ) -> Result<(), String> {
+        match payload {
+            EngineToHost::RegisterFont { .. } | EngineToHost::RegisterImage { .. } => {
+                self.handle_engine_resource_registration(payload)?;
+            }
+            EngineToHost::CommitFrame {
+                generation,
+                width,
+                height,
+                scale,
+                ops,
+                lease_id,
+                ..
+            } => {
+                let summary = summary.expect("CommitFrame always produces SceneReplaySummary");
+                self.coalesce_and_commit_frame(
+                    live, generation, width, height, scale, ops, summary, lease_id,
+                )
+                .await?;
+            }
+            EngineToHost::CommitFramePacked {
+                generation,
+                width,
+                height,
+                scale,
+                packed_ops,
+                lease_id,
+                ..
+            } => {
+                let ops = match decoded_packed_ops {
+                    Some(ops) => ops,
+                    None => monel_ipc::decode_packed_draw_ops(&packed_ops)
+                        .map_err(|err| format!("CommitFramePacked decode failed: {err}"))?,
+                };
+                let summary =
+                    summary.expect("CommitFramePacked always produces SceneReplaySummary");
+                self.coalesce_and_commit_frame(
+                    live, generation, width, height, scale, ops, summary, lease_id,
+                )
+                .await?;
+            }
+            EngineToHost::CanvasReadbackRequest {
+                request_id,
+                page_id,
+                x,
+                y,
+                width,
+                height,
+            } => {
+                let Some(handler) = &self.readback_handler else {
+                    return Err(format!(
+                        "CanvasReadbackRequest({request_id}) received without a configured readback handler"
+                    ));
+                };
+                let rgba = handler(page_id, x, y, width, height)
+                    .map_err(|err| format!("canvas readback failed: {err}"))?;
+                live.send(HostToEngine::CanvasReadbackReply {
+                    request_id,
+                    width,
+                    height,
+                    rgba,
+                })
+                .await?;
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn handle_engine_resource_registration(&mut self, payload: EngineToHost) -> Result<(), String> {
         match payload {
             EngineToHost::RegisterFont {
                 font_id,
@@ -1341,44 +1748,105 @@ impl HostActor {
                 );
                 self.sync_resource_counts();
             }
-            EngineToHost::CommitFrame {
-                generation,
-                width,
-                height,
-                scale,
-                ops,
-                lease_id,
-                ..
-            } => {
-                self.handle_commit_frame(live, generation, width, height, scale, &ops, lease_id)
-                    .await?;
-            }
-            EngineToHost::CanvasReadbackRequest {
-                request_id,
-                page_id,
-                x,
-                y,
-                width,
-                height,
-            } => {
-                let Some(handler) = &self.readback_handler else {
-                    return Err(format!(
-                        "CanvasReadbackRequest({request_id}) received without a configured readback handler"
-                    ));
-                };
-                let rgba = handler(page_id, x, y, width, height)
-                    .map_err(|err| format!("canvas readback failed: {err}"))?;
-                live.send(HostToEngine::CanvasReadbackReply {
-                    request_id,
-                    width,
-                    height,
-                    rgba,
-                })
-                .await?;
-            }
             _ => {}
         }
         Ok(())
+    }
+
+    /// Coalesces immediately queued back-to-back `CommitFrame` / `CommitFramePacked`
+    /// envelopes so superseded frames skip redundant scene translation while still
+    /// keeping `ProtocolSession`, frame leases, and non-frame message FIFO order exact.
+    #[allow(clippy::too_many_arguments)]
+    async fn coalesce_and_commit_frame(
+        &mut self,
+        live: &mut ActiveSession,
+        mut generation: u64,
+        mut width: u32,
+        mut height: u32,
+        mut scale: f32,
+        mut ops: Vec<monel_ipc::draw::DrawOp>,
+        mut summary: monel_ipc::draw::SceneReplaySummary,
+        mut lease_id: Option<u64>,
+    ) -> Result<(), String> {
+        while let Ok(next_item) = live.engine_rx.try_recv() {
+            match next_item {
+                Ok(next_env)
+                    if matches!(
+                        next_env.payload,
+                        EngineToHost::CommitFrame { .. } | EngineToHost::CommitFramePacked { .. }
+                    ) =>
+                {
+                    // Release the superseded unsubmitted frame's lease before validating the
+                    // newer frame, keeping `self.active_frame_lease` alive until the winning
+                    // frame is actually submitted to Cherenkov.
+                    if let Some(superseded_lease) = lease_id.take() {
+                        live.send(HostToEngine::ReleaseLease {
+                            lease_id: superseded_lease,
+                        })
+                        .await?;
+                    }
+
+                    let (next_summary, next_packed_ops) = live
+                        .session
+                        .on_engine_envelope_take_ops(&next_env)
+                        .map_err(|err| format!("IPC protocol violation from engine: {err}"))?;
+                    self.sync_lease_count(&live.session);
+
+                    match next_env.payload {
+                        EngineToHost::CommitFrame {
+                            generation: next_generation,
+                            width: next_width,
+                            height: next_height,
+                            scale: next_scale,
+                            ops: next_ops,
+                            lease_id: next_lease_id,
+                            ..
+                        } => {
+                            generation = next_generation;
+                            width = next_width;
+                            height = next_height;
+                            scale = next_scale;
+                            ops = next_ops;
+                            summary = next_summary.expect("CommitFrame always produces summary");
+                            lease_id = next_lease_id;
+                        }
+                        EngineToHost::CommitFramePacked {
+                            generation: next_generation,
+                            width: next_width,
+                            height: next_height,
+                            scale: next_scale,
+                            packed_ops,
+                            lease_id: next_lease_id,
+                            ..
+                        } => {
+                            generation = next_generation;
+                            width = next_width;
+                            height = next_height;
+                            scale = next_scale;
+                            ops = match next_packed_ops {
+                                Some(decoded) => decoded,
+                                None => monel_ipc::decode_packed_draw_ops(&packed_ops).map_err(
+                                    |err| format!("CommitFramePacked decode failed: {err}"),
+                                )?,
+                            };
+                            summary =
+                                next_summary.expect("CommitFramePacked always produces summary");
+                            lease_id = next_lease_id;
+                        }
+                        _ => unreachable!("matched only CommitFrame* above"),
+                    }
+                }
+                other => {
+                    live.deferred_envelope = Some(other);
+                    break;
+                }
+            }
+        }
+
+        self.handle_commit_frame(
+            live, generation, width, height, scale, &ops, summary, lease_id,
+        )
+        .await
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1390,10 +1858,12 @@ impl HostActor {
         height: u32,
         scale: f32,
         ops: &[monel_ipc::draw::DrawOp],
+        summary: monel_ipc::draw::SceneReplaySummary,
         lease_id: Option<u64>,
     ) -> Result<(), String> {
-        let translated = translate_frame(width, height, scale, ops, &self.resources)
-            .map_err(|err| format!("CommitFrame translation failed: {err}"))?;
+        let translated =
+            translate_prevalidated_frame(width, height, scale, ops, &self.resources, summary)
+                .map_err(|err| format!("CommitFrame translation failed: {err}"))?;
         trace!(
             generation,
             ops = translated.summary.op_count,
@@ -1414,17 +1884,156 @@ impl HostActor {
         Ok(())
     }
 
-    async fn handle_crash(&mut self, live: ActiveSession, reason: String, kill_child: bool) {
+    async fn handle_media_broker_event(
+        &mut self,
+        live: &mut ActiveSession,
+        event: MediaBrokerEvent,
+    ) -> Result<(), String> {
+        match event {
+            MediaBrokerEvent::Output(output) => self.apply_media_output(live, output).await,
+            MediaBrokerEvent::UnregisterImages(image_ids) => {
+                for image_id in image_ids {
+                    live.session.unregister_host_image(image_id);
+                    self.resources.unregister_image(image_id);
+                    self.sink.scene_sink().unregister_cached_image(image_id);
+                }
+                self.sync_resource_counts();
+                Ok(())
+            }
+        }
+    }
+
+    async fn apply_media_output(
+        &mut self,
+        live: &mut ActiveSession,
+        output: MediaBrokerOutput,
+    ) -> Result<(), String> {
+        for upload in output.frame_uploads {
+            live.session.register_host_image(upload.image_id);
+            self.resources.register_image(
+                upload.image_id,
+                upload.width,
+                upload.height,
+                monel_ipc::ImagePixelFormat::Bgra8,
+                true,
+            );
+            self.sink.scene_sink().register_cached_image(
+                upload.image_id,
+                upload.width,
+                upload.height,
+                upload.bgra,
+                ipc_pixel_format_to_gpu(monel_ipc::ImagePixelFormat::Bgra8),
+                GpuColorSpace::Srgb,
+                true,
+            );
+            self.sync_resource_counts();
+        }
+        for msg in output.messages {
+            live.send(msg).await?;
+        }
+        Ok(())
+    }
+
+    fn bind_page_origin_from_url(&self, page_id: u64, url: &str) {
+        if let Ok(origin) = StorageOriginKey::from_url_str(url)
+            && let Err(err) = self.phase2_broker.bind_page_origin(page_id, origin)
+        {
+            warn!(page_id, %url, error = %err, "failed to bind Phase 2 page origin");
+        }
+    }
+
+    async fn apply_phase2_reply(
+        &mut self,
+        live: &mut ActiveSession,
+        mut reply: Phase2HostToEngine,
+    ) -> Result<(), String> {
+        match &mut reply {
+            Phase2HostToEngine::Gpu3dReply(Gpu3dReply::FramePresented {
+                context_id,
+                target_image_id,
+                width,
+                height,
+                rgba8,
+                ..
+            }) => {
+                let image_id = gpu3d_image_id_for_context(*context_id);
+                *target_image_id = image_id;
+                if !rgba8.is_empty() {
+                    let pixels = std::mem::take(rgba8);
+                    live.session.register_host_image(image_id);
+                    self.resources.register_image(
+                        image_id,
+                        *width,
+                        *height,
+                        monel_ipc::ImagePixelFormat::Rgba8,
+                        true,
+                    );
+                    self.sink.scene_sink().register_cached_image(
+                        image_id,
+                        *width,
+                        *height,
+                        pixels,
+                        ipc_pixel_format_to_gpu(monel_ipc::ImagePixelFormat::Rgba8),
+                        GpuColorSpace::Srgb,
+                        true,
+                    );
+                    self.active_gpu3d_image_ids.insert(image_id);
+                    self.sync_resource_counts();
+                }
+            }
+            Phase2HostToEngine::Gpu3dReply(Gpu3dReply::ContextDestroyed { context_id, .. }) => {
+                let image_id = gpu3d_image_id_for_context(*context_id);
+                if self.active_gpu3d_image_ids.remove(&image_id) {
+                    live.session.unregister_host_image(image_id);
+                    self.resources.unregister_image(image_id);
+                    self.sink.scene_sink().unregister_cached_image(image_id);
+                    self.sync_resource_counts();
+                }
+            }
+            _ => {}
+        }
+
+        live.send(HostToEngine::Phase2 {
+            payload: Box::new(reply),
+        })
+        .await
+    }
+
+    async fn revoke_phase2_resources(&mut self, live: Option<&mut ActiveSession>) {
+        let gpu3d_ids = std::mem::take(&mut self.active_gpu3d_image_ids);
+        if let Some(session) = live {
+            for &image_id in &gpu3d_ids {
+                session.session.unregister_host_image(image_id);
+            }
+        }
+        for image_id in gpu3d_ids {
+            self.resources.unregister_image(image_id);
+            self.sink.scene_sink().unregister_cached_image(image_id);
+        }
+        self.sync_resource_counts();
+
+        let (done_tx, done_rx) = oneshot::channel();
+        if self
+            .phase2_req_tx
+            .send(Phase2WorkerCommand::RevokeAll {
+                done: Some(done_tx),
+            })
+            .is_ok()
+        {
+            let _ = done_rx.await;
+        }
+    }
+
+    async fn handle_crash(&mut self, mut live: ActiveSession, reason: String, kill_child: bool) {
         self.network_broker.cancel_all();
-        let ActiveSession {
-            mut session,
-            stdin,
-            reader,
-            ..
-        } = live;
-        // Drop IPC pipe halves so a still-exiting child sees EOF before wait_exit/terminate.
-        drop(stdin);
-        drop(reader);
+        self.ws_broker.cancel_all();
+        self.media_broker.revoke_all();
+        self.revoke_phase2_resources(Some(&mut live)).await;
+        let mut session = ProtocolSession::new();
+        std::mem::swap(&mut session, &mut live.session);
+        // Dropping `live` aborts the reader task and closes IPC pipe halves so a still-exiting
+        // child sees EOF before wait_exit/terminate.
+        drop(live);
         let full_reason = self.reap_or_terminate_stderr(&reason, kill_child).await;
         let revocation = session.on_engine_crash(&full_reason);
         self.active_frame_lease = None;
@@ -1454,6 +2063,9 @@ impl HostActor {
 
     async fn teardown_for_restart(&mut self, live: &mut ActiveSession) {
         self.network_broker.cancel_all();
+        self.ws_broker.cancel_all();
+        self.media_broker.revoke_all();
+        self.revoke_phase2_resources(Some(live)).await;
         let _ = live.send(HostToEngine::Shutdown).await;
         self.active_frame_lease = None;
         self.clear_registered_resources();
@@ -1467,6 +2079,9 @@ impl HostActor {
 
     async fn graceful_shutdown(&mut self, mut live: Option<ActiveSession>) {
         self.network_broker.cancel_all();
+        self.ws_broker.cancel_all();
+        self.media_broker.revoke_all();
+        self.revoke_phase2_resources(live.as_mut()).await;
         if let Some(session) = live.as_mut() {
             let _ = session
                 .send(HostToEngine::ClosePage {
@@ -1507,6 +2122,11 @@ impl HostActor {
 
     fn record_crash_without_session(&mut self, reason: String) {
         self.network_broker.cancel_all();
+        self.ws_broker.cancel_all();
+        self.active_gpu3d_image_ids.clear();
+        let _ = self
+            .phase2_req_tx
+            .send(Phase2WorkerCommand::RevokeAll { done: None });
         self.active_frame_lease = None;
         self.clear_registered_resources();
         self.fail_pending_js(&reason);
@@ -1717,11 +2337,24 @@ fn translate_non_resize_input(event: MonelInputEvent) -> Option<HostToEngine> {
             delta_x,
             delta_y,
             unit,
-            ..
+            phase,
         } if x.is_finite() && y.is_finite() && delta_x.is_finite() && delta_y.is_finite() => {
-            let step = match unit {
-                MonelScrollUnit::Line => 40.0,
-                MonelScrollUnit::Pixel => 1.0,
+            let (step, precise) = match unit {
+                MonelScrollUnit::Line => (40.0, false),
+                MonelScrollUnit::Pixel => (1.0, true),
+            };
+            let map_gesture = |g: MonelGesturePhase| -> u8 {
+                match g {
+                    MonelGesturePhase::Started => 1,
+                    MonelGesturePhase::Moved => 2,
+                    MonelGesturePhase::Ended => 3,
+                    MonelGesturePhase::Cancelled => 4,
+                }
+            };
+            let (contact_phase, momentum_phase) = match phase {
+                MonelScrollPhase::Discrete => (0, 0),
+                MonelScrollPhase::Contact(g) => (map_gesture(g), 0),
+                MonelScrollPhase::Momentum(g) => (0, map_gesture(g)),
             };
             #[allow(clippy::cast_possible_truncation)]
             let dx = (delta_x * step) as f32;
@@ -1733,6 +2366,9 @@ fn translate_non_resize_input(event: MonelInputEvent) -> Option<HostToEngine> {
                 y,
                 delta_x: dx,
                 delta_y: dy,
+                precise,
+                phase: contact_phase,
+                momentum_phase,
             })
         }
         MonelInputEvent::Key {

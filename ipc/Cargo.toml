@@ -10,7 +10,7 @@ description = "Typed, bounded, memory-safe IPC protocol between the Monel host a
 
 [dependencies]
 rmp-serde = "1.3.1"
-serde = { version = "1.0.229", features = ["derive"] }
+serde.workspace = true
 thiserror = "2.0.21"
 tokio = { version = "1.54.1", default-features = false, features = ["io-util"] }
 

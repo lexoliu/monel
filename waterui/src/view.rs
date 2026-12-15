@@ -180,12 +180,17 @@ impl View for MonelSurfaceView {
 
         let input_proxy = proxy.clone();
         let frame_proxy = proxy.clone();
+        let caret_proxy = proxy.clone();
         let title_label = proxy.title().map(Some);
         let url_value = proxy.url().map(Some);
 
         let gpu_view = GpuView::new(gpu_surface)
             .offered_label(title_label)
             .offered_value(url_value)
+            .on_ime_caret(move || {
+                caret_proxy.pump_updates();
+                caret_proxy.ime_caret()
+            })
             .on_frame(move || {
                 frame_proxy.pump_updates();
             })
@@ -199,6 +204,8 @@ impl View for MonelSurfaceView {
                         SurfaceInputHandling::Ignored
                     }
                     SurfaceInputEvent::Key { .. }
+                    | SurfaceInputEvent::PointerButton { .. }
+                    | SurfaceInputEvent::Scroll { .. }
                     | SurfaceInputEvent::TextInput(_)
                     | SurfaceInputEvent::Paste(_)
                     | SurfaceInputEvent::CompositionStart
@@ -234,18 +241,38 @@ impl View for MonelSurfaceView {
     }
 }
 
+fn summarize_crash_reason(raw: &str) -> Str {
+    const MAX_CHARS: usize = 520;
+    let trimmed = raw.trim();
+    if trimmed.chars().count() <= MAX_CHARS {
+        return Str::from(trimmed.to_owned());
+    }
+    let first_line = trimmed.lines().next().unwrap_or("");
+    let prefix: String = first_line.chars().take(220).collect();
+    let tail_budget = MAX_CHARS.saturating_sub(prefix.chars().count() + 12);
+    let tail_chars: Vec<char> = trimmed.chars().collect();
+    let tail: String = tail_chars[tail_chars.len().saturating_sub(tail_budget)..]
+        .iter()
+        .collect();
+    Str::from(format!("{prefix}\n...\n{tail}"))
+}
+
 fn crash_recovery_overlay(reason: &Computed<Str>) -> impl View + use<> {
-    let reason = reason.clone();
+    let summary = reason.map(|raw| summarize_crash_reason(raw.as_str()));
     zstack((
         Surface.opacity(0.96),
         vstack((
             text("Aw, Snap! This tab's engine process stopped.")
                 .headline()
                 .foreground(Foreground),
-            text!("{reason}")
-                .body()
-                .foreground(MutedForeground)
-                .a11y_id("monel.crash.reason"),
+            scroll(
+                text!("{summary}")
+                    .caption()
+                    .foreground(MutedForeground)
+                    .a11y_id("monel.crash.reason"),
+            )
+            .max_height(150.0)
+            .max_width(440.0),
             button("Reload Tab")
                 .bordered_prominent()
                 .action(|proxy: MonelProxy| {
@@ -255,10 +282,13 @@ fn crash_recovery_overlay(reason: &Computed<Str>) -> impl View + use<> {
                 .a11y_id("monel.crash.reload"),
         ))
         .spacing(12.0)
-        .padding_with(24.0)
+        .padding_with(20.0)
         .background(Surface)
         .border_with(ViewBorder::new(BorderColor, 1.0).corner_radius(12.0))
-        .max_width(480.0),
+        .max_width(480.0)
+        .max_height(300.0),
     ))
+    .max_width(f32::INFINITY)
+    .max_height(f32::INFINITY)
     .a11y_id("monel.crash.overlay")
 }

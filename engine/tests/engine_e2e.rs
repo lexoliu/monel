@@ -130,17 +130,20 @@ fn run_mock_webcore_probe() {
         })
         .expect("probe send Ready");
 
-    let create = reader
-        .read_frame::<HostToEngine>()
-        .expect("probe read CreatePage");
-    let HostToEngine::CreatePage {
-        page_id,
-        width,
-        height,
-        scale,
-    } = create.payload
-    else {
-        panic!("probe expected CreatePage");
+    let (page_id, width, height, scale) = loop {
+        let frame = reader
+            .read_frame::<HostToEngine>()
+            .expect("probe read CreatePage");
+        match frame.payload {
+            HostToEngine::MediaCapabilities { .. } => {}
+            HostToEngine::CreatePage {
+                page_id,
+                width,
+                height,
+                scale,
+            } => break (page_id, width, height, scale),
+            other => panic!("probe expected CreatePage, got {}", other.variant_name()),
+        }
     };
 
     if mode == "oversized" {
@@ -265,6 +268,20 @@ fn handle_probe_navigate<R: std::io::Read, W: std::io::Write>(
         let addr: SocketAddr = direct_addr.parse().expect("valid direct addr");
         let err = TcpStream::connect_timeout(&addr, Duration::from_secs(2))
             .expect_err("DenyAll sandbox MUST block direct TCP from child");
+        #[cfg(windows)]
+        assert!(
+            matches!(
+                err.kind(),
+                ErrorKind::PermissionDenied
+                    | ErrorKind::TimedOut
+                    | ErrorKind::ConnectionRefused
+                    | ErrorKind::NetworkUnreachable
+                    | ErrorKind::HostUnreachable
+                    | ErrorKind::AddrNotAvailable
+            ),
+            "expected blocked direct TCP in Windows DenyAll AppContainer, got {err:?}"
+        );
+        #[cfg(not(windows))]
         assert_eq!(
             err.kind(),
             ErrorKind::PermissionDenied,
@@ -826,6 +843,7 @@ fn force_kill_pid(pid: u32) {
     assert!(status.success(), "failed to kill pid {pid}: {status}");
 }
 
+#[allow(clippy::too_many_lines)]
 async fn test_real_webcore_daemon_inside_heel_sandbox() {
     let Some(webcore_bin) = locate_real_webcore_daemon() else {
         eprintln!(
@@ -906,6 +924,62 @@ async fn test_real_webcore_daemon_inside_heel_sandbox() {
         .expect("EvalJs(window.__clicked) succeeds");
     assert_eq!(clicked, "true");
     wait_for_generation(&scene_sink, gen_before_click + 1, Duration::from_secs(10)).await;
+
+    // Regression: IndexedDB access (e.g. YouTube) must not crash inside the sandbox.
+    let has_idb = eval_js_async(&backend, "Boolean(window.indexedDB)")
+        .await
+        .expect("EvalJs(window.indexedDB) succeeds without crash");
+    assert_eq!(has_idb, "true");
+
+    // Regression: clicking an <input> and typing (Key + paired TextInput dedup + Backspace + Space).
+    backend.dispatch_input(MonelInputEvent::PointerMove { x: 100.0, y: 140.0 });
+    backend.dispatch_input(MonelInputEvent::PointerButton {
+        pressed: true,
+        button: MonelPointerButton::Primary,
+        x: 100.0,
+        y: 140.0,
+        click_count: 1,
+    });
+    backend.dispatch_input(MonelInputEvent::PointerButton {
+        pressed: false,
+        button: MonelPointerButton::Primary,
+        x: 100.0,
+        y: 140.0,
+        click_count: 1,
+    });
+    for (key, code, is_named_key, paired_text) in [
+        ("h", "KeyH", false, Some("h")),
+        ("i", "KeyI", false, Some("i")),
+        ("Backspace", "Backspace", true, None),
+        ("o", "KeyO", false, Some("o")),
+        (" ", "Space", false, Some(" ")),
+        ("w", "KeyW", false, None),
+    ] {
+        backend.dispatch_input(MonelInputEvent::Key {
+            pressed: true,
+            key: key.to_owned(),
+            code: code.to_owned(),
+            is_named_key,
+            modifiers: monel_waterui::MonelKeyModifiers::default(),
+            repeat: false,
+        });
+        if let Some(text) = paired_text {
+            backend.dispatch_input(MonelInputEvent::TextInput(text.to_owned()));
+        }
+        backend.dispatch_input(MonelInputEvent::Key {
+            pressed: false,
+            key: key.to_owned(),
+            code: code.to_owned(),
+            is_named_key,
+            modifiers: monel_waterui::MonelKeyModifiers::default(),
+            repeat: false,
+        });
+    }
+    backend.dispatch_input(MonelInputEvent::TextInput("!".to_owned()));
+    let typed = eval_js_async(&backend, "document.getElementById('text-input').value")
+        .await
+        .expect("EvalJs(input.value) succeeds");
+    assert_eq!(typed, "\"ho w!\"");
 
     // Crash recovery on the real C++23 MonelWebCore daemon.
     let first_pid = backend.engine_pid().expect("real MonelWebCore pid");

@@ -8,7 +8,8 @@ use crate::error::ValidationError;
 use crate::{
     MAX_ERROR_BYTES, MAX_HEADER_NAME_BYTES, MAX_HEADER_VALUE_BYTES, MAX_HEADERS, MAX_KEY_BYTES,
     MAX_MESSAGE_BYTES, MAX_SCALE, MAX_SHM_LEASE_BYTES, MAX_TEXT_INPUT_BYTES, MAX_TITLE_BYTES,
-    MAX_URL_BYTES, MAX_VIEWPORT_DIM, MAX_ZOOM, MIN_ZOOM, PROTOCOL_VERSION, Validate,
+    MAX_URL_BYTES, MAX_VIEWPORT_DIM, MAX_WS_DATA_BYTES, MAX_WS_HEADER_BYTES, MAX_WS_PROTOCOLS,
+    MAX_WS_REASON_BYTES, MAX_WS_URL_BYTES, MAX_ZOOM, MIN_ZOOM, PROTOCOL_VERSION, Validate,
 };
 
 /// Keyboard modifier bit: Shift.
@@ -197,6 +198,81 @@ impl ShmSliceRef {
     }
 }
 
+/// Playback control action dispatched from Process 2 (`WebCore`) to Process 1 (`MediaBroker`).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "action")]
+pub enum MediaControlAction {
+    /// Starts or resumes playback.
+    Play,
+    /// Pauses playback.
+    Pause,
+    /// Resets the player session to an empty idle state.
+    Reset,
+    /// Seeks to `seconds` on the media timeline.
+    Seek {
+        /// Target timeline timestamp in seconds (`>= 0.0`, finite).
+        seconds: f64,
+    },
+    /// Sets playback rate multiplier.
+    SetRate {
+        /// Playback rate multiplier (`0.0..=16.0`, finite).
+        rate: f64,
+    },
+    /// Sets output audio volume (`0.0..=1.0`).
+    SetVolume {
+        /// Volume multiplier in `0.0..=1.0`.
+        volume: f64,
+    },
+    /// Sets output audio mute state.
+    SetMuted {
+        /// `true` to mute audio output.
+        muted: bool,
+    },
+}
+
+impl MediaControlAction {
+    /// Validates numeric fields of a media control action.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ValidationError`] if a floating-point field is non-finite or out of range.
+    pub fn validate(&self) -> Result<(), ValidationError> {
+        match *self {
+            Self::Play | Self::Pause | Self::Reset | Self::SetMuted { .. } => Ok(()),
+            Self::Seek { seconds } => {
+                check_finite_f64(seconds, "media.seek.seconds")?;
+                if seconds < 0.0 {
+                    return Err(ValidationError::InvalidFloat {
+                        field: "media.seek.seconds",
+                        value: seconds,
+                    });
+                }
+                Ok(())
+            }
+            Self::SetRate { rate } => {
+                check_finite_f64(rate, "media.set_rate.rate")?;
+                if !(0.0..=16.0).contains(&rate) {
+                    return Err(ValidationError::InvalidFloat {
+                        field: "media.set_rate.rate",
+                        value: rate,
+                    });
+                }
+                Ok(())
+            }
+            Self::SetVolume { volume } => {
+                check_finite_f64(volume, "media.set_volume.volume")?;
+                if !(0.0..=1.0).contains(&volume) {
+                    return Err(ValidationError::InvalidFloat {
+                        field: "media.set_volume.volume",
+                        value: volume,
+                    });
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
 /// Commands sent from Process 1 (safe Rust host) to Process 2 (sandboxed `WebCore` engine).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type")]
@@ -302,6 +378,15 @@ pub enum HostToEngine {
         delta_x: f32,
         /// Vertical scroll delta.
         delta_y: f32,
+        /// `true` for pixel-precise trackpad deltas; `false` for discrete mouse wheel ticks.
+        #[serde(default)]
+        precise: bool,
+        /// Gesture contact phase (`0=None, 1=Began, 2=Changed, 3=Ended, 4=Cancelled`).
+        #[serde(default)]
+        phase: u8,
+        /// Platform momentum inertia phase (`0=None, 1=Began, 2=Changed, 3=Ended, 4=Cancelled`).
+        #[serde(default)]
+        momentum_phase: u8,
     },
     /// Dispatches a keyboard key down or key up event.
     Key {
@@ -409,10 +494,126 @@ pub enum HostToEngine {
         #[serde(with = "crate::wire_bytes")]
         rgba: Vec<u8>,
     },
+    /// Announces host-side `WaterKit` media codec capabilities right after handshake.
+    MediaCapabilities {
+        /// Hardware H.264 decode availability.
+        h264_hw: bool,
+        /// Hardware H.265 decode availability.
+        h265_hw: bool,
+        /// AV1 decode availability.
+        av1: bool,
+        /// AAC audio decode and playback availability.
+        aac: bool,
+    },
+    /// Delivers the result of an MSE `MediaAppendBytes` request to resolve `SourceBuffer::append`.
+    MediaAppendAck {
+        /// Target media player identifier.
+        player_id: u64,
+        /// Target track/source-buffer identifier.
+        track_id: u32,
+        /// Matching non-zero append correlation identifier.
+        request_id: u64,
+        /// `true` if parsing/appending succeeded.
+        ok: bool,
+        /// `true` if the MSE source buffer quota was exceeded.
+        quota_exceeded: bool,
+        /// `true` once container initialization segment metadata has been parsed.
+        initialized: bool,
+        /// `true` if a video track is present.
+        has_video: bool,
+        /// `true` if an audio track is present.
+        has_audio: bool,
+        /// Decoded video width in pixels (0 if unknown).
+        width: u32,
+        /// Decoded video height in pixels (0 if unknown).
+        height: u32,
+        /// Media duration in seconds (`0.0` when unknown/infinite).
+        duration_s: f64,
+        /// WebCore-compatible `ReadyState` (`0..=4`).
+        ready_state: u8,
+        /// Track buffered `(start_s, end_s)` intervals.
+        buffered: Vec<(f64, f64)>,
+        /// Diagnostic error message when `!ok`.
+        error_message: String,
+    },
+    /// Delivers asynchronous playback state, timeline, and zero-copy Process-1 video frame ID.
+    MediaStateUpdate {
+        /// Target media player identifier.
+        player_id: u64,
+        /// Current playback timeline position in seconds.
+        current_time_s: f64,
+        /// Known media duration in seconds (`0.0` when unknown/infinite).
+        duration_s: f64,
+        /// Video width in pixels.
+        width: u32,
+        /// Video height in pixels.
+        height: u32,
+        /// WebCore-compatible `ReadyState` (`0..=4`).
+        ready_state: u8,
+        /// `true` when playback is paused.
+        paused: bool,
+        /// `true` when playback has reached end-of-stream.
+        ended: bool,
+        /// `true` if a video track is present.
+        has_video: bool,
+        /// `true` if an audio track is present.
+        has_audio: bool,
+        /// Monotonic decoded video frame sequence number.
+        frame_sequence: u64,
+        /// Pre-registered Process-1 Cherenkov image ID (`0` before first frame).
+        video_image_id: u64,
+        /// Aggregate buffered `(start_s, end_s)` intervals.
+        buffered: Vec<(f64, f64)>,
+        /// Diagnostic error message if decoding failed.
+        error_message: String,
+    },
     /// Releases a single lease previously transferred from the engine to the host.
     ReleaseLease {
         /// Lease identifier to release exactly once.
         lease_id: u64,
+    },
+    /// Delivers a Phase 2 host reply or asynchronous event (`IndexedDB`, `localStorage`,
+    /// `ServiceWorker`, `Gpu3d`, or `WebRTC`) to Process 2.
+    Phase2 {
+        /// Validated Phase 2 host-to-engine payload.
+        payload: Box<crate::phase2::Phase2HostToEngine>,
+    },
+    /// Notifies Process 2 that a brokered `WebSocket` handshake succeeded.
+    WsOpened {
+        /// Non-zero `WebSocket` identifier.
+        ws_id: u64,
+        /// Negotiated `Sec-WebSocket-Protocol` value (empty if none).
+        protocol: String,
+        /// Negotiated `Sec-WebSocket-Extensions` value (empty if none).
+        extensions: String,
+    },
+    /// Delivers one inbound `WebSocket` text or binary message to Process 2.
+    WsMessage {
+        /// Non-zero `WebSocket` identifier.
+        ws_id: u64,
+        /// `true` for binary frames, `false` for UTF-8 text frames.
+        binary: bool,
+        /// Message payload bytes (encoded as `MessagePack` `bin`).
+        #[serde(with = "crate::wire_bytes")]
+        data: Vec<u8>,
+    },
+    /// Reports a `WebSocket` handshake or transport error to Process 2.
+    WsError {
+        /// Non-zero `WebSocket` identifier.
+        ws_id: u64,
+        /// Human-readable ASCII diagnostic.
+        message: String,
+    },
+    /// Notifies Process 2 that a brokered `WebSocket` has closed.
+    WsClosed {
+        /// Non-zero `WebSocket` identifier.
+        ws_id: u64,
+        /// `true` when closed via RFC 6455 close handshake (`code != 1006`).
+        clean: bool,
+        /// RFC 6455 close status code.
+        code: u16,
+        /// UTF-8 close reason string.
+        reason: String,
     },
     /// Closes an active page and revokes page-scoped resources.
     ClosePage {
@@ -451,7 +652,15 @@ impl HostToEngine {
             Self::FetchResponseComplete { .. } => "FetchResponseComplete",
             Self::FetchResponseFailed { .. } => "FetchResponseFailed",
             Self::CanvasReadbackReply { .. } => "CanvasReadbackReply",
+            Self::MediaCapabilities { .. } => "MediaCapabilities",
+            Self::MediaAppendAck { .. } => "MediaAppendAck",
+            Self::MediaStateUpdate { .. } => "MediaStateUpdate",
             Self::ReleaseLease { .. } => "ReleaseLease",
+            Self::Phase2 { .. } => "Phase2",
+            Self::WsOpened { .. } => "WsOpened",
+            Self::WsMessage { .. } => "WsMessage",
+            Self::WsError { .. } => "WsError",
+            Self::WsClosed { .. } => "WsClosed",
             Self::ClosePage { .. } => "ClosePage",
             Self::Shutdown => "Shutdown",
         }
@@ -532,8 +741,18 @@ impl Validate for HostToEngine {
             | Self::FetchResponseChunk { .. }
             | Self::FetchResponseComplete { .. }
             | Self::FetchResponseFailed { .. }
-            | Self::CanvasReadbackReply { .. } => self.validate_host_reply(),
+            | Self::CanvasReadbackReply { .. }
+            | Self::MediaCapabilities { .. }
+            | Self::MediaAppendAck { .. }
+            | Self::MediaStateUpdate { .. } => self.validate_host_reply(),
             Self::ReleaseLease { lease_id } => check_non_zero_id(*lease_id, "lease_id"),
+            Self::Phase2 { payload } => {
+                crate::phase2::Phase2Validate::validate(payload.as_ref()).map_err(Into::into)
+            }
+            Self::WsOpened { .. }
+            | Self::WsMessage { .. }
+            | Self::WsError { .. }
+            | Self::WsClosed { .. } => self.validate_ws_host_message(),
             Self::Shutdown => Ok(()),
         }
     }
@@ -553,12 +772,32 @@ impl HostToEngine {
                 y,
                 delta_x,
                 delta_y,
+                phase,
+                momentum_phase,
+                ..
             } => {
                 check_non_zero_id(*page_id, "page_id")?;
                 check_finite_f64(*x, "wheel.x")?;
                 check_finite_f64(*y, "wheel.y")?;
                 check_finite_f32(*delta_x, "wheel.delta_x")?;
-                check_finite_f32(*delta_y, "wheel.delta_y")
+                check_finite_f32(*delta_y, "wheel.delta_y")?;
+                if *phase > 4 {
+                    return Err(ValidationError::OutOfRange {
+                        field: "wheel.phase",
+                        value: u64::from(*phase),
+                        min: 0,
+                        max: 4,
+                    });
+                }
+                if *momentum_phase > 4 {
+                    return Err(ValidationError::OutOfRange {
+                        field: "wheel.momentum_phase",
+                        value: u64::from(*momentum_phase),
+                        min: 0,
+                        max: 4,
+                    });
+                }
+                Ok(())
             }
             Self::Key {
                 page_id,
@@ -628,7 +867,81 @@ impl HostToEngine {
                 height,
                 rgba,
             } => validate_readback_reply(*request_id, *width, *height, rgba),
+            Self::MediaCapabilities { .. } => Ok(()),
+            Self::MediaAppendAck {
+                player_id,
+                request_id,
+                duration_s,
+                ready_state,
+                buffered,
+                error_message,
+                ..
+            } => {
+                check_non_zero_id(*player_id, "player_id")?;
+                check_non_zero_id(*request_id, "request_id")?;
+                check_finite_f64(*duration_s, "duration_s")?;
+                if *ready_state > 4 {
+                    return Err(ValidationError::OutOfRange {
+                        field: "ready_state",
+                        value: u64::from(*ready_state),
+                        min: 0,
+                        max: 4,
+                    });
+                }
+                validate_buffered_ranges(buffered)?;
+                check_bounded_len(error_message.len(), "error_message", MAX_ERROR_BYTES)
+            }
+            Self::MediaStateUpdate {
+                player_id,
+                current_time_s,
+                duration_s,
+                ready_state,
+                buffered,
+                error_message,
+                ..
+            } => {
+                check_non_zero_id(*player_id, "player_id")?;
+                check_finite_f64(*current_time_s, "current_time_s")?;
+                check_finite_f64(*duration_s, "duration_s")?;
+                if *ready_state > 4 {
+                    return Err(ValidationError::OutOfRange {
+                        field: "ready_state",
+                        value: u64::from(*ready_state),
+                        min: 0,
+                        max: 4,
+                    });
+                }
+                validate_buffered_ranges(buffered)?;
+                check_bounded_len(error_message.len(), "error_message", MAX_ERROR_BYTES)
+            }
             _ => unreachable!("validate_host_reply only called for reply variants"),
+        }
+    }
+
+    fn validate_ws_host_message(&self) -> Result<(), ValidationError> {
+        match self {
+            Self::WsOpened {
+                ws_id,
+                protocol,
+                extensions,
+            } => {
+                check_non_zero_id(*ws_id, "ws_id")?;
+                check_bounded_len(protocol.len(), "protocol", MAX_WS_HEADER_BYTES)?;
+                check_bounded_len(extensions.len(), "extensions", MAX_WS_HEADER_BYTES)
+            }
+            Self::WsMessage { ws_id, data, .. } => {
+                check_non_zero_id(*ws_id, "ws_id")?;
+                check_bounded_len(data.len(), "data", MAX_WS_DATA_BYTES)
+            }
+            Self::WsError { ws_id, message } => {
+                check_non_zero_id(*ws_id, "ws_id")?;
+                check_bounded_len(message.len(), "message", MAX_ERROR_BYTES)
+            }
+            Self::WsClosed { ws_id, reason, .. } => {
+                check_non_zero_id(*ws_id, "ws_id")?;
+                check_bounded_len(reason.len(), "reason", MAX_WS_REASON_BYTES)
+            }
+            _ => unreachable!("validate_ws_host_message only called for Ws* variants"),
         }
     }
 }
@@ -780,6 +1093,25 @@ pub enum EngineToHost {
         /// Optional frame-buffer lease released via [`HostToEngine::ReleaseLease`].
         lease_id: Option<u64>,
     },
+    /// Commits a complete validated display list encoded in Monel's compact
+    /// little-endian binary format ([`crate::packed_draw`]).
+    CommitFramePacked {
+        /// Target page identifier.
+        page_id: u64,
+        /// Strictly increasing per-page frame generation (`> 0`).
+        generation: u64,
+        /// Logical viewport width in pixels (`1..=MAX_VIEWPORT_DIM`).
+        width: u32,
+        /// Logical viewport height in pixels (`1..=MAX_VIEWPORT_DIM`).
+        height: u32,
+        /// Device scale factor (`0.0 < scale <= MAX_SCALE`).
+        scale: f32,
+        /// Compact little-endian binary draw-op buffer (`<= MAX_MESSAGE_BYTES`).
+        #[serde(with = "crate::wire_bytes")]
+        packed_ops: Vec<u8>,
+        /// Optional frame-buffer lease released via [`HostToEngine::ReleaseLease`].
+        lease_id: Option<u64>,
+    },
     /// Requests a GPU pixel readback rectangle from the host renderer.
     CanvasReadbackRequest {
         /// Engine-assigned non-zero request correlation identifier.
@@ -813,6 +1145,136 @@ pub enum EngineToHost {
         /// Zero-based index of the active highlighted match (`0` when `match_count == 0`).
         active_index: u32,
     },
+    /// Engine requested opening a new tab/window (e.g. `target="_blank"` or `window.open`).
+    OpenNewTab {
+        /// Source page identifier.
+        page_id: u64,
+        /// Destination URL.
+        url: String,
+    },
+    /// Engine reported text-editing IME caret state and viewport-local rect.
+    ImeCaretChanged {
+        /// Source page identifier.
+        page_id: u64,
+        /// `true` when an editable text control or `contenteditable` node has focus.
+        editing: bool,
+        /// Caret left offset in logical viewport points.
+        x: f32,
+        /// Caret top offset in logical viewport points.
+        y: f32,
+        /// Caret width in logical viewport points.
+        width: f32,
+        /// Caret height in logical viewport points.
+        height: f32,
+    },
+    /// Creates a Process-1 `WaterKit` media player session for a page.
+    MediaCreate {
+        /// Engine-assigned non-zero player identifier.
+        player_id: u64,
+        /// Owning page identifier.
+        page_id: u64,
+        /// `true` for MSE (`MediaSource`), `false` for progressive URL playback.
+        is_media_source: bool,
+    },
+    /// Destroys a Process-1 media player session and revokes its video frame image.
+    MediaDestroy {
+        /// Player identifier to destroy.
+        player_id: u64,
+    },
+    /// Appends raw MP4/CMAF bytes to a media player track.
+    MediaAppendBytes {
+        /// Target player identifier.
+        player_id: u64,
+        /// Track/source-buffer identifier (`0` for progressive).
+        track_id: u32,
+        /// Non-zero correlation ID requesting `MediaAppendAck`, or `0` for streaming chunk.
+        request_id: u64,
+        /// Raw container or segment bytes.
+        #[serde(with = "crate::wire_bytes")]
+        data: Vec<u8>,
+    },
+    /// Sets MSE `SourceBuffer.timestampOffset` for `track_id`.
+    MediaSetTimestampOffset {
+        /// Target player identifier.
+        player_id: u64,
+        /// Target track identifier.
+        track_id: u32,
+        /// Timestamp offset in seconds.
+        offset_s: f64,
+    },
+    /// Sets `MediaSource.duration`.
+    MediaSetDuration {
+        /// Target player identifier.
+        player_id: u64,
+        /// Duration in seconds (`0.0` when unknown/infinite).
+        duration_s: f64,
+    },
+    /// Removes buffered coded frames in `[start_s, end_s)` from `track_id`.
+    MediaRemoveRange {
+        /// Target player identifier.
+        player_id: u64,
+        /// Target track identifier.
+        track_id: u32,
+        /// Range start in seconds.
+        start_s: f64,
+        /// Range end in seconds.
+        end_s: f64,
+    },
+    /// Aborts any partial MSE segment append on `track_id`.
+    MediaAbortBuffer {
+        /// Target player identifier.
+        player_id: u64,
+        /// Target track identifier.
+        track_id: u32,
+    },
+    /// Signals end-of-stream on `player_id`.
+    MediaEndOfStream {
+        /// Target player identifier.
+        player_id: u64,
+    },
+    /// Dispatches a playback control action (`Play`, `Pause`, `Seek`, `SetRate`, `SetVolume`, `SetMuted`, `Reset`).
+    MediaControl {
+        /// Target player identifier.
+        player_id: u64,
+        /// Control action payload.
+        action: MediaControlAction,
+    },
+    /// Sends a Phase 2 request (`IndexedDB`, `localStorage`, `ServiceWorker`, `Gpu3d`,
+    /// or `WebRTC`) from Process 2 to Process 1 for brokered execution.
+    Phase2 {
+        /// Validated Phase 2 engine-to-host payload.
+        payload: Box<crate::phase2::Phase2EngineToHost>,
+    },
+    /// Opens a Process-1 brokered `WebSocket` connection (`ws://` or `wss://`).
+    WsConnect {
+        /// Engine-assigned non-zero `WebSocket` identifier.
+        ws_id: u64,
+        /// Owning page identifier.
+        page_id: u64,
+        /// Target `ws://` or `wss://` URL (`<= MAX_WS_URL_BYTES`).
+        url: String,
+        /// Requested `Sec-WebSocket-Protocol` entries (`<= MAX_WS_PROTOCOLS`).
+        protocols: Vec<String>,
+    },
+    /// Sends one text or binary message over an active brokered `WebSocket`.
+    WsSend {
+        /// Target non-zero `WebSocket` identifier.
+        ws_id: u64,
+        /// `true` for binary frames, `false` for UTF-8 text frames.
+        binary: bool,
+        /// Message payload bytes (`<= MAX_WS_DATA_BYTES`).
+        #[serde(with = "crate::wire_bytes")]
+        data: Vec<u8>,
+    },
+    /// Closes an active brokered `WebSocket`.
+    WsClose {
+        /// Target non-zero `WebSocket` identifier.
+        ws_id: u64,
+        /// RFC 6455 close status code (`0` means omit close payload).
+        code: u16,
+        /// Optional UTF-8 close reason (`<= MAX_WS_REASON_BYTES`).
+        reason: String,
+    },
     /// Engine-side diagnostic or fatal protocol error.
     Error {
         /// Machine-readable error code.
@@ -840,9 +1302,25 @@ impl EngineToHost {
             Self::RegisterFont { .. } => "RegisterFont",
             Self::RegisterImage { .. } => "RegisterImage",
             Self::CommitFrame { .. } => "CommitFrame",
+            Self::CommitFramePacked { .. } => "CommitFramePacked",
             Self::CanvasReadbackRequest { .. } => "CanvasReadbackRequest",
             Self::JsResult { .. } => "JsResult",
             Self::FindResult { .. } => "FindResult",
+            Self::OpenNewTab { .. } => "OpenNewTab",
+            Self::ImeCaretChanged { .. } => "ImeCaretChanged",
+            Self::MediaCreate { .. } => "MediaCreate",
+            Self::MediaDestroy { .. } => "MediaDestroy",
+            Self::MediaAppendBytes { .. } => "MediaAppendBytes",
+            Self::MediaSetTimestampOffset { .. } => "MediaSetTimestampOffset",
+            Self::MediaSetDuration { .. } => "MediaSetDuration",
+            Self::MediaRemoveRange { .. } => "MediaRemoveRange",
+            Self::MediaAbortBuffer { .. } => "MediaAbortBuffer",
+            Self::MediaEndOfStream { .. } => "MediaEndOfStream",
+            Self::MediaControl { .. } => "MediaControl",
+            Self::Phase2 { .. } => "Phase2",
+            Self::WsConnect { .. } => "WsConnect",
+            Self::WsSend { .. } => "WsSend",
+            Self::WsClose { .. } => "WsClose",
             Self::Error { .. } => "Error",
         }
     }
@@ -855,11 +1333,147 @@ impl Validate for EngineToHost {
                 protocol_version,
                 engine_name,
             } => validate_ready(*protocol_version, engine_name),
+            Self::NavigationStarted { .. }
+            | Self::NavigationCommitted { .. }
+            | Self::NavigationFinished { .. }
+            | Self::OpenNewTab { .. }
+            | Self::ImeCaretChanged { .. }
+            | Self::LoadProgress { .. }
+            | Self::TitleChanged { .. }
+            | Self::NavigationFailed { .. }
+            | Self::CursorChanged { .. }
+            | Self::DownloadRequested { .. } => self.validate_navigation_and_ui_message(),
+            Self::FetchRequest {
+                request_id,
+                page_id,
+                method,
+                url,
+                headers,
+                body,
+            } => validate_fetch_request(*request_id, *page_id, method, url, headers, body),
+            Self::FetchCancel { request_id } => check_non_zero_id(*request_id, "request_id"),
+            Self::RegisterFont {
+                font_id,
+                sfnt_bytes,
+                shm_lease,
+                ..
+            } => validate_register_font(*font_id, sfnt_bytes, *shm_lease),
+            Self::RegisterImage {
+                image_id,
+                width,
+                height,
+                format,
+                pixels,
+                shm_lease,
+                ..
+            } => validate_register_image(*image_id, *width, *height, *format, pixels, *shm_lease),
+            Self::CommitFrame { .. } | Self::CommitFramePacked { .. } => {
+                self.validate_commit_frame_message()
+            }
+            Self::CanvasReadbackRequest {
+                request_id,
+                page_id,
+                x,
+                y,
+                width,
+                height,
+            } => validate_readback_request(*request_id, *page_id, *x, *y, *width, *height),
+            Self::JsResult {
+                request_id, value, ..
+            } => {
+                check_non_zero_id(*request_id, "request_id")?;
+                check_bounded_len(value.len(), "value", MAX_MESSAGE_BYTES)
+            }
+            Self::FindResult {
+                page_id,
+                match_count,
+                active_index,
+            } => validate_find_result(*page_id, *match_count, *active_index),
+            Self::MediaCreate { .. }
+            | Self::MediaDestroy { .. }
+            | Self::MediaAppendBytes { .. }
+            | Self::MediaSetTimestampOffset { .. }
+            | Self::MediaSetDuration { .. }
+            | Self::MediaRemoveRange { .. }
+            | Self::MediaAbortBuffer { .. }
+            | Self::MediaEndOfStream { .. }
+            | Self::MediaControl { .. } => self.validate_media_message(),
+            Self::Phase2 { payload } => {
+                crate::phase2::Phase2Validate::validate(payload.as_ref()).map_err(Into::into)
+            }
+            Self::WsConnect { .. } | Self::WsSend { .. } | Self::WsClose { .. } => {
+                self.validate_ws_engine_message()
+            }
+            Self::Error { message, .. } => {
+                check_bounded_len(message.len(), "message", MAX_ERROR_BYTES)
+            }
+        }
+    }
+}
+
+impl EngineToHost {
+    fn validate_commit_frame_message(&self) -> Result<(), ValidationError> {
+        match self {
+            Self::CommitFrame {
+                page_id,
+                generation,
+                width,
+                height,
+                scale,
+                ops,
+                lease_id,
+            } => validate_commit_frame(
+                *page_id,
+                *generation,
+                *width,
+                *height,
+                *scale,
+                ops,
+                *lease_id,
+            ),
+            Self::CommitFramePacked {
+                page_id,
+                generation,
+                width,
+                height,
+                scale,
+                packed_ops,
+                lease_id,
+            } => validate_commit_frame_packed(
+                *page_id,
+                *generation,
+                *width,
+                *height,
+                *scale,
+                packed_ops,
+                *lease_id,
+            ),
+            _ => unreachable!("validate_commit_frame_message only called for CommitFrame*"),
+        }
+    }
+
+    fn validate_navigation_and_ui_message(&self) -> Result<(), ValidationError> {
+        match self {
             Self::NavigationStarted { page_id, url }
             | Self::NavigationCommitted { page_id, url, .. }
-            | Self::NavigationFinished { page_id, url } => {
+            | Self::NavigationFinished { page_id, url }
+            | Self::OpenNewTab { page_id, url } => {
                 check_non_zero_id(*page_id, "page_id")?;
                 check_bounded_len(url.len(), "url", MAX_URL_BYTES)
+            }
+            Self::ImeCaretChanged {
+                page_id,
+                x,
+                y,
+                width,
+                height,
+                ..
+            } => {
+                check_non_zero_id(*page_id, "page_id")?;
+                check_finite_f32(*x, "x")?;
+                check_finite_f32(*y, "y")?;
+                check_finite_f32(*width, "width")?;
+                check_finite_f32(*height, "height")
             }
             Self::LoadProgress { page_id, progress } => {
                 check_non_zero_id(*page_id, "page_id")?;
@@ -885,69 +1499,112 @@ impl Validate for EngineToHost {
                 suggested_filename,
                 mime_type,
             } => validate_download_requested(*page_id, url, suggested_filename, mime_type),
-            Self::FetchRequest {
-                request_id,
-                page_id,
-                method,
-                url,
-                headers,
-                body,
-            } => validate_fetch_request(*request_id, *page_id, method, url, headers, body),
-            Self::FetchCancel { request_id } => check_non_zero_id(*request_id, "request_id"),
-            Self::RegisterFont {
-                font_id,
-                sfnt_bytes,
-                shm_lease,
-                ..
-            } => validate_register_font(*font_id, sfnt_bytes, *shm_lease),
-            Self::RegisterImage {
-                image_id,
-                width,
-                height,
-                format,
-                pixels,
-                shm_lease,
-                ..
-            } => validate_register_image(*image_id, *width, *height, *format, pixels, *shm_lease),
-            Self::CommitFrame {
-                page_id,
-                generation,
-                width,
-                height,
-                scale,
-                ops,
-                lease_id,
-            } => validate_commit_frame(
-                *page_id,
-                *generation,
-                *width,
-                *height,
-                *scale,
-                ops,
-                *lease_id,
+            _ => unreachable!(
+                "validate_navigation_and_ui_message only called for navigation/UI variants"
             ),
-            Self::CanvasReadbackRequest {
-                request_id,
-                page_id,
-                x,
-                y,
-                width,
-                height,
-            } => validate_readback_request(*request_id, *page_id, *x, *y, *width, *height),
-            Self::JsResult {
-                request_id, value, ..
+        }
+    }
+
+    fn validate_media_message(&self) -> Result<(), ValidationError> {
+        match self {
+            Self::MediaCreate {
+                player_id, page_id, ..
             } => {
-                check_non_zero_id(*request_id, "request_id")?;
-                check_bounded_len(value.len(), "value", MAX_MESSAGE_BYTES)
+                check_non_zero_id(*player_id, "player_id")?;
+                check_non_zero_id(*page_id, "page_id")
             }
-            Self::FindResult {
+            Self::MediaDestroy { player_id }
+            | Self::MediaAbortBuffer { player_id, .. }
+            | Self::MediaEndOfStream { player_id } => check_non_zero_id(*player_id, "player_id"),
+            Self::MediaAppendBytes {
+                player_id, data, ..
+            } => {
+                check_non_zero_id(*player_id, "player_id")?;
+                check_bounded_len(data.len(), "data", MAX_MESSAGE_BYTES)
+            }
+            Self::MediaSetTimestampOffset {
+                player_id,
+                offset_s,
+                ..
+            } => {
+                check_non_zero_id(*player_id, "player_id")?;
+                check_finite_f64(*offset_s, "offset_s")
+            }
+            Self::MediaSetDuration {
+                player_id,
+                duration_s,
+            } => {
+                check_non_zero_id(*player_id, "player_id")?;
+                check_finite_f64(*duration_s, "duration_s")
+            }
+            Self::MediaRemoveRange {
+                player_id,
+                start_s,
+                end_s,
+                ..
+            } => {
+                check_non_zero_id(*player_id, "player_id")?;
+                check_finite_f64(*start_s, "start_s")?;
+                check_finite_f64(*end_s, "end_s")
+            }
+            Self::MediaControl { player_id, action } => {
+                check_non_zero_id(*player_id, "player_id")?;
+                action.validate()
+            }
+            _ => unreachable!("validate_media_message only called for Media* variants"),
+        }
+    }
+
+    fn validate_ws_engine_message(&self) -> Result<(), ValidationError> {
+        match self {
+            Self::WsConnect {
+                ws_id,
                 page_id,
-                match_count,
-                active_index,
-            } => validate_find_result(*page_id, *match_count, *active_index),
-            Self::Error { message, .. } => {
-                check_bounded_len(message.len(), "message", MAX_ERROR_BYTES)
+                url,
+                protocols,
+            } => {
+                check_non_zero_id(*ws_id, "ws_id")?;
+                check_non_zero_id(*page_id, "page_id")?;
+                check_non_empty_bounded_str(url, "url", MAX_WS_URL_BYTES)?;
+                let valid_scheme = url
+                    .get(..5)
+                    .is_some_and(|p| p.eq_ignore_ascii_case("ws://"))
+                    || url
+                        .get(..6)
+                        .is_some_and(|p| p.eq_ignore_ascii_case("wss://"));
+                if !valid_scheme {
+                    return Err(ValidationError::InvalidValue {
+                        field: "url",
+                        reason: "WebSocket URL must use ws:// or wss:// scheme",
+                    });
+                }
+                if protocols.len() > MAX_WS_PROTOCOLS {
+                    return Err(ValidationError::LengthExceeded {
+                        field: "protocols",
+                        len: protocols.len(),
+                        max: MAX_WS_PROTOCOLS,
+                    });
+                }
+                for protocol in protocols {
+                    check_non_empty_bounded_str(protocol, "protocols[]", MAX_WS_HEADER_BYTES)?;
+                    if protocol.bytes().any(|b| b.is_ascii_control()) {
+                        return Err(ValidationError::InvalidValue {
+                            field: "protocols[]",
+                            reason: "WebSocket subprotocol must not contain control characters",
+                        });
+                    }
+                }
+                Ok(())
             }
+            Self::WsSend { ws_id, data, .. } => {
+                check_non_zero_id(*ws_id, "ws_id")?;
+                check_bounded_len(data.len(), "data", MAX_WS_DATA_BYTES)
+            }
+            Self::WsClose { ws_id, reason, .. } => {
+                check_non_zero_id(*ws_id, "ws_id")?;
+                check_bounded_len(reason.len(), "reason", MAX_WS_REASON_BYTES)
+            }
+            _ => unreachable!("validate_ws_engine_message only called for Ws* variants"),
         }
     }
 }
@@ -990,6 +1647,23 @@ fn validate_fetch_request(
     check_bounded_len(body.len(), "body", MAX_MESSAGE_BYTES)
 }
 
+pub(crate) fn validate_commit_frame_header(
+    page_id: u64,
+    generation: u64,
+    width: u32,
+    height: u32,
+    scale: f32,
+    lease_id: Option<u64>,
+) -> Result<(), ValidationError> {
+    check_non_zero_id(page_id, "page_id")?;
+    check_non_zero_id(generation, "generation")?;
+    validate_viewport(width, height, scale, "commit_frame")?;
+    if let Some(id) = lease_id {
+        check_non_zero_id(id, "lease_id")?;
+    }
+    Ok(())
+}
+
 fn validate_commit_frame(
     page_id: u64,
     generation: u64,
@@ -999,13 +1673,23 @@ fn validate_commit_frame(
     ops: &[DrawOp],
     lease_id: Option<u64>,
 ) -> Result<(), ValidationError> {
-    check_non_zero_id(page_id, "page_id")?;
-    check_non_zero_id(generation, "generation")?;
-    validate_viewport(width, height, scale, "commit_frame")?;
-    if let Some(id) = lease_id {
-        check_non_zero_id(id, "lease_id")?;
-    }
+    validate_commit_frame_header(page_id, generation, width, height, scale, lease_id)?;
     validate_draw_ops(ops)?;
+    Ok(())
+}
+
+fn validate_commit_frame_packed(
+    page_id: u64,
+    generation: u64,
+    width: u32,
+    height: u32,
+    scale: f32,
+    packed_ops: &[u8],
+    lease_id: Option<u64>,
+) -> Result<(), ValidationError> {
+    validate_commit_frame_header(page_id, generation, width, height, scale, lease_id)?;
+    check_bounded_len(packed_ops.len(), "packed_ops", MAX_MESSAGE_BYTES)?;
+    let _ = crate::packed_draw::decode_packed_draw_ops(packed_ops)?;
     Ok(())
 }
 
@@ -1109,6 +1793,15 @@ fn validate_find_result(
             min: 0,
             max: u64::from(match_count - 1),
         });
+    }
+    Ok(())
+}
+
+fn validate_buffered_ranges(ranges: &[(f64, f64)]) -> Result<(), ValidationError> {
+    check_bounded_len(ranges.len(), "buffered", 256)?;
+    for &(start, end) in ranges {
+        check_finite_f64(start, "buffered.start")?;
+        check_finite_f64(end, "buffered.end")?;
     }
     Ok(())
 }

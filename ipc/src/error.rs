@@ -217,6 +217,19 @@ pub enum ValidationError {
         /// Unregistered resource identifier.
         id: u64,
     },
+
+    /// A Phase 2 payload failed strict bounds or format validation.
+    #[error("phase2 payload validation failed: {0}")]
+    Phase2(#[from] crate::phase2::Phase2ValidationError),
+
+    /// A string or structured field failed semantic format validation.
+    #[error("invalid value for {field}: {reason}")]
+    InvalidValue {
+        /// Name of the offending field.
+        field: &'static str,
+        /// Precise reason for rejection.
+        reason: &'static str,
+    },
 }
 
 /// Errors returned by [`crate::LeaseTable`] when acquiring, transferring, or releasing leases.

@@ -16,10 +16,19 @@
     font-size: 20px;
     border: none;
   }
+  #text-input {
+    position: absolute;
+    left: 20px;
+    top: 120px;
+    width: 300px;
+    height: 44px;
+    font-size: 18px;
+  }
 </style>
 </head>
 <body>
   <button id="btn">Click Me</button>
+  <input id="text-input" type="text" />
   <script>
     window.__clicked = false;
     document.getElementById("btn").addEventListener("click", function() {

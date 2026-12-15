@@ -163,7 +163,7 @@ impl SceneReplaySink {
                 error!("scene replay mailbox mutex poisoned during register_cached_image");
                 return;
             };
-            inner.images.push_back(ImageCommand::Register {
+            let cmd = ImageCommand::Register {
                 image_id,
                 width,
                 height,
@@ -171,7 +171,22 @@ impl SceneReplaySink {
                 format,
                 color_space,
                 premultiplied,
-            });
+            };
+            // Coalesce repeated updates to the same image_id (e.g., animated canvas or video frames)
+            // so background tabs or throttled surfaces never accumulate unbounded frame buffers.
+            if let Some(existing) = inner.images.iter_mut().rev().find(|entry| {
+                matches!(
+                    entry,
+                    ImageCommand::Register {
+                        image_id: existing_id,
+                        ..
+                    } if *existing_id == image_id
+                )
+            }) {
+                *existing = cmd;
+            } else {
+                inner.images.push_back(cmd);
+            }
             inner.redraw.clone()
         };
         if let Some(handle) = redraw {
@@ -255,6 +270,36 @@ impl SceneReplaySink {
         self.inner
             .lock()
             .map_or([0.0, 0.0], |inner| inner.scroll_current)
+    }
+
+    /// Drains any queued font and image registrations into `runtime` and returns
+    /// the latest [`SceneSubmission`] if its generation advanced past `last_generation`.
+    ///
+    /// Used by offscreen visual end-to-end tests to replay the exact production
+    /// scene stream through Cherenkov's [`RenderRuntime`].
+    pub fn drain_into_runtime(
+        &self,
+        runtime: &RenderRuntime,
+        last_generation: &mut u64,
+        viewport_px: (u32, u32),
+    ) -> Option<SceneSubmission> {
+        let work = self.take_pending_updates(*last_generation, viewport_px);
+        MonelGpuSurface::process_resources(runtime, &work);
+        if work.generation > *last_generation {
+            *last_generation = work.generation;
+        }
+        work.submission
+    }
+
+    /// Discards queued font, image, and scene updates when no GPU surface is attached
+    /// (for example in headless JS/WPT/benchmark runs without frame rendering) so
+    /// Process-1 memory stays bounded.
+    pub fn discard_pending_resources(&self) {
+        if let Ok(mut inner) = self.inner.lock() {
+            inner.fonts.clear();
+            inner.images.clear();
+            inner.submission = None;
+        }
     }
 
     fn install_redraw(&self, redraw: RedrawHandle) {
@@ -625,7 +670,7 @@ impl GpuContent for MonelGpuSurface {
             if needs_scene_render
                 && let (Some(submission), Some(target)) = (&self.last_submission, &self.offscreen)
             {
-                if let Err(err) = runtime.render_with_color_space(
+                if let Err(err) = runtime.render_with_color_space_pipelined(
                     submission,
                     target,
                     PixelFormat::Rgba16F,
@@ -750,5 +795,63 @@ pub fn step_smooth_scroll(
         (target, false)
     } else {
         (next, true)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn blit_pipeline_and_shared_runtime_work_without_bgra_storage() {
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        let Ok(adapter) =
+            pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
+        else {
+            return;
+        };
+        let adapter_features = adapter.features();
+        let mut required_features = wgpu::Features::empty();
+        for feature in [
+            wgpu::Features::PASSTHROUGH_SHADERS,
+            wgpu::Features::SHADER_F16,
+            wgpu::Features::FLOAT32_FILTERABLE,
+            wgpu::Features::FLOAT32_BLENDABLE,
+        ] {
+            if adapter_features.contains(feature) {
+                required_features |= feature;
+            }
+        }
+        // Intentionally omit BGRA8UNORM_STORAGE to match WaterUI's shared GpuView device.
+        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            label: Some("monel-waterui-no-bgra-storage-test"),
+            required_features,
+            required_limits: adapter.limits(),
+            ..Default::default()
+        }))
+        .expect("request wgpu device without BGRA8UNORM_STORAGE");
+
+        let guard = device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let _pipeline = BlitPipeline::new(&device, wgpu::TextureFormat::Bgra8UnormSrgb);
+        let err = pollster::block_on(guard.pop());
+        assert!(err.is_none(), "blit.wgsl failed wgpu validation: {err:?}");
+
+        if required_features.contains(wgpu::Features::SHADER_F16) {
+            let guard = device.push_error_scope(wgpu::ErrorFilter::Validation);
+            let shared = SharedDevice {
+                instance,
+                adapter,
+                device: device.clone(),
+                queue,
+            };
+            let runtime = RenderRuntime::with_shared_device(shared)
+                .expect("RenderRuntime::with_shared_device must work without BGRA8UNORM_STORAGE");
+            drop(runtime);
+            let err = pollster::block_on(guard.pop());
+            assert!(
+                err.is_none(),
+                "RenderRuntime produced wgpu validation error without BGRA8UNORM_STORAGE: {err:?}"
+            );
+        }
     }
 }

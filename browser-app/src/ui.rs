@@ -8,10 +8,6 @@ use waterui::component::label::LabelDisplayMode;
 use waterui::component::menu::MenuBarView;
 use waterui::component::text_field::SubmitLabel;
 use waterui::layout::scroll::scroll_horizontal;
-use waterui::navigation::{
-    NavigationToolbar, NavigationToolbarItem, NavigationToolbarItems, NavigationToolbarPlacement,
-    NavigationView,
-};
 use waterui::prelude::*;
 use waterui::theme::color::{
     Accent, Background, Border as BorderColor, Error as ErrorColor, Foreground, MutedForeground,
@@ -67,7 +63,7 @@ fn edit_menu() -> Menu<TitleLabel> {
     Menu::new(
         "Edit",
         (
-            "Find in Page…"
+            "Find in Page..."
                 .action(|state: BrowserState| state.open_find())
                 .shortcut(Shortcut::new('f').command()),
             "Find Next"
@@ -148,7 +144,7 @@ fn window_menu() -> Menu<TitleLabel> {
             "Downloads"
                 .action(|state: BrowserState| state.show_downloads.set(true))
                 .shortcut(Shortcut::new('j').command()),
-            "Settings…"
+            "Settings..."
                 .action(|state: BrowserState| state.show_settings.set(true))
                 .shortcut(Shortcut::new(',').command()),
         ),
@@ -157,8 +153,9 @@ fn window_menu() -> Menu<TitleLabel> {
 
 /// Builds the main browser window root view over `state`.
 pub fn browser_window_content(state: &BrowserState) -> impl View + use<> {
-    let body = vstack((
+    vstack((
         tab_strip(state),
+        navigation_bar(state),
         load_progress_strip(state),
         when(state.find_open.clone(), {
             let s = state.clone();
@@ -168,82 +165,86 @@ pub fn browser_window_content(state: &BrowserState) -> impl View + use<> {
         web_workspace(state),
     ))
     .spacing(0.0)
-    .background(Background);
-
-    let nav = NavigationView::new(text!("{title}", title = state.active_title), body)
-        .inline_title()
-        .navigation_toolbar(browser_toolbar(state));
-
-    nav.sheet(bookmarks_sheet(state))
-        .sheet(history_sheet(state))
-        .sheet(downloads_sheet(state))
-        .sheet(settings_sheet(state))
-        .on_change(&state.dark_mode, |_: bool, state: BrowserState| {
+    .background(Background)
+    .sheet(bookmarks_sheet(state))
+    .sheet(history_sheet(state))
+    .sheet(downloads_sheet(state))
+    .sheet(settings_sheet(state))
+    .on_change(&state.dark_mode, |_: bool, state: BrowserState| {
+        state.persist();
+    })
+    .on_change(
+        &state.search_engine,
+        |_: SearchEngine, state: BrowserState| {
             state.persist();
-        })
-        .on_change(
-            &state.search_engine,
-            |_: SearchEngine, state: BrowserState| {
-                state.persist();
-            },
-        )
-        .on_change(
-            &state.sandbox_mode,
-            |_: SandboxMode, state: BrowserState| {
-                state.persist();
-            },
-        )
-        .state(state)
+        },
+    )
+    .on_change(
+        &state.sandbox_mode,
+        |_: SandboxMode, state: BrowserState| {
+            state.persist();
+        },
+    )
+    .state(state)
 }
 
-fn browser_toolbar(state: &BrowserState) -> NavigationToolbar<impl NavigationToolbarItems + use<>> {
-    NavigationToolbar::default()
-        .item(NavigationToolbarItem::new(
-            NavigationToolbarPlacement::TopBarLeading,
-            toolbar_leading_controls(state),
-        ))
-        .item(NavigationToolbarItem::new(
-            NavigationToolbarPlacement::Principal,
-            toolbar_omnibox(state),
-        ))
-        .item(NavigationToolbarItem::new(
-            NavigationToolbarPlacement::PrimaryAction,
-            toolbar_trailing_actions(state),
-        ))
+fn navigation_bar(state: &BrowserState) -> impl View + use<> {
+    hstack((
+        toolbar_leading_controls(state),
+        toolbar_omnibox(state),
+        toolbar_trailing_actions(state),
+    ))
+    .spacing(8.0)
+    .padding_horizontal(10.0)
+    .padding_vertical(6.0)
+    .height(42.0)
+    .max_width(f32::INFINITY)
+    .background(Surface)
+    .border_with(ViewBorder::new(BorderColor, 1.0).edges(EdgeSet::BOTTOM))
 }
 
 fn toolbar_leading_controls(state: &BrowserState) -> impl View + use<> {
     hstack((
-        button(label("Back").icon(lucide::arrow_left().icon_size(16.0)))
+        button(label("Back").icon(lucide::arrow_left().icon_size(15.0)))
             .borderless()
             .label_style(LabelDisplayMode::IconOnly)
             .action(|state: BrowserState| state.go_back())
             .disabled(state.active_can_go_back.not())
+            .width(28.0)
+            .height(28.0)
             .a11y_id("monel.nav.back"),
-        button(label("Forward").icon(lucide::arrow_right().icon_size(16.0)))
+        button(label("Forward").icon(lucide::arrow_right().icon_size(15.0)))
             .borderless()
             .label_style(LabelDisplayMode::IconOnly)
             .action(|state: BrowserState| state.go_forward())
             .disabled(state.active_can_go_forward.not())
+            .width(28.0)
+            .height(28.0)
             .a11y_id("monel.nav.forward"),
         when(state.active_is_loading.clone(), || {
-            button(label("Stop").icon(lucide::x().icon_size(16.0)))
+            button(label("Stop").icon(lucide::x().icon_size(15.0)))
                 .borderless()
                 .label_style(LabelDisplayMode::IconOnly)
                 .action(|state: BrowserState| state.reload_or_stop())
+                .width(28.0)
+                .height(28.0)
                 .a11y_id("monel.nav.stop")
         })
         .otherwise(|| {
-            button(label("Reload").icon(lucide::rotate_cw().icon_size(16.0)))
+            button(label("Reload").icon(lucide::rotate_cw().icon_size(15.0)))
                 .borderless()
                 .label_style(LabelDisplayMode::IconOnly)
                 .action(|state: BrowserState| state.reload_or_stop())
+                .width(28.0)
+                .height(28.0)
                 .a11y_id("monel.nav.reload")
         }),
-        button(label("Home").icon(lucide::house().icon_size(16.0)))
+        button(label("Home").icon(lucide::house().icon_size(15.0)))
             .borderless()
             .label_style(LabelDisplayMode::IconOnly)
             .action(|state: BrowserState| state.go_home())
+            .width(28.0)
+            .height(28.0)
             .a11y_id("monel.nav.home"),
     ))
     .spacing(4.0)
@@ -275,20 +276,22 @@ fn toolbar_omnibox(state: &BrowserState) -> impl View + use<> {
             .on_submit(|state: BrowserState| state.submit_omnibox())
             .max_width(f32::INFINITY)
             .a11y_id("monel.omnibox"),
-        button(label("Bookmark").icon(lucide::star().icon_size(16.0)))
+        button(label("Bookmark").icon(lucide::star().icon_size(15.0)))
             .borderless()
             .label_style(LabelDisplayMode::IconOnly)
             .action(|state: BrowserState| state.toggle_bookmark_active())
             .foreground(star_tint)
+            .width(24.0)
+            .height(24.0)
             .a11y_id("monel.nav.bookmark"),
     ))
     .spacing(6.0)
     .padding_horizontal(10.0)
-    .padding_vertical(4.0)
+    .height(30.0)
     .background(SurfaceVariant)
-    .border_with(ViewBorder::new(BorderColor, 1.0).corner_radius(10.0))
+    .border_with(ViewBorder::new(BorderColor, 1.0).corner_radius(8.0))
     .min_width(240.0)
-    .max_width(680.0)
+    .max_width(f32::INFINITY)
 }
 
 fn toolbar_trailing_actions(state: &BrowserState) -> impl View + use<> {
@@ -299,21 +302,16 @@ fn toolbar_trailing_actions(state: &BrowserState) -> impl View + use<> {
         .computed();
 
     hstack((
-        button(label("New Tab").icon(lucide::plus().icon_size(16.0)))
-            .borderless()
-            .label_style(LabelDisplayMode::IconOnly)
-            .action(|state: BrowserState| {
-                let _ = state.new_tab(None);
-            })
-            .a11y_id("monel.nav.new_tab"),
-        button(label("Downloads").icon(lucide::download().icon_size(16.0)))
+        button(label("Downloads").icon(lucide::download().icon_size(15.0)))
             .borderless()
             .label_style(LabelDisplayMode::IconOnly)
             .action(|state: BrowserState| state.show_downloads.set(true))
             .badge(active_downloads)
+            .width(28.0)
+            .height(28.0)
             .a11y_id("monel.nav.downloads"),
         Menu::new(
-            label("Browser Menu").icon(lucide::menu().icon_size(16.0)),
+            label("Browser Menu").icon(lucide::menu().icon_size(15.0)),
             (
                 "Bookmarks"
                     .action(|state: BrowserState| state.show_bookmarks.set(true))
@@ -324,16 +322,18 @@ fn toolbar_trailing_actions(state: &BrowserState) -> impl View + use<> {
                 "Downloads"
                     .action(|state: BrowserState| state.show_downloads.set(true))
                     .shortcut(Shortcut::new('j').command()),
-                "Find in Page…"
+                "Find in Page..."
                     .action(|state: BrowserState| state.open_find())
                     .shortcut(Shortcut::new('f').command()),
                 Divider,
-                "Settings…"
+                "Settings..."
                     .action(|state: BrowserState| state.show_settings.set(true))
                     .shortcut(Shortcut::new(',').command()),
             ),
         )
         .label_style(LabelDisplayMode::IconOnly)
+        .width(28.0)
+        .height(28.0)
         .a11y_id("monel.nav.menu"),
     ))
     .spacing(4.0)
@@ -349,6 +349,7 @@ fn tab_strip(state: &BrowserState) -> impl View + use<> {
             })
             .spacing(6.0),
         )
+        .height(28.0)
         .max_width(f32::INFINITY),
         button(label("New Tab").icon(lucide::plus().icon_size(14.0)))
             .borderless()
@@ -356,11 +357,15 @@ fn tab_strip(state: &BrowserState) -> impl View + use<> {
             .action(|state: BrowserState| {
                 let _ = state.new_tab(None);
             })
+            .width(26.0)
+            .height(26.0)
             .a11y_id("monel.tabs.new"),
     ))
     .spacing(8.0)
     .padding_horizontal(10.0)
-    .padding_vertical(6.0)
+    .padding_vertical(4.0)
+    .height(36.0)
+    .max_width(f32::INFINITY)
     .background(Surface)
     .border_with(ViewBorder::new(BorderColor, 1.0).edges(EdgeSet::BOTTOM))
 }
@@ -368,7 +373,16 @@ fn tab_strip(state: &BrowserState) -> impl View + use<> {
 fn tab_chip(tab: &BrowserTab, active_tab_id: &Binding<u64>) -> impl View + use<> {
     let tab_id = tab.id;
     let is_active = active_tab_id.equal_to(tab_id);
-    let title = tab.title();
+    let title = tab.title().map(|raw| {
+        let s = raw.as_str().trim();
+        let mut chars = s.chars();
+        let short: String = chars.by_ref().take(18).collect();
+        if chars.next().is_some() {
+            Str::from(format!("{short}..."))
+        } else {
+            Str::from(short)
+        }
+    });
     let letter = tab.favicon_letter();
     let is_loading = tab.is_loading();
     let is_crashed = tab.is_crashed();
@@ -380,11 +394,12 @@ fn tab_chip(tab: &BrowserTab, active_tab_id: &Binding<u64>) -> impl View + use<>
         is_active.select(Color::from(SelectionForeground), Color::from(Foreground));
 
     let badge = zstack((
-        Circle.fill(Accent).size(18.0, 18.0),
+        Circle.fill(Accent).size(16.0, 16.0),
         text!("{letter}")
             .caption()
             .foreground(Color::srgb(255, 255, 255)),
     ))
+    .size(16.0, 16.0)
     .visible(is_loading.not());
 
     hstack((
@@ -402,17 +417,19 @@ fn tab_chip(tab: &BrowserTab, active_tab_id: &Binding<u64>) -> impl View + use<>
             .caption()
             .foreground(tab_foreground)
             .max_width(140.0),
-        button(label("Close Tab").icon(lucide::x().icon_size(12.0)))
+        button(label("Close Tab").icon(lucide::x().icon_size(11.0)))
             .borderless()
             .label_style(LabelDisplayMode::IconOnly)
             .action(move |state: BrowserState| state.close_tab(tab_id))
+            .width(18.0)
+            .height(18.0)
             .a11y_id("monel.tab.close"),
     ))
     .spacing(6.0)
-    .padding_horizontal(10.0)
-    .padding_vertical(5.0)
+    .padding_horizontal(8.0)
+    .height(26.0)
     .background(tab_background)
-    .border_with(ViewBorder::new(BorderColor, 1.0).corner_radius(8.0))
+    .border_with(ViewBorder::new(BorderColor, 1.0).corner_radius(7.0))
     .selected(is_active)
     .on_tap(move |state: BrowserState| state.switch_tab(tab_id))
     .context_menu((
@@ -446,7 +463,7 @@ fn find_bar(state: &BrowserState) -> impl View + use<> {
     hstack((
         lucide::search().icon_size(14.0).foreground(MutedForeground),
         TextField::new("Find in page", &state.find_query)
-            .prompt("Find in page…")
+            .prompt("Find in page...")
             .hide_label()
             .submit_label(SubmitLabel::Search)
             .on_submit(|state: BrowserState| state.find_in_active(true))
@@ -540,7 +557,7 @@ fn start_page(
             hstack((
                 lucide::search().icon_size(16.0).foreground(MutedForeground),
                 TextField::new("Search or enter URL", omnibox_text)
-                    .prompt("Search the web or enter URL…")
+                    .prompt("Search the web or enter URL...")
                     .hide_label()
                     .submit_label(SubmitLabel::Go)
                     .on_submit(|state: BrowserState| state.submit_omnibox())
@@ -572,6 +589,7 @@ fn start_page(
                 })
                 .spacing(10.0),
             )
+            .height(40.0)
             .max_width(600.0),
         ))
         .spacing(12.0)
@@ -608,7 +626,7 @@ fn bookmarks_sheet(state: &BrowserState) -> Sheet<impl View + use<>> {
                 button("Done").action(|dismiss: Dismiss| dismiss.dismiss()),
             )),
             TextField::new("Filter bookmarks", &filter)
-                .prompt("Search bookmarks…")
+                .prompt("Search bookmarks...")
                 .hide_label()
                 .a11y_id("monel.bookmarks.filter"),
             List::for_each(filtered.clone(), |entry: BookmarkEntry| {
@@ -673,7 +691,7 @@ fn history_sheet(state: &BrowserState) -> Sheet<impl View + use<>> {
             ))
             .spacing(8.0),
             TextField::new("Filter history", &filter)
-                .prompt("Search history…")
+                .prompt("Search history...")
                 .hide_label()
                 .a11y_id("monel.history.filter"),
             List::for_each(filtered.clone(), |entry: HistoryEntry| {

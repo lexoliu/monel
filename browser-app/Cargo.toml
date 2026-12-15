@@ -22,8 +22,8 @@ thiserror = "2.0"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 url = "2.5"
-waterui = "0.6.1"
-waterui-icons-lucide = "0.6.0"
+waterui = { version = "=0.6.1" }
+waterui-icons-lucide = { version = "0.6.0" }
 
 [dev-dependencies]
 tempfile = "3.27"

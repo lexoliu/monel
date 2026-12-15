@@ -28,3 +28,6 @@ pub mod scrolling;
 pub mod streaming;
 #[cfg(feature = "rendering")]
 pub mod tiled;
+#[cfg(feature = "rendering")]
+#[forbid(unsafe_code)]
+pub mod webgpu_bridge;

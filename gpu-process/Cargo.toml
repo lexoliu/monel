@@ -12,9 +12,7 @@ default = ["media", "rendering"]
 media = [
     "dep:wgpu",
     "dep:waterkit-audio",
-    "dep:waterkit-camera",
     "dep:waterkit-codec",
-    "dep:waterkit-screen",
     "dep:waterkit-video",
 ]
 rendering = [
@@ -52,9 +50,7 @@ shaderloom = { workspace = true, features = ["runtime"], optional = true }
 thiserror = { workspace = true, optional = true }
 tracing.workspace = true
 waterkit-audio = { workspace = true, optional = true }
-waterkit-camera = { workspace = true, optional = true }
 waterkit-codec = { workspace = true, optional = true }
-waterkit-screen = { workspace = true, optional = true }
 waterkit-video = { workspace = true, optional = true }
 wgpu = { workspace = true, optional = true }
 

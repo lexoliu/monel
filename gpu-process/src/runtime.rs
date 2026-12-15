@@ -2018,8 +2018,8 @@ struct RenderWorker {
 
 struct PresentationPipelines {
     rgba: TextureConverter,
-    bgra: TextureConverter,
-    bgrx: TextureConverter,
+    bgra: Option<TextureConverter>,
+    bgrx: Option<TextureConverter>,
 }
 
 impl RenderWorker {
@@ -2045,6 +2045,9 @@ impl RenderWorker {
             wgpu::TextureFormat::Rgba8Unorm,
             include_str!("shaders/luminance_mask.wgsl"),
         );
+        let has_bgra_storage = device
+            .features()
+            .contains(wgpu::Features::BGRA8UNORM_STORAGE);
         let presenters = PresentationPipelines {
             rgba: TextureConverter::new(
                 device,
@@ -2052,18 +2055,22 @@ impl RenderWorker {
                 wgpu::TextureFormat::Rgba8Unorm,
                 include_str!("shaders/present_rgba_iosurface.wgsl"),
             ),
-            bgra: TextureConverter::new(
-                device,
-                "Monel BGRA presenter",
-                wgpu::TextureFormat::Bgra8Unorm,
-                include_str!("shaders/present_iosurface.wgsl"),
-            ),
-            bgrx: TextureConverter::new(
-                device,
-                "Monel opaque BGRX presenter",
-                wgpu::TextureFormat::Bgra8Unorm,
-                include_str!("shaders/present_opaque_iosurface.wgsl"),
-            ),
+            bgra: has_bgra_storage.then(|| {
+                TextureConverter::new(
+                    device,
+                    "Monel BGRA presenter",
+                    wgpu::TextureFormat::Bgra8Unorm,
+                    include_str!("shaders/present_iosurface.wgsl"),
+                )
+            }),
+            bgrx: has_bgra_storage.then(|| {
+                TextureConverter::new(
+                    device,
+                    "Monel opaque BGRX presenter",
+                    wgpu::TextureFormat::Bgra8Unorm,
+                    include_str!("shaders/present_opaque_iosurface.wgsl"),
+                )
+            }),
         };
         let partial_presenter = PartialBlitPresenter::new(device);
         let external_blitter = ExternalImageBlitter::new(device);
@@ -4545,8 +4552,12 @@ impl RenderWorker {
         } else {
             let presenter = match target_format {
                 PixelFormat::Rgba8 | PixelFormat::Rgba8Unpremultiplied => &self.presenters.rgba,
-                PixelFormat::Bgrx8 => &self.presenters.bgrx,
-                PixelFormat::Bgra8 => &self.presenters.bgra,
+                PixelFormat::Bgrx8 => self.presenters.bgrx.as_ref().expect(
+                    "Bgrx8 storage presentation requires wgpu::Features::BGRA8UNORM_STORAGE",
+                ),
+                PixelFormat::Bgra8 => self.presenters.bgra.as_ref().expect(
+                    "Bgra8 storage presentation requires wgpu::Features::BGRA8UNORM_STORAGE",
+                ),
                 _ => panic!(
                     "target texture for {target_format:?} requires RENDER_ATTACHMENT or COPY_DST"
                 ),
@@ -4577,8 +4588,16 @@ impl RenderWorker {
         );
         let presenter = match target_format {
             PixelFormat::Rgba8 | PixelFormat::Rgba8Unpremultiplied => &self.presenters.rgba,
-            PixelFormat::Bgrx8 => &self.presenters.bgrx,
-            PixelFormat::Bgra8 => &self.presenters.bgra,
+            PixelFormat::Bgrx8 => self
+                .presenters
+                .bgrx
+                .as_ref()
+                .ok_or(RenderRuntimeError::UnsupportedFormat(target_format))?,
+            PixelFormat::Bgra8 => self
+                .presenters
+                .bgra
+                .as_ref()
+                .ok_or(RenderRuntimeError::UnsupportedFormat(target_format))?,
             other => return Err(RenderRuntimeError::UnsupportedFormat(other)),
         };
         if target

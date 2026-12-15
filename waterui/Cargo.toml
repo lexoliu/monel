@@ -11,14 +11,14 @@ description = "Reusable WaterUI 0.6.1 embeddable Monel browser view component"
 [dependencies]
 async-channel = "2.5"
 bytemuck = { version = "1.23", features = ["derive"] }
-cherenkov-gpu = "0.1.0"
+cherenkov-gpu = { version = "0.1.0" }
 kurbo = "0.13.1"
 monel-gpu-process = { workspace = true, features = ["rendering"] }
 thiserror = "2.0"
 tracing = "0.1"
 url = "2.5"
-waterui = "0.6.1"
-wgpu = "31.0.1"
+waterui = { version = "=0.6.1" }
+wgpu = { version = "31.0.1" }
 
 [dev-dependencies]
 pollster = "1.0"

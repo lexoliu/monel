@@ -62,6 +62,16 @@ pub enum BackendEvent {
     EngineCrashed(String),
     /// The auxiliary engine process restarted after a crash.
     EngineRestarted,
+    /// A navigation committed (including HTTP redirects and SPA history updates).
+    Committed {
+        /// Final committed URL.
+        url: String,
+    },
+    /// The page requested opening a URL in a new tab/window.
+    NewTabRequested {
+        /// Target URL.
+        url: String,
+    },
     /// A download was requested by the page.
     DownloadRequested {
         /// Download URL.
@@ -84,6 +94,8 @@ impl From<BackendEvent> for MonelEvent {
             BackendEvent::Error(err) => Self::Error(err.into()),
             BackendEvent::EngineCrashed(reason) => Self::EngineCrashed(reason.into()),
             BackendEvent::EngineRestarted => Self::EngineRestarted,
+            BackendEvent::Committed { url } => Self::Committed { url: url.into() },
+            BackendEvent::NewTabRequested { url } => Self::NewTabRequested { url: url.into() },
             BackendEvent::DownloadRequested {
                 url,
                 suggested_filename,
@@ -122,6 +134,8 @@ pub enum BackendUpdate {
     Zoom(f32),
     /// Find-in-page `(active_match_1_based, total_matches)` changed.
     FindMatches(u32, u32),
+    /// Active text-editing IME caret rect in logical viewport points (`None` when not editing).
+    ImeCaret(Option<(f32, f32, f32, f32)>),
     /// High-level lifecycle event for `.on_event` listeners.
     Event(BackendEvent),
 }
@@ -242,6 +256,12 @@ impl MonelEngineSink {
     /// Publishes find-in-page `(active_match, total_matches)`.
     pub fn set_find_matches(&self, active: u32, total: u32) {
         self.send_update(BackendUpdate::FindMatches(active, total));
+    }
+
+    /// Publishes the active editable text caret rect in logical viewport points,
+    /// or `None` when no text field / editable element is focused.
+    pub fn set_ime_caret(&self, caret: Option<(f32, f32, f32, f32)>) {
+        self.send_update(BackendUpdate::ImeCaret(caret));
     }
 
     /// Emits a lifecycle [`BackendEvent`] to `.on_event` listeners.

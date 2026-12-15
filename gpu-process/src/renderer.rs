@@ -50,10 +50,12 @@ impl PageTexture {
             | wgpu::TextureUsages::COPY_DST;
         if matches!(
             format,
-            wgpu::TextureFormat::Rgba8Unorm
-                | wgpu::TextureFormat::Bgra8Unorm
-                | wgpu::TextureFormat::Rgba16Float
-        ) {
+            wgpu::TextureFormat::Rgba8Unorm | wgpu::TextureFormat::Rgba16Float
+        ) || (format == wgpu::TextureFormat::Bgra8Unorm
+            && device
+                .features()
+                .contains(wgpu::Features::BGRA8UNORM_STORAGE))
+        {
             usage |= wgpu::TextureUsages::STORAGE_BINDING;
         }
         let texture = device.create_texture(&wgpu::TextureDescriptor {
