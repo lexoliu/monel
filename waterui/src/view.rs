@@ -195,6 +195,11 @@ impl View for MonelSurfaceView {
                 frame_proxy.pump_updates();
             })
             .on_input(move |event: &SurfaceInputEvent| {
+                if !input_proxy.is_input_active()
+                    && !matches!(event, SurfaceInputEvent::Resize { .. })
+                {
+                    return SurfaceInputHandling::Ignored;
+                }
                 let translated = translate_surface_input(event);
                 input_proxy.send_input(translated);
                 match event {

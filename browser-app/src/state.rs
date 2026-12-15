@@ -696,6 +696,14 @@ impl BrowserState {
 
     /// Syncs the active tab's [`MonelProxy`] signals into top-level bindings.
     pub fn sync_active_tab_signals(&self) {
+        let active_id = self.active_tab_id.snapshot();
+        for idx in 0..self.tabs.len() {
+            if let Some(tab) = self.tabs.get(idx) {
+                let is_active_web =
+                    tab.id == active_id && tab.url().snapshot().as_str() != NEWTAB_URL;
+                tab.proxy.set_input_active(is_active_web);
+            }
+        }
         let Some(proxy) = self.active_proxy() else {
             return;
         };
