@@ -282,6 +282,9 @@ enum RenderCommand {
         data: Arc<[u8]>,
         face_index: u32,
     },
+    MarkFontRejected {
+        font_id: u64,
+    },
     UnregisterFont {
         font_id: u64,
     },
@@ -733,7 +736,10 @@ impl RenderRuntime {
         data: &[u8],
         face_index: u32,
     ) -> Result<(), RenderRuntimeError> {
-        validate_sfnt_font(data, face_index)?;
+        if let Err(err) = validate_sfnt_font(data, face_index) {
+            let _ = self.send_command(RenderCommand::MarkFontRejected { font_id });
+            return Err(err);
+        }
         let shared_bytes: Arc<[u8]> = Arc::from(data);
         self.send_command(RenderCommand::RegisterFont {
             font_id,
@@ -2906,6 +2912,7 @@ struct RenderWorker {
     engine: Engine<Gpu>,
     presenter: Presenter,
     fonts: HashMap<u64, Font>,
+    rejected_fonts: HashSet<u64>,
     cached_images: CachedImageCache,
     canvas_slots: HashMap<u64, Canvas2DSlot>,
     retained_layers: RetainedLayerTree,
@@ -2936,6 +2943,7 @@ struct RenderWorker {
     analytic_blitter: AnalyticPrimitiveBlitter,
     path_mask_blitter: PathMaskBlitter,
     analytic_scratch: Vec<AnalyticPrimInstance>,
+    sdr_direct_scratch: Option<(PageTexture, CachedImageBlit)>,
     pending_async_renders: Arc<AtomicUsize>,
     #[cfg(target_os = "macos")]
     gpu_submit_generation: Arc<AtomicU64>,
@@ -3038,6 +3046,7 @@ impl RenderWorker {
             engine,
             presenter,
             fonts: HashMap::new(),
+            rejected_fonts: HashSet::new(),
             cached_images: CachedImageCache::new(cached_image_ids),
             canvas_slots: HashMap::new(),
             retained_layers: RetainedLayerTree::default(),
@@ -3058,6 +3067,7 @@ impl RenderWorker {
             analytic_blitter,
             path_mask_blitter,
             analytic_scratch: Vec::new(),
+            sdr_direct_scratch: None,
             pending_async_renders,
             #[cfg(target_os = "macos")]
             gpu_submit_generation,
@@ -3178,14 +3188,22 @@ impl RenderWorker {
                     .font(FontSource::bytes(data).with_index(face_index))
                 {
                     Ok(font) => {
+                        self.rejected_fonts.remove(&font_id);
                         self.fonts.insert(font_id, font);
                     }
                     Err(error) => {
-                        tracing::error!("Monel async font registration failed: {error}");
+                        self.fonts.remove(&font_id);
+                        self.rejected_fonts.insert(font_id);
+                        tracing::error!(font_id, "Monel async font registration failed: {error}");
                     }
                 },
+                RenderCommand::MarkFontRejected { font_id } => {
+                    self.fonts.remove(&font_id);
+                    self.rejected_fonts.insert(font_id);
+                }
                 RenderCommand::UnregisterFont { font_id } => {
                     self.fonts.remove(&font_id);
+                    self.rejected_fonts.remove(&font_id);
                 }
                 RenderCommand::RegisterCachedImage {
                     image_id,
@@ -3904,7 +3922,7 @@ impl RenderWorker {
             } else {
                 base_slice
             };
-            if let Err(err) = validate_fonts(op_slice, &self.fonts)
+            if let Err(err) = validate_fonts(op_slice, &self.fonts, &self.rejected_fonts)
                 .and_then(|()| validate_cached_images(op_slice, &mut self.cached_images))
             {
                 self.finish_render_reply(batched.item.reply, Err(err));
@@ -4787,9 +4805,10 @@ impl RenderWorker {
         &mut self,
         scale: f32,
         max_dim: u32,
-        wgpu_fmt: wgpu::TextureFormat,
+        target_format: PixelFormat,
+        default_wgpu_fmt: wgpu::TextureFormat,
         current_frame: u64,
-    ) -> Vec<(u64, Arc<SceneSubmission>, u32, u32)> {
+    ) -> Vec<(u64, Arc<SceneSubmission>, u32, u32, bool)> {
         let mut work = Vec::new();
         let mut stack: Vec<u64> = self.retained_layers.root_layers.clone();
         let mut visited = HashSet::new();
@@ -4831,12 +4850,19 @@ impl RenderWorker {
                 }
                 continue;
             }
+            let use_sdr_direct = target_format.is_hdr_or_wide()
+                && submission_eligible_for_sdr_direct(submission, &self.cached_images);
+            let node_wgpu_fmt = if use_sdr_direct {
+                wgpu::TextureFormat::Rgba8Unorm
+            } else {
+                default_wgpu_fmt
+            };
             if node.content_dirty
                 || node.cached_texture.is_none()
                 || node.cached_size != Some((phys_w, phys_h))
-                || node.cached_format != Some(wgpu_fmt)
+                || node.cached_format != Some(node_wgpu_fmt)
             {
-                work.push((layer_id, Arc::clone(submission), phys_w, phys_h));
+                work.push((layer_id, Arc::clone(submission), phys_w, phys_h, use_sdr_direct));
             }
         }
         work
@@ -4850,23 +4876,39 @@ impl RenderWorker {
         output_space: ColorSpace,
         current_frame: u64,
     ) -> Result<(), RenderRuntimeError> {
-        let (wgpu_fmt, layer_fmt, layer_space) = if target_format.is_hdr_or_wide() {
-            (
-                wgpu::TextureFormat::Rgba16Float,
-                PixelFormat::Rgba16F,
-                output_space,
-            )
-        } else {
-            (
-                wgpu::TextureFormat::Rgba8Unorm,
-                PixelFormat::Rgba8,
-                ColorSpace::Srgb,
-            )
-        };
-        let layer_source_kind = source_kind_for_preserved(layer_fmt, layer_space);
-        let work = self.prepare_dirty_retained_layer_work(scale, max_dim, wgpu_fmt, current_frame);
+        let (default_wgpu_fmt, default_layer_fmt, default_layer_space) =
+            if target_format.is_hdr_or_wide() {
+                (
+                    wgpu::TextureFormat::Rgba16Float,
+                    PixelFormat::Rgba16F,
+                    output_space,
+                )
+            } else {
+                (
+                    wgpu::TextureFormat::Rgba8Unorm,
+                    PixelFormat::Rgba8,
+                    ColorSpace::Srgb,
+                )
+            };
+        let work = self.prepare_dirty_retained_layer_work(
+            scale,
+            max_dim,
+            target_format,
+            default_wgpu_fmt,
+            current_frame,
+        );
 
-        for (layer_id, submission, phys_w, phys_h) in work {
+        for (layer_id, submission, phys_w, phys_h, use_sdr_direct) in work {
+            let (wgpu_fmt, layer_fmt, layer_space) = if use_sdr_direct {
+                (
+                    wgpu::TextureFormat::Rgba8Unorm,
+                    PixelFormat::Rgba8,
+                    ColorSpace::Srgb,
+                )
+            } else {
+                (default_wgpu_fmt, default_layer_fmt, default_layer_space)
+            };
+            let layer_source_kind = source_kind_for_preserved(layer_fmt, layer_space);
             let size = RenderSize {
                 width: NonZeroU32::new(phys_w).expect("clamped nonzero width"),
                 height: NonZeroU32::new(phys_h).expect("clamped nonzero height"),
@@ -5010,6 +5052,65 @@ impl RenderWorker {
                 self.shared.device.poll(wgpu::PollType::Poll)?;
             }
             return Ok(());
+        }
+
+        if !preserve_contents
+            && target_format == PixelFormat::Rgba16F
+            && target.format() == wgpu::TextureFormat::Rgba16Float
+            && output_space == ColorSpace::LinearDisplayP3
+            && target
+                .usage()
+                .contains(wgpu::TextureUsages::RENDER_ATTACHMENT)
+            && submission_eligible_for_sdr_direct(submission, &self.cached_images)
+        {
+            let needs_alloc = self.sdr_direct_scratch.as_ref().is_none_or(|(tex, _)| {
+                tex.size().width != target_size.width || tex.size().height != target_size.height
+            });
+            if needs_alloc {
+                let tex = PageTexture::new_with_format(
+                    &self.shared.device,
+                    target_size,
+                    Some("Monel SDR direct-chunked scratch"),
+                    wgpu::TextureFormat::Rgba8Unorm,
+                );
+                let blit = self.external_blitter.create_blit_resource_for_texture(
+                    &self.shared.device,
+                    tex.texture().clone(),
+                    SOURCE_KIND_PREMUL_SRGB,
+                );
+                self.sdr_direct_scratch = Some((tex, blit));
+            }
+            if let Some((scratch_tex, scratch_blit)) = self.sdr_direct_scratch.take() {
+                let rendered = self.try_render_direct_srgb_chunked(
+                    &submission.program.ops,
+                    scratch_tex.texture(),
+                    target_size,
+                    PixelFormat::Rgba8,
+                    ColorSpace::Srgb,
+                    false,
+                );
+                if matches!(rendered, Ok(true)) {
+                    self.external_blitter.blit_fullscreen_resource(
+                        &self.shared.device,
+                        &self.shared.queue,
+                        &scratch_blit,
+                        RetainedBlitPipeline::Rgba16FSrgbToLinearP3,
+                        target,
+                        target_size,
+                    );
+                }
+                self.sdr_direct_scratch = Some((scratch_tex, scratch_blit));
+                if rendered? {
+                    if wait_for_completion {
+                        self.shared
+                            .device
+                            .poll(wgpu::PollType::wait_indefinitely())?;
+                    } else {
+                        self.shared.device.poll(wgpu::PollType::Poll)?;
+                    }
+                    return Ok(());
+                }
+            }
         }
 
         let filtered_textures = self.evaluate_filtered_images(&submission.filtered_images)?;
@@ -6034,7 +6135,7 @@ impl RenderWorker {
             let id = self.ensure_blur_filter(sigma, storage_space);
             blur_map.insert(sigma.to_bits(), id);
         }
-        validate_fonts(ops, &self.fonts)?;
+        validate_fonts(ops, &self.fonts, &self.rejected_fonts)?;
         validate_cached_images(ops, &mut self.cached_images)?;
         let dims = (crop_size.width.get(), crop_size.height.get());
         let cached = Self::acquire_surface(
@@ -6118,7 +6219,7 @@ impl RenderWorker {
         }
 
         // Validate all glyph run font ids and cached image ids up front so lowering is infallible.
-        validate_fonts(ops, &self.fonts)?;
+        validate_fonts(ops, &self.fonts, &self.rejected_fonts)?;
         validate_cached_images(ops, &mut self.cached_images)?;
 
         let dims = (size.width.get(), size.height.get());
@@ -7354,18 +7455,22 @@ fn collect_blur_sigmas(ops: &[SceneOp], out: &mut Vec<f32>) {
     }
 }
 
-fn validate_fonts(ops: &[SceneOp], fonts: &HashMap<u64, Font>) -> Result<(), RenderRuntimeError> {
+fn validate_fonts(
+    ops: &[SceneOp],
+    fonts: &HashMap<u64, Font>,
+    rejected_fonts: &HashSet<u64>,
+) -> Result<(), RenderRuntimeError> {
     for op in ops {
         match op {
             SceneOp::GlyphRun { font_id, .. } => {
-                if !fonts.contains_key(font_id) {
+                if !fonts.contains_key(font_id) && !rejected_fonts.contains(font_id) {
                     return Err(RenderRuntimeError::InvalidFont(*font_id));
                 }
             }
             SceneOp::Clip { children, .. }
             | SceneOp::Transform { children, .. }
             | SceneOp::Group { children, .. }
-            | SceneOp::ImageMask { children, .. } => validate_fonts(children, fonts)?,
+            | SceneOp::ImageMask { children, .. } => validate_fonts(children, fonts, rejected_fonts)?,
             _ => {}
         }
     }
@@ -8277,9 +8382,9 @@ fn record_simple_op_untransformed(
             paint,
             ..
         } => {
-            let font = fonts
-                .get(font_id)
-                .expect("font_id was validated before recording");
+            let Some(font) = fonts.get(font_id) else {
+                return;
+            };
             let run = build_glyph_run(
                 font.id(),
                 *size,
@@ -8874,9 +8979,9 @@ fn record_vector_op(
             paint,
             blend,
         } => {
-            let font = fonts
-                .get(font_id)
-                .expect("font_id was validated before recording");
+            let Some(font) = fonts.get(font_id) else {
+                return;
+            };
             let draw = |r: &mut StaticRecorder| {
                 let emit_glyphs = |r: &mut StaticRecorder| {
                     let run = build_glyph_run(
@@ -9715,10 +9820,10 @@ fn lower_ops_into_layer(
                 blend,
             } => {
                 let total_transform = active_transform * *transform;
-                let font = ctx
-                    .fonts
-                    .get(font_id)
-                    .expect("font_id was validated before lowering");
+                let Some(font) = ctx.fonts.get(font_id) else {
+                    index += 1;
+                    continue;
+                };
                 let picture = Picture::record(|r| {
                     let emit_glyphs = |r: &mut StaticRecorder| {
                         let run = build_glyph_run(
@@ -11434,7 +11539,7 @@ fn emit_retained_external_slot(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn emit_retained_layer_content(
     node: &RetainedLayerNode,
     local_bounds: Rect,
@@ -11460,9 +11565,13 @@ fn emit_retained_layer_content(
             content_size,
         } => {
             if let Some(cached_tex) = &node.cached_texture {
+                let node_source_kind = node
+                    .cached_blit
+                    .as_ref()
+                    .map_or(layer_source_kind, |blit| blit.source_kind);
                 emit_sampled_layer_texture(
                     cached_tex.texture().clone(),
-                    layer_source_kind,
+                    node_source_kind,
                     f64::from(cached_tex.size().width.get()),
                     f64::from(cached_tex.size().height.get()),
                     local_bounds,
@@ -15414,6 +15523,92 @@ impl ExternalImageBlitter {
     }
 
     #[allow(clippy::too_many_arguments)]
+    fn blit_fullscreen_resource(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        source: &CachedImageBlit,
+        pipeline: RetainedBlitPipeline,
+        target: &wgpu::Texture,
+        target_size: RenderSize,
+    ) {
+        let verts = [
+            ExternalBlitVertex {
+                pos_ndc: [-1.0, 1.0],
+                uv: [0.0, 0.0],
+                alpha: 1.0,
+                opaque_src: 0.0,
+            },
+            ExternalBlitVertex {
+                pos_ndc: [1.0, 1.0],
+                uv: [1.0, 0.0],
+                alpha: 1.0,
+                opaque_src: 0.0,
+            },
+            ExternalBlitVertex {
+                pos_ndc: [1.0, -1.0],
+                uv: [1.0, 1.0],
+                alpha: 1.0,
+                opaque_src: 0.0,
+            },
+            ExternalBlitVertex {
+                pos_ndc: [-1.0, 1.0],
+                uv: [0.0, 0.0],
+                alpha: 1.0,
+                opaque_src: 0.0,
+            },
+            ExternalBlitVertex {
+                pos_ndc: [1.0, -1.0],
+                uv: [1.0, 1.0],
+                alpha: 1.0,
+                opaque_src: 0.0,
+            },
+            ExternalBlitVertex {
+                pos_ndc: [-1.0, -1.0],
+                uv: [0.0, 1.0],
+                alpha: 1.0,
+                opaque_src: 0.0,
+            },
+        ];
+        self.ensure_vertex_buffer(device, verts.len());
+        let vbuf = &self
+            .vertex_buffer
+            .as_ref()
+            .expect("external blit vertex buffer allocated")
+            .0;
+        queue.write_buffer(vbuf, 0, bytemuck::cast_slice(&verts));
+
+        let dst_view = target.create_view(&wgpu::TextureViewDescriptor::default());
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("Monel SDR-to-HDR fullscreen blit encoder"),
+        });
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("Monel SDR-to-HDR fullscreen blit pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &dst_view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_pipeline(self.retained_pipeline(pipeline));
+            pass.set_scissor_rect(0, 0, target_size.width.get(), target_size.height.get());
+            pass.set_vertex_buffer(0, vbuf.slice(..));
+            pass.set_bind_group(0, &source.bg_nearest, &[]);
+            pass.draw(0..6, 0..1);
+        }
+        queue.submit([encoder.finish()]);
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn render_retained_draws(
         &mut self,
         device: &wgpu::Device,
@@ -17839,6 +18034,71 @@ fn ops_contain_glyph_run(ops: &[SceneOp]) -> bool {
     })
 }
 
+fn working_color_within_srgb_sdr(working: WorkingColor) -> bool {
+    let linear = filtrate_core::space::transform(
+        &filtrate_core::space::P3_TO_SRGB,
+        [
+            working.components[0],
+            working.components[1],
+            working.components[2],
+        ],
+    );
+    linear
+        .iter()
+        .all(|c| c.is_finite() && (-0.002..=1.002).contains(c))
+}
+
+fn paint_within_srgb_sdr(paint: &Paint) -> bool {
+    match paint {
+        Paint::Solid(c) => working_color_within_srgb_sdr(*c),
+        Paint::Linear(g) => g
+            .stops
+            .iter()
+            .all(|s| working_color_within_srgb_sdr(s.color)),
+        Paint::Radial(g) => g
+            .stops
+            .iter()
+            .all(|s| working_color_within_srgb_sdr(s.color)),
+        Paint::Sweep(g) => g
+            .stops
+            .iter()
+            .all(|s| working_color_within_srgb_sdr(s.color)),
+        Paint::Transformed(tp) => paint_within_srgb_sdr(&tp.paint),
+        Paint::Image(_) => true,
+        Paint::Mesh(_) | Paint::Shader(_) => false,
+    }
+}
+
+fn ops_require_wide_or_hdr(ops: &[SceneOp], cached_images: &CachedImageCache) -> bool {
+    ops.iter().any(|op| match op {
+        SceneOp::Fill { paint, .. }
+        | SceneOp::Stroke { paint, .. }
+        | SceneOp::GlyphRun { paint, .. } => !paint_within_srgb_sdr(paint),
+        SceneOp::Shadow { shadow, .. } => !working_color_within_srgb_sdr(shadow.color),
+        SceneOp::ExternalImage { image, .. } | SceneOp::ExternalPatternStroke { image, .. } => {
+            image.format.is_hdr_or_wide()
+        }
+        SceneOp::CachedImage { image_id, .. } => cached_images.get_blit(*image_id).is_some_and(
+            |b| b.source_kind != SOURCE_KIND_PREMUL_SRGB && b.source_kind != SOURCE_KIND_OPAQUE_SRGB,
+        ),
+        SceneOp::FilteredImage { .. } => true,
+        SceneOp::Clip { children, .. }
+        | SceneOp::Transform { children, .. }
+        | SceneOp::Group { children, .. }
+        | SceneOp::ImageMask { children, .. } => ops_require_wide_or_hdr(children, cached_images),
+        SceneOp::Clear { .. } | SceneOp::ClearStroke { .. } | SceneOp::CircularArc { .. } => false,
+    })
+}
+
+fn submission_eligible_for_sdr_direct(
+    submission: &SceneSubmission,
+    cached_images: &CachedImageCache,
+) -> bool {
+    submission.filtered_images.is_empty()
+        && has_direct_eligible_work(&submission.program.ops, ColorSpace::Srgb, cached_images)
+        && !ops_require_wide_or_hdr(&submission.program.ops, cached_images)
+}
+
 #[allow(clippy::too_many_lines, clippy::items_after_statements)]
 fn has_direct_eligible_work(
     ops: &[SceneOp],
@@ -20172,6 +20432,41 @@ mod tests {
             ),
             Err(RenderRuntimeError::InvalidFont(999_999))
         ));
+
+        // Verify a glyph run referencing a rejected font (id 42) skips the broken glyph run
+        // instead of aborting the rest of the frame.
+        let mut partial_scene = CherenkovScene::new(extent);
+        partial_scene.fill_rect_with_color(
+            Rect::new(0.0, 0.0, 16.0, 16.0),
+            Rgba8 {
+                red: 30,
+                green: 140,
+                blue: 220,
+                alpha: 255,
+            },
+        );
+        partial_scene.draw_glyph_run(
+            42,
+            12.0,
+            &[crate::scene::PositionedGlyph {
+                glyph_id: 1,
+                x: 2.0,
+                y: 12.0,
+            }],
+            &[],
+            0.0,
+            0.0,
+        );
+        runtime
+            .render(
+                &partial_scene.finish_submission(),
+                &target,
+                PixelFormat::Rgba8,
+                false,
+            )
+            .expect("rejected font registration must not abort scene rendering");
+        let partial_pixels = readback_rgba8(runtime.device(), runtime.queue(), &target);
+        assert_eq!(&partial_pixels[0..4], &[30, 140, 220, 255]);
 
         // Verify the render thread remains healthy after both error paths.
         let mut recovery_scene = CherenkovScene::new(extent);
@@ -23550,7 +23845,9 @@ mod tests {
                 1.0,
             )
             .expect("render direct Rgba16F LinearDisplayP3");
-        assert_eq!(runtime.retained_layer_rasterize_count_for_test(), 6);
+        // SDR direct-eligible Picture layers stay cached in Rgba8Unorm and are
+        // composited directly to Rgba16F LinearDisplayP3 without re-rasterizing.
+        assert_eq!(runtime.retained_layer_rasterize_count_for_test(), 3);
         assert_eq!(runtime.retained_direct_blit_count_for_test(), 3);
 
         runtime.set_force_cherenkov_retained_for_test(true);
