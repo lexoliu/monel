@@ -25,10 +25,13 @@ use tokio::sync::mpsc as tokio_mpsc;
 pub const VIDEO_IMAGE_ID_BASE: u64 = 0x8000_0000_0000_0000;
 
 /// Minimum interval between time-only `MediaStateUpdate` messages (milliseconds).
-const TIME_UPDATE_THROTTLE_MS: u64 = 40;
+const TIME_UPDATE_THROTTLE_MS: u64 = 250;
 
 /// Tick cadence on the dedicated media decode/presentation thread when players exist.
-const MEDIA_TICK_INTERVAL: Duration = Duration::from_millis(16);
+const MEDIA_TICK_INTERVAL: Duration = Duration::from_millis(8);
+
+/// Maximum BGRA byte size allowed for a single uploaded video frame (64 MiB, covering 4K+).
+const MAX_VIDEO_FRAME_UPLOAD_BYTES: usize = 64 * 1024 * 1024;
 
 /// Maximum buffered ranges forwarded per IPC update.
 const MAX_IPC_BUFFERED_RANGES: usize = 64;
@@ -276,7 +279,7 @@ struct TrackedPlayer {
     _page_id: u64,
     session: MediaPlayerSession,
     last_uploaded_frame_seq: u64,
-    last_reported_frame_seq: u64,
+    last_reported_video_image_id: u64,
     last_reported_ready_state: u8,
     last_reported_paused: bool,
     last_reported_ended: bool,
@@ -286,17 +289,22 @@ struct TrackedPlayer {
     last_reported_has_audio: bool,
     last_reported_duration_ms: i64,
     last_reported_time_ms: i64,
+    last_reported_error_message: String,
     last_update_sent_at: Instant,
     has_sent_initial_update: bool,
 }
 
 impl TrackedPlayer {
     fn new(page_id: u64) -> Self {
+        Self::with_session(page_id, MediaPlayerSession::new())
+    }
+
+    fn with_session(page_id: u64, session: MediaPlayerSession) -> Self {
         Self {
             _page_id: page_id,
-            session: MediaPlayerSession::new(),
+            session,
             last_uploaded_frame_seq: 0,
-            last_reported_frame_seq: 0,
+            last_reported_video_image_id: 0,
             last_reported_ready_state: 0,
             last_reported_paused: true,
             last_reported_ended: false,
@@ -306,6 +314,7 @@ impl TrackedPlayer {
             last_reported_has_audio: false,
             last_reported_duration_ms: -1,
             last_reported_time_ms: -1,
+            last_reported_error_message: String::new(),
             last_update_sent_at: Instant::now()
                 .checked_sub(Duration::from_secs(1))
                 .unwrap_or_else(Instant::now),
@@ -318,26 +327,25 @@ impl TrackedPlayer {
         let video_image_id =
             if snap.has_video && snap.width > 0 && snap.height > 0 && snap.frame_sequence > 0 {
                 let image_id = video_image_id_for_player(player_id);
-                if snap.frame_sequence != self.last_uploaded_frame_seq {
-                    let expected = (snap.width as usize)
-                        .saturating_mul(snap.height as usize)
+                if snap.frame_sequence != self.last_uploaded_frame_seq
+                    && let Some((seq, width, height, bgra)) = self
+                        .session
+                        .take_frame_for_upload(self.last_uploaded_frame_seq)
+                {
+                    let expected = (width as usize)
+                        .saturating_mul(height as usize)
                         .saturating_mul(4);
-                    if expected > 0 && expected <= 32 * 1024 * 1024 {
-                        let mut bgra = vec![0_u8; expected];
-                        let copied = self.session.copy_current_frame_bgra(&mut bgra);
-                        if copied.copied && copied.width > 0 && copied.height > 0 {
-                            let actual = (copied.width as usize)
-                                .saturating_mul(copied.height as usize)
-                                .saturating_mul(4);
-                            bgra.truncate(actual);
-                            self.last_uploaded_frame_seq = copied.frame_sequence;
-                            out.frame_uploads.push(MediaFrameUpload {
-                                image_id,
-                                width: copied.width,
-                                height: copied.height,
-                                bgra,
-                            });
-                        }
+                    if expected > 0
+                        && expected <= MAX_VIDEO_FRAME_UPLOAD_BYTES
+                        && bgra.len() == expected
+                    {
+                        self.last_uploaded_frame_seq = seq;
+                        out.frame_uploads.push(MediaFrameUpload {
+                            image_id,
+                            width,
+                            height,
+                            bgra,
+                        });
                     }
                 }
                 if self.last_uploaded_frame_seq > 0 {
@@ -352,7 +360,7 @@ impl TrackedPlayer {
         let time_ms = finite_ms(snap.current_time_s);
         let duration_ms = finite_ms(snap.duration_s);
         let structural_change = !self.has_sent_initial_update
-            || snap.frame_sequence != self.last_reported_frame_seq
+            || video_image_id != self.last_reported_video_image_id
             || snap.ready_state != self.last_reported_ready_state
             || snap.paused != self.last_reported_paused
             || snap.ended != self.last_reported_ended
@@ -361,14 +369,14 @@ impl TrackedPlayer {
             || snap.has_video != self.last_reported_has_video
             || snap.has_audio != self.last_reported_has_audio
             || duration_ms != self.last_reported_duration_ms
-            || !snap.error_message.is_empty();
+            || snap.error_message != self.last_reported_error_message;
 
         let time_changed = time_ms != self.last_reported_time_ms
             && self.last_update_sent_at.elapsed() >= Duration::from_millis(TIME_UPDATE_THROTTLE_MS);
 
         if force_emit || structural_change || time_changed {
             self.has_sent_initial_update = true;
-            self.last_reported_frame_seq = snap.frame_sequence;
+            self.last_reported_video_image_id = video_image_id;
             self.last_reported_ready_state = snap.ready_state;
             self.last_reported_paused = snap.paused;
             self.last_reported_ended = snap.ended;
@@ -378,6 +386,8 @@ impl TrackedPlayer {
             self.last_reported_has_audio = snap.has_audio;
             self.last_reported_duration_ms = duration_ms;
             self.last_reported_time_ms = time_ms;
+            self.last_reported_error_message
+                .clone_from(&snap.error_message);
             self.last_update_sent_at = Instant::now();
 
             let buffered = collect_time_ranges(&self.session.buffered_ranges());
@@ -590,6 +600,7 @@ fn handle_worker_command(
                     MediaControlAction::Reset => {
                         player.session.reset();
                         player.last_uploaded_frame_seq = 0;
+                        player.last_reported_video_image_id = 0;
                         force_emit = true;
                     }
                     MediaControlAction::Seek { seconds } => {
@@ -664,4 +675,65 @@ fn clamp_error(msg: &str) -> String {
         end -= 1;
     }
     msg[..end].to_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use monel_gpu_process::streaming::ClockMode;
+
+    #[test]
+    fn broker_timing_constants_match_high_fps_and_ipc_throttle_contract() {
+        assert_eq!(MEDIA_TICK_INTERVAL, Duration::from_millis(8));
+        assert_eq!(TIME_UPDATE_THROTTLE_MS, 250);
+    }
+
+    #[test]
+    fn tracked_player_throttles_time_only_updates_and_emits_structural_changes() {
+        let mut player =
+            TrackedPlayer::with_session(1, MediaPlayerSession::with_clock_mode(ClockMode::Manual));
+        let player_id = 7_u64;
+
+        // First tick emits initial state update.
+        let mut out0 = MediaBrokerOutput::default();
+        player.tick_and_collect(player_id, false, &mut out0);
+        assert_eq!(out0.messages.len(), 1);
+        assert!(out0.frame_uploads.is_empty());
+
+        // Advancing manual clock within the 250ms throttle window with no structural
+        // change must NOT spam Process 2 with MediaStateUpdate messages.
+        player.session.play();
+        let mut out_play = MediaBrokerOutput::default();
+        player.tick_and_collect(player_id, false, &mut out_play);
+        assert_eq!(
+            out_play.messages.len(),
+            1,
+            "paused -> playing is a structural change"
+        );
+
+        let _ = player
+            .session
+            .advance_manual_clock(Duration::from_millis(33));
+        let mut out_mid = MediaBrokerOutput::default();
+        player.tick_and_collect(player_id, false, &mut out_mid);
+        assert!(
+            out_mid.messages.is_empty(),
+            "time-only tick within 250ms throttle must not send MediaStateUpdate"
+        );
+
+        // Once 250ms has elapsed since the previous update, time_changed fires cleanly.
+        player.last_update_sent_at = Instant::now()
+            .checked_sub(Duration::from_millis(TIME_UPDATE_THROTTLE_MS + 10))
+            .unwrap_or_else(Instant::now);
+        let _ = player
+            .session
+            .advance_manual_clock(Duration::from_millis(33));
+        let mut out_throttled = MediaBrokerOutput::default();
+        player.tick_and_collect(player_id, false, &mut out_throttled);
+        assert_eq!(
+            out_throttled.messages.len(),
+            1,
+            "time update must emit once 250ms throttle window elapses"
+        );
+    }
 }
