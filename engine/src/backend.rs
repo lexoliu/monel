@@ -9,13 +9,16 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use monel_gpu_process::scene::ColorSpace as GpuColorSpace;
+use monel_gpu_process::scene::{
+    ColorSpace as GpuColorSpace, RetainedLayerCommit, RetainedLayerContent, RetainedLayerOp,
+};
 use monel_ipc::phase2::{Gpu3dReply, Phase2EngineToHost, Phase2HostToEngine, StorageOriginKey};
 use monel_ipc::{
-    AsyncFrameReader, CrashRevocationReport, CursorKind, EngineToHost, HostToEngine, IpcEnvelope,
-    IpcError, MAX_MESSAGE_BYTES, MAX_SCALE, MAX_VIEWPORT_DIM, MODIFIER_ALT, MODIFIER_CONTROL,
-    MODIFIER_META, MODIFIER_REPEAT, MODIFIER_SHIFT, PROTOCOL_VERSION, PointerButtonKind,
-    ProtocolSession, write_frame_async_with_limit,
+    AsyncFrameReader, CrashRevocationReport, CursorKind, EngineToHost, HostToEngine,
+    ImagePixelFormat, IpcEnvelope, IpcError, LayerContentKind, LayerMutation, MAX_MESSAGE_BYTES,
+    MAX_SCALE, MAX_VIEWPORT_DIM, MODIFIER_ALT, MODIFIER_CONTROL, MODIFIER_META, MODIFIER_REPEAT,
+    MODIFIER_SHIFT, PROTOCOL_VERSION, PointerButtonKind, ProtocolSession, canvas_2d_image_id,
+    decode_packed_draw_ops, write_frame_async_with_limit,
 };
 use monel_sandbox::{
     EngineSupervisor, SandboxMode as HeelSandboxMode, TabId, TokioEngineStdin, TokioEngineStdout,
@@ -37,7 +40,8 @@ use crate::network_broker::{FetchRequestInput, NetworkBroker, NetworkBrokerConfi
 use crate::phase2_adapters::{Gpu3dBridgeAdapter, WebRtcBrokerAdapter, gpu3d_image_id_for_context};
 use crate::phase2_broker::{Phase2Broker, Phase2BrokerConfig, ZenwaveFallbackSwInterceptor};
 use crate::scene_translate::{
-    SceneResourceTable, ipc_pixel_format_to_gpu, translate_prevalidated_frame,
+    SceneResourceTable, ipc_color_space_to_gpu, ipc_pixel_format_to_gpu, ipc_sampling_to_gpu,
+    translate_frame, translate_layer_properties, translate_prevalidated_frame,
 };
 use crate::ws_broker::WebSocketBroker;
 
@@ -48,6 +52,8 @@ const DEFAULT_VIEWPORT_WIDTH: u32 = 1280;
 const DEFAULT_VIEWPORT_HEIGHT: u32 = 800;
 const DEFAULT_VIEWPORT_SCALE: f32 = 1.0;
 const DEFAULT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
+const CANVAS_2D_READBACK_TIMEOUT: Duration = Duration::from_secs(5);
+const CANVAS_2D_HEADLESS_READBACK_TIMEOUT: Duration = Duration::from_millis(250);
 const PRIMARY_PAGE_ID: u64 = 1;
 const PRIMARY_TAB_ID: TabId = TabId::new(NonZeroU64::MIN);
 
@@ -540,6 +546,7 @@ impl MonelEngineBackend for SandboxedWebCoreBackend {
             phase2_broker,
             phase2_req_tx,
             active_gpu3d_image_ids: BTreeSet::new(),
+            active_canvas2d: BTreeMap::new(),
             ws_broker,
             sink,
             shared: Arc::clone(&self.shared),
@@ -802,6 +809,7 @@ struct HostActor {
     phase2_broker: Phase2Broker,
     phase2_req_tx: mpsc::UnboundedSender<Phase2WorkerCommand>,
     active_gpu3d_image_ids: BTreeSet<u64>,
+    active_canvas2d: BTreeMap<u64, (u32, u32, ImagePixelFormat)>,
     ws_broker: WebSocketBroker,
     sink: MonelEngineSink,
     shared: Arc<Mutex<SharedState>>,
@@ -1693,8 +1701,175 @@ impl HostActor {
                 })
                 .await?;
             }
+            EngineToHost::CreateCanvas2D { .. }
+            | EngineToHost::Canvas2DCommitOps { .. }
+            | EngineToHost::Canvas2DPutPixels { .. }
+            | EngineToHost::Canvas2DReadbackRequest { .. }
+            | EngineToHost::DestroyCanvas2D { .. } => {
+                self.handle_engine_canvas2d_event(live, payload).await?;
+            }
+            EngineToHost::CommitLayerTree {
+                generation,
+                viewport_width,
+                viewport_height,
+                scale,
+                root_layers,
+                mutations,
+                ..
+            } => {
+                self.handle_commit_layer_tree(
+                    live,
+                    generation,
+                    viewport_width,
+                    viewport_height,
+                    scale,
+                    root_layers,
+                    mutations,
+                )
+                .await?;
+            }
             _ => {}
         }
+        Ok(())
+    }
+
+    async fn handle_engine_canvas2d_event(
+        &mut self,
+        live: &mut ActiveSession,
+        payload: EngineToHost,
+    ) -> Result<(), String> {
+        match payload {
+            EngineToHost::CreateCanvas2D {
+                canvas_id,
+                width,
+                height,
+                format,
+                color_space,
+                ..
+            } => {
+                let slot_id = canvas_2d_image_id(canvas_id);
+                let premultiplied = !matches!(format, ImagePixelFormat::Rgba8Unpremultiplied);
+                self.resources
+                    .register_image(slot_id, width, height, format, premultiplied);
+                self.active_canvas2d
+                    .insert(canvas_id, (width, height, format));
+                self.sink.scene_sink().create_canvas_2d(
+                    canvas_id,
+                    width,
+                    height,
+                    ipc_pixel_format_to_gpu(format),
+                    ipc_color_space_to_gpu(color_space),
+                );
+                self.sync_resource_counts();
+            }
+            EngineToHost::Canvas2DCommitOps {
+                canvas_id,
+                generation,
+                reset,
+                packed_ops,
+                op_count,
+                ..
+            } => {
+                self.handle_canvas_2d_commit_ops(
+                    canvas_id,
+                    generation,
+                    reset,
+                    &packed_ops,
+                    op_count,
+                )?;
+            }
+            EngineToHost::Canvas2DPutPixels {
+                canvas_id,
+                x,
+                y,
+                width,
+                height,
+                format,
+                premultiplied,
+                pixels,
+                ..
+            } => {
+                self.sink.scene_sink().put_canvas_2d_pixels(
+                    canvas_id,
+                    x,
+                    y,
+                    width,
+                    height,
+                    pixels,
+                    ipc_pixel_format_to_gpu(format),
+                    premultiplied,
+                );
+            }
+            EngineToHost::Canvas2DReadbackRequest {
+                page_id,
+                request_id,
+                canvas_id,
+                x,
+                y,
+                width,
+                height,
+                format,
+                unpremultiplied,
+            } => {
+                self.handle_canvas_2d_readback(
+                    live,
+                    page_id,
+                    request_id,
+                    canvas_id,
+                    x,
+                    y,
+                    width,
+                    height,
+                    format,
+                    unpremultiplied,
+                )
+                .await?;
+            }
+            EngineToHost::DestroyCanvas2D { canvas_id, .. } => {
+                self.active_canvas2d.remove(&canvas_id);
+                let slot_id = canvas_2d_image_id(canvas_id);
+                self.resources.unregister_image(slot_id);
+                self.sink.scene_sink().destroy_canvas_2d(canvas_id);
+                self.sync_resource_counts();
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn handle_canvas_2d_commit_ops(
+        &self,
+        canvas_id: u64,
+        generation: u64,
+        reset: bool,
+        packed_ops: &[u8],
+        op_count: u32,
+    ) -> Result<(), String> {
+        let Some(&(width, height, _)) = self.active_canvas2d.get(&canvas_id) else {
+            return Err(format!(
+                "Canvas2DCommitOps({canvas_id}) referenced unknown active canvas"
+            ));
+        };
+        let ops = decode_packed_draw_ops(packed_ops)
+            .map_err(|err| format!("Canvas2DCommitOps({canvas_id}) decode failed: {err}"))?;
+        if ops.len() != op_count as usize {
+            return Err(format!(
+                "Canvas2DCommitOps({canvas_id}) op_count mismatch: declared {op_count}, decoded {}",
+                ops.len()
+            ));
+        }
+        let translated = translate_frame(width, height, 1.0, &ops, &self.resources)
+            .map_err(|err| format!("Canvas2DCommitOps({canvas_id}) translation failed: {err}"))?;
+        trace!(
+            canvas_id,
+            generation,
+            reset,
+            ops = translated.summary.op_count,
+            "committing Remote 2D Canvas draw ops"
+        );
+        self.sink
+            .scene_sink()
+            .commit_canvas_2d_ops(canvas_id, translated.submission, reset);
         Ok(())
     }
 
@@ -1882,6 +2057,233 @@ impl HostActor {
         }
         self.active_frame_lease = lease_id;
         Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn handle_canvas_2d_readback(
+        &self,
+        live: &mut ActiveSession,
+        page_id: u64,
+        request_id: u64,
+        canvas_id: u64,
+        x: u32,
+        y: u32,
+        width: u32,
+        height: u32,
+        format: ImagePixelFormat,
+        unpremultiplied: bool,
+    ) -> Result<(), String> {
+        let scene_sink = self.sink.scene_sink();
+        let reply_rx = scene_sink.request_canvas_2d_readback(
+            canvas_id,
+            x,
+            y,
+            width,
+            height,
+            ipc_pixel_format_to_gpu(format),
+            unpremultiplied,
+        );
+        if scene_sink.has_attached_runtime() {
+            let flush_sink = scene_sink.clone();
+            drop(tokio::task::spawn_blocking(move || {
+                let _ = flush_sink.flush_attached_runtime();
+            }));
+        }
+
+        let timeout = if scene_sink.has_attached_runtime() || scene_sink.has_redraw_handle() {
+            CANVAS_2D_READBACK_TIMEOUT
+        } else {
+            CANVAS_2D_HEADLESS_READBACK_TIMEOUT
+        };
+
+        let expected_len = (width as usize)
+            .saturating_mul(height as usize)
+            .saturating_mul(format.bytes_per_pixel());
+        let reply = match tokio::time::timeout(timeout, reply_rx.recv()).await {
+            Ok(Ok(Ok(pixels))) if pixels.len() == expected_len => {
+                HostToEngine::Canvas2DReadbackReply {
+                    page_id,
+                    request_id,
+                    ok: true,
+                    width,
+                    height,
+                    pixels,
+                    error: String::new(),
+                }
+            }
+            Ok(Ok(Ok(pixels))) => HostToEngine::Canvas2DReadbackReply {
+                page_id,
+                request_id,
+                ok: false,
+                width: 0,
+                height: 0,
+                pixels: Vec::new(),
+                error: format!(
+                    "Remote 2D Canvas readback length mismatch: expected {expected_len}, got {}",
+                    pixels.len()
+                ),
+            },
+            Ok(Ok(Err(err))) => HostToEngine::Canvas2DReadbackReply {
+                page_id,
+                request_id,
+                ok: false,
+                width: 0,
+                height: 0,
+                pixels: Vec::new(),
+                error: if err.is_empty() {
+                    "Remote 2D Canvas readback failed".to_owned()
+                } else {
+                    err
+                },
+            },
+            Ok(Err(_)) => HostToEngine::Canvas2DReadbackReply {
+                page_id,
+                request_id,
+                ok: false,
+                width: 0,
+                height: 0,
+                pixels: Vec::new(),
+                error: "Remote 2D Canvas readback channel closed before GPU completion".to_owned(),
+            },
+            Err(_) => HostToEngine::Canvas2DReadbackReply {
+                page_id,
+                request_id,
+                ok: false,
+                width: 0,
+                height: 0,
+                pixels: Vec::new(),
+                error: format!(
+                    "Remote 2D Canvas readback timed out after {}ms waiting for GPU runtime",
+                    timeout.as_millis()
+                ),
+            },
+        };
+        live.send(reply).await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn handle_commit_layer_tree(
+        &mut self,
+        live: &mut ActiveSession,
+        generation: u64,
+        viewport_width: u32,
+        viewport_height: u32,
+        scale: f32,
+        root_layers: Vec<u64>,
+        mutations: Vec<LayerMutation>,
+    ) -> Result<(), String> {
+        let mut translated_mutations = Vec::with_capacity(mutations.len());
+        for mutation in mutations {
+            translated_mutations.push(self.translate_layer_mutation(mutation)?);
+        }
+
+        trace!(
+            generation,
+            viewport_width,
+            viewport_height,
+            scale,
+            root_count = root_layers.len(),
+            mutation_count = translated_mutations.len(),
+            "submitting retained layer tree commit to MonelEngineSink"
+        );
+        self.sink.scene_sink().submit_retained_layer_commit(
+            generation,
+            RetainedLayerCommit {
+                viewport_width,
+                viewport_height,
+                scale,
+                root_layers,
+                mutations: translated_mutations,
+            },
+        );
+
+        // Release any prior flat-frame lease when transitioning to retained layers.
+        if let Some(prev_lease) = self.active_frame_lease.take() {
+            live.send(HostToEngine::ReleaseLease {
+                lease_id: prev_lease,
+            })
+            .await?;
+            self.sync_lease_count(&live.session);
+        }
+        Ok(())
+    }
+
+    fn translate_layer_mutation(&self, mutation: LayerMutation) -> Result<RetainedLayerOp, String> {
+        match mutation {
+            LayerMutation::Create {
+                layer_id,
+                parent_id,
+                properties,
+            } => Ok(RetainedLayerOp::Create {
+                layer_id,
+                parent_id,
+                properties: translate_layer_properties(&properties),
+            }),
+            LayerMutation::SetChildren {
+                parent_id,
+                children,
+            } => Ok(RetainedLayerOp::SetChildren {
+                parent_id,
+                children,
+            }),
+            LayerMutation::UpdateProperties {
+                layer_id,
+                properties,
+            } => Ok(RetainedLayerOp::UpdateProperties {
+                layer_id,
+                properties: translate_layer_properties(&properties),
+            }),
+            LayerMutation::UpdateContent { layer_id, content } => {
+                let gpu_content = match content {
+                    LayerContentKind::None => RetainedLayerContent::None,
+                    LayerContentKind::PicturePacked {
+                        packed_ops,
+                        op_count,
+                        content_size,
+                    } => {
+                        let ops = decode_packed_draw_ops(&packed_ops).map_err(|err| {
+                            format!(
+                                "CommitLayerTree(layer={layer_id}) packed_ops decode failed: {err}"
+                            )
+                        })?;
+                        if ops.len() != op_count as usize {
+                            return Err(format!(
+                                "CommitLayerTree(layer={layer_id}) op_count mismatch: declared {op_count}, decoded {}",
+                                ops.len()
+                            ));
+                        }
+                        let translated = translate_frame(
+                            content_size[0],
+                            content_size[1],
+                            1.0,
+                            &ops,
+                            &self.resources,
+                        )
+                        .map_err(|err| {
+                            format!("CommitLayerTree(layer={layer_id}) translation failed: {err}")
+                        })?;
+                        RetainedLayerContent::Picture {
+                            submission: Arc::new(translated.submission),
+                            content_size,
+                        }
+                    }
+                    LayerContentKind::ExternalSlot {
+                        image_id,
+                        src_size,
+                        sampling,
+                    } => RetainedLayerContent::ExternalSlot {
+                        image_id,
+                        src_size,
+                        sampling: ipc_sampling_to_gpu(sampling),
+                    },
+                };
+                Ok(RetainedLayerOp::UpdateContent {
+                    layer_id,
+                    content: gpu_content,
+                })
+            }
+            LayerMutation::Destroy { layer_id } => Ok(RetainedLayerOp::Destroy { layer_id }),
+        }
     }
 
     async fn handle_media_broker_event(
@@ -2141,12 +2543,20 @@ impl HostActor {
     }
 
     fn clear_registered_resources(&mut self) {
+        let canvas_ids: Vec<u64> = self.active_canvas2d.keys().copied().collect();
+        self.active_canvas2d.clear();
+        for canvas_id in canvas_ids {
+            self.resources
+                .unregister_image(canvas_2d_image_id(canvas_id));
+            self.sink.scene_sink().destroy_canvas_2d(canvas_id);
+        }
         for font_id in self.resources.font_ids() {
             self.sink.scene_sink().unregister_font(font_id);
         }
         for image_id in self.resources.image_ids() {
             self.sink.scene_sink().unregister_cached_image(image_id);
         }
+        self.sink.scene_sink().clear_retained_layers();
         self.resources.clear();
         self.sync_resource_counts();
     }

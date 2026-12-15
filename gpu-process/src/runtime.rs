@@ -50,6 +50,11 @@ use crate::{
     },
 };
 
+pub use crate::scene::{
+    InterpolationQuality, RetainedLayerCommit, RetainedLayerContent, RetainedLayerOp,
+    RetainedLayerProps,
+};
+
 /// Failure to initialize or execute the production Cherenkov GPU renderer.
 #[derive(Debug, Error)]
 pub enum RenderRuntimeError {
@@ -330,6 +335,61 @@ enum RenderCommand {
         target_size: RenderSize,
         target_format: PixelFormat,
         reply: mpsc::Sender<Result<(), RenderRuntimeError>>,
+    },
+    CreateCanvas2D {
+        canvas_id: u64,
+        width: u32,
+        height: u32,
+        format: PixelFormat,
+        color_space: ColorSpace,
+        reply: mpsc::Sender<Result<(), RenderRuntimeError>>,
+    },
+    CommitCanvas2DOps {
+        canvas_id: u64,
+        submission: SceneSubmission,
+        reset: bool,
+        reply: mpsc::Sender<Result<(), RenderRuntimeError>>,
+    },
+    PutCanvas2DPixels {
+        canvas_id: u64,
+        x: u32,
+        y: u32,
+        width: u32,
+        height: u32,
+        pixels: Vec<u8>,
+        format: PixelFormat,
+        premultiplied: bool,
+        reply: mpsc::Sender<Result<(), RenderRuntimeError>>,
+    },
+    ReadbackCanvas2D {
+        canvas_id: u64,
+        x: u32,
+        y: u32,
+        width: u32,
+        height: u32,
+        format: PixelFormat,
+        unpremultiplied: bool,
+        reply: mpsc::Sender<Result<Vec<u8>, RenderRuntimeError>>,
+    },
+    DestroyCanvas2D {
+        canvas_id: u64,
+    },
+    ApplyRetainedLayerCommit {
+        commit: RetainedLayerCommit,
+        reply: mpsc::Sender<Result<(), RenderRuntimeError>>,
+    },
+    RenderRetainedLayers {
+        target_texture: wgpu::Texture,
+        target_size: RenderSize,
+        target_format: PixelFormat,
+        output_space: ColorSpace,
+        scale: f32,
+        reply: mpsc::Sender<Result<(), RenderRuntimeError>>,
+    },
+    ClearRetainedLayers,
+    #[cfg(test)]
+    GetRetainedRasterizeCountForTest {
+        reply: mpsc::Sender<u64>,
     },
     Shutdown,
 }
@@ -879,6 +939,199 @@ impl RenderRuntime {
             max_entries,
             max_bytes,
         });
+    }
+
+    /// Allocates a persistent GPU `PageTexture` for Remote 2D Canvas `canvas_id`
+    /// and binds its disjoint GPU slot (`0x2000_0000_0000_0000 | canvas_id`) so
+    /// scenes sample it directly on GPU with zero CPU readback.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RenderRuntimeError`] if dimensions are invalid or the render
+    /// thread has stopped.
+    pub fn create_canvas_2d(
+        &self,
+        canvas_id: u64,
+        width: u32,
+        height: u32,
+        format: PixelFormat,
+        color_space: ColorSpace,
+    ) -> Result<(), RenderRuntimeError> {
+        let (reply_tx, reply_rx) = mpsc::channel();
+        self.send_command(RenderCommand::CreateCanvas2D {
+            canvas_id,
+            width,
+            height,
+            format,
+            color_space,
+            reply: reply_tx,
+        })?;
+        reply_rx
+            .recv()
+            .map_err(|_| RenderRuntimeError::RenderThreadStopped)?
+    }
+
+    /// Executes a translated `SceneSubmission` onto Remote 2D Canvas `canvas_id`,
+    /// preserving prior canvas pixels when `reset` is `false`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RenderRuntimeError`] if `canvas_id` is unknown or rendering fails.
+    pub fn commit_canvas_2d_ops(
+        &self,
+        canvas_id: u64,
+        submission: &SceneSubmission,
+        reset: bool,
+    ) -> Result<(), RenderRuntimeError> {
+        let (reply_tx, reply_rx) = mpsc::channel();
+        self.send_command(RenderCommand::CommitCanvas2DOps {
+            canvas_id,
+            submission: submission.clone(),
+            reset,
+            reply: reply_tx,
+        })?;
+        reply_rx
+            .recv()
+            .map_err(|_| RenderRuntimeError::RenderThreadStopped)?
+    }
+
+    /// Uploads a sub-rectangle of pixels directly into Remote 2D Canvas `canvas_id`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RenderRuntimeError`] if `canvas_id` is unknown, the rectangle is
+    /// out of bounds, or the pixel length mismatches.
+    #[allow(clippy::too_many_arguments)]
+    pub fn put_canvas_2d_pixels(
+        &self,
+        canvas_id: u64,
+        x: u32,
+        y: u32,
+        width: u32,
+        height: u32,
+        pixels: Vec<u8>,
+        format: PixelFormat,
+        premultiplied: bool,
+    ) -> Result<(), RenderRuntimeError> {
+        let (reply_tx, reply_rx) = mpsc::channel();
+        self.send_command(RenderCommand::PutCanvas2DPixels {
+            canvas_id,
+            x,
+            y,
+            width,
+            height,
+            pixels,
+            format,
+            premultiplied,
+            reply: reply_tx,
+        })?;
+        reply_rx
+            .recv()
+            .map_err(|_| RenderRuntimeError::RenderThreadStopped)?
+    }
+
+    /// Performs a synchronous GPU staging readback of `[x..x+width, y..y+height]`
+    /// from Remote 2D Canvas `canvas_id` (used only for `getImageData` / `toDataURL`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RenderRuntimeError`] if `canvas_id` is unknown, the rectangle is
+    /// out of bounds, or GPU readback fails.
+    #[allow(clippy::too_many_arguments)]
+    pub fn readback_canvas_2d(
+        &self,
+        canvas_id: u64,
+        x: u32,
+        y: u32,
+        width: u32,
+        height: u32,
+        format: PixelFormat,
+        unpremultiplied: bool,
+    ) -> Result<Vec<u8>, RenderRuntimeError> {
+        let (reply_tx, reply_rx) = mpsc::channel();
+        self.send_command(RenderCommand::ReadbackCanvas2D {
+            canvas_id,
+            x,
+            y,
+            width,
+            height,
+            format,
+            unpremultiplied,
+            reply: reply_tx,
+        })?;
+        reply_rx
+            .recv()
+            .map_err(|_| RenderRuntimeError::RenderThreadStopped)?
+    }
+
+    /// Destroys Remote 2D Canvas `canvas_id` and unregisters its GPU image slot.
+    pub fn destroy_canvas_2d(&self, canvas_id: u64) {
+        let image_id = canvas_2d_image_id(canvas_id);
+        if let Ok(mut ids) = self.cached_image_ids.lock() {
+            ids.remove(&image_id);
+        }
+        let _ = self.send_command(RenderCommand::DestroyCanvas2D { canvas_id });
+    }
+
+    /// Applies an atomic [`RetainedLayerCommit`] to the worker-owned retained
+    /// layer tree without re-rasterizing clean layers.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RenderRuntimeError`] if the render thread has stopped.
+    pub fn apply_retained_layer_commit(
+        &self,
+        commit: &RetainedLayerCommit,
+    ) -> Result<(), RenderRuntimeError> {
+        let (reply_tx, reply_rx) = mpsc::channel();
+        self.send_command(RenderCommand::ApplyRetainedLayerCommit {
+            commit: commit.clone(),
+            reply: reply_tx,
+        })?;
+        reply_rx
+            .recv()
+            .map_err(|_| RenderRuntimeError::RenderThreadStopped)?
+    }
+
+    /// Lazily rasterizes dirty retained `Picture` layers and composites the full
+    /// retained layer tree (including `ExternalSlot` video/canvas/3D textures)
+    /// onto `target`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RenderRuntimeError`] if rasterization or compositing fails.
+    pub fn render_retained_layers(
+        &self,
+        target: &PageTexture,
+        format: PixelFormat,
+        color_space: ColorSpace,
+        scale: f32,
+    ) -> Result<(), RenderRuntimeError> {
+        let (reply_tx, reply_rx) = mpsc::channel();
+        self.send_command(RenderCommand::RenderRetainedLayers {
+            target_texture: target.texture().clone(),
+            target_size: target.size(),
+            target_format: format,
+            output_space: color_space,
+            scale,
+            reply: reply_tx,
+        })?;
+        reply_rx
+            .recv()
+            .map_err(|_| RenderRuntimeError::RenderThreadStopped)?
+    }
+
+    /// Clears all retained compositor layers and releases their cached GPU textures.
+    pub fn clear_retained_layers(&self) {
+        let _ = self.send_command(RenderCommand::ClearRetainedLayers);
+    }
+
+    #[cfg(test)]
+    fn retained_layer_rasterize_count_for_test(&self) -> u64 {
+        let (reply_tx, reply_rx) = mpsc::channel();
+        self.send_command(RenderCommand::GetRetainedRasterizeCountForTest { reply: reply_tx })
+            .expect("send GetRetainedRasterizeCountForTest");
+        reply_rx.recv().expect("receive rasterize count")
     }
 
     /// Evicts any cached GPU texture and bind groups associated with a
@@ -1811,6 +2064,12 @@ const CACHED_IMAGE_MAX_BYTES: usize = 512 * 1024 * 1024;
 const CACHED_IMAGE_MAX_SINGLE_BYTES: usize = 64 * 1024 * 1024;
 const CACHED_IMAGE_EVICTED_HISTORY_LIMIT: usize = 65_536;
 const VIDEO_IMAGE_ID_MASK: u64 = 0x8000_0000_0000_0000;
+const CANVAS_2D_IMAGE_ID_BASE: u64 = 0x2000_0000_0000_0000;
+const CANVAS_2D_SLOT_MASK: u64 = 0x0FFF_FFFF_FFFF_FFFF;
+
+const fn canvas_2d_image_id(canvas_id: u64) -> u64 {
+    CANVAS_2D_IMAGE_ID_BASE | (canvas_id & CANVAS_2D_SLOT_MASK)
+}
 
 struct CachedImageBlit {
     width: u32,
@@ -1844,10 +2103,19 @@ impl CachedImageBlit {
     }
 }
 
+enum CachedImageBacking {
+    CpuImage(Image<CherenkovRgba8>),
+    GpuTexture {
+        texture: wgpu::Texture,
+        source_kind: u32,
+    },
+}
+
 struct CachedImageEntry {
-    image: Image<CherenkovRgba8>,
+    backing: CachedImageBacking,
     bytes: usize,
     blit: Option<CachedImageBlit>,
+    pinned: bool,
 }
 
 struct CachedImageCache {
@@ -1918,27 +2186,92 @@ impl CachedImageCache {
     }
 
     fn pop_lru_eviction_candidate(&mut self) -> Option<u64> {
-        // Protect active video frame slots (`0x8000...`) from LRU eviction while
-        // any non-video entry remains in the cache.
+        // Protect pinned GPU textures (e.g. Remote 2D Canvas) and active video
+        // slots (`0x8000...`) from LRU eviction while any regular entry remains.
+        if let Some(pos) = self.order.iter().position(|id| {
+            (*id & VIDEO_IMAGE_ID_MASK) == 0 && !self.entries.get(id).is_some_and(|e| e.pinned)
+        }) {
+            return self.order.remove(pos);
+        }
         if let Some(pos) = self
             .order
             .iter()
-            .position(|id| (*id & VIDEO_IMAGE_ID_MASK) == 0)
+            .position(|id| !self.entries.get(id).is_some_and(|e| e.pinned))
         {
-            self.order.remove(pos)
-        } else {
-            self.order.pop_front()
+            return self.order.remove(pos);
         }
+        None
+    }
+
+    fn contains(&self, image_id: u64) -> bool {
+        self.entries.contains_key(&image_id)
+    }
+
+    fn is_gpu_texture(&self, image_id: u64) -> bool {
+        matches!(
+            self.entries.get(&image_id).map(|entry| &entry.backing),
+            Some(CachedImageBacking::GpuTexture { .. })
+        )
     }
 
     fn get_id(&self, image_id: u64) -> Option<ImageId> {
-        self.entries.get(&image_id).map(|entry| entry.image.id())
+        match self.entries.get(&image_id).map(|entry| &entry.backing) {
+            Some(CachedImageBacking::CpuImage(image)) => Some(image.id()),
+            _ => None,
+        }
+    }
+
+    fn get_gpu_texture(&self, image_id: u64) -> Option<(&wgpu::Texture, u32)> {
+        match self.entries.get(&image_id).map(|entry| &entry.backing) {
+            Some(CachedImageBacking::GpuTexture {
+                texture,
+                source_kind,
+            }) => Some((texture, *source_kind)),
+            _ => None,
+        }
     }
 
     fn get_blit(&self, image_id: u64) -> Option<&CachedImageBlit> {
         self.entries
             .get(&image_id)
             .and_then(|entry| entry.blit.as_ref())
+    }
+
+    fn register_gpu_texture(
+        &mut self,
+        device: &wgpu::Device,
+        blitter: &ExternalImageBlitter,
+        image_id: u64,
+        texture: wgpu::Texture,
+        format: PixelFormat,
+        color_space: ColorSpace,
+    ) {
+        self.remove(image_id);
+        let source_kind = source_kind_for_preserved(format, color_space);
+        let blit = matches!(
+            (format, color_space),
+            (
+                PixelFormat::Rgba8 | PixelFormat::Bgra8 | PixelFormat::Bgrx8,
+                ColorSpace::Srgb
+            )
+        )
+        .then(|| blitter.create_blit_resource_for_texture(device, texture.clone()));
+        self.entries.insert(
+            image_id,
+            CachedImageEntry {
+                backing: CachedImageBacking::GpuTexture {
+                    texture,
+                    source_kind,
+                },
+                bytes: 0,
+                blit,
+                pinned: true,
+            },
+        );
+        self.order.push_back(image_id);
+        if let Ok(mut guard) = self.shared_ids.lock() {
+            guard.insert(image_id);
+        }
     }
 
     fn touch(&mut self, image_id: u64) {
@@ -2020,7 +2353,7 @@ impl CachedImageCache {
                 self.remove(image_id);
                 return Ok(false);
             };
-            existing.image = image;
+            existing.backing = CachedImageBacking::CpuImage(image);
             self.clear_evicted(image_id);
             self.touch(image_id);
             return Ok(true);
@@ -2061,9 +2394,10 @@ impl CachedImageCache {
         self.entries.insert(
             image_id,
             CachedImageEntry {
-                image,
+                backing: CachedImageBacking::CpuImage(image),
                 bytes: byte_len,
                 blit,
+                pinned: false,
             },
         );
         self.order.push_back(image_id);
@@ -2207,12 +2541,118 @@ struct BatchedCherenkovItem {
     pure_vector: bool,
 }
 
+struct Canvas2DSlot {
+    image_id: u64,
+    texture: PageTexture,
+    format: PixelFormat,
+    color_space: ColorSpace,
+    has_rendered: bool,
+}
+
+struct RetainedLayerNode {
+    properties: RetainedLayerProps,
+    children: Vec<u64>,
+    content: RetainedLayerContent,
+    content_dirty: bool,
+    cached_texture: Option<PageTexture>,
+    cached_size: Option<(u32, u32)>,
+}
+
+#[derive(Default)]
+struct RetainedLayerTree {
+    viewport_width: u32,
+    viewport_height: u32,
+    scale: f32,
+    root_layers: Vec<u64>,
+    nodes: HashMap<u64, RetainedLayerNode>,
+}
+
+impl RetainedLayerTree {
+    fn clear(&mut self) {
+        self.root_layers.clear();
+        self.nodes.clear();
+    }
+
+    fn apply_commit(&mut self, commit: RetainedLayerCommit) {
+        self.viewport_width = commit.viewport_width;
+        self.viewport_height = commit.viewport_height;
+        self.scale = commit.scale;
+        self.root_layers = commit.root_layers;
+
+        for op in commit.mutations {
+            match op {
+                RetainedLayerOp::Create {
+                    layer_id,
+                    parent_id,
+                    properties,
+                } => {
+                    self.nodes.insert(
+                        layer_id,
+                        RetainedLayerNode {
+                            properties,
+                            children: Vec::new(),
+                            content: RetainedLayerContent::None,
+                            content_dirty: false,
+                            cached_texture: None,
+                            cached_size: None,
+                        },
+                    );
+                    if let Some(pid) = parent_id
+                        && let Some(parent) = self.nodes.get_mut(&pid)
+                        && !parent.children.contains(&layer_id)
+                    {
+                        parent.children.push(layer_id);
+                    }
+                }
+                RetainedLayerOp::SetChildren {
+                    parent_id,
+                    children,
+                } => {
+                    if let Some(parent) = self.nodes.get_mut(&parent_id) {
+                        parent.children = children;
+                    }
+                }
+                RetainedLayerOp::UpdateProperties {
+                    layer_id,
+                    properties,
+                } => {
+                    // Updating transform/scroll/opacity/clip never invalidates cached rasterized content.
+                    if let Some(node) = self.nodes.get_mut(&layer_id) {
+                        node.properties = properties;
+                    }
+                }
+                RetainedLayerOp::UpdateContent { layer_id, content } => {
+                    if let Some(node) = self.nodes.get_mut(&layer_id) {
+                        let is_picture = matches!(content, RetainedLayerContent::Picture { .. });
+                        node.content = content;
+                        node.content_dirty = is_picture;
+                        if !is_picture {
+                            node.cached_texture = None;
+                            node.cached_size = None;
+                        }
+                    }
+                }
+                RetainedLayerOp::Destroy { layer_id } => {
+                    self.nodes.remove(&layer_id);
+                    self.root_layers.retain(|id| *id != layer_id);
+                    for node in self.nodes.values_mut() {
+                        node.children.retain(|id| *id != layer_id);
+                    }
+                }
+            }
+        }
+    }
+}
+
 struct RenderWorker {
     shared: SharedDevice,
     engine: Engine<Gpu>,
     presenter: Presenter,
     fonts: HashMap<u64, Font>,
     cached_images: CachedImageCache,
+    canvas_slots: HashMap<u64, Canvas2DSlot>,
+    retained_layers: RetainedLayerTree,
+    retained_rasterize_count: u64,
     blur_filters: HashMap<u32, Filter>,
     primary_surfaces: SurfaceCache,
     scratch_surfaces: SurfaceCache,
@@ -2332,6 +2772,9 @@ impl RenderWorker {
             presenter,
             fonts: HashMap::new(),
             cached_images: CachedImageCache::new(cached_image_ids),
+            canvas_slots: HashMap::new(),
+            retained_layers: RetainedLayerTree::default(),
+            retained_rasterize_count: 0,
             blur_filters: HashMap::new(),
             primary_surfaces: SurfaceCache::new(PRIMARY_SURFACE_CACHE_CAPACITY),
             scratch_surfaces: SurfaceCache::new(SCRATCH_SURFACE_CACHE_CAPACITY),
@@ -2677,6 +3120,102 @@ impl RenderWorker {
                         self.convert_to_luminance_mask(&target_texture, target_size, target_format);
                     let _ = reply.send(result);
                 }
+                RenderCommand::CreateCanvas2D {
+                    canvas_id,
+                    width,
+                    height,
+                    format,
+                    color_space,
+                    reply,
+                } => {
+                    let result =
+                        self.handle_create_canvas_2d(canvas_id, width, height, format, color_space);
+                    let _ = reply.send(result);
+                }
+                RenderCommand::CommitCanvas2DOps {
+                    canvas_id,
+                    submission,
+                    reset,
+                    reply,
+                } => {
+                    let result = self.handle_commit_canvas_2d_ops(canvas_id, &submission, reset);
+                    let _ = reply.send(result);
+                }
+                RenderCommand::PutCanvas2DPixels {
+                    canvas_id,
+                    x,
+                    y,
+                    width,
+                    height,
+                    pixels,
+                    format,
+                    premultiplied,
+                    reply,
+                } => {
+                    let result = self.handle_put_canvas_2d_pixels(
+                        canvas_id,
+                        x,
+                        y,
+                        width,
+                        height,
+                        pixels,
+                        format,
+                        premultiplied,
+                    );
+                    let _ = reply.send(result);
+                }
+                RenderCommand::ReadbackCanvas2D {
+                    canvas_id,
+                    x,
+                    y,
+                    width,
+                    height,
+                    format,
+                    unpremultiplied,
+                    reply,
+                } => {
+                    let result = self.handle_readback_canvas_2d(
+                        canvas_id,
+                        x,
+                        y,
+                        width,
+                        height,
+                        format,
+                        unpremultiplied,
+                    );
+                    let _ = reply.send(result);
+                }
+                RenderCommand::DestroyCanvas2D { canvas_id } => {
+                    self.handle_destroy_canvas_2d(canvas_id);
+                }
+                RenderCommand::ApplyRetainedLayerCommit { commit, reply } => {
+                    self.retained_layers.apply_commit(commit);
+                    let _ = reply.send(Ok(()));
+                }
+                RenderCommand::RenderRetainedLayers {
+                    target_texture,
+                    target_size,
+                    target_format,
+                    output_space,
+                    scale,
+                    reply,
+                } => {
+                    let result = self.handle_render_retained_layers(
+                        &target_texture,
+                        target_size,
+                        target_format,
+                        output_space,
+                        scale,
+                    );
+                    let _ = reply.send(result);
+                }
+                RenderCommand::ClearRetainedLayers => {
+                    self.retained_layers.clear();
+                }
+                #[cfg(test)]
+                RenderCommand::GetRetainedRasterizeCountForTest { reply } => {
+                    let _ = reply.send(self.retained_rasterize_count);
+                }
                 RenderCommand::Shutdown => break,
             }
         }
@@ -2897,7 +3436,8 @@ impl RenderWorker {
                 };
                 let effective_ops = stripped_ops.as_deref().unwrap_or(base_ops);
                 if !program_needs_multipass(effective_ops, &[], Affine::IDENTITY) {
-                    let pure_vector = is_pure_vector_slice(effective_ops);
+                    let pure_vector = is_pure_vector_slice(effective_ops)
+                        && !contains_gpu_cached_image_slice(effective_ops, &self.cached_images);
                     let present_mode = if effective_preserve {
                         match &overwrite {
                             ProgramOverwrite::LeadingFullClear
@@ -3312,9 +3852,603 @@ impl RenderWorker {
         self.scratch_surfaces.clear();
         self.fonts.clear();
         self.cached_images.clear();
+        self.canvas_slots.clear();
+        self.retained_layers.clear();
         self.blur_filters.clear();
         self.external_blitter.clear_cache();
         self.engine.shutdown_and_join();
+    }
+
+    fn clear_texture_transparent(&self, texture: &wgpu::Texture) {
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let mut encoder =
+            self.shared
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("Monel clear Canvas2D transparent"),
+                });
+        {
+            let _pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("Monel clear Canvas2D pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+        }
+        self.shared.queue.submit([encoder.finish()]);
+    }
+
+    fn handle_create_canvas_2d(
+        &mut self,
+        canvas_id: u64,
+        width: u32,
+        height: u32,
+        format: PixelFormat,
+        color_space: ColorSpace,
+    ) -> Result<(), RenderRuntimeError> {
+        if canvas_id == 0 || width == 0 || height == 0 {
+            return Err(RenderRuntimeError::ExternalImage(
+                "CreateCanvas2D requires nonzero canvas_id, width, and height".into(),
+            ));
+        }
+        let max_dim = self
+            .shared
+            .device
+            .limits()
+            .max_texture_dimension_2d
+            .min(8192);
+        if width > max_dim || height > max_dim {
+            return Err(RenderRuntimeError::ExternalImage(format!(
+                "CreateCanvas2D dimensions {width}x{height} exceed GPU limit {max_dim}"
+            )));
+        }
+        let bpp: u64 = if matches!(format, PixelFormat::Rgba16F) {
+            8
+        } else {
+            4
+        };
+        let byte_size = u64::from(width)
+            .checked_mul(u64::from(height))
+            .and_then(|px| px.checked_mul(bpp))
+            .ok_or_else(|| RenderRuntimeError::ExternalImage("Canvas2D size overflow".into()))?;
+        if byte_size > CACHED_IMAGE_MAX_SINGLE_BYTES as u64 {
+            return Err(RenderRuntimeError::ExternalImage(format!(
+                "CreateCanvas2D byte size {byte_size} exceeds {CACHED_IMAGE_MAX_SINGLE_BYTES}"
+            )));
+        }
+        let size = RenderSize {
+            width: NonZeroU32::new(width).expect("checked nonzero width"),
+            height: NonZeroU32::new(height).expect("checked nonzero height"),
+        };
+        let (wgpu_format, slot_format) = if matches!(format, PixelFormat::Rgba16F) {
+            (wgpu::TextureFormat::Rgba16Float, PixelFormat::Rgba16F)
+        } else {
+            (wgpu::TextureFormat::Rgba8Unorm, PixelFormat::Rgba8)
+        };
+        let texture = PageTexture::new_with_format(
+            &self.shared.device,
+            size,
+            Some("Monel remote Canvas2D"),
+            wgpu_format,
+        );
+        self.clear_texture_transparent(texture.texture());
+        let image_id = canvas_2d_image_id(canvas_id);
+        self.cached_images.register_gpu_texture(
+            &self.shared.device,
+            &self.external_blitter,
+            image_id,
+            texture.texture().clone(),
+            slot_format,
+            color_space,
+        );
+        self.canvas_slots.insert(
+            canvas_id,
+            Canvas2DSlot {
+                image_id,
+                texture,
+                format: slot_format,
+                color_space,
+                has_rendered: false,
+            },
+        );
+        Ok(())
+    }
+
+    fn handle_commit_canvas_2d_ops(
+        &mut self,
+        canvas_id: u64,
+        submission: &SceneSubmission,
+        reset: bool,
+    ) -> Result<(), RenderRuntimeError> {
+        let (target_texture, target_size, target_format, output_space, preserve_contents) = {
+            let slot = self.canvas_slots.get(&canvas_id).ok_or_else(|| {
+                RenderRuntimeError::ExternalImage(format!("unknown Canvas2D id {canvas_id}"))
+            })?;
+            (
+                slot.texture.texture().clone(),
+                slot.texture.size(),
+                slot.format,
+                slot.color_space,
+                !reset && slot.has_rendered,
+            )
+        };
+        self.render_submission(
+            submission,
+            &target_texture,
+            target_size,
+            target_format,
+            output_space,
+            1.0,
+            preserve_contents,
+            false,
+        )?;
+        if let Some(slot) = self.canvas_slots.get_mut(&canvas_id) {
+            slot.has_rendered = true;
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn handle_put_canvas_2d_pixels(
+        &mut self,
+        canvas_id: u64,
+        x: u32,
+        y: u32,
+        width: u32,
+        height: u32,
+        mut pixels: Vec<u8>,
+        format: PixelFormat,
+        premultiplied: bool,
+    ) -> Result<(), RenderRuntimeError> {
+        let slot = self.canvas_slots.get_mut(&canvas_id).ok_or_else(|| {
+            RenderRuntimeError::ExternalImage(format!("unknown Canvas2D id {canvas_id}"))
+        })?;
+        let slot_w = slot.texture.size().width.get();
+        let slot_h = slot.texture.size().height.get();
+        if width == 0
+            || height == 0
+            || x.checked_add(width).is_none_or(|end| end > slot_w)
+            || y.checked_add(height).is_none_or(|end| end > slot_h)
+        {
+            return Err(RenderRuntimeError::ExternalImage(format!(
+                "PutCanvas2DPixels rect ({x},{y},{width}x{height}) out of bounds for {slot_w}x{slot_h}"
+            )));
+        }
+        if matches!(slot.format, PixelFormat::Rgba16F) {
+            return Err(RenderRuntimeError::ExternalImage(
+                "PutCanvas2DPixels does not support Rgba16F targets directly".into(),
+            ));
+        }
+        let expected_len = (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|px| px.checked_mul(4))
+            .ok_or_else(|| RenderRuntimeError::ExternalImage("pixel length overflow".into()))?;
+        if pixels.len() != expected_len {
+            return Err(RenderRuntimeError::ExternalImage(format!(
+                "PutCanvas2DPixels expected {expected_len} bytes, got {}",
+                pixels.len()
+            )));
+        }
+        convert_to_premul_rgba8_in_place(&mut pixels, format, premultiplied)?;
+        self.shared.queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: slot.texture.texture(),
+                mip_level: 0,
+                origin: wgpu::Origin3d { x, y, z: 0 },
+                aspect: wgpu::TextureAspect::All,
+            },
+            &pixels,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(width * 4),
+                rows_per_image: Some(height),
+            },
+            wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+        );
+        slot.has_rendered = true;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn handle_readback_canvas_2d(
+        &mut self,
+        canvas_id: u64,
+        x: u32,
+        y: u32,
+        width: u32,
+        height: u32,
+        format: PixelFormat,
+        unpremultiplied: bool,
+    ) -> Result<Vec<u8>, RenderRuntimeError> {
+        let slot = self.canvas_slots.get(&canvas_id).ok_or_else(|| {
+            RenderRuntimeError::ExternalImage(format!("unknown Canvas2D id {canvas_id}"))
+        })?;
+        let slot_w = slot.texture.size().width.get();
+        let slot_h = slot.texture.size().height.get();
+        if width == 0
+            || height == 0
+            || x.checked_add(width).is_none_or(|end| end > slot_w)
+            || y.checked_add(height).is_none_or(|end| end > slot_h)
+        {
+            return Err(RenderRuntimeError::ExternalImage(format!(
+                "ReadbackCanvas2D rect ({x},{y},{width}x{height}) out of bounds for {slot_w}x{slot_h}"
+            )));
+        }
+        if matches!(slot.format, PixelFormat::Rgba16F) {
+            return Err(RenderRuntimeError::ExternalImage(
+                "ReadbackCanvas2D expects 8-bit Canvas2D target".into(),
+            ));
+        }
+        let unpadded_bpr = width * 4;
+        let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+        let padded_bpr = unpadded_bpr.div_ceil(align) * align;
+        let buffer_size = u64::from(padded_bpr) * u64::from(height);
+        let staging = self.shared.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("Monel Canvas2D readback staging"),
+            size: buffer_size,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut encoder =
+            self.shared
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("Monel Canvas2D readback encoder"),
+                });
+        encoder.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture: slot.texture.texture(),
+                mip_level: 0,
+                origin: wgpu::Origin3d { x, y, z: 0 },
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &staging,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(padded_bpr),
+                    rows_per_image: Some(height),
+                },
+            },
+            wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+        );
+        self.shared.queue.submit([encoder.finish()]);
+
+        let slice = staging.slice(..);
+        let (tx, rx) = mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |res| {
+            let _ = tx.send(res);
+        });
+        self.shared
+            .device
+            .poll(wgpu::PollType::wait_indefinitely())?;
+        rx.recv()
+            .map_err(|_| RenderRuntimeError::ExternalImage("Canvas2D map callback dropped".into()))?
+            .map_err(|err| {
+                RenderRuntimeError::ExternalImage(format!("Canvas2D staging map failed: {err}"))
+            })?;
+
+        let mapped = slice.get_mapped_range().map_err(|err| {
+            RenderRuntimeError::ExternalImage(format!("Canvas2D mapped range failed: {err}"))
+        })?;
+        let mut out = Vec::with_capacity((unpadded_bpr as usize) * (height as usize));
+        for row in 0..height as usize {
+            let start = row * (padded_bpr as usize);
+            out.extend_from_slice(&mapped[start..start + (unpadded_bpr as usize)]);
+        }
+        drop(mapped);
+        staging.unmap();
+
+        convert_from_premul_rgba8_in_place(&mut out, format, unpremultiplied)?;
+        Ok(out)
+    }
+
+    fn handle_destroy_canvas_2d(&mut self, canvas_id: u64) {
+        if let Some(slot) = self.canvas_slots.remove(&canvas_id) {
+            self.cached_images.remove(slot.image_id);
+        } else {
+            self.cached_images.remove(canvas_2d_image_id(canvas_id));
+        }
+    }
+
+    fn collect_retained_layer_blur_map(
+        &mut self,
+        storage_space: BlendSpace,
+    ) -> HashMap<u32, FilterId> {
+        let mut blur_sigmas = Vec::new();
+        for node in self.retained_layers.nodes.values() {
+            if let Some(sigma) = node.properties.blur_sigma
+                && sigma.is_finite()
+                && sigma > 0.0
+            {
+                blur_sigmas.push(sigma);
+            }
+        }
+        let mut blur_map = HashMap::new();
+        for sigma in blur_sigmas {
+            let id = self.ensure_blur_filter(sigma, storage_space);
+            blur_map.insert(sigma.to_bits(), id);
+        }
+        blur_map
+    }
+
+    fn handle_render_retained_layers(
+        &mut self,
+        target: &wgpu::Texture,
+        target_size: RenderSize,
+        target_format: PixelFormat,
+        output_space: ColorSpace,
+        scale: f32,
+    ) -> Result<(), RenderRuntimeError> {
+        let effective_scale = if scale.is_finite() && scale > 0.0 {
+            scale
+        } else {
+            1.0
+        };
+        let storage_space =
+            if target_format.is_hdr_or_wide() || !matches!(output_space, ColorSpace::Srgb) {
+                BlendSpace::Linear
+            } else {
+                BlendSpace::SrgbEncoded
+            };
+
+        // Phase 1: lazily rasterize ONLY dirty Picture layers into cached GPU PageTextures.
+        self.rasterize_dirty_retained_layers(effective_scale, target_format, output_space)?;
+
+        // Phase 2: composite all visible layers onto `target` via Cherenkov Surface<Gpu>.
+        let blur_map = self.collect_retained_layer_blur_map(storage_space);
+        let dims = (target_size.width.get(), target_size.height.get());
+        let cached = Self::acquire_surface(
+            &self.engine,
+            &mut self.primary_surfaces,
+            dims,
+            storage_space,
+        )?;
+        cached.surface.clear_color(WorkingColor::TRANSPARENT);
+        let old_children = std::mem::take(&mut cached.live_root_children);
+        let _old_layers = std::mem::take(&mut cached.live_layers);
+        let _old_producers = std::mem::take(&mut cached.live_producers);
+
+        let mut new_root_children = Vec::new();
+        let mut new_layers = Vec::new();
+        let mut new_producers = Vec::new();
+        let mut ctx = LoweringContext {
+            device: &self.shared.device,
+            engine: &self.engine,
+            fonts: &self.fonts,
+            cached_images: &self.cached_images,
+            blur_map: &blur_map,
+            external_sampler: &self.external_sampler,
+            filtered_textures: &[],
+            size: dims,
+            visible_bounds: Rect::new(0.0, 0.0, f64::from(dims.0), f64::from(dims.1)),
+            layers: &mut new_layers,
+            producers: &mut new_producers,
+        };
+        let (layer_fmt, layer_space) = if target_format.is_hdr_or_wide() {
+            (PixelFormat::Rgba16F, output_space)
+        } else {
+            (PixelFormat::Rgba8, ColorSpace::Srgb)
+        };
+        let layer_source_kind = source_kind_for_preserved(layer_fmt, layer_space);
+        let root_transform = Affine::scale(f64::from(effective_scale));
+        let mut visited = HashSet::new();
+
+        cached.surface.update(|tx| {
+            let root = cached.surface.root();
+            for old in &old_children {
+                tx[root].remove(old);
+            }
+            tx[root].clear_content();
+
+            let mut sorted_roots = self.retained_layers.root_layers.clone();
+            sorted_roots.sort_by_key(|id| {
+                self.retained_layers
+                    .nodes
+                    .get(id)
+                    .map_or(0, |n| n.properties.z_order)
+            });
+            for root_id in sorted_roots {
+                emit_retained_layer_node(
+                    &self.retained_layers,
+                    root_id,
+                    &cached.surface,
+                    tx,
+                    root,
+                    &[],
+                    root_transform,
+                    layer_source_kind,
+                    &mut visited,
+                    &mut ctx,
+                    &mut new_root_children,
+                );
+            }
+            if new_root_children.is_empty() {
+                tx[root].content(Picture::record(|_| {}));
+            }
+        });
+
+        cached.live_root_children = new_root_children;
+        cached.live_layers = new_layers;
+        cached.live_producers = new_producers;
+
+        let rendered = self.render_primary_surface_to_texture(storage_space, dims)?;
+        self.present_to_target(
+            &rendered,
+            storage_space,
+            target,
+            target_size,
+            target_format,
+            output_space,
+            1.0,
+        );
+        self.shared.device.poll(wgpu::PollType::Poll)?;
+        Ok(())
+    }
+
+    fn render_primary_surface_to_texture(
+        &mut self,
+        storage_space: BlendSpace,
+        dims: (u32, u32),
+    ) -> Result<wgpu::Texture, RenderRuntimeError> {
+        self.primary_surfaces.drain_wakes();
+        let mut next = self.engine.render(FrameTime::now())?;
+        while self.engine.stats().filters_pending > 0 {
+            if matches!(next, cherenkov::Next::Idle) {
+                self.primary_surfaces.wait_for_wake();
+            }
+            next = self.engine.render(FrameTime::now())?;
+        }
+        let cached = self
+            .primary_surfaces
+            .entries
+            .get_mut(&(storage_space, dims, 0))
+            .expect("acquired primary surface entry");
+        while let Ok(texture) = cached.textures.try_recv() {
+            cached.current = Some(texture);
+        }
+        Ok(cached
+            .current
+            .as_ref()
+            .expect("Cherenkov TextureTarget delivered no rendered texture")
+            .clone())
+    }
+
+    fn collect_dirty_retained_layer_work(
+        &self,
+        scale: f32,
+        max_dim: u32,
+    ) -> Vec<(u64, Arc<SceneSubmission>, u32, u32)> {
+        let mut work = Vec::new();
+        let mut stack: Vec<u64> = self.retained_layers.root_layers.clone();
+        let mut visited = HashSet::new();
+        while let Some(layer_id) = stack.pop() {
+            if !visited.insert(layer_id) {
+                continue;
+            }
+            let Some(node) = self.retained_layers.nodes.get(&layer_id) else {
+                continue;
+            };
+            stack.extend(node.children.iter().copied());
+            let RetainedLayerContent::Picture {
+                submission,
+                content_size,
+            } = &node.content
+            else {
+                continue;
+            };
+            let logical_w = if content_size[0] > 0 {
+                f64::from(content_size[0])
+            } else {
+                node.properties.bounds.width()
+            };
+            let logical_h = if content_size[1] > 0 {
+                f64::from(content_size[1])
+            } else {
+                node.properties.bounds.height()
+            };
+            if logical_w <= 0.0 || logical_h <= 0.0 {
+                continue;
+            }
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let phys_w = (logical_w * f64::from(scale))
+                .round()
+                .clamp(1.0, f64::from(max_dim)) as u32;
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let phys_h = (logical_h * f64::from(scale))
+                .round()
+                .clamp(1.0, f64::from(max_dim)) as u32;
+            if node.content_dirty
+                || node.cached_texture.is_none()
+                || node.cached_size != Some((phys_w, phys_h))
+            {
+                work.push((layer_id, Arc::clone(submission), phys_w, phys_h));
+            }
+        }
+        work
+    }
+
+    fn rasterize_dirty_retained_layers(
+        &mut self,
+        scale: f32,
+        target_format: PixelFormat,
+        output_space: ColorSpace,
+    ) -> Result<(), RenderRuntimeError> {
+        let max_dim = self
+            .shared
+            .device
+            .limits()
+            .max_texture_dimension_2d
+            .min(8192);
+        let work = self.collect_dirty_retained_layer_work(scale, max_dim);
+        let (wgpu_fmt, layer_fmt, layer_space) = if target_format.is_hdr_or_wide() {
+            (
+                wgpu::TextureFormat::Rgba16Float,
+                PixelFormat::Rgba16F,
+                output_space,
+            )
+        } else {
+            (
+                wgpu::TextureFormat::Rgba8Unorm,
+                PixelFormat::Rgba8,
+                ColorSpace::Srgb,
+            )
+        };
+
+        for (layer_id, submission, phys_w, phys_h) in work {
+            let size = RenderSize {
+                width: NonZeroU32::new(phys_w).expect("clamped nonzero width"),
+                height: NonZeroU32::new(phys_h).expect("clamped nonzero height"),
+            };
+            let reusable = self.retained_layers.nodes.get(&layer_id).and_then(|node| {
+                (node.cached_size == Some((phys_w, phys_h)))
+                    .then(|| node.cached_texture.clone())
+                    .flatten()
+            });
+            let texture = reusable.unwrap_or_else(|| {
+                PageTexture::new_with_format(
+                    &self.shared.device,
+                    size,
+                    Some("Monel retained layer texture"),
+                    wgpu_fmt,
+                )
+            });
+            self.render_submission(
+                &submission,
+                texture.texture(),
+                size,
+                layer_fmt,
+                layer_space,
+                1.0,
+                false,
+                false,
+            )?;
+            self.retained_rasterize_count = self.retained_rasterize_count.saturating_add(1);
+            if let Some(node) = self.retained_layers.nodes.get_mut(&layer_id) {
+                node.cached_texture = Some(texture);
+                node.cached_size = Some((phys_w, phys_h));
+                node.content_dirty = false;
+            }
+        }
+        Ok(())
     }
 
     fn ensure_blur_filter(&mut self, sigma: f32, space: BlendSpace) -> FilterId {
@@ -3495,6 +4629,7 @@ impl RenderWorker {
             if backdrop.is_none()
                 && filtered_textures.is_empty()
                 && is_pure_vector_slice(&program_to_render.ops)
+                && !contains_gpu_cached_image_slice(&program_to_render.ops, &self.cached_images)
             {
                 let blur_pad = blur_halo_pad_px(&program_to_render.ops);
                 cropped_dirty_surface(mode.bounding_scissor(), target_size, blur_pad)
@@ -4575,7 +5710,10 @@ impl RenderWorker {
                     // fresh transparent frame when cleared.
                     tx[root].content(Picture::record(|_| {}));
                 }
-            } else if is_pure_vector_slice(ops) && new_root_children.is_empty() {
+            } else if is_pure_vector_slice(ops)
+                && !contains_gpu_cached_image_slice(ops, &self.cached_images)
+                && new_root_children.is_empty()
+            {
                 let picture = record_vector_ops_offset(
                     ops,
                     (0, 0),
@@ -5757,7 +6895,7 @@ fn validate_cached_images(
     for op in ops {
         match op {
             SceneOp::CachedImage { image_id, .. } => {
-                if cached_images.get_id(*image_id).is_some() {
+                if cached_images.contains(*image_id) {
                     cached_images.touch(*image_id);
                 } else if cached_images.was_evicted(*image_id) {
                     tracing::warn!(
@@ -6499,6 +7637,24 @@ fn is_pure_vector_op(op: &SceneOp) -> bool {
 
 fn is_pure_vector_slice(ops: &[SceneOp]) -> bool {
     ops.iter().all(is_pure_vector_op)
+}
+
+fn contains_gpu_cached_image_op(op: &SceneOp, cached_images: &CachedImageCache) -> bool {
+    match op {
+        SceneOp::CachedImage { image_id, .. } => cached_images.is_gpu_texture(*image_id),
+        SceneOp::Clip { children, .. }
+        | SceneOp::Transform { children, .. }
+        | SceneOp::Group { children, .. }
+        | SceneOp::ImageMask { children, .. } => {
+            contains_gpu_cached_image_slice(children, cached_images)
+        }
+        _ => false,
+    }
+}
+
+fn contains_gpu_cached_image_slice(ops: &[SceneOp], cached_images: &CachedImageCache) -> bool {
+    ops.iter()
+        .any(|op| contains_gpu_cached_image_op(op, cached_images))
 }
 
 fn is_src_over_op(op: &SceneOp) -> bool {
@@ -7875,9 +9031,14 @@ fn lower_ops_into_layer(
 ) {
     let mut index = 0;
     while index < ops.len() {
-        if is_pure_vector_op(&ops[index]) {
+        if is_pure_vector_op(&ops[index])
+            && !contains_gpu_cached_image_op(&ops[index], ctx.cached_images)
+        {
             let start = index;
-            while index < ops.len() && is_pure_vector_op(&ops[index]) {
+            while index < ops.len()
+                && is_pure_vector_op(&ops[index])
+                && !contains_gpu_cached_image_op(&ops[index], ctx.cached_images)
+            {
                 index += 1;
             }
             let surface_bounds = ctx.visible_bounds;
@@ -8410,11 +9571,58 @@ fn lower_ops_into_layer(
                 alpha,
                 blend: SceneBlend::Native(blend),
             } => {
+                let total_transform = active_transform * *image_to_device;
+                let device_clip = clip.transformed(active_transform);
+                if let Some((gpu_texture, source_kind)) =
+                    ctx.cached_images.get_gpu_texture(*image_id)
+                {
+                    let src_w = f64::from(gpu_texture.width());
+                    let src_h = f64::from(gpu_texture.height());
+                    let src_rect = Rect::new(0.0, 0.0, src_w, src_h);
+                    let repeat_x = !matches!(extend_x, cherenkov::Extend::Pad);
+                    let repeat_y = !matches!(extend_y, cherenkov::Extend::Pad);
+                    let bilinear = !matches!(sampling, cherenkov::Sampling::Nearest);
+                    let producer = make_fullscreen_sample_producer(
+                        ctx.engine,
+                        ctx.external_sampler,
+                        gpu_texture.clone(),
+                        source_kind,
+                        total_transform,
+                        src_rect,
+                        (src_w, src_h),
+                        repeat_x,
+                        repeat_y,
+                        bilinear,
+                        1.0,
+                    );
+                    let mut effective_clips = Vec::with_capacity(active_clips.len() + 1);
+                    effective_clips.extend_from_slice(active_clips);
+                    effective_clips.push(device_clip);
+                    emit_blended_layer(
+                        surface,
+                        tx,
+                        parent,
+                        &BlendedLayerSpec {
+                            blend: *blend,
+                            opacity: *alpha,
+                            blur_sigma: None,
+                            clips: &effective_clips,
+                            inner_blends: false,
+                            allow_direct_clip_on_normal: false,
+                            is_gpu_content: true,
+                        },
+                        ctx,
+                        parent_children,
+                        |_surface, tx, target, ctx, _nested| {
+                            tx[target].content(producer.at(ctx.size));
+                            ctx.producers.push(producer);
+                        },
+                    );
+                    continue;
+                }
                 let Some(cherenkov_id) = ctx.cached_images.get_id(*image_id) else {
                     continue;
                 };
-                let total_transform = active_transform * *image_to_device;
-                let device_clip = clip.transformed(active_transform);
                 let paint = Paint::Image(ImagePattern {
                     image: cherenkov_id,
                     transform: total_transform,
@@ -8769,6 +9977,424 @@ fn make_fullscreen_sample_producer(
         source_texture,
         params,
     }))
+}
+
+fn convert_to_premul_rgba8_in_place(
+    pixels: &mut [u8],
+    format: PixelFormat,
+    premultiplied: bool,
+) -> Result<(), RenderRuntimeError> {
+    let needs_premul = match format {
+        PixelFormat::Rgba8 => !premultiplied,
+        PixelFormat::Rgba8Unpremultiplied => true,
+        PixelFormat::Bgra8 => {
+            for px in pixels.as_chunks_mut::<4>().0 {
+                px.swap(0, 2);
+            }
+            !premultiplied
+        }
+        PixelFormat::Bgrx8 => {
+            for px in pixels.as_chunks_mut::<4>().0 {
+                px.swap(0, 2);
+                px[3] = 255;
+            }
+            false
+        }
+        PixelFormat::Rgb10 | PixelFormat::Rgb10A8 | PixelFormat::Rgba16F => {
+            return Err(RenderRuntimeError::ExternalImage(format!(
+                "unsupported 8-bit Canvas2D pixel upload format {format:?}"
+            )));
+        }
+    };
+    if needs_premul {
+        for px in pixels.as_chunks_mut::<4>().0 {
+            let a = u16::from(px[3]);
+            if a == 0 {
+                px[0] = 0;
+                px[1] = 0;
+                px[2] = 0;
+            } else if a < 255 {
+                px[0] = u8::try_from((u16::from(px[0]) * a + 127) / 255).unwrap_or(255);
+                px[1] = u8::try_from((u16::from(px[1]) * a + 127) / 255).unwrap_or(255);
+                px[2] = u8::try_from((u16::from(px[2]) * a + 127) / 255).unwrap_or(255);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn convert_from_premul_rgba8_in_place(
+    pixels: &mut [u8],
+    format: PixelFormat,
+    unpremultiplied: bool,
+) -> Result<(), RenderRuntimeError> {
+    let do_unpremul = unpremultiplied || matches!(format, PixelFormat::Rgba8Unpremultiplied);
+    if do_unpremul {
+        for px in pixels.as_chunks_mut::<4>().0 {
+            let a = u32::from(px[3]);
+            if a == 0 {
+                px[0] = 0;
+                px[1] = 0;
+                px[2] = 0;
+            } else if a < 255 {
+                px[0] =
+                    u8::try_from(((u32::from(px[0]) * 255 + a / 2) / a).min(255)).unwrap_or(255);
+                px[1] =
+                    u8::try_from(((u32::from(px[1]) * 255 + a / 2) / a).min(255)).unwrap_or(255);
+                px[2] =
+                    u8::try_from(((u32::from(px[2]) * 255 + a / 2) / a).min(255)).unwrap_or(255);
+            }
+        }
+    }
+    match format {
+        PixelFormat::Rgba8 | PixelFormat::Rgba8Unpremultiplied => Ok(()),
+        PixelFormat::Bgra8 => {
+            for px in pixels.as_chunks_mut::<4>().0 {
+                px.swap(0, 2);
+            }
+            Ok(())
+        }
+        PixelFormat::Bgrx8 => {
+            for px in pixels.as_chunks_mut::<4>().0 {
+                px.swap(0, 2);
+                px[3] = 255;
+            }
+            Ok(())
+        }
+        PixelFormat::Rgb10 | PixelFormat::Rgb10A8 | PixelFormat::Rgba16F => {
+            Err(RenderRuntimeError::ExternalImage(format!(
+                "unsupported 8-bit Canvas2D readback format {format:?}"
+            )))
+        }
+    }
+}
+
+fn retained_layer_local_affine(props: &RetainedLayerProps) -> Affine {
+    let w = props.bounds.width();
+    let h = props.bounds.height();
+    let ax = props.anchor_point[0] * w;
+    let ay = props.anchor_point[1] * h;
+    let t = props.transform;
+    let local = Affine::new([t.a, t.b, t.c, t.d, t.e, t.f]);
+    Affine::translate((props.bounds.x0 + ax, props.bounds.y0 + ay))
+        * local
+        * Affine::translate((-ax, -ay))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_retained_layer_node(
+    tree: &RetainedLayerTree,
+    layer_id: u64,
+    surface: &Surface<Gpu>,
+    tx: &mut cherenkov::Transaction<'_, Gpu>,
+    parent: &Layer,
+    parent_clips: &[SceneShape],
+    parent_to_device: Affine,
+    layer_source_kind: u32,
+    visited: &mut HashSet<u64>,
+    ctx: &mut LoweringContext<'_>,
+    parent_children: &mut Vec<Layer>,
+) {
+    if !visited.insert(layer_id) {
+        return;
+    }
+    let Some(node) = tree.nodes.get(&layer_id) else {
+        return;
+    };
+    let props = &node.properties;
+    let opacity = if props.opacity.is_finite() {
+        props.opacity.clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+    if opacity <= 0.0 {
+        return;
+    }
+
+    let layer_to_device = parent_to_device * retained_layer_local_affine(props);
+    let child_to_device =
+        layer_to_device * Affine::translate((-props.scroll_offset[0], -props.scroll_offset[1]));
+    let local_bounds = Rect::new(0.0, 0.0, props.bounds.width(), props.bounds.height());
+
+    let mut layer_clips = parent_clips.to_vec();
+    if props.masks_to_bounds && local_bounds.width() > 0.0 && local_bounds.height() > 0.0 {
+        layer_clips.push(SceneShape::Rect(local_bounds).transformed(layer_to_device));
+    }
+    if let Some((clip_rect, radii)) = props.rounded_clip {
+        layer_clips.push(
+            SceneShape::RoundedRect(kurbo::RoundedRect::from_rect(clip_rect, radii))
+                .transformed(layer_to_device),
+        );
+    }
+
+    let blend = match SceneBlend::from_webcore(2 /* SourceOver */, props.blend_mode) {
+        SceneBlend::Native(mode) => mode,
+        SceneBlend::PlusDarker => BlendMode::Normal,
+    };
+    let blur_sigma = props
+        .blur_sigma
+        .filter(|sigma| sigma.is_finite() && *sigma > 0.0);
+
+    let mut sorted_children = node.children.clone();
+    sorted_children.sort_by_key(|child_id| {
+        tree.nodes
+            .get(child_id)
+            .map_or(0, |child| child.properties.z_order)
+    });
+
+    emit_blended_layer(
+        surface,
+        tx,
+        parent,
+        &BlendedLayerSpec {
+            blend,
+            opacity,
+            blur_sigma,
+            clips: &layer_clips,
+            inner_blends: !sorted_children.is_empty(),
+            allow_direct_clip_on_normal: false,
+            is_gpu_content: true,
+        },
+        ctx,
+        parent_children,
+        |surface, tx, target, ctx, nested| {
+            emit_retained_layer_content(
+                node,
+                local_bounds,
+                layer_to_device,
+                layer_source_kind,
+                surface,
+                tx,
+                target,
+                ctx,
+                nested,
+            );
+            for child_id in sorted_children {
+                emit_retained_layer_node(
+                    tree,
+                    child_id,
+                    surface,
+                    tx,
+                    target,
+                    &[],
+                    child_to_device,
+                    layer_source_kind,
+                    visited,
+                    ctx,
+                    nested,
+                );
+            }
+        },
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_sampled_layer_texture(
+    texture: wgpu::Texture,
+    source_kind: u32,
+    src_w: f64,
+    src_h: f64,
+    local_bounds: Rect,
+    device_clip: SceneShape,
+    layer_to_device: Affine,
+    bilinear: bool,
+    surface: &Surface<Gpu>,
+    tx: &mut cherenkov::Transaction<'_, Gpu>,
+    target: &Layer,
+    ctx: &mut LoweringContext<'_>,
+    nested: &mut Vec<Layer>,
+) {
+    let image_to_device = layer_to_device
+        * Affine::scale_non_uniform(local_bounds.width() / src_w, local_bounds.height() / src_h);
+    let producer = make_fullscreen_sample_producer(
+        ctx.engine,
+        ctx.external_sampler,
+        texture,
+        source_kind,
+        image_to_device,
+        Rect::new(0.0, 0.0, src_w, src_h),
+        (src_w, src_h),
+        false,
+        false,
+        bilinear,
+        1.0,
+    );
+    emit_blended_layer(
+        surface,
+        tx,
+        target,
+        &BlendedLayerSpec {
+            blend: BlendMode::Normal,
+            opacity: 1.0,
+            blur_sigma: None,
+            clips: &[device_clip],
+            inner_blends: false,
+            allow_direct_clip_on_normal: false,
+            is_gpu_content: true,
+        },
+        ctx,
+        nested,
+        |_surface, tx, child_target, ctx, _inner| {
+            tx[child_target].content(producer.at(ctx.size));
+            ctx.producers.push(producer);
+        },
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_retained_external_slot(
+    image_id: u64,
+    src_size: [u32; 2],
+    sampling: InterpolationQuality,
+    local_bounds: Rect,
+    device_clip: SceneShape,
+    layer_to_device: Affine,
+    surface: &Surface<Gpu>,
+    tx: &mut cherenkov::Transaction<'_, Gpu>,
+    target: &Layer,
+    ctx: &mut LoweringContext<'_>,
+    nested: &mut Vec<Layer>,
+) {
+    let bilinear = !matches!(sampling, InterpolationQuality::Nearest);
+    if let Some((gpu_tex, source_kind)) = ctx.cached_images.get_gpu_texture(image_id) {
+        let src_w = f64::from(if src_size[0] > 0 {
+            src_size[0]
+        } else {
+            gpu_tex.width()
+        });
+        let src_h = f64::from(if src_size[1] > 0 {
+            src_size[1]
+        } else {
+            gpu_tex.height()
+        });
+        emit_sampled_layer_texture(
+            gpu_tex.clone(),
+            source_kind,
+            src_w,
+            src_h,
+            local_bounds,
+            device_clip,
+            layer_to_device,
+            bilinear,
+            surface,
+            tx,
+            target,
+            ctx,
+            nested,
+        );
+    } else if let Some(blit) = ctx.cached_images.get_blit(image_id) {
+        let src_w = f64::from(if src_size[0] > 0 {
+            src_size[0]
+        } else {
+            blit.width
+        });
+        let src_h = f64::from(if src_size[1] > 0 {
+            src_size[1]
+        } else {
+            blit.height
+        });
+        emit_sampled_layer_texture(
+            blit.texture.clone(),
+            SOURCE_KIND_PREMUL_SRGB,
+            src_w,
+            src_h,
+            local_bounds,
+            device_clip,
+            layer_to_device,
+            bilinear,
+            surface,
+            tx,
+            target,
+            ctx,
+            nested,
+        );
+    } else if let Some(cherenkov_id) = ctx.cached_images.get_id(image_id) {
+        let src_w = f64::from(src_size[0].max(1));
+        let src_h = f64::from(src_size[1].max(1));
+        let image_to_device = layer_to_device
+            * Affine::scale_non_uniform(
+                local_bounds.width() / src_w,
+                local_bounds.height() / src_h,
+            );
+        let paint = Paint::Image(ImagePattern {
+            image: cherenkov_id,
+            transform: image_to_device,
+            extend_x: cherenkov::Extend::Pad,
+            extend_y: cherenkov::Extend::Pad,
+            sampling: if bilinear {
+                cherenkov::Sampling::Linear
+            } else {
+                cherenkov::Sampling::Nearest
+            },
+        });
+        let picture = Picture::record(|r| {
+            record_shape_fill(r, &device_clip, paint);
+        });
+        let content_layer = surface.layer();
+        tx[&content_layer].content(picture);
+        tx[target].push(&content_layer);
+        nested.push(content_layer);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_retained_layer_content(
+    node: &RetainedLayerNode,
+    local_bounds: Rect,
+    layer_to_device: Affine,
+    layer_source_kind: u32,
+    surface: &Surface<Gpu>,
+    tx: &mut cherenkov::Transaction<'_, Gpu>,
+    target: &Layer,
+    ctx: &mut LoweringContext<'_>,
+    nested: &mut Vec<Layer>,
+) {
+    if local_bounds.width() <= 0.0 || local_bounds.height() <= 0.0 {
+        return;
+    }
+    let device_clip = SceneShape::Rect(local_bounds).transformed(layer_to_device);
+
+    match &node.content {
+        RetainedLayerContent::None => {}
+        RetainedLayerContent::Picture { .. } => {
+            if let Some(cached_tex) = &node.cached_texture {
+                emit_sampled_layer_texture(
+                    cached_tex.texture().clone(),
+                    layer_source_kind,
+                    f64::from(cached_tex.size().width.get()),
+                    f64::from(cached_tex.size().height.get()),
+                    local_bounds,
+                    device_clip,
+                    layer_to_device,
+                    true,
+                    surface,
+                    tx,
+                    target,
+                    ctx,
+                    nested,
+                );
+            }
+        }
+        RetainedLayerContent::ExternalSlot {
+            image_id,
+            src_size,
+            sampling,
+        } => {
+            emit_retained_external_slot(
+                *image_id,
+                *src_size,
+                *sampling,
+                local_bounds,
+                device_clip,
+                layer_to_device,
+                surface,
+                tx,
+                target,
+                ctx,
+                nested,
+            );
+        }
+    }
 }
 
 #[repr(C)]
@@ -12340,48 +13966,13 @@ impl ExternalImageBlitter {
         }
     }
 
-    fn create_cached_blit_resource(
+    fn create_blit_resource_for_texture(
         &self,
         device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        width: u32,
-        height: u32,
-        rgba_bytes: &[u8],
+        texture: wgpu::Texture,
     ) -> CachedImageBlit {
-        let texture = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("Monel cached image blit texture"),
-            size: wgpu::Extent3d {
-                width,
-                height,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba8Unorm,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-            view_formats: &[],
-            texture_binding_view_dimension: None,
-        });
-        queue.write_texture(
-            wgpu::TexelCopyTextureInfo {
-                texture: &texture,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            },
-            rgba_bytes,
-            wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(width * 4),
-                rows_per_image: Some(height),
-            },
-            wgpu::Extent3d {
-                width,
-                height,
-                depth_or_array_layers: 1,
-            },
-        );
+        let width = texture.width();
+        let height = texture.height();
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
         let bg_linear = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("Monel cached image blit linear bind group"),
@@ -12418,6 +14009,34 @@ impl ExternalImageBlitter {
             bg_linear,
             bg_nearest,
         }
+    }
+
+    fn create_cached_blit_resource(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        width: u32,
+        height: u32,
+        rgba_bytes: &[u8],
+    ) -> CachedImageBlit {
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("Monel cached image blit texture"),
+            size: wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        });
+        let blit = self.create_blit_resource_for_texture(device, texture);
+        blit.update_pixels(queue, rgba_bytes);
+        blit
     }
 
     fn clear_cache(&mut self) {
@@ -15322,7 +16941,10 @@ fn extract_direct_srgb_plan<'a>(
                         }
                         continue;
                     }
-                    if unit_alpha && is_pure_vector_op(op) {
+                    if unit_alpha
+                        && is_pure_vector_op(op)
+                        && !contains_gpu_cached_image_op(op, cached_images)
+                    {
                         push_cherenkov_op(chunks, wrap_cherenkov(op));
                         continue;
                     }
@@ -19843,5 +21465,286 @@ mod tests {
             after_unreg,
             RenderRuntimeError::InvalidCachedImage(58)
         ));
+    }
+
+    fn solid_rect_scene(w: f64, h: f64, rect: Rect, color: Rgba8) -> crate::scene::SceneSubmission {
+        let extent = PageExtent::new(w, h).expect("extent");
+        let mut scene = CherenkovScene::new(extent);
+        scene.fill_rect_with_color(rect, color);
+        scene.finish_submission()
+    }
+
+    #[test]
+    fn remote_canvas_2d_incremental_ops_put_pixels_readback_and_zero_copy_draw() {
+        use super::canvas_2d_image_id;
+        use crate::scene::{CachedImageDraw, Transform2d};
+
+        let runtime = RenderRuntime::new().expect("create real Cherenkov RenderRuntime");
+        let canvas_id = 7_u64;
+        let canvas_image_id = canvas_2d_image_id(canvas_id);
+        runtime
+            .create_canvas_2d(canvas_id, 64, 64, PixelFormat::Rgba8, ColorSpace::Srgb)
+            .expect("create Canvas2D");
+
+        let red = Rgba8 {
+            red: 255,
+            green: 0,
+            blue: 0,
+            alpha: 255,
+        };
+        let blue = Rgba8 {
+            red: 0,
+            green: 0,
+            blue: 255,
+            alpha: 255,
+        };
+        runtime
+            .commit_canvas_2d_ops(
+                canvas_id,
+                &solid_rect_scene(64.0, 64.0, Rect::new(0.0, 0.0, 32.0, 64.0), red),
+                true,
+            )
+            .expect("commit red rect");
+        runtime
+            .commit_canvas_2d_ops(
+                canvas_id,
+                &solid_rect_scene(64.0, 64.0, Rect::new(32.0, 0.0, 64.0, 64.0), blue),
+                false,
+            )
+            .expect("commit incremental blue rect");
+        runtime
+            .put_canvas_2d_pixels(
+                canvas_id,
+                24,
+                24,
+                16,
+                16,
+                [0_u8, 255, 0, 255].repeat(16 * 16),
+                PixelFormat::Rgba8,
+                true,
+            )
+            .expect("put green subrect");
+
+        let rb = runtime
+            .readback_canvas_2d(canvas_id, 0, 0, 64, 64, PixelFormat::Rgba8, true)
+            .expect("readback Canvas2D");
+        let px_at = |buf: &[u8], x: usize, y: usize| -> [u8; 4] {
+            let i = (y * 64 + x) * 4;
+            [buf[i], buf[i + 1], buf[i + 2], buf[i + 3]]
+        };
+        assert_eq!(px_at(&rb, 10, 10), [255, 0, 0, 255]);
+        assert_eq!(px_at(&rb, 50, 10), [0, 0, 255, 255]);
+        assert_eq!(px_at(&rb, 30, 30), [0, 255, 0, 255]);
+
+        let target = PageTexture::new(
+            runtime.device(),
+            RenderSize {
+                width: NonZeroU32::new(64).expect("nonzero"),
+                height: NonZeroU32::new(64).expect("nonzero"),
+            },
+            Some("canvas2d_zero_copy_draw"),
+        );
+        let mut main_scene = CherenkovScene::new(PageExtent::new(64.0, 64.0).expect("extent"));
+        main_scene.draw_cached_image(CachedImageDraw {
+            image_id: canvas_image_id,
+            destination: Rect::new(0.0, 0.0, 64.0, 64.0),
+            image_transform: Transform2d::IDENTITY,
+            interpolation_quality: 1,
+            composite_operator: 2,
+            blend_mode: 1,
+            is_opaque: false,
+        });
+        runtime
+            .render(
+                &main_scene.finish_submission(),
+                &target,
+                PixelFormat::Rgba8,
+                false,
+            )
+            .expect("render zero-copy Canvas2D into main scene");
+        let main_px = readback_rgba8(runtime.device(), runtime.queue(), &target);
+        assert_eq!(px_at(&main_px, 10, 10), [255, 0, 0, 255]);
+        assert_eq!(px_at(&main_px, 50, 10), [0, 0, 255, 255]);
+        assert_eq!(px_at(&main_px, 30, 30), [0, 255, 0, 255]);
+
+        runtime.destroy_canvas_2d(canvas_id);
+        assert!(!runtime.has_cached_image(canvas_image_id));
+    }
+
+    fn build_initial_retained_layer_commit(canvas_id: u64) -> super::RetainedLayerCommit {
+        use std::sync::Arc;
+
+        use super::{
+            InterpolationQuality, RetainedLayerCommit, RetainedLayerContent, RetainedLayerOp,
+            RetainedLayerProps, canvas_2d_image_id,
+        };
+        let white = Rgba8 {
+            red: 255,
+            green: 255,
+            blue: 255,
+            alpha: 255,
+        };
+        let red = Rgba8 {
+            red: 255,
+            green: 0,
+            blue: 0,
+            alpha: 255,
+        };
+        RetainedLayerCommit {
+            viewport_width: 128,
+            viewport_height: 128,
+            scale: 1.0,
+            root_layers: vec![1, 2, 3],
+            mutations: vec![
+                RetainedLayerOp::Create {
+                    layer_id: 1,
+                    parent_id: None,
+                    properties: RetainedLayerProps {
+                        bounds: Rect::new(0.0, 0.0, 128.0, 128.0),
+                        z_order: 0,
+                        ..RetainedLayerProps::default()
+                    },
+                },
+                RetainedLayerOp::UpdateContent {
+                    layer_id: 1,
+                    content: RetainedLayerContent::Picture {
+                        submission: Arc::new(solid_rect_scene(
+                            128.0,
+                            128.0,
+                            Rect::new(0.0, 0.0, 128.0, 128.0),
+                            white,
+                        )),
+                        content_size: [128, 128],
+                    },
+                },
+                RetainedLayerOp::Create {
+                    layer_id: 2,
+                    parent_id: None,
+                    properties: RetainedLayerProps {
+                        bounds: Rect::new(10.0, 10.0, 34.0, 34.0),
+                        z_order: 1,
+                        ..RetainedLayerProps::default()
+                    },
+                },
+                RetainedLayerOp::UpdateContent {
+                    layer_id: 2,
+                    content: RetainedLayerContent::Picture {
+                        submission: Arc::new(solid_rect_scene(
+                            24.0,
+                            24.0,
+                            Rect::new(0.0, 0.0, 24.0, 24.0),
+                            red,
+                        )),
+                        content_size: [24, 24],
+                    },
+                },
+                RetainedLayerOp::Create {
+                    layer_id: 3,
+                    parent_id: None,
+                    properties: RetainedLayerProps {
+                        bounds: Rect::new(90.0, 90.0, 114.0, 114.0),
+                        z_order: 2,
+                        ..RetainedLayerProps::default()
+                    },
+                },
+                RetainedLayerOp::UpdateContent {
+                    layer_id: 3,
+                    content: RetainedLayerContent::ExternalSlot {
+                        image_id: canvas_2d_image_id(canvas_id),
+                        src_size: [24, 24],
+                        sampling: InterpolationQuality::Linear,
+                    },
+                },
+            ],
+        }
+    }
+
+    #[test]
+    fn retained_layer_tree_transform_update_without_rerasterize_and_external_slot() {
+        use super::{RetainedLayerCommit, RetainedLayerOp, RetainedLayerProps};
+        use crate::scene::Transform2d;
+
+        let runtime = RenderRuntime::new().expect("create real Cherenkov RenderRuntime");
+        let target = PageTexture::new(
+            runtime.device(),
+            RenderSize {
+                width: NonZeroU32::new(128).expect("nonzero"),
+                height: NonZeroU32::new(128).expect("nonzero"),
+            },
+            Some("retained_layer_tree_test"),
+        );
+
+        let canvas_id = 11_u64;
+        let green = Rgba8 {
+            red: 0,
+            green: 255,
+            blue: 0,
+            alpha: 255,
+        };
+        runtime
+            .create_canvas_2d(canvas_id, 24, 24, PixelFormat::Rgba8, ColorSpace::Srgb)
+            .expect("create external canvas");
+        runtime
+            .commit_canvas_2d_ops(
+                canvas_id,
+                &solid_rect_scene(24.0, 24.0, Rect::new(0.0, 0.0, 24.0, 24.0), green),
+                true,
+            )
+            .expect("draw green canvas");
+
+        runtime
+            .apply_retained_layer_commit(&build_initial_retained_layer_commit(canvas_id))
+            .expect("apply initial commit");
+        runtime
+            .render_retained_layers(&target, PixelFormat::Rgba8, ColorSpace::Srgb, 1.0)
+            .expect("render initial retained layers");
+        assert_eq!(runtime.retained_layer_rasterize_count_for_test(), 2);
+
+        let px_at = |buf: &[u8], x: usize, y: usize| -> [u8; 4] {
+            let i = (y * 128 + x) * 4;
+            [buf[i], buf[i + 1], buf[i + 2], buf[i + 3]]
+        };
+        let px1 = readback_rgba8(runtime.device(), runtime.queue(), &target);
+        assert_eq!(px_at(&px1, 20, 20), [255, 0, 0, 255]);
+        assert_eq!(px_at(&px1, 60, 40), [255, 255, 255, 255]);
+        assert_eq!(px_at(&px1, 100, 100), [0, 255, 0, 255]);
+
+        let commit2 = RetainedLayerCommit {
+            viewport_width: 128,
+            viewport_height: 128,
+            scale: 1.0,
+            root_layers: vec![1, 2, 3],
+            mutations: vec![RetainedLayerOp::UpdateProperties {
+                layer_id: 2,
+                properties: RetainedLayerProps {
+                    bounds: Rect::new(10.0, 10.0, 34.0, 34.0),
+                    transform: Transform2d {
+                        a: 1.0,
+                        b: 0.0,
+                        c: 0.0,
+                        d: 1.0,
+                        e: 40.0,
+                        f: 20.0,
+                    },
+                    z_order: 1,
+                    ..RetainedLayerProps::default()
+                },
+            }],
+        };
+        runtime
+            .apply_retained_layer_commit(&commit2)
+            .expect("apply transform-only commit");
+        runtime
+            .render_retained_layers(&target, PixelFormat::Rgba8, ColorSpace::Srgb, 1.0)
+            .expect("render shifted retained layers");
+        assert_eq!(runtime.retained_layer_rasterize_count_for_test(), 2);
+
+        let px2 = readback_rgba8(runtime.device(), runtime.queue(), &target);
+        assert_eq!(px_at(&px2, 20, 20), [255, 255, 255, 255]);
+        assert_eq!(px_at(&px2, 60, 40), [255, 0, 0, 255]);
+        assert_eq!(px_at(&px2, 100, 100), [0, 255, 0, 255]);
+
+        runtime.clear_retained_layers();
+        runtime.destroy_canvas_2d(canvas_id);
     }
 }

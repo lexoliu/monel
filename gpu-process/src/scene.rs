@@ -1,8 +1,6 @@
 //! Cherenkov scene recording for `WebCore` display-list operations.
 
-#[cfg(any(target_os = "linux", target_os = "windows"))]
-use std::sync::Arc;
-use std::{num::NonZeroU32, rc::Rc};
+use std::{num::NonZeroU32, rc::Rc, sync::Arc};
 
 #[cfg(target_os = "linux")]
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
@@ -779,6 +777,155 @@ pub struct ExternalPatternBrush {
     pub repeat_y: bool,
     /// `WebCore` interpolation-quality discriminant.
     pub interpolation_quality: u8,
+}
+
+/// Image sampling quality for retained external layer slots.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum InterpolationQuality {
+    /// Nearest-neighbor texel sampling (`WebCore` quality `1`).
+    Nearest,
+    /// Bilinear filtering (`WebCore` quality `2`).
+    #[default]
+    Linear,
+    /// High-quality bicubic filtering (`WebCore` quality `4`).
+    Cubic,
+}
+
+impl InterpolationQuality {
+    /// Converts into `WebCore` interpolation quality discriminant (`1`, `2`, or `4`).
+    #[must_use]
+    pub const fn to_webcore(self) -> u8 {
+        match self {
+            Self::Nearest => 1,
+            Self::Linear => 2,
+            Self::Cubic => 4,
+        }
+    }
+}
+
+/// Geometry, clipping, transform, opacity, and filter properties for one
+/// retained compositor layer inside Process 1 Cherenkov.
+#[derive(Debug, Clone)]
+pub struct RetainedLayerProps {
+    /// Layer bounds in parent local logical coordinates.
+    pub bounds: Rect,
+    /// Normalized anchor point `[x, y]` in `0.0..=1.0` relative to `bounds`.
+    pub anchor_point: [f64; 2],
+    /// Local 2D affine transform applied around `anchor_point`.
+    pub transform: Transform2d,
+    /// Scroll offset `[x, y]` subtracted from children coordinates.
+    pub scroll_offset: [f64; 2],
+    /// Layer opacity in `0.0..=1.0`.
+    pub opacity: f32,
+    /// `WebCore` CSS blend-mode discriminant (`1` = Normal, `2` = Multiply, ...).
+    pub blend_mode: u8,
+    /// Whether descendants and content clip to `bounds`.
+    pub masks_to_bounds: bool,
+    /// Optional rounded-rectangle clip in layer local coordinates.
+    pub rounded_clip: Option<(Rect, RoundedRectRadii)>,
+    /// Optional foreground Gaussian blur sigma in logical pixels.
+    pub blur_sigma: Option<f32>,
+    /// Optional backdrop Gaussian blur sigma in logical pixels.
+    pub backdrop_blur_sigma: Option<f32>,
+    /// Stacking order relative to sibling layers.
+    pub z_order: i32,
+}
+
+impl Default for RetainedLayerProps {
+    fn default() -> Self {
+        Self {
+            bounds: Rect::ZERO,
+            anchor_point: [0.5, 0.5],
+            transform: Transform2d::IDENTITY,
+            scroll_offset: [0.0, 0.0],
+            opacity: 1.0,
+            blend_mode: 1,
+            masks_to_bounds: false,
+            rounded_clip: None,
+            blur_sigma: None,
+            backdrop_blur_sigma: None,
+            z_order: 0,
+        }
+    }
+}
+
+/// Content backing one retained compositor layer.
+#[derive(Debug, Clone)]
+pub enum RetainedLayerContent {
+    /// Container layer without its own raster content.
+    None,
+    /// Pre-translated vector/picture submission rasterized lazily into a cached
+    /// GPU `PageTexture` only when `content_dirty` is true.
+    Picture {
+        /// Compiled Cherenkov scene submission in layer-local coordinates.
+        submission: Arc<SceneSubmission>,
+        /// Logical content extent `[width, height]` in CSS pixels.
+        content_size: [u32; 2],
+    },
+    /// Zero-copy reference to an existing GPU slot (video, 2D canvas, 3D, or cached image).
+    ExternalSlot {
+        /// Resident image slot identifier in `RenderRuntime`'s cache.
+        image_id: u64,
+        /// Source texture extent `[width, height]` in physical pixels.
+        src_size: [u32; 2],
+        /// Sampling quality used when scaling into the layer bounds.
+        sampling: InterpolationQuality,
+    },
+}
+
+/// Atomic retained layer-tree mutation delivered inside [`RetainedLayerCommit`].
+#[derive(Debug, Clone)]
+pub enum RetainedLayerOp {
+    /// Creates a retained layer node with initial properties.
+    Create {
+        /// Unique layer identifier.
+        layer_id: u64,
+        /// Optional parent layer identifier.
+        parent_id: Option<u64>,
+        /// Initial layer properties.
+        properties: RetainedLayerProps,
+    },
+    /// Replaces the ordered child list of `parent_id`.
+    SetChildren {
+        /// Parent layer identifier.
+        parent_id: u64,
+        /// Ordered child layer identifiers.
+        children: Vec<u64>,
+    },
+    /// Updates layer properties without invalidating cached rasterized content.
+    UpdateProperties {
+        /// Target layer identifier.
+        layer_id: u64,
+        /// Replacement layer properties.
+        properties: RetainedLayerProps,
+    },
+    /// Updates layer content and marks `Picture` content dirty for lazy rasterization.
+    UpdateContent {
+        /// Target layer identifier.
+        layer_id: u64,
+        /// Replacement content backing.
+        content: RetainedLayerContent,
+    },
+    /// Destroys a retained layer node and releases its cached GPU texture.
+    Destroy {
+        /// Layer identifier to remove.
+        layer_id: u64,
+    },
+}
+
+/// One atomic retained layer-tree commit delivered to [`crate::runtime::RenderRuntime`].
+#[derive(Debug, Clone)]
+pub struct RetainedLayerCommit {
+    /// Logical viewport width in CSS pixels.
+    pub viewport_width: u32,
+    /// Logical viewport height in CSS pixels.
+    pub viewport_height: u32,
+    /// Device scale factor.
+    pub scale: f32,
+    /// Ordered root layer identifiers.
+    pub root_layers: Vec<u64>,
+    /// Ordered mutations applied atomically before presentation.
+    pub mutations: Vec<RetainedLayerOp>,
 }
 
 /// Stroke cap semantics shared with `WebCore`.
@@ -1790,6 +1937,16 @@ pub struct SceneSubmission {
     pub(crate) extent: PageExtent,
     pub(crate) program: SceneProgram,
     pub(crate) filtered_images: Vec<FilteredImage>,
+}
+
+impl std::fmt::Debug for SceneSubmission {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SceneSubmission")
+            .field("extent", &self.extent)
+            .field("op_count", &self.program.ops.len())
+            .field("filtered_image_count", &self.filtered_images.len())
+            .finish()
+    }
 }
 
 impl SceneSubmission {

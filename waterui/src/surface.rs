@@ -9,7 +9,7 @@ use bytemuck::{Pod, Zeroable};
 use cherenkov_gpu::interop::SharedDevice;
 use monel_gpu_process::renderer::{PageTexture, RenderSize};
 use monel_gpu_process::runtime::RenderRuntime;
-use monel_gpu_process::scene::{ColorSpace, PixelFormat, SceneSubmission};
+use monel_gpu_process::scene::{ColorSpace, PixelFormat, RetainedLayerCommit, SceneSubmission};
 use tracing::{error, trace, warn};
 use waterui::graphics::gpu::{Context, Frame, GpuContent, RedrawHandle};
 
@@ -51,26 +51,118 @@ enum ImageCommand {
     },
 }
 
-#[derive(Default)]
+#[derive(Debug)]
+enum Canvas2DCommand {
+    Create {
+        canvas_id: u64,
+        width: u32,
+        height: u32,
+        format: PixelFormat,
+        color_space: ColorSpace,
+    },
+    CommitOps {
+        canvas_id: u64,
+        submission: SceneSubmission,
+        reset: bool,
+    },
+    PutPixels {
+        canvas_id: u64,
+        x: u32,
+        y: u32,
+        width: u32,
+        height: u32,
+        pixels: Vec<u8>,
+        format: PixelFormat,
+        premultiplied: bool,
+    },
+    Readback {
+        canvas_id: u64,
+        x: u32,
+        y: u32,
+        width: u32,
+        height: u32,
+        format: PixelFormat,
+        unpremultiplied: bool,
+        reply: async_channel::Sender<Result<Vec<u8>, String>>,
+    },
+    Destroy {
+        canvas_id: u64,
+    },
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum ActiveRenderMode {
+    #[default]
+    FlatScene,
+    RetainedLayers,
+}
+
+/// Frame update returned by [`SceneReplaySink::drain_frame_into_runtime`].
+#[derive(Debug)]
+pub enum DrainedFrame {
+    /// Legacy flat scene submission (`CommitFrame` / `CommitFramePacked`).
+    Flat(SceneSubmission),
+    /// Retained compositing layer tree (`CommitLayerTree`) ready for
+    /// [`RenderRuntime::render_retained_layers`].
+    RetainedLayers {
+        /// Device scale factor from the latest committed layer tree.
+        scale: f32,
+    },
+}
+
 struct MailboxInner {
     submission: Option<SceneSubmission>,
     submission_generation: u64,
     fonts: VecDeque<FontCommand>,
     images: VecDeque<ImageCommand>,
+    canvas_2d: VecDeque<Canvas2DCommand>,
+    retained_commits: VecDeque<(u64, RetainedLayerCommit)>,
+    clear_retained_pending: bool,
+    active_mode: ActiveRenderMode,
+    retained_scale: f32,
+    has_retained_state: bool,
+    external_resources_dirty: bool,
     scroll_current: [f32; 2],
     scroll_target: [f32; 2],
     viewport_px: (u32, u32),
     redraw: Option<RedrawHandle>,
+    runtime: Option<Arc<RenderRuntime>>,
 }
 
-/// Thread-safe sink accepting committed [`SceneSubmission`]s, font/image
-/// registrations, and smooth scroll targets for a [`MonelGpuSurface`].
+impl Default for MailboxInner {
+    fn default() -> Self {
+        Self {
+            submission: None,
+            submission_generation: 0,
+            fonts: VecDeque::new(),
+            images: VecDeque::new(),
+            canvas_2d: VecDeque::new(),
+            retained_commits: VecDeque::new(),
+            clear_retained_pending: false,
+            active_mode: ActiveRenderMode::FlatScene,
+            retained_scale: 1.0,
+            has_retained_state: false,
+            external_resources_dirty: false,
+            scroll_current: [0.0, 0.0],
+            scroll_target: [0.0, 0.0],
+            viewport_px: (0, 0),
+            redraw: None,
+            runtime: None,
+        }
+    }
+}
+
+/// Thread-safe sink accepting committed [`SceneSubmission`]s, retained layer
+/// commits, Remote 2D Canvas commands, font/image registrations, and smooth
+/// scroll targets for a [`MonelGpuSurface`].
 ///
-/// Wave 2 IPC receivers and [`crate::LocalSceneBackend`] push frames into this
-/// sink from any thread; `WaterUI` wakes the GPU render thread automatically.
+/// Wave 2/3 IPC receivers and [`crate::LocalSceneBackend`] push frames into
+/// this sink from any thread; `WaterUI` wakes the GPU render thread
+/// automatically.
 #[derive(Clone)]
 pub struct SceneReplaySink {
     inner: Arc<Mutex<MailboxInner>>,
+    drain_lock: Arc<Mutex<()>>,
 }
 
 impl std::fmt::Debug for SceneReplaySink {
@@ -100,10 +192,46 @@ impl SceneReplaySink {
     pub fn new() -> Self {
         Self {
             inner: Arc::new(Mutex::new(MailboxInner::default())),
+            drain_lock: Arc::new(Mutex::new(())),
         }
     }
 
-    /// Submits a completed Cherenkov scene for zero-copy GPU rendering.
+    /// Attaches a shared [`RenderRuntime`] handle so asynchronous Remote 2D Canvas
+    /// readbacks can flush pending canvas operations and resolve immediately even
+    /// when `MonelGpuSurface::render` is not actively ticking (for example in
+    /// occluded windows or headless runners).
+    pub fn attach_runtime(&self, runtime: Arc<RenderRuntime>) {
+        if let Ok(mut inner) = self.inner.lock() {
+            inner.runtime = Some(runtime);
+        }
+    }
+
+    /// Detaches `runtime` if it is currently installed on this sink.
+    pub fn detach_runtime(&self, runtime: &Arc<RenderRuntime>) {
+        if let Ok(mut inner) = self.inner.lock()
+            && inner
+                .runtime
+                .as_ref()
+                .is_some_and(|installed| Arc::ptr_eq(installed, runtime))
+        {
+            inner.runtime = None;
+        }
+    }
+
+    /// Returns `true` when a [`RenderRuntime`] handle is currently attached.
+    #[must_use]
+    pub fn has_attached_runtime(&self) -> bool {
+        self.inner.lock().is_ok_and(|inner| inner.runtime.is_some())
+    }
+
+    /// Returns `true` when a `WaterUI` [`RedrawHandle`] is currently installed.
+    #[must_use]
+    pub fn has_redraw_handle(&self) -> bool {
+        self.inner.lock().is_ok_and(|inner| inner.redraw.is_some())
+    }
+
+    /// Submits a completed Cherenkov flat scene for zero-copy GPU rendering,
+    /// switching the active render mode back to flat-scene composition.
     pub fn submit_scene(&self, submission: SceneSubmission) {
         let redraw = {
             let Ok(mut inner) = self.inner.lock() else {
@@ -111,12 +239,247 @@ impl SceneReplaySink {
                 return;
             };
             inner.submission = Some(submission);
+            if inner.active_mode == ActiveRenderMode::RetainedLayers || inner.has_retained_state {
+                inner.retained_commits.clear();
+                inner.clear_retained_pending = true;
+                inner.has_retained_state = false;
+            }
+            inner.active_mode = ActiveRenderMode::FlatScene;
             inner.submission_generation = inner.submission_generation.saturating_add(1);
             inner.redraw.clone()
         };
         if let Some(handle) = redraw {
             handle.request_redraw();
         }
+    }
+
+    /// Enqueues a persistent GPU Remote 2D Canvas creation command.
+    pub fn create_canvas_2d(
+        &self,
+        canvas_id: u64,
+        width: u32,
+        height: u32,
+        format: PixelFormat,
+        color_space: ColorSpace,
+    ) {
+        let redraw = {
+            let Ok(mut inner) = self.inner.lock() else {
+                error!("scene replay mailbox mutex poisoned during create_canvas_2d");
+                return;
+            };
+            inner.canvas_2d.push_back(Canvas2DCommand::Create {
+                canvas_id,
+                width,
+                height,
+                format,
+                color_space,
+            });
+            inner.redraw.clone()
+        };
+        if let Some(handle) = redraw {
+            handle.request_redraw();
+        }
+    }
+
+    /// Enqueues an incremental (`reset == false`) or full-clear (`reset == true`)
+    /// Cherenkov draw submission onto a persistent Remote 2D Canvas.
+    pub fn commit_canvas_2d_ops(&self, canvas_id: u64, submission: SceneSubmission, reset: bool) {
+        let redraw = {
+            let Ok(mut inner) = self.inner.lock() else {
+                error!("scene replay mailbox mutex poisoned during commit_canvas_2d_ops");
+                return;
+            };
+            inner.canvas_2d.push_back(Canvas2DCommand::CommitOps {
+                canvas_id,
+                submission,
+                reset,
+            });
+            inner.redraw.clone()
+        };
+        if let Some(handle) = redraw {
+            handle.request_redraw();
+        }
+    }
+
+    /// Enqueues a raw pixel sub-rectangle upload (`putImageData`) into a
+    /// persistent Remote 2D Canvas.
+    #[allow(clippy::too_many_arguments)]
+    pub fn put_canvas_2d_pixels(
+        &self,
+        canvas_id: u64,
+        x: u32,
+        y: u32,
+        width: u32,
+        height: u32,
+        pixels: Vec<u8>,
+        format: PixelFormat,
+        premultiplied: bool,
+    ) {
+        let redraw = {
+            let Ok(mut inner) = self.inner.lock() else {
+                error!("scene replay mailbox mutex poisoned during put_canvas_2d_pixels");
+                return;
+            };
+            inner.canvas_2d.push_back(Canvas2DCommand::PutPixels {
+                canvas_id,
+                x,
+                y,
+                width,
+                height,
+                pixels,
+                format,
+                premultiplied,
+            });
+            inner.redraw.clone()
+        };
+        if let Some(handle) = redraw {
+            handle.request_redraw();
+        }
+    }
+
+    /// Enqueues a FIFO GPU pixel readback (`getImageData` / `toDataURL`) for a
+    /// persistent Remote 2D Canvas, waking any attached `WaterUI` surface and
+    /// returning a single-shot receiver that resolves with tightly packed pixel
+    /// bytes or an error string.
+    #[allow(clippy::too_many_arguments)]
+    #[must_use]
+    pub fn request_canvas_2d_readback(
+        &self,
+        canvas_id: u64,
+        x: u32,
+        y: u32,
+        width: u32,
+        height: u32,
+        format: PixelFormat,
+        unpremultiplied: bool,
+    ) -> async_channel::Receiver<Result<Vec<u8>, String>> {
+        let (reply, rx) = async_channel::bounded(1);
+        let redraw = {
+            let Ok(mut inner) = self.inner.lock() else {
+                let _ = reply.try_send(Err("scene replay mailbox mutex poisoned".to_owned()));
+                return rx;
+            };
+            inner.canvas_2d.push_back(Canvas2DCommand::Readback {
+                canvas_id,
+                x,
+                y,
+                width,
+                height,
+                format,
+                unpremultiplied,
+                reply,
+            });
+            inner.redraw.clone()
+        };
+        if let Some(handle) = redraw {
+            handle.request_redraw();
+        }
+        rx
+    }
+
+    /// Enqueues destruction of a persistent Remote 2D Canvas and its GPU slot.
+    pub fn destroy_canvas_2d(&self, canvas_id: u64) {
+        let redraw = {
+            let Ok(mut inner) = self.inner.lock() else {
+                return;
+            };
+            inner
+                .canvas_2d
+                .push_back(Canvas2DCommand::Destroy { canvas_id });
+            inner.redraw.clone()
+        };
+        if let Some(handle) = redraw {
+            handle.request_redraw();
+        }
+    }
+
+    /// Enqueues an atomic retained compositing layer tree commit, switching the
+    /// active render mode to retained-layer composition and waking redraw.
+    pub fn submit_retained_layer_commit(&self, generation: u64, commit: RetainedLayerCommit) {
+        let redraw = {
+            let Ok(mut inner) = self.inner.lock() else {
+                error!("scene replay mailbox mutex poisoned during submit_retained_layer_commit");
+                return;
+            };
+            inner.retained_scale = if commit.scale.is_finite() && commit.scale > 0.0 {
+                commit.scale
+            } else {
+                1.0
+            };
+            inner.retained_commits.push_back((generation, commit));
+            inner.active_mode = ActiveRenderMode::RetainedLayers;
+            inner.has_retained_state = true;
+            inner.submission_generation = inner.submission_generation.saturating_add(1);
+            inner.redraw.clone()
+        };
+        if let Some(handle) = redraw {
+            handle.request_redraw();
+        }
+    }
+
+    /// Clears all retained compositing layers and cached layer textures on the
+    /// next GPU drain (used on navigation teardown, crash containment, or restart).
+    pub fn clear_retained_layers(&self) {
+        let redraw = {
+            let Ok(mut inner) = self.inner.lock() else {
+                return;
+            };
+            inner.retained_commits.clear();
+            inner.clear_retained_pending = true;
+            inner.has_retained_state = false;
+            inner.active_mode = ActiveRenderMode::FlatScene;
+            inner.redraw.clone()
+        };
+        if let Some(handle) = redraw {
+            handle.request_redraw();
+        }
+    }
+
+    /// Synchronously flushes queued font, image, and Remote 2D Canvas commands
+    /// (including pending readbacks) into the attached [`RenderRuntime`] in
+    /// strict FIFO order.
+    ///
+    /// Intended to be invoked from a blocking thread pool when serving
+    /// `Canvas2DReadbackRequest` so readbacks complete immediately even if
+    /// `MonelGpuSurface::render` is not ticking. Returns `true` when an
+    /// attached runtime was present and flushed.
+    pub fn flush_attached_runtime(&self) -> bool {
+        let _drain_guard = self
+            .drain_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (runtime, mut fonts, mut images, mut canvas_2d) = {
+            let Ok(mut inner) = self.inner.lock() else {
+                return false;
+            };
+            let Some(rt) = inner.runtime.clone() else {
+                return false;
+            };
+            let fonts: Vec<_> = inner.fonts.drain(..).collect();
+            let images: Vec<_> = inner.images.drain(..).collect();
+            let canvas_2d: Vec<_> = inner.canvas_2d.drain(..).collect();
+            (rt, fonts, images, canvas_2d)
+        };
+
+        let mutated_scene_inputs = MonelGpuSurface::process_resource_batches(
+            &runtime,
+            &mut fonts,
+            &mut images,
+            &mut canvas_2d,
+        );
+        if mutated_scene_inputs {
+            let redraw = {
+                let Ok(mut inner) = self.inner.lock() else {
+                    return true;
+                };
+                inner.external_resources_dirty = true;
+                inner.redraw.clone()
+            };
+            if let Some(handle) = redraw {
+                handle.request_redraw();
+            }
+        }
+        true
     }
 
     /// Enqueues a font face registration for Cherenkov glyph rendering.
@@ -310,9 +673,10 @@ impl SceneReplaySink {
             .map_or([0.0, 0.0], |inner| inner.scroll_current)
     }
 
-    /// Drains any queued font and image registrations into `runtime` and returns
-    /// the latest [`SceneSubmission`] if its generation advanced past `last_generation`
-    /// or any cached image/font resource updated in place.
+    /// Drains any queued font, image, Remote 2D Canvas, and retained-layer
+    /// mutations into `runtime` and returns the latest flat [`SceneSubmission`]
+    /// if the active mode is flat-scene and either its generation advanced past
+    /// `last_generation` or any cached image/font/canvas resource updated.
     ///
     /// Used by offscreen visual end-to-end tests to replay the exact production
     /// scene stream through Cherenkov's [`RenderRuntime`].
@@ -322,22 +686,66 @@ impl SceneReplaySink {
         last_generation: &mut u64,
         viewport_px: (u32, u32),
     ) -> Option<SceneSubmission> {
+        match self.drain_frame_into_runtime(runtime, last_generation, viewport_px) {
+            Some(DrainedFrame::Flat(submission)) => Some(submission),
+            Some(DrainedFrame::RetainedLayers { .. }) | None => None,
+        }
+    }
+
+    /// Drains queued font, image, Remote 2D Canvas, and retained-layer updates
+    /// into `runtime` in strict FIFO order and returns either a flat
+    /// [`SceneSubmission`] or a [`DrainedFrame::RetainedLayers`] signal ready
+    /// for [`RenderRuntime::render_retained_layers`].
+    pub fn drain_frame_into_runtime(
+        &self,
+        runtime: &RenderRuntime,
+        last_generation: &mut u64,
+        viewport_px: (u32, u32),
+    ) -> Option<DrainedFrame> {
+        let _drain_guard = self
+            .drain_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut work = self.take_pending_updates(*last_generation, viewport_px);
         MonelGpuSurface::process_resources(runtime, &mut work);
+        let needs_render = work.needs_scene_render(*last_generation, false);
         if work.generation > *last_generation {
             *last_generation = work.generation;
         }
-        work.submission
+        if !needs_render {
+            return None;
+        }
+        match work.active_mode {
+            ActiveRenderMode::FlatScene => work.submission.map(DrainedFrame::Flat),
+            ActiveRenderMode::RetainedLayers => {
+                work.has_retained_state
+                    .then_some(DrainedFrame::RetainedLayers {
+                        scale: work.retained_scale,
+                    })
+            }
+        }
     }
 
-    /// Discards queued font, image, and scene updates when no GPU surface is attached
-    /// (for example in headless JS/WPT/benchmark runs without frame rendering) so
-    /// Process-1 memory stays bounded.
+    /// Discards queued font, image, canvas, retained-layer, and scene updates
+    /// when no GPU surface is attached (for example in headless JS/WPT/benchmark
+    /// runs without frame rendering) so Process-1 memory stays bounded.
+    ///
+    /// Any pending Remote 2D Canvas readback requests are failed immediately
+    /// instead of waiting for a timeout.
     pub fn discard_pending_resources(&self) {
         if let Ok(mut inner) = self.inner.lock() {
+            for cmd in inner.canvas_2d.drain(..) {
+                if let Canvas2DCommand::Readback { reply, .. } = cmd {
+                    let _ = reply.try_send(Err(
+                        "Remote 2D Canvas readback unavailable without a GPU runtime".to_owned(),
+                    ));
+                }
+            }
             inner.fonts.clear();
             inner.images.clear();
+            inner.retained_commits.clear();
             inner.submission = None;
+            inner.external_resources_dirty = false;
         }
     }
 
@@ -346,8 +754,12 @@ impl SceneReplaySink {
             let Ok(mut inner) = self.inner.lock() else {
                 return;
             };
-            let pending =
-                inner.submission.is_some() || !inner.images.is_empty() || !inner.fonts.is_empty();
+            let pending = inner.submission.is_some()
+                || !inner.images.is_empty()
+                || !inner.fonts.is_empty()
+                || !inner.canvas_2d.is_empty()
+                || !inner.retained_commits.is_empty()
+                || inner.has_retained_state;
             inner.redraw = Some(redraw.clone());
             pending
         };
@@ -367,8 +779,24 @@ impl SceneReplaySink {
         inner.viewport_px = viewport_px;
         let fonts: Vec<_> = inner.fonts.drain(..).collect();
         let images: Vec<_> = inner.images.drain(..).collect();
-        let resources_dirty = !fonts.is_empty() || !images.is_empty();
-        let submission = if inner.submission_generation > last_generation || resources_dirty {
+        let canvas_2d: Vec<_> = inner.canvas_2d.drain(..).collect();
+        let retained_commits: Vec<_> = inner.retained_commits.drain(..).collect();
+        let clear_retained = std::mem::take(&mut inner.clear_retained_pending);
+        let external_dirty = std::mem::take(&mut inner.external_resources_dirty);
+        let canvas_mutated = canvas_2d.iter().any(|cmd| {
+            matches!(
+                cmd,
+                Canvas2DCommand::CommitOps { .. }
+                    | Canvas2DCommand::PutPixels { .. }
+                    | Canvas2DCommand::Destroy { .. }
+            )
+        });
+        let resources_dirty =
+            !fonts.is_empty() || !images.is_empty() || canvas_mutated || external_dirty;
+        let dirty = resources_dirty || clear_retained || !retained_commits.is_empty();
+        let submission = if inner.active_mode == ActiveRenderMode::FlatScene
+            && (inner.submission_generation > last_generation || resources_dirty)
+        {
             inner.submission.clone()
         } else {
             None
@@ -378,7 +806,13 @@ impl SceneReplaySink {
             generation: inner.submission_generation,
             fonts,
             images,
-            resources_dirty,
+            canvas_2d,
+            retained_commits,
+            clear_retained,
+            active_mode: inner.active_mode,
+            retained_scale: inner.retained_scale,
+            has_retained_state: inner.has_retained_state,
+            dirty,
             scroll_current: inner.scroll_current,
             scroll_target: inner.scroll_target,
         }
@@ -391,20 +825,45 @@ impl SceneReplaySink {
     }
 }
 
-#[derive(Default)]
 struct PendingSurfaceWork {
     submission: Option<SceneSubmission>,
     generation: u64,
     fonts: Vec<FontCommand>,
     images: Vec<ImageCommand>,
-    resources_dirty: bool,
+    canvas_2d: Vec<Canvas2DCommand>,
+    retained_commits: Vec<(u64, RetainedLayerCommit)>,
+    clear_retained: bool,
+    active_mode: ActiveRenderMode,
+    retained_scale: f32,
+    has_retained_state: bool,
+    dirty: bool,
     scroll_current: [f32; 2],
     scroll_target: [f32; 2],
 }
 
+impl Default for PendingSurfaceWork {
+    fn default() -> Self {
+        Self {
+            submission: None,
+            generation: 0,
+            fonts: Vec::new(),
+            images: Vec::new(),
+            canvas_2d: Vec::new(),
+            retained_commits: Vec::new(),
+            clear_retained: false,
+            active_mode: ActiveRenderMode::FlatScene,
+            retained_scale: 1.0,
+            has_retained_state: false,
+            dirty: false,
+            scroll_current: [0.0, 0.0],
+            scroll_target: [0.0, 0.0],
+        }
+    }
+}
+
 impl PendingSurfaceWork {
     const fn needs_scene_render(&self, last_rendered_generation: u64, resized: bool) -> bool {
-        self.generation > last_rendered_generation || self.resources_dirty || resized
+        self.generation > last_rendered_generation || self.dirty || resized
     }
 }
 
@@ -537,11 +996,12 @@ impl BlitPipeline {
 }
 
 /// `WaterUI` [`GpuContent`] implementation that renders committed Monel
-/// [`SceneSubmission`]s via Cherenkov on `WaterUI`'s shared `wgpu::Device` and
-/// blits them into the `WaterUI` surface with 120Hz smooth scroll offsets.
+/// [`SceneSubmission`]s and retained compositing layer trees via Cherenkov
+/// on `WaterUI`'s shared `wgpu::Device` and blits them into the `WaterUI`
+/// surface with 120Hz smooth scroll offsets.
 pub struct MonelGpuSurface {
     sink: SceneReplaySink,
-    runtime: Option<RenderRuntime>,
+    runtime: Option<Arc<RenderRuntime>>,
     offscreen: Option<PageTexture>,
     blit_pipeline: Option<BlitPipeline>,
     blit_bind_group: Option<wgpu::BindGroup>,
@@ -549,6 +1009,14 @@ pub struct MonelGpuSurface {
     last_rendered_generation: u64,
     last_size: Option<(u32, u32)>,
     setup_error: Option<String>,
+}
+
+impl Drop for MonelGpuSurface {
+    fn drop(&mut self) {
+        if let Some(rt) = &self.runtime {
+            self.sink.detach_runtime(rt);
+        }
+    }
 }
 
 impl std::fmt::Debug for MonelGpuSurface {
@@ -609,8 +1077,14 @@ impl MonelGpuSurface {
         Some((size, needs_alloc))
     }
 
-    fn process_resources(runtime: &RenderRuntime, work: &mut PendingSurfaceWork) {
-        for font in work.fonts.drain(..) {
+    fn process_resource_batches(
+        runtime: &RenderRuntime,
+        fonts: &mut Vec<FontCommand>,
+        images: &mut Vec<ImageCommand>,
+        canvas_2d: &mut Vec<Canvas2DCommand>,
+    ) -> bool {
+        let mut mutated_scene_inputs = !fonts.is_empty() || !images.is_empty();
+        for font in fonts.drain(..) {
             match font {
                 FontCommand::Register {
                     font_id,
@@ -626,7 +1100,7 @@ impl MonelGpuSurface {
                 }
             }
         }
-        for image in work.images.drain(..) {
+        for image in images.drain(..) {
             match image {
                 ImageCommand::Register {
                     image_id,
@@ -658,6 +1132,124 @@ impl MonelGpuSurface {
                 }
             }
         }
+        if Self::process_canvas_2d_commands(runtime, canvas_2d) {
+            mutated_scene_inputs = true;
+        }
+        mutated_scene_inputs
+    }
+
+    fn process_canvas_2d_commands(
+        runtime: &RenderRuntime,
+        canvas_2d: &mut Vec<Canvas2DCommand>,
+    ) -> bool {
+        let mut mutated = false;
+        for cmd in canvas_2d.drain(..) {
+            match cmd {
+                Canvas2DCommand::Create {
+                    canvas_id,
+                    width,
+                    height,
+                    format,
+                    color_space,
+                } => {
+                    if let Err(err) =
+                        runtime.create_canvas_2d(canvas_id, width, height, format, color_space)
+                    {
+                        warn!(
+                            canvas_id,
+                            width,
+                            height,
+                            error = %err,
+                            "failed to create Remote 2D Canvas in MonelGpuSurface"
+                        );
+                    }
+                }
+                Canvas2DCommand::CommitOps {
+                    canvas_id,
+                    submission,
+                    reset,
+                } => {
+                    mutated = true;
+                    if let Err(err) = runtime.commit_canvas_2d_ops(canvas_id, &submission, reset) {
+                        warn!(
+                            canvas_id,
+                            reset,
+                            error = %err,
+                            "failed to commit Remote 2D Canvas ops in MonelGpuSurface"
+                        );
+                    }
+                }
+                Canvas2DCommand::PutPixels {
+                    canvas_id,
+                    x,
+                    y,
+                    width,
+                    height,
+                    pixels,
+                    format,
+                    premultiplied,
+                } => {
+                    mutated = true;
+                    if let Err(err) = runtime.put_canvas_2d_pixels(
+                        canvas_id,
+                        x,
+                        y,
+                        width,
+                        height,
+                        pixels,
+                        format,
+                        premultiplied,
+                    ) {
+                        warn!(
+                            canvas_id,
+                            error = %err,
+                            "failed to put Remote 2D Canvas pixels in MonelGpuSurface"
+                        );
+                    }
+                }
+                Canvas2DCommand::Readback {
+                    canvas_id,
+                    x,
+                    y,
+                    width,
+                    height,
+                    format,
+                    unpremultiplied,
+                    reply,
+                } => {
+                    let result = runtime
+                        .readback_canvas_2d(canvas_id, x, y, width, height, format, unpremultiplied)
+                        .map_err(|err| err.to_string());
+                    let _ = reply.try_send(result);
+                }
+                Canvas2DCommand::Destroy { canvas_id } => {
+                    mutated = true;
+                    runtime.destroy_canvas_2d(canvas_id);
+                }
+            }
+        }
+        mutated
+    }
+
+    fn process_resources(runtime: &RenderRuntime, work: &mut PendingSurfaceWork) {
+        let _ = Self::process_resource_batches(
+            runtime,
+            &mut work.fonts,
+            &mut work.images,
+            &mut work.canvas_2d,
+        );
+        if work.clear_retained {
+            runtime.clear_retained_layers();
+        }
+        for (generation, commit) in work.retained_commits.drain(..) {
+            if let Err(err) = runtime.apply_retained_layer_commit(&commit) {
+                warn!(
+                    generation,
+                    error = %err,
+                    "failed to apply retained layer commit in MonelGpuSurface"
+                );
+            }
+        }
     }
 }
 
@@ -665,6 +1257,9 @@ impl GpuContent for MonelGpuSurface {
     type Params = ();
 
     fn setup(&mut self, gpu: &Context<'_>) {
+        if let Some(prev) = self.runtime.take() {
+            self.sink.detach_runtime(&prev);
+        }
         self.sink.install_redraw(gpu.redraw());
         self.offscreen = None;
         self.blit_bind_group = None;
@@ -679,7 +1274,9 @@ impl GpuContent for MonelGpuSurface {
         };
         match RenderRuntime::with_shared_device(shared) {
             Ok(runtime) => {
-                self.runtime = Some(runtime);
+                let shared_rt = Arc::new(runtime);
+                self.sink.attach_runtime(Arc::clone(&shared_rt));
+                self.runtime = Some(shared_rt);
             }
             Err(err) => {
                 error!(error = %err, "failed to initialize Cherenkov RenderRuntime on WaterUI device");
@@ -712,47 +1309,85 @@ impl GpuContent for MonelGpuSurface {
             return;
         };
 
-        let mut work = self
-            .sink
-            .take_pending_updates(self.last_rendered_generation, (width, height));
+        let (scroll_current, scroll_target) = {
+            let _drain_guard = self
+                .sink
+                .drain_lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut work = self
+                .sink
+                .take_pending_updates(self.last_rendered_generation, (width, height));
 
-        if let Some(submission) = work.submission.clone() {
-            self.last_submission = Some(submission);
-        }
+            if let Some(submission) = work.submission.clone() {
+                self.last_submission = Some(submission);
+            }
 
-        if let Some(runtime) = &self.runtime {
-            Self::process_resources(runtime, &mut work);
+            if let Some(runtime) = &self.runtime {
+                Self::process_resources(runtime, &mut work);
 
-            let needs_scene_render =
-                work.needs_scene_render(self.last_rendered_generation, resized);
-            if needs_scene_render
-                && let (Some(submission), Some(target)) = (&self.last_submission, &self.offscreen)
-            {
-                if let Err(err) = runtime.render_with_color_space_pipelined(
-                    submission,
-                    target,
-                    PixelFormat::Rgba16F,
-                    ColorSpace::LinearDisplayP3,
-                    1.0,
-                    false,
-                ) {
-                    error!(error = %err, "Cherenkov scene render failed inside MonelGpuSurface");
-                } else {
-                    self.last_rendered_generation = work.generation;
-                    trace!(
-                        generation = self.last_rendered_generation,
-                        width, height, "rendered Cherenkov scene to offscreen PageTexture"
-                    );
+                let needs_scene_render =
+                    work.needs_scene_render(self.last_rendered_generation, resized);
+                if needs_scene_render && let Some(target) = &self.offscreen {
+                    match work.active_mode {
+                        ActiveRenderMode::FlatScene => {
+                            if let Some(submission) = &self.last_submission {
+                                if let Err(err) = runtime.render_with_color_space_pipelined(
+                                    submission,
+                                    target,
+                                    PixelFormat::Rgba16F,
+                                    ColorSpace::LinearDisplayP3,
+                                    1.0,
+                                    false,
+                                ) {
+                                    error!(
+                                        error = %err,
+                                        "Cherenkov scene render failed inside MonelGpuSurface"
+                                    );
+                                } else {
+                                    self.last_rendered_generation = work.generation;
+                                    trace!(
+                                        generation = self.last_rendered_generation,
+                                        width,
+                                        height,
+                                        "rendered Cherenkov scene to offscreen PageTexture"
+                                    );
+                                }
+                            }
+                        }
+                        ActiveRenderMode::RetainedLayers => {
+                            if work.has_retained_state {
+                                if let Err(err) = runtime.render_retained_layers(
+                                    target,
+                                    PixelFormat::Rgba16F,
+                                    ColorSpace::LinearDisplayP3,
+                                    work.retained_scale,
+                                ) {
+                                    error!(
+                                        error = %err,
+                                        "Cherenkov retained layer render failed inside MonelGpuSurface"
+                                    );
+                                } else {
+                                    self.last_rendered_generation = work.generation;
+                                    trace!(
+                                        generation = self.last_rendered_generation,
+                                        width,
+                                        height,
+                                        scale = work.retained_scale,
+                                        "rendered retained layers to offscreen PageTexture"
+                                    );
+                                }
+                            }
+                        }
+                    }
                 }
             }
-        }
+            (work.scroll_current, work.scroll_target)
+        };
 
         // Smooth 120Hz scroll interpolation.
-        let (next_scroll, animating) = step_smooth_scroll(
-            work.scroll_current,
-            work.scroll_target,
-            frame.delta().as_secs_f32(),
-        );
+        let (next_scroll, animating) =
+            step_smooth_scroll(scroll_current, scroll_target, frame.delta().as_secs_f32());
         self.sink.store_scroll_current(next_scroll);
         if animating {
             frame.request_redraw();
@@ -956,7 +1591,7 @@ mod tests {
         // Idle drain with no new scene or resource updates must skip re-render.
         let idle = sink.take_pending_updates(1, (2, 2));
         assert_eq!(idle.generation, 1);
-        assert!(!idle.resources_dirty);
+        assert!(!idle.dirty);
         assert!(idle.submission.is_none());
         assert!(!idle.needs_scene_render(1, false));
 
@@ -972,14 +1607,14 @@ mod tests {
         );
         let updated = sink.take_pending_updates(1, (2, 2));
         assert_eq!(updated.generation, 1);
-        assert!(updated.resources_dirty);
+        assert!(updated.dirty);
         assert_eq!(updated.images.len(), 1);
         assert!(updated.submission.is_some());
         assert!(updated.needs_scene_render(1, false));
 
         // Subsequent idle drain must clear dirty state again.
         let idle_after = sink.take_pending_updates(1, (2, 2));
-        assert!(!idle_after.resources_dirty);
+        assert!(!idle_after.dirty);
         assert!(idle_after.submission.is_none());
         assert!(!idle_after.needs_scene_render(1, false));
     }
@@ -1164,6 +1799,264 @@ mod tests {
             px2[2] > 230 && px2[0] < 20 && px2[1] < 20,
             "coalesced in-place update must render blue frame, got {:?}",
             &px2[0..4]
+        );
+    }
+
+    #[test]
+    fn discard_pending_resources_fails_queued_canvas_readback_immediately() {
+        let sink = SceneReplaySink::new();
+        sink.create_canvas_2d(1, 32, 32, PixelFormat::Rgba8, ColorSpace::Srgb);
+        let rx = sink.request_canvas_2d_readback(1, 0, 0, 8, 8, PixelFormat::Rgba8, false);
+        assert!(rx.try_recv().is_err());
+
+        sink.discard_pending_resources();
+        let reply = rx
+            .try_recv()
+            .expect("discard_pending_resources must resolve queued readback");
+        assert!(reply.is_err());
+    }
+
+    #[test]
+    fn retained_layers_and_flat_scene_modes_switch_cleanly() {
+        let sink = SceneReplaySink::new();
+        let commit = RetainedLayerCommit {
+            viewport_width: 64,
+            viewport_height: 64,
+            scale: 2.0,
+            root_layers: Vec::new(),
+            mutations: Vec::new(),
+        };
+        sink.submit_retained_layer_commit(1, commit);
+
+        let work = sink.take_pending_updates(0, (64, 64));
+        assert_eq!(work.active_mode, ActiveRenderMode::RetainedLayers);
+        assert!(work.has_retained_state);
+        assert!(work.dirty);
+        assert_eq!(work.retained_commits.len(), 1);
+        assert!((work.retained_scale - 2.0).abs() < f32::EPSILON);
+
+        // Switching back to flat scene clears retained layers cleanly.
+        sink.submit_scene(make_cached_image_scene(1, 64, 64));
+        let back_to_flat = sink.take_pending_updates(work.generation, (64, 64));
+        assert_eq!(back_to_flat.active_mode, ActiveRenderMode::FlatScene);
+        assert!(!back_to_flat.has_retained_state);
+        assert!(back_to_flat.clear_retained);
+        assert!(back_to_flat.submission.is_some());
+    }
+
+    #[test]
+    fn remote_canvas_2d_fifo_ops_and_flush_attached_runtime_readback_on_gpu() {
+        use kurbo::Rect;
+        use monel_gpu_process::scene::{CherenkovScene, ColorF32, PageExtent};
+
+        let Ok(runtime) = RenderRuntime::new() else {
+            return;
+        };
+        let runtime = Arc::new(runtime);
+        let sink = SceneReplaySink::new();
+        sink.attach_runtime(Arc::clone(&runtime));
+
+        let canvas_id = 7_u64;
+        let width = 32_u32;
+        let height = 32_u32;
+        sink.create_canvas_2d(
+            canvas_id,
+            width,
+            height,
+            PixelFormat::Rgba8,
+            ColorSpace::Srgb,
+        );
+
+        let extent = PageExtent::new(f64::from(width), f64::from(height)).expect("valid extent");
+        let mut s1 = CherenkovScene::new(extent);
+        s1.set_fill_color_f32(ColorF32 {
+            r: 1.0,
+            g: 0.0,
+            b: 0.0,
+            a: 1.0,
+            space: ColorSpace::Srgb,
+        });
+        s1.fill_rect(Rect::new(0.0, 0.0, 16.0, 32.0));
+        sink.commit_canvas_2d_ops(canvas_id, s1.finish_submission(), true);
+
+        let mut s2 = CherenkovScene::new(extent);
+        s2.set_fill_color_f32(ColorF32 {
+            r: 0.0,
+            g: 0.0,
+            b: 1.0,
+            a: 1.0,
+            space: ColorSpace::Srgb,
+        });
+        s2.fill_rect(Rect::new(16.0, 0.0, 32.0, 32.0));
+        sink.commit_canvas_2d_ops(canvas_id, s2.finish_submission(), false);
+
+        let rx = sink.request_canvas_2d_readback(
+            canvas_id,
+            0,
+            0,
+            width,
+            height,
+            PixelFormat::Rgba8,
+            false,
+        );
+        assert!(sink.flush_attached_runtime());
+        let pixels = rx
+            .try_recv()
+            .expect("flush_attached_runtime resolves readback immediately")
+            .expect("GPU readback succeeds");
+        assert_eq!(pixels.len(), (width * height * 4) as usize);
+
+        let px = |x: usize, y: usize| -> [u8; 4] {
+            let i = (y * width as usize + x) * 4;
+            [pixels[i], pixels[i + 1], pixels[i + 2], pixels[i + 3]]
+        };
+        let left = px(8, 16);
+        let right = px(24, 16);
+        assert!(
+            left[0] > 230 && left[2] < 20,
+            "left half must retain red from reset=true commit, got {left:?}"
+        );
+        assert!(
+            right[2] > 230 && right[0] < 20,
+            "right half must contain blue from incremental commit, got {right:?}"
+        );
+
+        sink.destroy_canvas_2d(canvas_id);
+        assert!(sink.flush_attached_runtime());
+        sink.detach_runtime(&runtime);
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "end-to-end GPU test verifying retained layer render and transform-only update"
+    )]
+    fn drain_frame_into_runtime_renders_retained_layers_and_transform_updates_on_gpu() {
+        use kurbo::Rect;
+        use monel_gpu_process::renderer::readback_rgba8;
+        use monel_gpu_process::scene::{
+            CherenkovScene, ColorF32, PageExtent, RetainedLayerContent, RetainedLayerOp,
+            RetainedLayerProps, Transform2d,
+        };
+
+        let Ok(runtime) = RenderRuntime::new() else {
+            return;
+        };
+        let sink = SceneReplaySink::new();
+        let width = 64_u32;
+        let height = 64_u32;
+
+        let extent = PageExtent::new(16.0, 16.0).expect("valid layer extent");
+        let mut layer_scene = CherenkovScene::new(extent);
+        layer_scene.set_fill_color_f32(ColorF32 {
+            r: 0.0,
+            g: 1.0,
+            b: 0.0,
+            a: 1.0,
+            space: ColorSpace::Srgb,
+        });
+        layer_scene.fill_rect(Rect::new(0.0, 0.0, 16.0, 16.0));
+        let submission = Arc::new(layer_scene.finish_submission());
+
+        let base_props = RetainedLayerProps {
+            bounds: Rect::new(0.0, 0.0, 16.0, 16.0),
+            anchor_point: [0.0, 0.0],
+            transform: Transform2d::IDENTITY,
+            scroll_offset: [0.0, 0.0],
+            opacity: 1.0,
+            blend_mode: 1,
+            masks_to_bounds: false,
+            rounded_clip: None,
+            blur_sigma: None,
+            backdrop_blur_sigma: None,
+            z_order: 0,
+        };
+        sink.submit_retained_layer_commit(
+            1,
+            RetainedLayerCommit {
+                viewport_width: width,
+                viewport_height: height,
+                scale: 1.0,
+                root_layers: vec![1],
+                mutations: vec![
+                    RetainedLayerOp::Create {
+                        layer_id: 1,
+                        parent_id: None,
+                        properties: base_props.clone(),
+                    },
+                    RetainedLayerOp::UpdateContent {
+                        layer_id: 1,
+                        content: RetainedLayerContent::Picture {
+                            submission,
+                            content_size: [16, 16],
+                        },
+                    },
+                ],
+            },
+        );
+
+        let target = PageTexture::new(
+            runtime.device(),
+            RenderSize {
+                width: NonZeroU32::new(width).expect("nonzero width"),
+                height: NonZeroU32::new(height).expect("nonzero height"),
+            },
+            Some("retained_layer_sink_test"),
+        );
+
+        let mut last_gen = 0_u64;
+        let first = sink
+            .drain_frame_into_runtime(&runtime, &mut last_gen, (width, height))
+            .expect("first retained frame drained");
+        assert!(matches!(first, DrainedFrame::RetainedLayers { .. }));
+        runtime
+            .render_retained_layers(&target, PixelFormat::Rgba8, ColorSpace::Srgb, 1.0)
+            .expect("render initial retained layer");
+        let px1 = readback_rgba8(runtime.device(), runtime.queue(), &target);
+        let at1 = (8 * width as usize + 8) * 4;
+        assert!(
+            px1[at1 + 1] > 230 && px1[at1] < 20,
+            "initial layer must paint green at (8,8), got {:?}",
+            &px1[at1..at1 + 4]
+        );
+
+        // Shift transform by (+32, +24) with ZERO UpdateContent.
+        let mut shifted_props = base_props;
+        shifted_props.transform = Transform2d {
+            a: 1.0,
+            b: 0.0,
+            c: 0.0,
+            d: 1.0,
+            e: 32.0,
+            f: 24.0,
+        };
+        sink.submit_retained_layer_commit(
+            2,
+            RetainedLayerCommit {
+                viewport_width: width,
+                viewport_height: height,
+                scale: 1.0,
+                root_layers: vec![1],
+                mutations: vec![RetainedLayerOp::UpdateProperties {
+                    layer_id: 1,
+                    properties: shifted_props,
+                }],
+            },
+        );
+
+        let second = sink
+            .drain_frame_into_runtime(&runtime, &mut last_gen, (width, height))
+            .expect("second retained frame drained");
+        assert!(matches!(second, DrainedFrame::RetainedLayers { .. }));
+        runtime
+            .render_retained_layers(&target, PixelFormat::Rgba8, ColorSpace::Srgb, 1.0)
+            .expect("render shifted retained layer");
+        let px2 = readback_rgba8(runtime.device(), runtime.queue(), &target);
+        let at2 = (32 * width as usize + 40) * 4;
+        assert!(
+            px2[at2 + 1] > 230 && px2[at2] < 20,
+            "shifted layer must paint green at (40,32), got {:?}",
+            &px2[at2..at2 + 4]
         );
     }
 }
