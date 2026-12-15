@@ -3278,8 +3278,11 @@ pub const READY_STATE_HAVE_FUTURE_DATA: u8 = 3;
 pub const READY_STATE_HAVE_ENOUGH_DATA: u8 = 4;
 
 const SESSION_DECODE_AHEAD_FRAMES: usize = 6;
+const SESSION_BFRAME_REORDER_DEPTH: usize = 4;
+const SESSION_MAX_DECODE_SAMPLES_PER_TICK: usize = 2;
 const SESSION_MAX_DECODED_BGRA_FRAMES: usize = 16;
 const SESSION_MAX_PROGRESSIVE_BYTES: usize = 64 * 1024 * 1024;
+const WORKER_DECODE_INPUT_CAPACITY: usize = 8;
 
 fn av1_available() -> bool {
     static AV1: OnceLock<bool> = OnceLock::new();
@@ -3403,18 +3406,432 @@ pub struct DecodedBgraFrame {
     pub bgra: Vec<u8>,
 }
 
-/// Converts a `WaterKit` bi-planar `NV12` or `P010` [`DecodedFrame`] into a
-/// tightly packed `BGRA8` frame honoring bitstream CICP or container
-/// [`VideoColorInfo`].
-#[allow(
-    clippy::cast_possible_truncation,
-    clippy::cast_sign_loss,
-    clippy::cast_precision_loss,
-    clippy::suboptimal_flops
-)]
-pub fn convert_decoded_frame_to_bgra(
+const YUV_FIXED_SHIFT: i32 = 14;
+const YUV_FIXED_HALF: i32 = 1 << (YUV_FIXED_SHIFT - 1);
+
+#[derive(Debug, Clone, Copy)]
+struct YuvFixedCoeffs {
+    y_offset: i32,
+    c_offset: i32,
+    cy: i32,
+    crv: i32,
+    cgu: i32,
+    cgv: i32,
+    cbu: i32,
+}
+
+impl YuvFixedCoeffs {
+    const fn new(
+        y_offset: i32,
+        c_offset: i32,
+        cy: i32,
+        crv: i32,
+        cgu: i32,
+        cgv: i32,
+        cbu: i32,
+    ) -> Self {
+        Self {
+            y_offset,
+            c_offset,
+            cy,
+            crv,
+            cgu,
+            cgv,
+            cbu,
+        }
+    }
+
+    #[inline]
+    const fn chroma_offsets(self, raw_u: i32, raw_v: i32) -> (i32, i32, i32) {
+        let chroma_u = raw_u - self.c_offset;
+        let chroma_v = raw_v - self.c_offset;
+        (
+            self.cbu * chroma_u + YUV_FIXED_HALF,
+            self.cgu * chroma_u + self.cgv * chroma_v + YUV_FIXED_HALF,
+            self.crv * chroma_v + YUV_FIXED_HALF,
+        )
+    }
+}
+
+const fn yuv_fixed_coeffs(
+    matrix: MatrixCoefficients,
+    full_range: bool,
+    layout: DecodedPixelLayout,
+) -> YuvFixedCoeffs {
+    use DecodedPixelLayout::{Nv12, P010};
+    use MatrixCoefficients::{Bt601, Bt709, Bt2020ConstantLuminance, Bt2020NonConstantLuminance};
+    match (layout, matrix, full_range) {
+        (Nv12, Bt601, false) => {
+            YuvFixedCoeffs::new(16, 128, 19_077, 26_149, -6_419, -13_320, 33_050)
+        }
+        (Nv12, Bt601, true) => YuvFixedCoeffs::new(0, 128, 16_384, 22_970, -5_638, -11_700, 29_032),
+        (Nv12, Bt709, false) => {
+            YuvFixedCoeffs::new(16, 128, 19_077, 29_372, -3_494, -8_731, 34_610)
+        }
+        (Nv12, Bt709, true) => YuvFixedCoeffs::new(0, 128, 16_384, 25_802, -3_069, -7_670, 30_402),
+        (Nv12, Bt2020NonConstantLuminance | Bt2020ConstantLuminance, false) => {
+            YuvFixedCoeffs::new(16, 128, 19_077, 27_503, -3_069, -10_657, 35_091)
+        }
+        (Nv12, Bt2020NonConstantLuminance | Bt2020ConstantLuminance, true) => {
+            YuvFixedCoeffs::new(0, 128, 16_384, 24_160, -2_696, -9_361, 30_825)
+        }
+        (P010, Bt601, false) => YuvFixedCoeffs::new(64, 512, 4_769, 6_537, -1_605, -3_330, 8_263),
+        (P010, Bt601, true) => YuvFixedCoeffs::new(0, 512, 4_084, 5_726, -1_405, -2_917, 7_237),
+        (P010, Bt709, false) => YuvFixedCoeffs::new(64, 512, 4_769, 7_343, -873, -2_183, 8_652),
+        (P010, Bt709, true) => YuvFixedCoeffs::new(0, 512, 4_084, 6_431, -765, -1_912, 7_578),
+        (P010, Bt2020NonConstantLuminance | Bt2020ConstantLuminance, false) => {
+            YuvFixedCoeffs::new(64, 512, 4_769, 6_876, -767, -2_664, 8_773)
+        }
+        (P010, Bt2020NonConstantLuminance | Bt2020ConstantLuminance, true) => {
+            YuvFixedCoeffs::new(0, 512, 4_084, 6_022, -672, -2_333, 7_684)
+        }
+    }
+}
+
+#[inline]
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+const fn clamp_u8(value: i32) -> u8 {
+    if value <= 0 {
+        0
+    } else if value >= 255 {
+        255
+    } else {
+        value as u8
+    }
+}
+
+#[inline]
+fn write_bgra_pixel(dst: &mut [u8], y_scaled: i32, b_chroma: i32, g_chroma: i32, r_chroma: i32) {
+    dst[0] = clamp_u8((y_scaled + b_chroma) >> YUV_FIXED_SHIFT);
+    dst[1] = clamp_u8((y_scaled + g_chroma) >> YUV_FIXED_SHIFT);
+    dst[2] = clamp_u8((y_scaled + r_chroma) >> YUV_FIXED_SHIFT);
+    dst[3] = 255;
+}
+
+fn convert_nv12_single_row(
+    y_row: &[u8],
+    uv_row: &[u8],
+    out_row: &mut [u8],
+    pairs: usize,
+    has_odd_col: bool,
+    coeffs: YuvFixedCoeffs,
+) {
+    for ((y_pair, uv), dst) in y_row[..pairs * 2]
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .zip(uv_row[..pairs * 2].as_chunks::<2>().0.iter())
+        .zip(out_row[..pairs * 8].as_chunks_mut::<8>().0.iter_mut())
+    {
+        let (b_ch, g_ch, r_ch) = coeffs.chroma_offsets(i32::from(uv[0]), i32::from(uv[1]));
+        let y0 = (i32::from(y_pair[0]) - coeffs.y_offset) * coeffs.cy;
+        let y1 = (i32::from(y_pair[1]) - coeffs.y_offset) * coeffs.cy;
+        write_bgra_pixel(&mut dst[0..4], y0, b_ch, g_ch, r_ch);
+        write_bgra_pixel(&mut dst[4..8], y1, b_ch, g_ch, r_ch);
+    }
+
+    if has_odd_col {
+        let last_col = pairs * 2;
+        let (b_ch, g_ch, r_ch) =
+            coeffs.chroma_offsets(i32::from(uv_row[last_col]), i32::from(uv_row[last_col + 1]));
+        let y0 = (i32::from(y_row[last_col]) - coeffs.y_offset) * coeffs.cy;
+        write_bgra_pixel(
+            &mut out_row[last_col * 4..last_col * 4 + 4],
+            y0,
+            b_ch,
+            g_ch,
+            r_ch,
+        );
+    }
+}
+
+fn convert_nv12_planes_to_bgra(
+    biplanar: &[u8],
+    width: usize,
+    height: usize,
+    y_stride: usize,
+    coeffs: YuvFixedCoeffs,
+    bgra: &mut [u8],
+) {
+    let uv_stride = width.div_ceil(2) * 2;
+    let y_plane_len = y_stride * height;
+    let required_len = y_plane_len + uv_stride * height.div_ceil(2);
+    let out_stride = width * 4;
+    if width == 0
+        || height == 0
+        || biplanar.len() < required_len
+        || bgra.len() < out_stride * height
+    {
+        return;
+    }
+
+    let (y_plane, uv_plane) = biplanar.split_at(y_plane_len);
+    let pairs = width / 2;
+    let has_odd_col = (width & 1) != 0;
+
+    let mut row = 0;
+    while row + 1 < height {
+        let uv_row = row >> 1;
+        let y0_row = &y_plane[row * y_stride..row * y_stride + width];
+        let y1_row = &y_plane[(row + 1) * y_stride..(row + 1) * y_stride + width];
+        let uv_row_slice = &uv_plane[uv_row * uv_stride..uv_row * uv_stride + uv_stride];
+        let (out0_row, out1_row) =
+            bgra[row * out_stride..(row + 2) * out_stride].split_at_mut(out_stride);
+
+        let y0_pairs = y0_row[..pairs * 2].as_chunks::<2>().0.iter();
+        let y1_pairs = y1_row[..pairs * 2].as_chunks::<2>().0.iter();
+        let uv_pairs = uv_row_slice[..pairs * 2].as_chunks::<2>().0.iter();
+        let out0_pairs = out0_row[..pairs * 8].as_chunks_mut::<8>().0.iter_mut();
+        let out1_pairs = out1_row[..pairs * 8].as_chunks_mut::<8>().0.iter_mut();
+
+        for ((((y0, y1), uv), dst0), dst1) in y0_pairs
+            .zip(y1_pairs)
+            .zip(uv_pairs)
+            .zip(out0_pairs)
+            .zip(out1_pairs)
+        {
+            let (b_ch, g_ch, r_ch) = coeffs.chroma_offsets(i32::from(uv[0]), i32::from(uv[1]));
+            let y00 = (i32::from(y0[0]) - coeffs.y_offset) * coeffs.cy;
+            let y01 = (i32::from(y0[1]) - coeffs.y_offset) * coeffs.cy;
+            write_bgra_pixel(&mut dst0[0..4], y00, b_ch, g_ch, r_ch);
+            write_bgra_pixel(&mut dst0[4..8], y01, b_ch, g_ch, r_ch);
+            let y10 = (i32::from(y1[0]) - coeffs.y_offset) * coeffs.cy;
+            let y11 = (i32::from(y1[1]) - coeffs.y_offset) * coeffs.cy;
+            write_bgra_pixel(&mut dst1[0..4], y10, b_ch, g_ch, r_ch);
+            write_bgra_pixel(&mut dst1[4..8], y11, b_ch, g_ch, r_ch);
+        }
+
+        if has_odd_col {
+            let last_col = pairs * 2;
+            let (b_ch, g_ch, r_ch) = coeffs.chroma_offsets(
+                i32::from(uv_row_slice[last_col]),
+                i32::from(uv_row_slice[last_col + 1]),
+            );
+            let y0 = (i32::from(y0_row[last_col]) - coeffs.y_offset) * coeffs.cy;
+            let y1 = (i32::from(y1_row[last_col]) - coeffs.y_offset) * coeffs.cy;
+            write_bgra_pixel(
+                &mut out0_row[last_col * 4..last_col * 4 + 4],
+                y0,
+                b_ch,
+                g_ch,
+                r_ch,
+            );
+            write_bgra_pixel(
+                &mut out1_row[last_col * 4..last_col * 4 + 4],
+                y1,
+                b_ch,
+                g_ch,
+                r_ch,
+            );
+        }
+
+        row += 2;
+    }
+
+    if row < height {
+        let uv_row = row >> 1;
+        convert_nv12_single_row(
+            &y_plane[row * y_stride..row * y_stride + width],
+            &uv_plane[uv_row * uv_stride..uv_row * uv_stride + uv_stride],
+            &mut bgra[row * out_stride..(row + 1) * out_stride],
+            pairs,
+            has_odd_col,
+            coeffs,
+        );
+    }
+}
+
+#[inline]
+fn p010_sample(lo: u8, hi: u8) -> i32 {
+    i32::from(u16::from_le_bytes([lo, hi]) >> 6)
+}
+
+fn convert_p010_single_row(
+    y_row: &[u8],
+    uv_row: &[u8],
+    out_row: &mut [u8],
+    pairs: usize,
+    has_odd_col: bool,
+    coeffs: YuvFixedCoeffs,
+) {
+    for ((y_pair, uv), dst) in y_row[..pairs * 4]
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(uv_row[..pairs * 4].as_chunks::<4>().0.iter())
+        .zip(out_row[..pairs * 8].as_chunks_mut::<8>().0.iter_mut())
+    {
+        let (b_ch, g_ch, r_ch) =
+            coeffs.chroma_offsets(p010_sample(uv[0], uv[1]), p010_sample(uv[2], uv[3]));
+        let y0 = (p010_sample(y_pair[0], y_pair[1]) - coeffs.y_offset) * coeffs.cy;
+        let y1 = (p010_sample(y_pair[2], y_pair[3]) - coeffs.y_offset) * coeffs.cy;
+        write_bgra_pixel(&mut dst[0..4], y0, b_ch, g_ch, r_ch);
+        write_bgra_pixel(&mut dst[4..8], y1, b_ch, g_ch, r_ch);
+    }
+
+    if has_odd_col {
+        let last_col = pairs * 2;
+        let uv_off = pairs * 4;
+        let (b_ch, g_ch, r_ch) = coeffs.chroma_offsets(
+            p010_sample(uv_row[uv_off], uv_row[uv_off + 1]),
+            p010_sample(uv_row[uv_off + 2], uv_row[uv_off + 3]),
+        );
+        let y0 = (p010_sample(y_row[last_col * 2], y_row[last_col * 2 + 1]) - coeffs.y_offset)
+            * coeffs.cy;
+        write_bgra_pixel(
+            &mut out_row[last_col * 4..last_col * 4 + 4],
+            y0,
+            b_ch,
+            g_ch,
+            r_ch,
+        );
+    }
+}
+
+fn convert_p010_planes_to_bgra(
+    biplanar: &[u8],
+    width: usize,
+    height: usize,
+    y_stride: usize,
+    coeffs: YuvFixedCoeffs,
+    bgra: &mut [u8],
+) {
+    let uv_stride = width.div_ceil(2) * 4;
+    let y_plane_len = y_stride * height;
+    let required_len = y_plane_len + uv_stride * height.div_ceil(2);
+    let out_stride = width * 4;
+    if width == 0
+        || height == 0
+        || biplanar.len() < required_len
+        || bgra.len() < out_stride * height
+    {
+        return;
+    }
+
+    let (y_plane, uv_plane) = biplanar.split_at(y_plane_len);
+    let pairs = width / 2;
+    let has_odd_col = (width & 1) != 0;
+
+    let mut row = 0;
+    while row + 1 < height {
+        let uv_row = row >> 1;
+        let y0_row = &y_plane[row * y_stride..row * y_stride + width * 2];
+        let y1_row = &y_plane[(row + 1) * y_stride..(row + 1) * y_stride + width * 2];
+        let uv_row_slice = &uv_plane[uv_row * uv_stride..uv_row * uv_stride + uv_stride];
+        let (out0_row, out1_row) =
+            bgra[row * out_stride..(row + 2) * out_stride].split_at_mut(out_stride);
+
+        let y0_pairs = y0_row[..pairs * 4].as_chunks::<4>().0.iter();
+        let y1_pairs = y1_row[..pairs * 4].as_chunks::<4>().0.iter();
+        let uv_pairs = uv_row_slice[..pairs * 4].as_chunks::<4>().0.iter();
+        let out0_pairs = out0_row[..pairs * 8].as_chunks_mut::<8>().0.iter_mut();
+        let out1_pairs = out1_row[..pairs * 8].as_chunks_mut::<8>().0.iter_mut();
+
+        for ((((y0, y1), uv), dst0), dst1) in y0_pairs
+            .zip(y1_pairs)
+            .zip(uv_pairs)
+            .zip(out0_pairs)
+            .zip(out1_pairs)
+        {
+            let (b_ch, g_ch, r_ch) =
+                coeffs.chroma_offsets(p010_sample(uv[0], uv[1]), p010_sample(uv[2], uv[3]));
+            let y00 = (p010_sample(y0[0], y0[1]) - coeffs.y_offset) * coeffs.cy;
+            let y01 = (p010_sample(y0[2], y0[3]) - coeffs.y_offset) * coeffs.cy;
+            write_bgra_pixel(&mut dst0[0..4], y00, b_ch, g_ch, r_ch);
+            write_bgra_pixel(&mut dst0[4..8], y01, b_ch, g_ch, r_ch);
+            let y10 = (p010_sample(y1[0], y1[1]) - coeffs.y_offset) * coeffs.cy;
+            let y11 = (p010_sample(y1[2], y1[3]) - coeffs.y_offset) * coeffs.cy;
+            write_bgra_pixel(&mut dst1[0..4], y10, b_ch, g_ch, r_ch);
+            write_bgra_pixel(&mut dst1[4..8], y11, b_ch, g_ch, r_ch);
+        }
+
+        if has_odd_col {
+            let last_col = pairs * 2;
+            let uv_off = pairs * 4;
+            let (b_ch, g_ch, r_ch) = coeffs.chroma_offsets(
+                p010_sample(uv_row_slice[uv_off], uv_row_slice[uv_off + 1]),
+                p010_sample(uv_row_slice[uv_off + 2], uv_row_slice[uv_off + 3]),
+            );
+            let y0 = (p010_sample(y0_row[last_col * 2], y0_row[last_col * 2 + 1])
+                - coeffs.y_offset)
+                * coeffs.cy;
+            let y1 = (p010_sample(y1_row[last_col * 2], y1_row[last_col * 2 + 1])
+                - coeffs.y_offset)
+                * coeffs.cy;
+            write_bgra_pixel(
+                &mut out0_row[last_col * 4..last_col * 4 + 4],
+                y0,
+                b_ch,
+                g_ch,
+                r_ch,
+            );
+            write_bgra_pixel(
+                &mut out1_row[last_col * 4..last_col * 4 + 4],
+                y1,
+                b_ch,
+                g_ch,
+                r_ch,
+            );
+        }
+
+        row += 2;
+    }
+
+    if row < height {
+        let uv_row = row >> 1;
+        convert_p010_single_row(
+            &y_plane[row * y_stride..row * y_stride + width * 2],
+            &uv_plane[uv_row * uv_stride..uv_row * uv_stride + uv_stride],
+            &mut bgra[row * out_stride..(row + 1) * out_stride],
+            pairs,
+            has_odd_col,
+            coeffs,
+        );
+    }
+}
+
+fn convert_biplanar_to_bgra(
+    biplanar: &[u8],
+    width: u32,
+    height: u32,
+    layout: DecodedPixelLayout,
+    y_row_bytes: usize,
+    matrix: MatrixCoefficients,
+    full_range: bool,
+) -> Vec<u8> {
+    let frame_width = width as usize;
+    let frame_height = height as usize;
+    let mut bgra = vec![0_u8; frame_width.saturating_mul(frame_height).saturating_mul(4)];
+    let coeffs = yuv_fixed_coeffs(matrix, full_range, layout);
+    match layout {
+        DecodedPixelLayout::Nv12 => {
+            convert_nv12_planes_to_bgra(
+                biplanar,
+                frame_width,
+                frame_height,
+                y_row_bytes,
+                coeffs,
+                &mut bgra,
+            );
+        }
+        DecodedPixelLayout::P010 => {
+            convert_p010_planes_to_bgra(
+                biplanar,
+                frame_width,
+                frame_height,
+                y_row_bytes,
+                coeffs,
+                &mut bgra,
+            );
+        }
+    }
+    bgra
+}
+
+fn convert_decoded_frame_to_bgra_with_scratch(
     frame: &DecodedFrame,
     fallback_color: VideoColorInfo,
+    scratch: &mut Vec<u8>,
 ) -> DecodedBgraFrame {
     let width = frame.width();
     let height = frame.height();
@@ -3422,8 +3839,8 @@ pub fn convert_decoded_frame_to_bgra(
     let pts = frame.timestamp();
 
     let packed_len = layout.packed_len(width, height);
-    let mut biplanar = vec![0_u8; packed_len];
-    let _ = frame.copy_to_buffer(&mut biplanar);
+    scratch.resize(packed_len, 0);
+    let _ = frame.copy_to_buffer(&mut scratch[..packed_len]);
 
     let (matrix, full_range) = frame.color().map_or(
         (
@@ -3435,85 +3852,17 @@ pub fn convert_decoded_frame_to_bgra(
             (m, cicp.full_range)
         },
     );
-    let (kr, kb): (f32, f32) = match matrix {
-        MatrixCoefficients::Bt601 => (0.299, 0.114),
-        MatrixCoefficients::Bt709 => (0.2126, 0.0722),
-        MatrixCoefficients::Bt2020NonConstantLuminance
-        | MatrixCoefficients::Bt2020ConstantLuminance => (0.2627, 0.0593),
-    };
-    let kg = 1.0 - kr - kb;
-    let r_cr = 2.0 * (1.0 - kr);
-    let b_cb = 2.0 * (1.0 - kb);
 
-    let frame_width = width as usize;
-    let frame_height = height as usize;
-    let uv_width = frame_width.div_ceil(2);
     let y_row_bytes = layout.bytes_per_row(width);
-    let y_plane_len = y_row_bytes * frame_height;
-    let mut bgra = vec![0_u8; frame_width.saturating_mul(frame_height).saturating_mul(4)];
-
-    for row in 0..frame_height {
-        let uv_row = row / 2;
-        for col in 0..frame_width {
-            let uv_col = col / 2;
-            let (luma_norm, blue_chroma, red_chroma) = match layout {
-                DecodedPixelLayout::Nv12 => {
-                    let y_raw = f32::from(biplanar[row * y_row_bytes + col]);
-                    let uv_idx = y_plane_len + (uv_row * uv_width + uv_col) * 2;
-                    let u_raw = f32::from(biplanar[uv_idx]);
-                    let v_raw = f32::from(biplanar[uv_idx + 1]);
-                    if full_range {
-                        (
-                            y_raw / 255.0,
-                            (u_raw - 128.0) / 255.0,
-                            (v_raw - 128.0) / 255.0,
-                        )
-                    } else {
-                        (
-                            (y_raw - 16.0) / 219.0,
-                            (u_raw - 128.0) / 224.0,
-                            (v_raw - 128.0) / 224.0,
-                        )
-                    }
-                }
-                DecodedPixelLayout::P010 => {
-                    let y_off = row * y_row_bytes + col * 2;
-                    let y_code =
-                        f32::from(u16::from_le_bytes([biplanar[y_off], biplanar[y_off + 1]]) >> 6);
-                    let uv_off = y_plane_len + (uv_row * uv_width + uv_col) * 4;
-                    let u_code = f32::from(
-                        u16::from_le_bytes([biplanar[uv_off], biplanar[uv_off + 1]]) >> 6,
-                    );
-                    let v_code = f32::from(
-                        u16::from_le_bytes([biplanar[uv_off + 2], biplanar[uv_off + 3]]) >> 6,
-                    );
-                    if full_range {
-                        (
-                            y_code / 1023.0,
-                            (u_code - 512.0) / 1023.0,
-                            (v_code - 512.0) / 1023.0,
-                        )
-                    } else {
-                        (
-                            (y_code - 64.0) / 876.0,
-                            (u_code - 512.0) / 896.0,
-                            (v_code - 512.0) / 896.0,
-                        )
-                    }
-                }
-            };
-
-            let red = (luma_norm + r_cr * red_chroma).clamp(0.0, 1.0);
-            let blue = (luma_norm + b_cb * blue_chroma).clamp(0.0, 1.0);
-            let green = ((luma_norm - kr * red - kb * blue) / kg).clamp(0.0, 1.0);
-
-            let out = (row * frame_width + col) * 4;
-            bgra[out] = (blue * 255.0).round() as u8;
-            bgra[out + 1] = (green * 255.0).round() as u8;
-            bgra[out + 2] = (red * 255.0).round() as u8;
-            bgra[out + 3] = 255;
-        }
-    }
+    let bgra = convert_biplanar_to_bgra(
+        &scratch[..packed_len],
+        width,
+        height,
+        layout,
+        y_row_bytes,
+        matrix,
+        full_range,
+    );
 
     DecodedBgraFrame {
         width,
@@ -3521,6 +3870,17 @@ pub fn convert_decoded_frame_to_bgra(
         pts,
         bgra,
     }
+}
+
+/// Converts a `WaterKit` bi-planar `NV12` or `P010` [`DecodedFrame`] into a
+/// tightly packed `BGRA8` frame honoring bitstream CICP or container
+/// [`VideoColorInfo`].
+pub fn convert_decoded_frame_to_bgra(
+    frame: &DecodedFrame,
+    fallback_color: VideoColorInfo,
+) -> DecodedBgraFrame {
+    let mut scratch = Vec::new();
+    convert_decoded_frame_to_bgra_with_scratch(frame, fallback_color, &mut scratch)
 }
 
 /// Summary returned by [`MediaPlayerSession::append_bytes`].
@@ -3650,6 +4010,282 @@ impl ActiveVideoDecoder {
             Self::Av1(dec) => dec.drain(),
             Self::H264(dec) => dec.drain(),
             Self::H265(dec) => dec.drain(),
+        }
+    }
+}
+
+enum VideoDecodeCommand {
+    Decode {
+        sample: EncodedSample,
+        pts: Duration,
+        fallback_color: VideoColorInfo,
+    },
+    Drain {
+        fallback_color: VideoColorInfo,
+    },
+}
+
+enum VideoDecodeOutput {
+    Frame(DecodedBgraFrame),
+    Error(String),
+    Drained,
+}
+
+/// Dedicated per-session background video decode + YUV->BGRA worker thread.
+///
+/// Offloads software decode (e.g. AV1 `rav1d`) and color conversion off the
+/// `MediaBroker` control/audio/clock loop while guaranteeing clean, deadlock-free
+/// shutdown and thread join on `Drop`.
+struct VideoDecodeWorker {
+    cmd_tx: Option<SyncSender<VideoDecodeCommand>>,
+    output_rx: Option<Receiver<VideoDecodeOutput>>,
+    in_flight_packets: Arc<AtomicUsize>,
+    drain_pending: bool,
+    cancel: Arc<AtomicBool>,
+    worker: Option<std::thread::JoinHandle<()>>,
+}
+
+impl std::fmt::Debug for VideoDecodeWorker {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VideoDecodeWorker")
+            .field(
+                "in_flight_packets",
+                &self.in_flight_packets.load(Ordering::Relaxed),
+            )
+            .field("drain_pending", &self.drain_pending)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Drop for VideoDecodeWorker {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Release);
+        // Close both channels BEFORE joining so a worker blocked on either
+        // `cmd_rx.recv()` or bounded `output_tx.send()` wakes and exits cleanly.
+        drop(self.cmd_tx.take());
+        drop(self.output_rx.take());
+        if let Some(handle) = self.worker.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn run_video_decode_loop(
+    decoder: &mut ActiveVideoDecoder,
+    cmd_rx: &Receiver<VideoDecodeCommand>,
+    output_tx: &SyncSender<VideoDecodeOutput>,
+    in_flight_worker: &AtomicUsize,
+    cancel_worker: &AtomicBool,
+) {
+    let mut biplanar_scratch = Vec::new();
+    while let Ok(cmd) = cmd_rx.recv() {
+        if cancel_worker.load(Ordering::Acquire) {
+            break;
+        }
+        match cmd {
+            VideoDecodeCommand::Decode {
+                sample,
+                pts,
+                fallback_color,
+            } => {
+                let packet = DecodePacket::new(sample.data().as_ref(), pts);
+                let mut closed = false;
+                for item in decoder.decode(packet) {
+                    if cancel_worker.load(Ordering::Acquire) {
+                        closed = true;
+                        break;
+                    }
+                    match item {
+                        Ok(frame) => {
+                            let bgra = convert_decoded_frame_to_bgra_with_scratch(
+                                &frame,
+                                fallback_color,
+                                &mut biplanar_scratch,
+                            );
+                            if output_tx.send(VideoDecodeOutput::Frame(bgra)).is_err() {
+                                closed = true;
+                                break;
+                            }
+                        }
+                        Err(err) => {
+                            warn!(
+                                pts_ms = pts.as_millis(),
+                                error = %err,
+                                "WaterKit background video packet decode failed"
+                            );
+                            let _ = output_tx.send(VideoDecodeOutput::Error(err.to_string()));
+                            break;
+                        }
+                    }
+                }
+                in_flight_worker.fetch_sub(1, Ordering::AcqRel);
+                if closed {
+                    break;
+                }
+            }
+            VideoDecodeCommand::Drain { fallback_color } => {
+                let mut closed = false;
+                for item in decoder.drain() {
+                    if cancel_worker.load(Ordering::Acquire) {
+                        closed = true;
+                        break;
+                    }
+                    match item {
+                        Ok(frame) => {
+                            let bgra = convert_decoded_frame_to_bgra_with_scratch(
+                                &frame,
+                                fallback_color,
+                                &mut biplanar_scratch,
+                            );
+                            if output_tx.send(VideoDecodeOutput::Frame(bgra)).is_err() {
+                                closed = true;
+                                break;
+                            }
+                        }
+                        Err(err) => {
+                            warn!(
+                                error = %err,
+                                "WaterKit background video decoder drain failed"
+                            );
+                            let _ = output_tx.send(VideoDecodeOutput::Error(err.to_string()));
+                            break;
+                        }
+                    }
+                }
+                if closed || output_tx.send(VideoDecodeOutput::Drained).is_err() {
+                    break;
+                }
+            }
+        }
+    }
+}
+
+impl VideoDecodeWorker {
+    fn spawn(
+        codec: Codec,
+        codec_config: Vec<u8>,
+        width: u32,
+        height: u32,
+    ) -> Result<Self, StreamingError> {
+        let (cmd_tx, cmd_rx) =
+            mpsc::sync_channel::<VideoDecodeCommand>(WORKER_DECODE_INPUT_CAPACITY + 2);
+        let (output_tx, output_rx) =
+            mpsc::sync_channel::<VideoDecodeOutput>(SESSION_MAX_DECODED_BGRA_FRAMES);
+        let (init_tx, init_rx) = mpsc::sync_channel::<Result<(), StreamingError>>(1);
+        let in_flight_packets = Arc::new(AtomicUsize::new(0));
+        let cancel = Arc::new(AtomicBool::new(false));
+
+        let in_flight_worker = Arc::clone(&in_flight_packets);
+        let cancel_worker = Arc::clone(&cancel);
+        let handle = std::thread::Builder::new()
+            .name("monel-video-decode".to_owned())
+            .spawn(move || {
+                let cfg = if codec_config.is_empty() {
+                    None
+                } else {
+                    Some(codec_config.as_slice())
+                };
+                let mut decoder = match ActiveVideoDecoder::open(codec, cfg, width, height) {
+                    Ok(dec) => {
+                        let _ = init_tx.send(Ok(()));
+                        dec
+                    }
+                    Err(err) => {
+                        let _ = init_tx.send(Err(err));
+                        return;
+                    }
+                };
+                run_video_decode_loop(
+                    &mut decoder,
+                    &cmd_rx,
+                    &output_tx,
+                    &in_flight_worker,
+                    &cancel_worker,
+                );
+            })
+            .map_err(|_| {
+                StreamingError::InvalidParameter("failed to spawn background video decode thread")
+            })?;
+
+        match init_rx.recv() {
+            Ok(Ok(())) => Ok(Self {
+                cmd_tx: Some(cmd_tx),
+                output_rx: Some(output_rx),
+                in_flight_packets,
+                drain_pending: false,
+                cancel,
+                worker: Some(handle),
+            }),
+            Ok(Err(err)) => {
+                let _ = handle.join();
+                Err(err)
+            }
+            Err(_) => {
+                let _ = handle.join();
+                Err(StreamingError::DecoderNotInitialized)
+            }
+        }
+    }
+
+    fn in_flight(&self) -> usize {
+        self.in_flight_packets.load(Ordering::Acquire)
+    }
+
+    fn can_submit(&self) -> bool {
+        self.cmd_tx.is_some() && self.in_flight() < WORKER_DECODE_INPUT_CAPACITY
+    }
+
+    fn try_submit(
+        &self,
+        sample: EncodedSample,
+        pts: Duration,
+        fallback_color: VideoColorInfo,
+    ) -> bool {
+        let Some(tx) = &self.cmd_tx else {
+            return false;
+        };
+        if self.in_flight() >= WORKER_DECODE_INPUT_CAPACITY {
+            return false;
+        }
+        self.in_flight_packets.fetch_add(1, Ordering::AcqRel);
+        if tx
+            .try_send(VideoDecodeCommand::Decode {
+                sample,
+                pts,
+                fallback_color,
+            })
+            .is_err()
+        {
+            self.in_flight_packets.fetch_sub(1, Ordering::AcqRel);
+            return false;
+        }
+        true
+    }
+
+    fn submit_drain(&mut self, fallback_color: VideoColorInfo) -> bool {
+        let Some(tx) = &self.cmd_tx else {
+            return false;
+        };
+        if tx
+            .try_send(VideoDecodeCommand::Drain { fallback_color })
+            .is_ok()
+        {
+            self.drain_pending = true;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn try_recv(&mut self) -> Option<VideoDecodeOutput> {
+        let rx = self.output_rx.as_ref()?;
+        match rx.try_recv() {
+            Ok(VideoDecodeOutput::Drained) => {
+                self.drain_pending = false;
+                Some(VideoDecodeOutput::Drained)
+            }
+            Ok(other) => Some(other),
+            Err(_) => None,
         }
     }
 }
@@ -3921,7 +4557,11 @@ pub struct MediaPlayerSession {
     video_height: u32,
     video_color: VideoColorInfo,
     video_decoder: Option<ActiveVideoDecoder>,
+    video_worker: Option<VideoDecodeWorker>,
+    #[cfg(test)]
+    video_decoder_open_count: usize,
     video_drained_eos: bool,
+    biplanar_scratch: Vec<u8>,
     decoded_frames: VecDeque<DecodedBgraFrame>,
     current_frame: Option<DecodedBgraFrame>,
     frame_sequence: u64,
@@ -3973,7 +4613,11 @@ impl MediaPlayerSession {
             video_height: 0,
             video_color: VideoColorInfo::default(),
             video_decoder: None,
+            video_worker: None,
+            #[cfg(test)]
+            video_decoder_open_count: 0,
             video_drained_eos: false,
+            biplanar_scratch: Vec::new(),
             decoded_frames: VecDeque::with_capacity(SESSION_MAX_DECODED_BGRA_FRAMES),
             current_frame: None,
             frame_sequence: 0,
@@ -4004,16 +4648,22 @@ impl MediaPlayerSession {
         match append_result {
             Ok(()) => {
                 if let Err(err) = self.setup_tracks_from_buffer(track_id) {
-                    return self.append_error_outcome(&err);
+                    return self.append_error_outcome(track_id, &err);
                 }
-                if let Err(err) = self.decode_ahead() {
-                    return self.append_error_outcome(&err);
+                // Decode at most one initial frame synchronously so MSE appends
+                // never stall on multi-frame decoding; steady-state decoding is
+                // paced by `tick_and_state`.
+                if self.current_frame.is_none()
+                    && self.decoded_frames.is_empty()
+                    && let Err(err) = self.decode_ahead(1, 1)
+                {
+                    return self.append_error_outcome(track_id, &err);
                 }
                 self.pump_audio_ahead();
                 self.ensure_initial_frame();
-                self.append_ok_outcome()
+                self.append_ok_outcome(track_id)
             }
-            Err(err) => self.append_error_outcome(&err),
+            Err(err) => self.append_error_outcome(track_id, &err),
         }
     }
 
@@ -4076,7 +4726,9 @@ impl MediaPlayerSession {
                 return;
             }
         }
-        if let Err(err) = self.decode_ahead() {
+        if let Err(err) =
+            self.decode_ahead(SESSION_DECODE_AHEAD_FRAMES, SESSION_DECODE_AHEAD_FRAMES)
+        {
             self.error_message = err.to_string();
             return;
         }
@@ -4144,22 +4796,27 @@ impl MediaPlayerSession {
         }
         self.decoded_frames.clear();
         self.video_drained_eos = false;
+        // Drop any active background decode worker first so stale pre-seek
+        // frames are cancelled and its thread is joined before reopening.
+        self.video_worker = None;
+        self.video_decoder = None;
 
         if let Some(codec) = self.video_codec
             && self.video_width > 0
             && self.video_height > 0
         {
-            let cfg = if self.video_config_bytes.is_empty() {
-                None
-            } else {
-                Some(self.video_config_bytes.as_slice())
-            };
-            match ActiveVideoDecoder::open(codec, cfg, self.video_width, self.video_height) {
-                Ok(dec) => self.video_decoder = Some(dec),
-                Err(err) => {
-                    self.error_message = err.to_string();
-                    self.video_decoder = None;
-                }
+            let cfg_bytes = self.video_config_bytes.clone();
+            if let Err(err) =
+                self.open_video_decoder(codec, &cfg_bytes, self.video_width, self.video_height)
+            {
+                warn!(
+                    codec = ?codec,
+                    width = self.video_width,
+                    height = self.video_height,
+                    error = %err,
+                    "failed to reopen WaterKit video decoder on seek"
+                );
+                self.error_message = err.to_string();
             }
         }
 
@@ -4170,7 +4827,10 @@ impl MediaPlayerSession {
             let _ = player.reset_to(target);
         }
 
-        let _ = self.decode_ahead();
+        let _ = self.decode_ahead(
+            SESSION_MAX_DECODED_BGRA_FRAMES,
+            SESSION_MAX_DECODED_BGRA_FRAMES,
+        );
         self.pump_audio_ahead();
         self.apply_seek_frame();
     }
@@ -4198,7 +4858,18 @@ impl MediaPlayerSession {
     /// Advances decoding and frame selection against the active playback clock
     /// and returns an instantaneous [`MediaSessionSnapshot`].
     pub fn tick_and_state(&mut self) -> MediaSessionSnapshot {
-        if let Err(err) = self.decode_ahead() {
+        let decode_result = if self.seek_pending {
+            self.decode_ahead(
+                SESSION_MAX_DECODED_BGRA_FRAMES,
+                SESSION_MAX_DECODED_BGRA_FRAMES,
+            )
+        } else {
+            self.decode_ahead(
+                SESSION_DECODE_AHEAD_FRAMES,
+                SESSION_MAX_DECODE_SAMPLES_PER_TICK,
+            )
+        };
+        if let Err(err) = decode_result {
             self.error_message = err.to_string();
         }
         self.pump_audio_ahead();
@@ -4211,22 +4882,29 @@ impl MediaPlayerSession {
 
         let now_pts = self.clock.position();
         if self.clock.is_playing() {
-            while self
-                .decoded_frames
-                .front()
-                .is_some_and(|frame| frame.pts <= now_pts)
+            let remaining_video_samples = self.remaining_video_samples();
+            let pending_video_work = self.video_has_pending_work();
+            // Hold popping until the B-frame reorder window is filled (or no
+            // further undecoded/in-flight video samples remain / EOS / seek),
+            // then pop all due frames keeping only the latest `pts <= now_pts`.
+            let mut latest_due: Option<DecodedBgraFrame> = None;
+            while (self.end_of_stream_signaled
+                || self.seek_pending
+                || (remaining_video_samples == 0 && !pending_video_work)
+                || self.decoded_frames.len() >= SESSION_BFRAME_REORDER_DEPTH)
+                && self
+                    .decoded_frames
+                    .front()
+                    .is_some_and(|frame| frame.pts <= now_pts)
             {
-                if let Some(next_frame) = self.decoded_frames.pop_front() {
-                    self.set_current_frame(next_frame);
-                }
+                latest_due = self.decoded_frames.pop_front();
+            }
+            if let Some(next_frame) = latest_due {
+                self.set_current_frame(next_frame);
             }
 
             let duration_s = self.computed_duration_s();
-            let video_exhausted = self.video_track_key.is_none_or(|key| {
-                self.tracks
-                    .get(&key)
-                    .is_none_or(|buf| buf.mse.remaining_video_samples() == 0)
-            });
+            let video_exhausted = remaining_video_samples == 0 && !pending_video_work;
             if self.end_of_stream_signaled
                 && self.decoded_frames.is_empty()
                 && video_exhausted
@@ -4320,6 +4998,27 @@ impl MediaPlayerSession {
         }
     }
 
+    /// Moves the currently active `BGRA8` frame buffer out for zero-copy GPU
+    /// upload when `frame_sequence` has advanced past `last_uploaded_seq`.
+    ///
+    /// Retains frame dimensions and timestamp on `current_frame` so readiness
+    /// and metadata queries remain accurate without allocating or copying a
+    /// full-resolution pixel buffer on every presented frame.
+    pub fn take_frame_for_upload(
+        &mut self,
+        last_uploaded_seq: u64,
+    ) -> Option<(u64, u32, u32, Vec<u8>)> {
+        if self.frame_sequence == 0 || self.frame_sequence == last_uploaded_seq {
+            return None;
+        }
+        let frame = self.current_frame.as_mut()?;
+        if frame.width == 0 || frame.height == 0 || frame.bgra.is_empty() {
+            return None;
+        }
+        let bgra = std::mem::take(&mut frame.bgra);
+        Some((self.frame_sequence, frame.width, frame.height, bgra))
+    }
+
     fn setup_tracks_from_buffer(&mut self, track_id: u32) -> Result<(), StreamingError> {
         let Some(buffer) = self.tracks.get(&track_id) else {
             return Ok(());
@@ -4337,25 +5036,33 @@ impl MediaPlayerSession {
             if let Some(color) = progressive_color.or_else(|| track.video_color_info()) {
                 self.video_color = color;
             }
+            let cfg_slice = track.decoder_configuration();
+            let config_changed = !cfg_slice.is_empty() && self.video_config_bytes != cfg_slice;
+            let has_decoder = self.video_decoder.is_some() || self.video_worker.is_some();
             let needs_open =
-                self.video_decoder.is_none() || self.video_codec != Some(track.codec());
+                !has_decoder || self.video_codec != Some(track.codec()) || config_changed;
             if needs_open && self.video_width > 0 && self.video_height > 0 {
-                let cfg_slice = track.decoder_configuration();
-                let cfg = if cfg_slice.is_empty() {
-                    None
-                } else {
-                    Some(cfg_slice)
-                };
-                let decoder = ActiveVideoDecoder::open(
-                    track.codec(),
-                    cfg,
-                    self.video_width,
-                    self.video_height,
-                )?;
-                self.video_codec = Some(track.codec());
-                self.video_config_bytes = cfg_slice.to_vec();
-                self.video_decoder = Some(decoder);
-                self.video_drained_eos = false;
+                let width = self.video_width;
+                let height = self.video_height;
+                match self.open_video_decoder(track.codec(), cfg_slice, width, height) {
+                    Ok(()) => {
+                        self.video_codec = Some(track.codec());
+                        self.video_config_bytes = cfg_slice.to_vec();
+                        self.video_drained_eos = false;
+                    }
+                    Err(err) => {
+                        warn!(
+                            track_id,
+                            codec = ?track.codec(),
+                            width,
+                            height,
+                            config_len = cfg_slice.len(),
+                            error = %err,
+                            "failed to open WaterKit video decoder"
+                        );
+                        return Err(err);
+                    }
+                }
             }
         }
 
@@ -4385,21 +5092,96 @@ impl MediaPlayerSession {
         Ok(())
     }
 
-    fn decode_ahead(&mut self) -> Result<(), StreamingError> {
-        let Some(video_key) = self.video_track_key else {
-            return Ok(());
-        };
-        if self.video_decoder.is_none() {
-            return Ok(());
-        }
-
-        let target_queue = if self.seek_pending {
-            SESSION_MAX_DECODED_BGRA_FRAMES
+    fn open_video_decoder(
+        &mut self,
+        codec: Codec,
+        codec_config: &[u8],
+        width: u32,
+        height: u32,
+    ) -> Result<(), StreamingError> {
+        // Drop any prior worker first so its thread joins cleanly before opening a new one.
+        self.video_worker = None;
+        self.video_decoder = None;
+        if self.clock.mode() == ClockMode::MonotonicWallClock {
+            self.video_worker = Some(VideoDecodeWorker::spawn(
+                codec,
+                codec_config.to_vec(),
+                width,
+                height,
+            )?);
         } else {
-            SESSION_DECODE_AHEAD_FRAMES
-        };
+            let cfg = if codec_config.is_empty() {
+                None
+            } else {
+                Some(codec_config)
+            };
+            self.video_decoder = Some(ActiveVideoDecoder::open(codec, cfg, width, height)?);
+        }
+        #[cfg(test)]
+        {
+            self.video_decoder_open_count = self.video_decoder_open_count.saturating_add(1);
+        }
+        Ok(())
+    }
 
-        while self.decoded_frames.len() < target_queue {
+    fn video_has_pending_work(&self) -> bool {
+        self.video_worker
+            .as_ref()
+            .is_some_and(|w| w.in_flight() > 0 || w.drain_pending)
+    }
+
+    fn drain_video_worker_outputs(&mut self) {
+        let mut drained_frames = Vec::new();
+        let mut last_error: Option<String> = None;
+        if let Some(worker) = self.video_worker.as_mut() {
+            while let Some(output) = worker.try_recv() {
+                match output {
+                    VideoDecodeOutput::Frame(bgra) => drained_frames.push(bgra),
+                    VideoDecodeOutput::Error(msg) => last_error = Some(msg),
+                    VideoDecodeOutput::Drained => {}
+                }
+            }
+        }
+        if let Some(msg) = last_error {
+            self.error_message = msg;
+        }
+        for bgra in drained_frames {
+            if self.video_width == 0 || self.video_height == 0 {
+                self.video_width = bgra.width;
+                self.video_height = bgra.height;
+            }
+            self.insert_decoded_frame(bgra);
+        }
+    }
+
+    fn insert_decoded_frame(&mut self, frame: DecodedBgraFrame) {
+        let insert_idx = self
+            .decoded_frames
+            .partition_point(|existing| existing.pts <= frame.pts);
+        self.decoded_frames.insert(insert_idx, frame);
+    }
+
+    fn remaining_video_samples(&self) -> usize {
+        self.video_track_key.map_or(0, |key| {
+            self.tracks
+                .get(&key)
+                .map_or(0, |buf| buf.mse.remaining_video_samples())
+        })
+    }
+
+    fn decode_ahead_worker(&mut self, video_key: u32, target_queue: usize, max_samples: usize) {
+        self.drain_video_worker_outputs();
+
+        let mut submitted_samples = 0_usize;
+        while submitted_samples < max_samples {
+            let Some(worker) = self.video_worker.as_ref() else {
+                break;
+            };
+            if !worker.can_submit()
+                || self.decoded_frames.len().saturating_add(worker.in_flight()) >= target_queue
+            {
+                break;
+            }
             let next_sample = self
                 .tracks
                 .get_mut(&video_key)
@@ -4407,39 +5189,113 @@ impl MediaPlayerSession {
             let Some((sample, effective_pts)) = next_sample else {
                 break;
             };
-            let packet = DecodePacket::new(sample.data().as_ref(), effective_pts);
-            let mut yielded = Vec::new();
-            if let Some(decoder) = self.video_decoder.as_mut() {
-                for item in decoder.decode(packet) {
-                    yielded.push(item?);
-                }
-            }
-            for frame in yielded {
-                let bgra = convert_decoded_frame_to_bgra(&frame, self.video_color);
-                if self.video_width == 0 || self.video_height == 0 {
-                    self.video_width = bgra.width;
-                    self.video_height = bgra.height;
-                }
-                self.decoded_frames.push_back(bgra);
+            if let Some(worker) = self.video_worker.as_ref()
+                && worker.try_submit(sample, effective_pts, self.video_color)
+            {
+                submitted_samples = submitted_samples.saturating_add(1);
+            } else {
+                break;
             }
         }
 
         if self.end_of_stream_signaled && !self.video_drained_eos {
-            let remaining = self
+            let remaining = self.remaining_video_samples();
+            if remaining == 0
+                && let Some(worker) = self.video_worker.as_mut()
+                && worker.submit_drain(self.video_color)
+            {
+                self.video_drained_eos = true;
+            }
+        }
+
+        self.drain_video_worker_outputs();
+    }
+
+    fn decode_ahead(
+        &mut self,
+        target_queue: usize,
+        max_samples: usize,
+    ) -> Result<(), StreamingError> {
+        let Some(video_key) = self.video_track_key else {
+            return Ok(());
+        };
+        if self.video_worker.is_some() {
+            self.decode_ahead_worker(video_key, target_queue, max_samples);
+            return Ok(());
+        }
+        if self.video_decoder.is_none() {
+            return Ok(());
+        }
+
+        let mut submitted_samples = 0_usize;
+        while submitted_samples < max_samples && self.decoded_frames.len() < target_queue {
+            let next_sample = self
                 .tracks
-                .get(&video_key)
-                .map_or(0, |buf| buf.mse.remaining_video_samples());
+                .get_mut(&video_key)
+                .and_then(|buf| buf.mse.next_video_sample_with_pts());
+            let Some((sample, effective_pts)) = next_sample else {
+                break;
+            };
+            submitted_samples = submitted_samples.saturating_add(1);
+            let packet = DecodePacket::new(sample.data().as_ref(), effective_pts);
+            let mut yielded = Vec::new();
+            if let Some(decoder) = self.video_decoder.as_mut() {
+                for item in decoder.decode(packet) {
+                    match item {
+                        Ok(frame) => yielded.push(frame),
+                        Err(err) => {
+                            warn!(
+                                codec = ?self.video_codec,
+                                pts_ms = effective_pts.as_millis(),
+                                error = %err,
+                                "WaterKit video packet decode failed"
+                            );
+                            return Err(StreamingError::Codec(err));
+                        }
+                    }
+                }
+            }
+            for frame in yielded {
+                let bgra = convert_decoded_frame_to_bgra_with_scratch(
+                    &frame,
+                    self.video_color,
+                    &mut self.biplanar_scratch,
+                );
+                if self.video_width == 0 || self.video_height == 0 {
+                    self.video_width = bgra.width;
+                    self.video_height = bgra.height;
+                }
+                self.insert_decoded_frame(bgra);
+            }
+        }
+
+        if self.end_of_stream_signaled && !self.video_drained_eos {
+            let remaining = self.remaining_video_samples();
             if remaining == 0 {
                 self.video_drained_eos = true;
                 let mut yielded = Vec::new();
                 if let Some(decoder) = self.video_decoder.as_mut() {
                     for item in decoder.drain() {
-                        yielded.push(item?);
+                        match item {
+                            Ok(frame) => yielded.push(frame),
+                            Err(err) => {
+                                warn!(
+                                    codec = ?self.video_codec,
+                                    error = %err,
+                                    "WaterKit video decoder drain failed"
+                                );
+                                return Err(StreamingError::Codec(err));
+                            }
+                        }
                     }
                 }
                 for frame in yielded {
-                    let bgra = convert_decoded_frame_to_bgra(&frame, self.video_color);
-                    self.decoded_frames.push_back(bgra);
+                    let bgra = convert_decoded_frame_to_bgra_with_scratch(
+                        &frame,
+                        self.video_color,
+                        &mut self.biplanar_scratch,
+                    );
+                    self.insert_decoded_frame(bgra);
                 }
             }
         }
@@ -4526,9 +5382,18 @@ impl MediaPlayerSession {
         {
             let _ = self.decoded_frames.pop_front();
         }
+        let front_pts = self.decoded_frames.front().map(|f| f.pts);
+        let reached_target = self
+            .decoded_frames
+            .get(1)
+            .is_some_and(|next| next.pts > target)
+            || front_pts.is_some_and(|pts| pts >= target)
+            || (self.remaining_video_samples() == 0 && !self.video_has_pending_work());
         if let Some(frame) = self.decoded_frames.pop_front() {
             self.set_current_frame(frame);
-            self.seek_pending = false;
+            if reached_target {
+                self.seek_pending = false;
+            }
         }
     }
 
@@ -4588,35 +5453,63 @@ impl MediaPlayerSession {
         }
     }
 
-    fn append_ok_outcome(&self) -> MediaSessionAppendOutcome {
+    fn track_metadata_flags(&self, track_id: u32) -> (bool, bool, bool, u32, u32) {
+        let Some(buffer) = self.tracks.get(&track_id) else {
+            return (false, false, false, 0, 0);
+        };
+        let has_video = buffer.video_track.is_some();
+        let has_audio = buffer.audio_track.is_some();
+        let initialized = has_video || has_audio;
+        let (width, height) = buffer
+            .video_track
+            .as_ref()
+            .and_then(TrackInfo::video_dimensions)
+            .map_or((0, 0), |dims| (dims.width.get(), dims.height.get()));
+        let (width, height) = if has_video && width == 0 && height == 0 {
+            (self.video_width, self.video_height)
+        } else {
+            (width, height)
+        };
+        (initialized, has_video, has_audio, width, height)
+    }
+
+    fn append_ok_outcome(&self, track_id: u32) -> MediaSessionAppendOutcome {
+        let (initialized, has_video, has_audio, width, height) =
+            self.track_metadata_flags(track_id);
         MediaSessionAppendOutcome {
             ok: true,
             quota_exceeded: false,
-            initialized: self.video_track_key.is_some() || self.audio_track_key.is_some(),
-            has_video: self.video_track_key.is_some(),
-            has_audio: self.audio_track_key.is_some(),
-            width: self.video_width,
-            height: self.video_height,
+            initialized,
+            has_video,
+            has_audio,
+            width,
+            height,
             duration_s: self.computed_duration_s(),
             ready_state: self.computed_ready_state(),
             error_message: String::new(),
         }
     }
 
-    fn append_error_outcome(&mut self, err: &StreamingError) -> MediaSessionAppendOutcome {
+    fn append_error_outcome(
+        &mut self,
+        track_id: u32,
+        err: &StreamingError,
+    ) -> MediaSessionAppendOutcome {
         let quota_exceeded = matches!(err, StreamingError::QuotaExceeded { .. });
         let msg = err.to_string();
         if !quota_exceeded {
             self.error_message.clone_from(&msg);
         }
+        let (initialized, has_video, has_audio, width, height) =
+            self.track_metadata_flags(track_id);
         MediaSessionAppendOutcome {
             ok: false,
             quota_exceeded,
-            initialized: self.video_track_key.is_some() || self.audio_track_key.is_some(),
-            has_video: self.video_track_key.is_some(),
-            has_audio: self.audio_track_key.is_some(),
-            width: self.video_width,
-            height: self.video_height,
+            initialized,
+            has_video,
+            has_audio,
+            width,
+            height,
             duration_s: self.computed_duration_s(),
             ready_state: self.computed_ready_state(),
             error_message: msg,
@@ -4872,5 +5765,671 @@ mod tests {
         assert_eq!(sync.reference_time(&clock), Duration::from_millis(320));
         let _ = clock.advance(Duration::from_millis(100));
         assert_eq!(sync.reference_time(&clock), Duration::from_millis(420));
+    }
+
+    fn mp4_box(fourcc: [u8; 4], payload: &[u8]) -> Vec<u8> {
+        let size = u32::try_from(payload.len() + 8).expect("test box fits in u32");
+        let mut out = Vec::with_capacity(payload.len() + 8);
+        out.extend_from_slice(&size.to_be_bytes());
+        out.extend_from_slice(&fourcc);
+        out.extend_from_slice(payload);
+        out
+    }
+
+    fn mp4_full_box(fourcc: [u8; 4], version: u8, flags: [u8; 3], payload: &[u8]) -> Vec<u8> {
+        let mut body = Vec::with_capacity(4 + payload.len());
+        body.push(version);
+        body.extend_from_slice(&flags);
+        body.extend_from_slice(payload);
+        mp4_box(fourcc, &body)
+    }
+
+    #[allow(clippy::similar_names)]
+    fn build_cmaf_av1_init(width: u16, height: u16, av1c_body: &[u8]) -> Vec<u8> {
+        let ftyp = mp4_box(*b"ftyp", b"iso6\0\0\0\x01iso6av01mp41");
+
+        let mut mvhd_body = vec![0_u8; 96];
+        mvhd_body[8..12].copy_from_slice(&1000_u32.to_be_bytes());
+        mvhd_body[16..20].copy_from_slice(&0x0001_0000_u32.to_be_bytes());
+        mvhd_body[20..22].copy_from_slice(&0x0100_u16.to_be_bytes());
+        mvhd_body[32..36].copy_from_slice(&0x0001_0000_u32.to_be_bytes());
+        mvhd_body[48..52].copy_from_slice(&0x0001_0000_u32.to_be_bytes());
+        mvhd_body[64..68].copy_from_slice(&0x4000_0000_u32.to_be_bytes());
+        mvhd_body[92..96].copy_from_slice(&2_u32.to_be_bytes());
+        let mvhd = mp4_full_box(*b"mvhd", 0, [0, 0, 0], &mvhd_body);
+
+        let mut tkhd_body = vec![0_u8; 80];
+        tkhd_body[8..12].copy_from_slice(&1_u32.to_be_bytes());
+        tkhd_body[36..40].copy_from_slice(&0x0001_0000_u32.to_be_bytes());
+        tkhd_body[52..56].copy_from_slice(&0x0001_0000_u32.to_be_bytes());
+        tkhd_body[68..72].copy_from_slice(&0x4000_0000_u32.to_be_bytes());
+        tkhd_body[72..76].copy_from_slice(&(u32::from(width) << 16).to_be_bytes());
+        tkhd_body[76..80].copy_from_slice(&(u32::from(height) << 16).to_be_bytes());
+        let tkhd = mp4_full_box(*b"tkhd", 0, [0, 0, 3], &tkhd_body);
+
+        let mut mdhd_body = vec![0_u8; 20];
+        mdhd_body[8..12].copy_from_slice(&15360_u32.to_be_bytes());
+        let mdhd = mp4_full_box(*b"mdhd", 0, [0, 0, 0], &mdhd_body);
+
+        let mut hdlr_body = vec![0_u8; 20];
+        hdlr_body[4..8].copy_from_slice(b"vide");
+        hdlr_body.extend_from_slice(b"VideoHandler\0");
+        let hdlr = mp4_full_box(*b"hdlr", 0, [0, 0, 0], &hdlr_body);
+
+        let vmhd = mp4_full_box(*b"vmhd", 0, [0, 0, 1], &[0_u8; 8]);
+        let mut av01_body = vec![0_u8; 78];
+        av01_body[6..8].copy_from_slice(&1_u16.to_be_bytes());
+        av01_body[24..26].copy_from_slice(&width.to_be_bytes());
+        av01_body[26..28].copy_from_slice(&height.to_be_bytes());
+        av01_body[28..32].copy_from_slice(&0x0048_0000_u32.to_be_bytes());
+        av01_body[32..36].copy_from_slice(&0x0048_0000_u32.to_be_bytes());
+        av01_body[40..42].copy_from_slice(&1_u16.to_be_bytes());
+        av01_body[74..76].copy_from_slice(&0x0018_u16.to_be_bytes());
+        av01_body[76..78].copy_from_slice(&0xFFFF_u16.to_be_bytes());
+        av01_body.extend_from_slice(&mp4_box(*b"av1C", av1c_body));
+        let av01 = mp4_box(*b"av01", &av01_body);
+
+        let mut stsd_body = Vec::new();
+        stsd_body.extend_from_slice(&1_u32.to_be_bytes());
+        stsd_body.extend_from_slice(&av01);
+        let stsd = mp4_full_box(*b"stsd", 0, [0, 0, 0], &stsd_body);
+
+        let stts = mp4_full_box(*b"stts", 0, [0, 0, 0], &0_u32.to_be_bytes());
+        let stsc = mp4_full_box(*b"stsc", 0, [0, 0, 0], &0_u32.to_be_bytes());
+        let stsz = mp4_full_box(*b"stsz", 0, [0, 0, 0], &[0_u8; 8]);
+        let stco = mp4_full_box(*b"stco", 0, [0, 0, 0], &0_u32.to_be_bytes());
+
+        let mut stbl_body = Vec::new();
+        stbl_body.extend_from_slice(&stsd);
+        stbl_body.extend_from_slice(&stts);
+        stbl_body.extend_from_slice(&stsc);
+        stbl_body.extend_from_slice(&stsz);
+        stbl_body.extend_from_slice(&stco);
+        let stbl = mp4_box(*b"stbl", &stbl_body);
+
+        let mut minf_body = Vec::new();
+        minf_body.extend_from_slice(&vmhd);
+        minf_body.extend_from_slice(&stbl);
+        let minf = mp4_box(*b"minf", &minf_body);
+
+        let mut mdia_body = Vec::new();
+        mdia_body.extend_from_slice(&mdhd);
+        mdia_body.extend_from_slice(&hdlr);
+        mdia_body.extend_from_slice(&minf);
+        let mdia = mp4_box(*b"mdia", &mdia_body);
+
+        let mut trak_body = Vec::new();
+        trak_body.extend_from_slice(&tkhd);
+        trak_body.extend_from_slice(&mdia);
+        let trak = mp4_box(*b"trak", &trak_body);
+
+        let mut trex_body = vec![0_u8; 20];
+        trex_body[0..4].copy_from_slice(&1_u32.to_be_bytes());
+        trex_body[4..8].copy_from_slice(&1_u32.to_be_bytes());
+        let trex = mp4_full_box(*b"trex", 0, [0, 0, 0], &trex_body);
+        let mvex = mp4_box(*b"mvex", &trex);
+
+        let mut moov_body = Vec::new();
+        moov_body.extend_from_slice(&mvhd);
+        moov_body.extend_from_slice(&trak);
+        moov_body.extend_from_slice(&mvex);
+        let moov = mp4_box(*b"moov", &moov_body);
+
+        let mut init = Vec::new();
+        init.extend_from_slice(&ftyp);
+        init.extend_from_slice(&moov);
+        init
+    }
+
+    #[allow(clippy::similar_names)]
+    fn build_cmaf_aac_init(sample_rate: u32, channels: u16) -> Vec<u8> {
+        let ftyp = mp4_box(*b"ftyp", b"iso6\0\0\0\x01iso6mp41");
+
+        let mut mvhd_body = vec![0_u8; 96];
+        mvhd_body[8..12].copy_from_slice(&1000_u32.to_be_bytes());
+        mvhd_body[16..20].copy_from_slice(&0x0001_0000_u32.to_be_bytes());
+        mvhd_body[20..22].copy_from_slice(&0x0100_u16.to_be_bytes());
+        mvhd_body[32..36].copy_from_slice(&0x0001_0000_u32.to_be_bytes());
+        mvhd_body[48..52].copy_from_slice(&0x0001_0000_u32.to_be_bytes());
+        mvhd_body[64..68].copy_from_slice(&0x4000_0000_u32.to_be_bytes());
+        mvhd_body[92..96].copy_from_slice(&2_u32.to_be_bytes());
+        let mvhd = mp4_full_box(*b"mvhd", 0, [0, 0, 0], &mvhd_body);
+
+        let mut tkhd_body = vec![0_u8; 80];
+        tkhd_body[8..12].copy_from_slice(&1_u32.to_be_bytes());
+        tkhd_body[32..34].copy_from_slice(&0x0100_u16.to_be_bytes());
+        tkhd_body[36..40].copy_from_slice(&0x0001_0000_u32.to_be_bytes());
+        tkhd_body[52..56].copy_from_slice(&0x0001_0000_u32.to_be_bytes());
+        tkhd_body[68..72].copy_from_slice(&0x4000_0000_u32.to_be_bytes());
+        let tkhd = mp4_full_box(*b"tkhd", 0, [0, 0, 3], &tkhd_body);
+
+        let mut mdhd_body = vec![0_u8; 20];
+        mdhd_body[8..12].copy_from_slice(&sample_rate.to_be_bytes());
+        let mdhd = mp4_full_box(*b"mdhd", 0, [0, 0, 0], &mdhd_body);
+
+        let mut hdlr_body = vec![0_u8; 20];
+        hdlr_body[4..8].copy_from_slice(b"soun");
+        hdlr_body.extend_from_slice(b"SoundHandler\0");
+        let hdlr = mp4_full_box(*b"hdlr", 0, [0, 0, 0], &hdlr_body);
+
+        let smhd = mp4_full_box(*b"smhd", 0, [0, 0, 0], &[0_u8; 4]);
+
+        // Minimal ESDS with AudioSpecificConfig = [0x11, 0x90] (AAC-LC, 48kHz, stereo).
+        let esds_payload: [u8; 27] = [
+            0x03, 0x19, 0x00, 0x01, 0x00, // ES_Descriptor
+            0x04, 0x11, 0x40, 0x15, 0x00, 0x00, 0x00, 0x00, 0x01, 0xF4, 0x00, 0x00, 0x01, 0xF4,
+            0x00, // DecoderConfigDescriptor
+            0x05, 0x02, 0x11, 0x90, // DecoderSpecificInfo (AudioSpecificConfig)
+            0x06, 0x01, 0x02, // SLConfigDescriptor
+        ];
+        let esds = mp4_full_box(*b"esds", 0, [0, 0, 0], &esds_payload);
+
+        let mut mp4a_body = vec![0_u8; 28];
+        mp4a_body[6..8].copy_from_slice(&1_u16.to_be_bytes());
+        mp4a_body[16..18].copy_from_slice(&channels.to_be_bytes());
+        mp4a_body[18..20].copy_from_slice(&16_u16.to_be_bytes());
+        mp4a_body[24..28].copy_from_slice(&(sample_rate << 16).to_be_bytes());
+        mp4a_body.extend_from_slice(&esds);
+        let mp4a = mp4_box(*b"mp4a", &mp4a_body);
+
+        let mut stsd_body = Vec::new();
+        stsd_body.extend_from_slice(&1_u32.to_be_bytes());
+        stsd_body.extend_from_slice(&mp4a);
+        let stsd = mp4_full_box(*b"stsd", 0, [0, 0, 0], &stsd_body);
+
+        let stts = mp4_full_box(*b"stts", 0, [0, 0, 0], &0_u32.to_be_bytes());
+        let stsc = mp4_full_box(*b"stsc", 0, [0, 0, 0], &0_u32.to_be_bytes());
+        let stsz = mp4_full_box(*b"stsz", 0, [0, 0, 0], &[0_u8; 8]);
+        let stco = mp4_full_box(*b"stco", 0, [0, 0, 0], &0_u32.to_be_bytes());
+
+        let mut stbl_body = Vec::new();
+        stbl_body.extend_from_slice(&stsd);
+        stbl_body.extend_from_slice(&stts);
+        stbl_body.extend_from_slice(&stsc);
+        stbl_body.extend_from_slice(&stsz);
+        stbl_body.extend_from_slice(&stco);
+        let stbl = mp4_box(*b"stbl", &stbl_body);
+
+        let mut minf_body = Vec::new();
+        minf_body.extend_from_slice(&smhd);
+        minf_body.extend_from_slice(&stbl);
+        let minf = mp4_box(*b"minf", &minf_body);
+
+        let mut mdia_body = Vec::new();
+        mdia_body.extend_from_slice(&mdhd);
+        mdia_body.extend_from_slice(&hdlr);
+        mdia_body.extend_from_slice(&minf);
+        let mdia = mp4_box(*b"mdia", &mdia_body);
+
+        let mut trak_body = Vec::new();
+        trak_body.extend_from_slice(&tkhd);
+        trak_body.extend_from_slice(&mdia);
+        let trak = mp4_box(*b"trak", &trak_body);
+
+        let mut trex_body = vec![0_u8; 20];
+        trex_body[0..4].copy_from_slice(&1_u32.to_be_bytes());
+        trex_body[4..8].copy_from_slice(&1_u32.to_be_bytes());
+        let trex = mp4_full_box(*b"trex", 0, [0, 0, 0], &trex_body);
+        let mvex = mp4_box(*b"mvex", &trex);
+
+        let mut moov_body = Vec::new();
+        moov_body.extend_from_slice(&mvhd);
+        moov_body.extend_from_slice(&trak);
+        moov_body.extend_from_slice(&mvex);
+        let moov = mp4_box(*b"moov", &moov_body);
+
+        let mut init = Vec::new();
+        init.extend_from_slice(&ftyp);
+        init.extend_from_slice(&moov);
+        init
+    }
+
+    #[test]
+    fn per_track_mse_append_outcome_isolates_audio_and_video() {
+        let mut session = MediaPlayerSession::with_clock_mode(ClockMode::Manual);
+
+        // Track 1 (audio) initializes first.
+        let audio_init = build_cmaf_aac_init(48_000, 2);
+        let audio_out = session.append_bytes(1, &audio_init);
+        assert!(
+            audio_out.ok,
+            "audio init append failed: {}",
+            audio_out.error_message
+        );
+        assert!(audio_out.initialized);
+        assert!(audio_out.has_audio);
+        assert!(!audio_out.has_video);
+
+        // Track 2 (video) receives only a partial prefix before `moov` completes.
+        // Outcome must report THAT track as uninitialized (must not inherit
+        // track 1's `has_audio = true` / `initialized = true`).
+        let video_init = build_cmaf_av1_init(128, 72, &[0x81, 0x04, 0x0C, 0x00]);
+        let split_point = 24;
+        let partial_video = session.append_bytes(2, &video_init[..split_point]);
+        assert!(
+            partial_video.ok,
+            "partial video append failed: {}",
+            partial_video.error_message
+        );
+        assert!(!partial_video.initialized);
+        assert!(!partial_video.has_video);
+        assert!(!partial_video.has_audio);
+        assert_eq!(partial_video.width, 0);
+        assert_eq!(partial_video.height, 0);
+
+        // Completing track 2's `moov` initializes track 2 with video only.
+        let final_video = session.append_bytes(2, &video_init[split_point..]);
+        assert!(
+            final_video.ok,
+            "final video append failed: {}",
+            final_video.error_message
+        );
+        assert!(final_video.initialized);
+        assert!(final_video.has_video);
+        assert!(!final_video.has_audio);
+        assert_eq!(final_video.width, 128);
+        assert_eq!(final_video.height, 72);
+
+        // Player-wide `tick_and_state()` still reports both video and audio.
+        let snap = session.tick_and_state();
+        assert!(snap.has_video);
+        assert!(snap.has_audio);
+        assert_eq!(snap.width, 128);
+        assert_eq!(snap.height, 72);
+    }
+
+    #[test]
+    fn same_codec_decoder_configuration_switch_reopens_decoder() {
+        let mut session = MediaPlayerSession::with_clock_mode(ClockMode::Manual);
+        let init_a = build_cmaf_av1_init(64, 64, &[0x81, 0x00, 0x0C, 0x00]);
+        let out_a = session.append_bytes(1, &init_a);
+        assert!(out_a.ok, "init A failed: {}", out_a.error_message);
+        assert_eq!(session.video_decoder_open_count, 1);
+
+        // Re-appending identical decoder configuration must not reopen.
+        let out_a_dup = session.append_bytes(1, &init_a);
+        assert!(out_a_dup.ok);
+        assert_eq!(session.video_decoder_open_count, 1);
+
+        // Switching to a new same-codec AV1 configuration (e.g. ABR quality/level
+        // switch) must reopen the decoder and update stored config bytes.
+        let init_b = build_cmaf_av1_init(128, 72, &[0x81, 0x04, 0x0C, 0x00]);
+        let out_b = session.append_bytes(1, &init_b);
+        assert!(out_b.ok, "init B failed: {}", out_b.error_message);
+        assert_eq!(session.video_decoder_open_count, 2);
+        assert_eq!(session.video_width, 128);
+        assert_eq!(session.video_height, 72);
+        assert!(
+            session
+                .video_config_bytes
+                .ends_with(&[0x81, 0x04, 0x0C, 0x00])
+        );
+    }
+
+    fn synthetic_bgra_frame(pts_ms: u64, tag: u8) -> DecodedBgraFrame {
+        DecodedBgraFrame {
+            width: 2,
+            height: 2,
+            pts: Duration::from_millis(pts_ms),
+            bgra: [tag, 0, 0, 255].repeat(4),
+        }
+    }
+
+    #[test]
+    fn bframe_out_of_order_pts_reordering_and_bounded_hold() {
+        let mut session = MediaPlayerSession::with_clock_mode(ClockMode::Manual);
+        let init = build_cmaf_av1_init(2, 2, &[0x81, 0x00, 0x0C, 0x00]);
+        let _ = session.append_bytes(1, &init);
+        // Disconnect the live decoder so this unit test drives `decoded_frames`
+        // directly while keeping remaining undecoded samples > 0 in track 1.
+        session.video_decoder = None;
+        let dummy_sample = EncodedSample::new(
+            waterkit_video::container::TrackId::new(1).expect("non-zero track id"),
+            waterkit_video::container::MediaTime::new(
+                0,
+                std::num::NonZeroU32::new(1000).expect("non-zero timescale"),
+            ),
+            waterkit_video::container::MediaTime::new(
+                200,
+                std::num::NonZeroU32::new(1000).expect("non-zero timescale"),
+            ),
+            waterkit_video::container::MediaTime::new(
+                33,
+                std::num::NonZeroU32::new(1000).expect("non-zero timescale"),
+            ),
+            false,
+            vec![0_u8; 4].into(),
+        );
+        let _ = session
+            .tracks
+            .get_mut(&1)
+            .expect("track 1 present")
+            .mse
+            .push_video_sample(dummy_sample);
+
+        // Initial IDR frame displays immediately even with only 1 decoded frame.
+        session.insert_decoded_frame(synthetic_bgra_frame(0, 10));
+        let snap0 = session.tick_and_state();
+        assert_eq!(snap0.frame_sequence, 1);
+        assert_eq!(session.current_frame.as_ref().expect("frame 0").bgra[0], 10);
+
+        // Out-of-order P(133ms) arrives before B(33ms), B(67ms), B(100ms).
+        // With remaining_video_samples > 0 and decoded_frames.len() < 4, it
+        // must be held rather than jumping forward and later snapping backward.
+        session.play();
+        session.insert_decoded_frame(synthetic_bgra_frame(133, 40));
+        let _ = session.advance_manual_clock(Duration::from_millis(140));
+        let held = session.tick_and_state();
+        assert_eq!(
+            held.frame_sequence, 1,
+            "P(133ms) must wait for reorder depth"
+        );
+
+        // Now B-frames arrive out of presentation order and get sorted ascending.
+        session.insert_decoded_frame(synthetic_bgra_frame(67, 20));
+        session.insert_decoded_frame(synthetic_bgra_frame(33, 15));
+        session.insert_decoded_frame(synthetic_bgra_frame(100, 30));
+        let queued_pts: Vec<u64> = session
+            .decoded_frames
+            .iter()
+            .map(|f| u64::try_from(f.pts.as_millis()).expect("ms fits"))
+            .collect();
+        assert_eq!(queued_pts, vec![33, 67, 100, 133]);
+
+        // Reset clock to 0 and step through each frame in exact PTS order.
+        session.clock.seek(Duration::ZERO);
+        session.clock.play();
+        session.end_of_stream_signaled = true;
+        let expected = [(35, 15_u8), (70, 20), (105, 30), (140, 40)];
+        let mut prev_pts_ms = 0_u64;
+        for (clock_ms, expected_tag) in expected {
+            let delta = Duration::from_millis(clock_ms - prev_pts_ms);
+            prev_pts_ms = clock_ms;
+            let _ = session.advance_manual_clock(delta);
+            let _ = session.tick_and_state();
+            let frame = session.current_frame.as_ref().expect("presented frame");
+            assert_eq!(frame.bgra[0], expected_tag);
+        }
+    }
+
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        clippy::cast_precision_loss,
+        clippy::suboptimal_flops
+    )]
+    fn reference_float_yuv_to_bgra(
+        luma: f32,
+        chroma_u: f32,
+        chroma_v: f32,
+        matrix: MatrixCoefficients,
+        full_range: bool,
+        bits: u8,
+    ) -> [u8; 4] {
+        let (kr, kb): (f32, f32) = match matrix {
+            MatrixCoefficients::Bt601 => (0.299, 0.114),
+            MatrixCoefficients::Bt709 => (0.2126, 0.0722),
+            MatrixCoefficients::Bt2020NonConstantLuminance
+            | MatrixCoefficients::Bt2020ConstantLuminance => (0.2627, 0.0593),
+        };
+        let kg = 1.0 - kr - kb;
+        let (yn, un, vn) = match (bits, full_range) {
+            (8, true) => (
+                luma / 255.0,
+                (chroma_u - 128.0) / 255.0,
+                (chroma_v - 128.0) / 255.0,
+            ),
+            (8, false) => (
+                (luma - 16.0) / 219.0,
+                (chroma_u - 128.0) / 224.0,
+                (chroma_v - 128.0) / 224.0,
+            ),
+            (_, true) => (
+                luma / 1023.0,
+                (chroma_u - 512.0) / 1023.0,
+                (chroma_v - 512.0) / 1023.0,
+            ),
+            (_, false) => (
+                (luma - 64.0) / 876.0,
+                (chroma_u - 512.0) / 896.0,
+                (chroma_v - 512.0) / 896.0,
+            ),
+        };
+        let red = (yn + 2.0 * (1.0 - kr) * vn).clamp(0.0, 1.0);
+        let blue = (yn + 2.0 * (1.0 - kb) * un).clamp(0.0, 1.0);
+        let green = ((yn - kr * red - kb * blue) / kg).clamp(0.0, 1.0);
+        [
+            (blue * 255.0).round() as u8,
+            (green * 255.0).round() as u8,
+            (red * 255.0).round() as u8,
+            255,
+        ]
+    }
+
+    #[test]
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        clippy::too_many_lines
+    )]
+    fn fast_fixed_point_yuv_to_bgra_matches_float_reference_nv12_and_p010() {
+        // Odd dimensions exercise both the 2x2 inner fast path and odd-column /
+        // odd-row boundary handling.
+        let width: u32 = 17;
+        let height: u32 = 11;
+        let w = width as usize;
+        let h = height as usize;
+        let uv_w = w.div_ceil(2);
+        let uv_h = h.div_ceil(2);
+
+        let matrices = [
+            MatrixCoefficients::Bt601,
+            MatrixCoefficients::Bt709,
+            MatrixCoefficients::Bt2020NonConstantLuminance,
+        ];
+
+        for matrix in matrices {
+            let (kr, kb): (f32, f32) = match matrix {
+                MatrixCoefficients::Bt601 => (0.299, 0.114),
+                MatrixCoefficients::Bt709 => (0.2126, 0.0722),
+                MatrixCoefficients::Bt2020NonConstantLuminance
+                | MatrixCoefficients::Bt2020ConstantLuminance => (0.2627, 0.0593),
+            };
+            let kg = 1.0 - kr - kb;
+
+            for full_range in [false, true] {
+                // Build valid in-gamut NV12 and P010 test planes from varied RGB colors.
+                let mut nv12 = vec![0_u8; w * h + uv_w * 2 * uv_h];
+                let mut p010 = vec![0_u8; w * 2 * h + uv_w * 4 * uv_h];
+
+                for row in 0..h {
+                    for col in 0..w {
+                        // Vary color per 2x2 chroma cell so chroma matches all 4 pixels.
+                        let cell_r = u8::try_from(((row / 2) * 43 + (col / 2) * 29) % 256)
+                            .expect("mod 256 fits in u8");
+                        let cell_g = u8::try_from(((row / 2) * 61 + (col / 2) * 19 + 40) % 256)
+                            .expect("mod 256 fits in u8");
+                        let cell_b = u8::try_from(((row / 2) * 37 + (col / 2) * 53 + 90) % 256)
+                            .expect("mod 256 fits in u8");
+                        let rn = f32::from(cell_r) / 255.0;
+                        let gn = f32::from(cell_g) / 255.0;
+                        let bn = f32::from(cell_b) / 255.0;
+                        let yn = kr * rn + kg * gn + kb * bn;
+                        let cb = (bn - yn) / (2.0 * (1.0 - kb));
+                        let cr = (rn - yn) / (2.0 * (1.0 - kr));
+
+                        let (y8, u8v, v8v) = if full_range {
+                            (
+                                (yn * 255.0).round().clamp(0.0, 255.0) as u8,
+                                (cb * 255.0 + 128.0).round().clamp(0.0, 255.0) as u8,
+                                (cr * 255.0 + 128.0).round().clamp(0.0, 255.0) as u8,
+                            )
+                        } else {
+                            (
+                                (yn * 219.0 + 16.0).round().clamp(16.0, 235.0) as u8,
+                                (cb * 224.0 + 128.0).round().clamp(16.0, 240.0) as u8,
+                                (cr * 224.0 + 128.0).round().clamp(16.0, 240.0) as u8,
+                            )
+                        };
+                        nv12[row * w + col] = y8;
+                        let uv8_off = w * h + ((row / 2) * uv_w + (col / 2)) * 2;
+                        nv12[uv8_off] = u8v;
+                        nv12[uv8_off + 1] = v8v;
+
+                        let (y10, u10, v10) = if full_range {
+                            (
+                                (yn * 1023.0).round().clamp(0.0, 1023.0) as u16,
+                                (cb * 1023.0 + 512.0).round().clamp(0.0, 1023.0) as u16,
+                                (cr * 1023.0 + 512.0).round().clamp(0.0, 1023.0) as u16,
+                            )
+                        } else {
+                            (
+                                (yn * 876.0 + 64.0).round().clamp(64.0, 940.0) as u16,
+                                (cb * 896.0 + 512.0).round().clamp(64.0, 960.0) as u16,
+                                (cr * 896.0 + 512.0).round().clamp(64.0, 960.0) as u16,
+                            )
+                        };
+                        let y10_off = (row * w + col) * 2;
+                        p010[y10_off..y10_off + 2].copy_from_slice(&(y10 << 6).to_le_bytes());
+                        let uv10_off = w * 2 * h + ((row / 2) * uv_w + (col / 2)) * 4;
+                        p010[uv10_off..uv10_off + 2].copy_from_slice(&(u10 << 6).to_le_bytes());
+                        p010[uv10_off + 2..uv10_off + 4].copy_from_slice(&(v10 << 6).to_le_bytes());
+                    }
+                }
+
+                let nv12_bgra = convert_biplanar_to_bgra(
+                    &nv12,
+                    width,
+                    height,
+                    DecodedPixelLayout::Nv12,
+                    w,
+                    matrix,
+                    full_range,
+                );
+                let p010_bgra = convert_biplanar_to_bgra(
+                    &p010,
+                    width,
+                    height,
+                    DecodedPixelLayout::P010,
+                    w * 2,
+                    matrix,
+                    full_range,
+                );
+
+                for row in 0..h {
+                    for col in 0..w {
+                        let px = (row * w + col) * 4;
+                        let uv8_off = w * h + ((row / 2) * uv_w + (col / 2)) * 2;
+                        let ref8 = reference_float_yuv_to_bgra(
+                            f32::from(nv12[row * w + col]),
+                            f32::from(nv12[uv8_off]),
+                            f32::from(nv12[uv8_off + 1]),
+                            matrix,
+                            full_range,
+                            8,
+                        );
+                        for ch in 0..4 {
+                            let diff = nv12_bgra[px + ch].abs_diff(ref8[ch]);
+                            assert!(
+                                diff <= 1,
+                                "NV12 mismatch ({matrix:?}, full={full_range}) at ({col},{row}) ch={ch}: got {}, ref {}",
+                                nv12_bgra[px + ch],
+                                ref8[ch]
+                            );
+                        }
+
+                        let y10_off = (row * w + col) * 2;
+                        let uv10_off = w * 2 * h + ((row / 2) * uv_w + (col / 2)) * 4;
+                        let ref10 = reference_float_yuv_to_bgra(
+                            f32::from(u16::from_le_bytes([p010[y10_off], p010[y10_off + 1]]) >> 6),
+                            f32::from(
+                                u16::from_le_bytes([p010[uv10_off], p010[uv10_off + 1]]) >> 6,
+                            ),
+                            f32::from(
+                                u16::from_le_bytes([p010[uv10_off + 2], p010[uv10_off + 3]]) >> 6,
+                            ),
+                            matrix,
+                            full_range,
+                            10,
+                        );
+                        for ch in 0..4 {
+                            let diff = p010_bgra[px + ch].abs_diff(ref10[ch]);
+                            assert!(
+                                diff <= 1,
+                                "P010 mismatch ({matrix:?}, full={full_range}) at ({col},{row}) ch={ch}: got {}, ref {}",
+                                p010_bgra[px + ch],
+                                ref10[ch]
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn take_frame_for_upload_moves_pixels_once_and_preserves_session_metadata() {
+        let mut session = MediaPlayerSession::with_clock_mode(ClockMode::Manual);
+        session.video_track_key = Some(1);
+        session.set_current_frame(synthetic_bgra_frame(0, 77));
+        assert_eq!(session.frame_sequence, 1);
+
+        let taken = session
+            .take_frame_for_upload(0)
+            .expect("first upload moves BGRA pixels");
+        assert_eq!(taken.0, 1);
+        assert_eq!(taken.1, 2);
+        assert_eq!(taken.2, 2);
+        assert_eq!(taken.3.len(), 16);
+        assert_eq!(taken.3[0], 77);
+
+        // Same sequence is not re-uploaded and metadata stays intact.
+        assert!(session.take_frame_for_upload(1).is_none());
+        assert!(session.take_frame_for_upload(0).is_none());
+        assert!(session.current_frame.is_some());
+        assert!(session.computed_ready_state() >= READY_STATE_HAVE_CURRENT_DATA);
+
+        // Advancing to a new frame makes it uploadable again.
+        session.set_current_frame(synthetic_bgra_frame(33, 99));
+        let taken2 = session
+            .take_frame_for_upload(1)
+            .expect("second frame moves cleanly");
+        assert_eq!(taken2.0, 2);
+        assert_eq!(taken2.3[0], 99);
+    }
+
+    #[test]
+    fn background_video_decode_worker_spawns_and_joins_cleanly() {
+        let mut session = MediaPlayerSession::new();
+        assert_eq!(session.clock.mode(), ClockMode::MonotonicWallClock);
+        assert!(session.video_worker.is_none());
+
+        let init_a = build_cmaf_av1_init(64, 64, &[0x81, 0x00, 0x0C, 0x00]);
+        let out_a = session.append_bytes(1, &init_a);
+        assert!(out_a.ok, "init A failed: {}", out_a.error_message);
+        assert!(
+            session.video_worker.is_some(),
+            "real-time session must offload video decode to background thread"
+        );
+        assert!(session.video_decoder.is_none());
+        assert_eq!(session.video_decoder_open_count, 1);
+
+        // Switching decoder config cleanly joins the old worker and spawns a new one.
+        let init_b = build_cmaf_av1_init(128, 72, &[0x81, 0x04, 0x0C, 0x00]);
+        let out_b = session.append_bytes(1, &init_b);
+        assert!(out_b.ok, "init B failed: {}", out_b.error_message);
+        assert!(session.video_worker.is_some());
+        assert_eq!(session.video_decoder_open_count, 2);
+
+        // Seek and end_of_stream must remain non-blocking and leave worker healthy.
+        session.seek(0.0);
+        assert!(session.video_worker.is_some());
+        session.end_of_stream();
+        let _ = session.tick_and_state();
+
+        // Reset and Drop must join cleanly without deadlocking.
+        session.reset();
+        assert!(session.video_worker.is_none());
+        drop(session);
     }
 }

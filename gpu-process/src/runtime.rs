@@ -287,9 +287,18 @@ enum RenderCommand {
         rgba_bytes: Vec<u8>,
         color_space: ImageColorSpace,
         premultiplied: bool,
+        replace: bool,
     },
     UnregisterCachedImage {
         image_id: u64,
+    },
+    MarkCachedImageEvicted {
+        image_id: u64,
+    },
+    #[cfg(test)]
+    SetCachedImageLimitsForTest {
+        max_entries: usize,
+        max_bytes: usize,
     },
     UnregisterExternalTarget {
         raw_handle: usize,
@@ -703,6 +712,103 @@ impl RenderRuntime {
         if self.has_cached_image(image_id) {
             return Ok(true);
         }
+        self.submit_cached_image_owned(
+            image_id,
+            width,
+            height,
+            bytes.to_vec(),
+            format,
+            color_space,
+            premultiplied,
+            false,
+        )
+    }
+
+    /// Registers or replaces an 8-bit image in Cherenkov's persistent GPU image
+    /// cache, taking ownership of `bytes` to avoid extra buffer copies.
+    ///
+    /// When `image_id` is already resident with matching dimensions, the render
+    /// worker updates the cached GPU texture in place via `queue.write_texture`
+    /// without reallocating textures or bind groups.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RenderRuntimeError`] if pixel lengths mismatch or the render
+    /// thread has stopped.
+    #[allow(clippy::too_many_arguments)]
+    pub fn replace_cached_image_owned(
+        &self,
+        image_id: u64,
+        width: u32,
+        height: u32,
+        bytes: Vec<u8>,
+        format: PixelFormat,
+        color_space: ColorSpace,
+        premultiplied: bool,
+    ) -> Result<bool, RenderRuntimeError> {
+        self.submit_cached_image_owned(
+            image_id,
+            width,
+            height,
+            bytes,
+            format,
+            color_space,
+            premultiplied,
+            true,
+        )
+    }
+
+    /// Registers or replaces an 8-bit image in Cherenkov's persistent GPU image
+    /// cache from a borrowed pixel slice.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RenderRuntimeError`] if pixel lengths mismatch or the render
+    /// thread has stopped.
+    #[allow(clippy::too_many_arguments)]
+    pub fn replace_cached_image(
+        &self,
+        image_id: u64,
+        width: u32,
+        height: u32,
+        bytes: &[u8],
+        format: PixelFormat,
+        color_space: ColorSpace,
+        premultiplied: bool,
+    ) -> Result<bool, RenderRuntimeError> {
+        self.replace_cached_image_owned(
+            image_id,
+            width,
+            height,
+            bytes.to_vec(),
+            format,
+            color_space,
+            premultiplied,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn submit_cached_image_owned(
+        &self,
+        image_id: u64,
+        width: u32,
+        height: u32,
+        mut bytes: Vec<u8>,
+        format: PixelFormat,
+        color_space: ColorSpace,
+        premultiplied: bool,
+        replace: bool,
+    ) -> Result<bool, RenderRuntimeError> {
+        if width == 0 || height == 0 {
+            return Ok(false);
+        }
+        if width > self.max_cached_image_dimension || height > self.max_cached_image_dimension {
+            let _ = self.send_command(RenderCommand::MarkCachedImageEvicted { image_id });
+            return Ok(false);
+        }
+        if !replace && self.has_cached_image(image_id) {
+            return Ok(true);
+        }
         let image_color_space = match color_space {
             ColorSpace::Srgb => ImageColorSpace::Srgb,
             ColorSpace::DisplayP3 => ImageColorSpace::DisplayP3,
@@ -715,6 +821,7 @@ impl RenderRuntime {
         let expected_len = usize::try_from(u64::from(width) * u64::from(height) * 4)
             .map_err(|_| RenderRuntimeError::ExternalImage("cached image size overflow".into()))?;
         if expected_len > CACHED_IMAGE_MAX_SINGLE_BYTES {
+            let _ = self.send_command(RenderCommand::MarkCachedImageEvicted { image_id });
             return Ok(false);
         }
         if bytes.len() != expected_len {
@@ -725,22 +832,21 @@ impl RenderRuntime {
                 bytes.len()
             )));
         }
-        let (rgba_bytes, effective_premultiplied) = match format {
-            PixelFormat::Rgba8 => (bytes.to_vec(), premultiplied),
-            PixelFormat::Rgba8Unpremultiplied => (bytes.to_vec(), false),
+        let effective_premultiplied = match format {
+            PixelFormat::Rgba8 => premultiplied,
+            PixelFormat::Rgba8Unpremultiplied => false,
             PixelFormat::Bgra8 => {
-                let mut out = Vec::with_capacity(expected_len);
-                for px in bytes.as_chunks::<4>().0 {
-                    out.extend_from_slice(&[px[2], px[1], px[0], px[3]]);
+                for px in bytes.as_chunks_mut::<4>().0 {
+                    px.swap(0, 2);
                 }
-                (out, premultiplied)
+                premultiplied
             }
             PixelFormat::Bgrx8 => {
-                let mut out = Vec::with_capacity(expected_len);
-                for px in bytes.as_chunks::<4>().0 {
-                    out.extend_from_slice(&[px[2], px[1], px[0], 255]);
+                for px in bytes.as_chunks_mut::<4>().0 {
+                    px.swap(0, 2);
+                    px[3] = 255;
                 }
-                (out, true)
+                true
             }
             PixelFormat::Rgb10 | PixelFormat::Rgb10A8 | PixelFormat::Rgba16F => return Ok(false),
         };
@@ -751,9 +857,10 @@ impl RenderRuntime {
             image_id,
             width,
             height,
-            rgba_bytes,
+            rgba_bytes: bytes,
             color_space: image_color_space,
             premultiplied: effective_premultiplied,
+            replace,
         })?;
         Ok(true)
     }
@@ -764,6 +871,14 @@ impl RenderRuntime {
             ids.remove(&image_id);
         }
         let _ = self.send_command(RenderCommand::UnregisterCachedImage { image_id });
+    }
+
+    #[cfg(test)]
+    fn set_cached_image_limits_for_test(&self, max_entries: usize, max_bytes: usize) {
+        let _ = self.send_command(RenderCommand::SetCachedImageLimitsForTest {
+            max_entries,
+            max_bytes,
+        });
     }
 
     /// Evicts any cached GPU texture and bind groups associated with a
@@ -1691,16 +1806,42 @@ impl RenderRuntime {
 
 const PRIMARY_SURFACE_CACHE_CAPACITY: usize = 64;
 const SCRATCH_SURFACE_CACHE_CAPACITY: usize = 16;
-const CACHED_IMAGE_MAX_ENTRIES: usize = 512;
-const CACHED_IMAGE_MAX_BYTES: usize = 128 * 1024 * 1024;
-const CACHED_IMAGE_MAX_SINGLE_BYTES: usize = 16 * 1024 * 1024;
+const CACHED_IMAGE_MAX_ENTRIES: usize = 8192;
+const CACHED_IMAGE_MAX_BYTES: usize = 512 * 1024 * 1024;
+const CACHED_IMAGE_MAX_SINGLE_BYTES: usize = 64 * 1024 * 1024;
+const CACHED_IMAGE_EVICTED_HISTORY_LIMIT: usize = 65_536;
+const VIDEO_IMAGE_ID_MASK: u64 = 0x8000_0000_0000_0000;
 
 struct CachedImageBlit {
     width: u32,
     height: u32,
-    _texture: wgpu::Texture,
+    texture: wgpu::Texture,
     bg_linear: wgpu::BindGroup,
     bg_nearest: wgpu::BindGroup,
+}
+
+impl CachedImageBlit {
+    fn update_pixels(&self, queue: &wgpu::Queue, rgba_bytes: &[u8]) {
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &self.texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            rgba_bytes,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(self.width * 4),
+                rows_per_image: Some(self.height),
+            },
+            wgpu::Extent3d {
+                width: self.width,
+                height: self.height,
+                depth_or_array_layers: 1,
+            },
+        );
+    }
 }
 
 struct CachedImageEntry {
@@ -1713,6 +1854,10 @@ struct CachedImageCache {
     entries: HashMap<u64, CachedImageEntry>,
     order: VecDeque<u64>,
     total_bytes: usize,
+    max_entries: usize,
+    max_bytes: usize,
+    evicted_ids: HashSet<u64>,
+    evicted_order: VecDeque<u64>,
     shared_ids: Arc<Mutex<HashSet<u64>>>,
 }
 
@@ -1722,6 +1867,10 @@ impl CachedImageCache {
             entries: HashMap::new(),
             order: VecDeque::new(),
             total_bytes: 0,
+            max_entries: CACHED_IMAGE_MAX_ENTRIES,
+            max_bytes: CACHED_IMAGE_MAX_BYTES,
+            evicted_ids: HashSet::new(),
+            evicted_order: VecDeque::new(),
             shared_ids,
         }
     }
@@ -1730,8 +1879,55 @@ impl CachedImageCache {
         self.entries.clear();
         self.order.clear();
         self.total_bytes = 0;
+        self.evicted_ids.clear();
+        self.evicted_order.clear();
         if let Ok(mut guard) = self.shared_ids.lock() {
             guard.clear();
+        }
+    }
+
+    #[cfg(test)]
+    fn set_limits(&mut self, max_entries: usize, max_bytes: usize) {
+        self.max_entries = max_entries.max(1);
+        self.max_bytes = max_bytes.max(1);
+    }
+
+    fn record_evicted(&mut self, image_id: u64) {
+        if self.evicted_ids.insert(image_id) {
+            self.evicted_order.push_back(image_id);
+            while self.evicted_ids.len() > CACHED_IMAGE_EVICTED_HISTORY_LIMIT {
+                if let Some(oldest) = self.evicted_order.pop_front() {
+                    self.evicted_ids.remove(&oldest);
+                } else {
+                    break;
+                }
+            }
+        }
+    }
+
+    fn clear_evicted(&mut self, image_id: u64) {
+        if self.evicted_ids.remove(&image_id)
+            && let Some(pos) = self.evicted_order.iter().position(|id| *id == image_id)
+        {
+            self.evicted_order.remove(pos);
+        }
+    }
+
+    fn was_evicted(&self, image_id: u64) -> bool {
+        self.evicted_ids.contains(&image_id)
+    }
+
+    fn pop_lru_eviction_candidate(&mut self) -> Option<u64> {
+        // Protect active video frame slots (`0x8000...`) from LRU eviction while
+        // any non-video entry remains in the cache.
+        if let Some(pos) = self
+            .order
+            .iter()
+            .position(|id| (*id & VIDEO_IMAGE_ID_MASK) == 0)
+        {
+            self.order.remove(pos)
+        } else {
+            self.order.pop_front()
         }
     }
 
@@ -1755,6 +1951,7 @@ impl CachedImageCache {
     }
 
     fn remove(&mut self, image_id: u64) {
+        self.clear_evicted(image_id);
         if let Some(entry) = self.entries.remove(&image_id) {
             self.total_bytes = self.total_bytes.saturating_sub(entry.bytes);
             if let Some(pos) = self.order.iter().position(|id| *id == image_id) {
@@ -1779,27 +1976,59 @@ impl CachedImageCache {
         rgba_bytes: Vec<u8>,
         color_space: ImageColorSpace,
         premultiplied: bool,
+        replace: bool,
     ) -> Result<bool, RenderRuntimeError> {
-        if self.entries.contains_key(&image_id) {
+        if !replace && self.entries.contains_key(&image_id) {
             self.touch(image_id);
             return Ok(true);
         }
         let limits = engine.image_limits();
-        if width == 0
-            || height == 0
-            || width > limits.max_dimension
-            || height > limits.max_dimension
-        {
+        if width == 0 || height == 0 {
+            if replace {
+                self.remove(image_id);
+            }
             return Ok(false);
         }
         let byte_len = rgba_bytes.len();
-        if byte_len > CACHED_IMAGE_MAX_SINGLE_BYTES {
+        if width > limits.max_dimension
+            || height > limits.max_dimension
+            || byte_len > CACHED_IMAGE_MAX_SINGLE_BYTES
+        {
+            if replace {
+                self.remove(image_id);
+            }
+            self.record_evicted(image_id);
             return Ok(false);
         }
-        let blit = if premultiplied
+        let eligible_for_blit = premultiplied
             && matches!(color_space, ImageColorSpace::Srgb)
-            && byte_len == (width as usize) * (height as usize) * 4
+            && byte_len == (width as usize) * (height as usize) * 4;
+        if replace
+            && let Some(existing) = self.entries.get_mut(&image_id)
+            && existing
+                .blit
+                .as_ref()
+                .is_some_and(|b| eligible_for_blit && b.width == width && b.height == height)
         {
+            if let Some(blit) = &existing.blit {
+                blit.update_pixels(queue, &rgba_bytes);
+            }
+            let mut data = ImageData::<CherenkovRgba8>::new(width, height, rgba_bytes)?;
+            data.color_space = color_space;
+            data.premultiplied = premultiplied;
+            let Ok(image) = engine.image(data) else {
+                self.remove(image_id);
+                return Ok(false);
+            };
+            existing.image = image;
+            self.clear_evicted(image_id);
+            self.touch(image_id);
+            return Ok(true);
+        }
+        if replace {
+            self.remove(image_id);
+        }
+        let blit = if eligible_for_blit {
             Some(blitter.create_cached_blit_resource(device, queue, width, height, &rgba_bytes))
         } else {
             None
@@ -1808,15 +2037,19 @@ impl CachedImageCache {
         data.color_space = color_space;
         data.premultiplied = premultiplied;
         let Ok(image) = engine.image(data) else {
+            if let Ok(mut guard) = self.shared_ids.lock() {
+                guard.remove(&image_id);
+            }
             return Ok(false);
         };
-        while self.entries.len() >= CACHED_IMAGE_MAX_ENTRIES
-            || (self.total_bytes + byte_len > CACHED_IMAGE_MAX_BYTES && !self.order.is_empty())
+        while self.entries.len() >= self.max_entries
+            || (self.total_bytes + byte_len > self.max_bytes && !self.order.is_empty())
         {
-            if let Some(evicted_id) = self.order.pop_front()
+            if let Some(evicted_id) = self.pop_lru_eviction_candidate()
                 && let Some(evicted) = self.entries.remove(&evicted_id)
             {
                 self.total_bytes = self.total_bytes.saturating_sub(evicted.bytes);
+                self.record_evicted(evicted_id);
                 if let Ok(mut guard) = self.shared_ids.lock() {
                     guard.remove(&evicted_id);
                 }
@@ -1824,6 +2057,7 @@ impl CachedImageCache {
                 break;
             }
         }
+        self.clear_evicted(image_id);
         self.entries.insert(
             image_id,
             CachedImageEntry {
@@ -2246,6 +2480,7 @@ impl RenderWorker {
                     rgba_bytes,
                     color_space,
                     premultiplied,
+                    replace,
                 } => {
                     if let Err(error) = self.cached_images.insert(
                         &self.engine,
@@ -2258,12 +2493,23 @@ impl RenderWorker {
                         rgba_bytes,
                         color_space,
                         premultiplied,
+                        replace,
                     ) {
                         tracing::error!("Monel async cached image registration failed: {error}");
                     }
                 }
                 RenderCommand::UnregisterCachedImage { image_id } => {
                     self.cached_images.remove(image_id);
+                }
+                RenderCommand::MarkCachedImageEvicted { image_id } => {
+                    self.cached_images.record_evicted(image_id);
+                }
+                #[cfg(test)]
+                RenderCommand::SetCachedImageLimitsForTest {
+                    max_entries,
+                    max_bytes,
+                } => {
+                    self.cached_images.set_limits(max_entries, max_bytes);
                 }
                 RenderCommand::UnregisterExternalTarget { raw_handle } => {
                     self.external_blitter.evict_raw_handle(raw_handle);
@@ -5511,10 +5757,16 @@ fn validate_cached_images(
     for op in ops {
         match op {
             SceneOp::CachedImage { image_id, .. } => {
-                if cached_images.get_id(*image_id).is_none() {
+                if cached_images.get_id(*image_id).is_some() {
+                    cached_images.touch(*image_id);
+                } else if cached_images.was_evicted(*image_id) {
+                    tracing::warn!(
+                        image_id,
+                        "skipping CachedImage draw for LRU-evicted or over-budget image"
+                    );
+                } else {
                     return Err(RenderRuntimeError::InvalidCachedImage(*image_id));
                 }
-                cached_images.touch(*image_id);
             }
             SceneOp::Clip { children, .. }
             | SceneOp::Transform { children, .. }
@@ -7203,9 +7455,9 @@ fn record_vector_op(
             alpha,
             blend: SceneBlend::Native(BlendMode::Normal),
         } => {
-            let cherenkov_id = cached_images
-                .get_id(*image_id)
-                .expect("cached image_id was validated before recording");
+            let Some(cherenkov_id) = cached_images.get_id(*image_id) else {
+                return;
+            };
             let paint = Paint::Image(ImagePattern {
                 image: cherenkov_id,
                 transform: *image_to_device,
@@ -8158,10 +8410,9 @@ fn lower_ops_into_layer(
                 alpha,
                 blend: SceneBlend::Native(blend),
             } => {
-                let cherenkov_id = ctx
-                    .cached_images
-                    .get_id(*image_id)
-                    .expect("cached image_id was validated before lowering");
+                let Some(cherenkov_id) = ctx.cached_images.get_id(*image_id) else {
+                    continue;
+                };
                 let total_transform = active_transform * *image_to_device;
                 let device_clip = clip.transformed(active_transform);
                 let paint = Paint::Image(ImagePattern {
@@ -12163,7 +12414,7 @@ impl ExternalImageBlitter {
         CachedImageBlit {
             width,
             height,
-            _texture: texture,
+            texture,
             bg_linear,
             bg_nearest,
         }
@@ -14269,7 +14520,18 @@ fn try_extract_cached_image_blit<'a>(
     {
         return None;
     }
-    let blit_entry = cached_images.get_blit(*image_id)?;
+    let Some(blit_entry) = cached_images.get_blit(*image_id) else {
+        // Skip only genuinely evicted or over-budget cached images in place;
+        // let never-registered IDs fall through to `validate_cached_images` and fail.
+        if cached_images.was_evicted(*image_id) {
+            tracing::warn!(
+                image_id,
+                "skipping CachedImage blit for LRU-evicted or over-budget image"
+            );
+            return Some(None);
+        }
+        return None;
+    };
     let total_i2d = active_transform * *image_to_device;
     let det = total_i2d.determinant();
     if !det.is_finite() || det.abs() <= 1e-12 {
@@ -14554,7 +14816,7 @@ fn has_direct_eligible_work(
                 } => {
                     if cached_images.get_blit(*image_id).is_some() {
                         *external_blits += 1;
-                    } else {
+                    } else if !cached_images.was_evicted(*image_id) {
                         *cherenkov_ops += 1;
                     }
                 }
@@ -19323,5 +19585,263 @@ mod tests {
                 && pixel[3] == 255,
             "expected PlusLighter SDR pixel near [191, 255, 128, 255], got {pixel:?}"
         );
+    }
+
+    #[test]
+    fn replace_cached_image_owned_updates_in_place_and_handles_resize_and_4k_budget() {
+        use super::{CACHED_IMAGE_MAX_BYTES, CACHED_IMAGE_MAX_SINGLE_BYTES};
+        use crate::scene::{CachedImageDraw, Transform2d};
+
+        const { assert!(CACHED_IMAGE_MAX_SINGLE_BYTES >= 3840 * 2160 * 4) };
+        const { assert!(CACHED_IMAGE_MAX_BYTES >= 256 * 1024 * 1024) };
+
+        let runtime = RenderRuntime::new().expect("create real Cherenkov RenderRuntime");
+        let size = RenderSize {
+            width: NonZeroU32::new(16).expect("nonzero width"),
+            height: NonZeroU32::new(16).expect("nonzero height"),
+        };
+        let target = PageTexture::new(runtime.device(), size, Some("replace_cached_image_test"));
+        let extent = PageExtent::new(16.0, 16.0).expect("page extent");
+        let image_id = 0x8000_0000_0000_0123_u64;
+
+        let make_scene = |scale: f64| {
+            let mut scene = CherenkovScene::new(extent);
+            scene.draw_cached_image(CachedImageDraw {
+                image_id,
+                destination: Rect::new(0.0, 0.0, 16.0, 16.0),
+                image_transform: Transform2d {
+                    a: scale,
+                    b: 0.0,
+                    c: 0.0,
+                    d: scale,
+                    e: 0.0,
+                    f: 0.0,
+                },
+                interpolation_quality: 1,
+                composite_operator: 2,
+                blend_mode: 1,
+                is_opaque: true,
+            });
+            scene.finish_submission()
+        };
+        let scene_16 = make_scene(1.0);
+
+        // 1) Initial upload: red 16x16 BGRA8.
+        assert!(
+            runtime
+                .replace_cached_image_owned(
+                    image_id,
+                    16,
+                    16,
+                    [0_u8, 0, 255, 255].repeat(16 * 16),
+                    PixelFormat::Bgra8,
+                    ColorSpace::Srgb,
+                    true,
+                )
+                .expect("initial upload")
+        );
+        runtime
+            .render(&scene_16, &target, PixelFormat::Rgba8, false)
+            .expect("render red frame");
+        let px1 = readback_rgba8(runtime.device(), runtime.queue(), &target);
+        assert!(
+            px1[0] > 230 && px1[1] < 20 && px1[2] < 20,
+            "expected red, got {:?}",
+            &px1[0..4]
+        );
+
+        // 2) Same-dimension in-place replace: green 16x16 BGRA8.
+        assert!(
+            runtime
+                .replace_cached_image_owned(
+                    image_id,
+                    16,
+                    16,
+                    [0_u8, 255, 0, 255].repeat(16 * 16),
+                    PixelFormat::Bgra8,
+                    ColorSpace::Srgb,
+                    true,
+                )
+                .expect("in-place replace")
+        );
+        runtime
+            .render(&scene_16, &target, PixelFormat::Rgba8, false)
+            .expect("render green frame");
+        let px2 = readback_rgba8(runtime.device(), runtime.queue(), &target);
+        assert!(
+            px2[1] > 230 && px2[0] < 20 && px2[2] < 20,
+            "expected green after in-place replace, got {:?}",
+            &px2[0..4]
+        );
+
+        // 3) Adaptive resolution switch: blue 8x8 RGBA8 scaled 2x to 16x16.
+        assert!(
+            runtime
+                .replace_cached_image_owned(
+                    image_id,
+                    8,
+                    8,
+                    [0_u8, 0, 255, 255].repeat(8 * 8),
+                    PixelFormat::Rgba8,
+                    ColorSpace::Srgb,
+                    true,
+                )
+                .expect("resized replace")
+        );
+        let scene_8 = make_scene(2.0);
+        runtime
+            .render(&scene_8, &target, PixelFormat::Rgba8, false)
+            .expect("render blue resized frame");
+        let px3 = readback_rgba8(runtime.device(), runtime.queue(), &target);
+        assert!(
+            px3[2] > 230 && px3[0] < 20 && px3[1] < 20,
+            "expected blue after resize replace, got {:?}",
+            &px3[0..4]
+        );
+    }
+
+    fn build_split_cached_image_scene(
+        left_id: u64,
+        right_id: u64,
+    ) -> crate::scene::SceneSubmission {
+        use crate::scene::{CachedImageDraw, Transform2d};
+
+        let extent = PageExtent::new(16.0, 16.0).expect("page extent");
+        let mut scene = CherenkovScene::new(extent);
+        scene.fill_rect_with_color(
+            Rect::new(0.0, 0.0, 16.0, 16.0),
+            Rgba8 {
+                red: 255,
+                green: 255,
+                blue: 255,
+                alpha: 255,
+            },
+        );
+        scene.draw_cached_image(CachedImageDraw {
+            image_id: left_id,
+            destination: Rect::new(0.0, 0.0, 8.0, 16.0),
+            image_transform: Transform2d::IDENTITY,
+            interpolation_quality: 1,
+            composite_operator: 2,
+            blend_mode: 1,
+            is_opaque: true,
+        });
+        scene.draw_cached_image(CachedImageDraw {
+            image_id: right_id,
+            destination: Rect::new(8.0, 0.0, 16.0, 16.0),
+            image_transform: Transform2d {
+                a: 1.0,
+                b: 0.0,
+                c: 0.0,
+                d: 1.0,
+                e: 8.0,
+                f: 0.0,
+            },
+            interpolation_quality: 1,
+            composite_operator: 2,
+            blend_mode: 1,
+            is_opaque: true,
+        });
+        scene.finish_submission()
+    }
+
+    #[test]
+    fn cached_image_lru_eviction_protects_video_and_skips_evicted_ops() {
+        use super::{CACHED_IMAGE_MAX_BYTES, CACHED_IMAGE_MAX_ENTRIES};
+
+        const { assert!(CACHED_IMAGE_MAX_ENTRIES >= 8192) };
+        const { assert!(CACHED_IMAGE_MAX_BYTES >= 512 * 1024 * 1024) };
+
+        let runtime = RenderRuntime::new().expect("create real Cherenkov RenderRuntime");
+        runtime.set_cached_image_limits_for_test(2, 64 * 1024 * 1024);
+
+        let size = RenderSize {
+            width: NonZeroU32::new(16).expect("nonzero width"),
+            height: NonZeroU32::new(16).expect("nonzero height"),
+        };
+        let target_srgb = PageTexture::new(runtime.device(), size, Some("lru_eviction_srgb"));
+        let target_hdr = PageTexture::new_with_format(
+            runtime.device(),
+            size,
+            Some("lru_eviction_hdr"),
+            wgpu::TextureFormat::Rgba16Float,
+        );
+
+        // 1) Never-registered image_id must still fail strictly with InvalidCachedImage.
+        let bogus_submission = build_split_cached_image_scene(999_999, 999_999);
+        let bogus_err = runtime
+            .render(&bogus_submission, &target_srgb, PixelFormat::Rgba8, false)
+            .expect_err("never-registered image_id must fail");
+        assert!(matches!(
+            bogus_err,
+            RenderRuntimeError::InvalidCachedImage(999_999)
+        ));
+
+        // 2) Register video slot first (oldest), then icon 58, then icon 59 under max_entries=2.
+        //    Video slot must be protected from LRU eviction; icon 58 is evicted instead.
+        let video_id = 0x8000_0000_0000_0001_u64;
+        let icon_evicted = 58_u64;
+        let icon_kept = 59_u64;
+        for (id, bgra) in [
+            (video_id, [0_u8, 255, 0, 255]),
+            (icon_evicted, [0_u8, 0, 255, 255]),
+            (icon_kept, [255_u8, 0, 0, 255]),
+        ] {
+            assert!(
+                runtime
+                    .replace_cached_image_owned(
+                        id,
+                        8,
+                        16,
+                        bgra.repeat(8 * 16),
+                        PixelFormat::Bgra8,
+                        ColorSpace::Srgb,
+                        true,
+                    )
+                    .expect("register cached image")
+            );
+        }
+
+        let submission = build_split_cached_image_scene(icon_evicted, video_id);
+
+        // Direct sRGB path must succeed: left stays white, right renders green video.
+        runtime
+            .render(&submission, &target_srgb, PixelFormat::Rgba8, false)
+            .expect("direct sRGB render must skip evicted op without failing frame");
+        let px = readback_rgba8(runtime.device(), runtime.queue(), &target_srgb);
+        let left_idx = (8 * 16 + 4) * 4;
+        let right_idx = (8 * 16 + 12) * 4;
+        assert_eq!(
+            &px[left_idx..left_idx + 4],
+            &[255, 255, 255, 255],
+            "evicted left image must be skipped cleanly leaving white background"
+        );
+        assert!(
+            px[right_idx + 1] > 230 && px[right_idx] < 20 && px[right_idx + 2] < 20,
+            "protected video slot must still render green, got {:?}",
+            &px[right_idx..right_idx + 4]
+        );
+
+        // Cherenkov P3/HDR path (used by MonelGpuSurface) must also succeed cleanly.
+        runtime
+            .render_with_color_space(
+                &submission,
+                &target_hdr,
+                PixelFormat::Rgba16F,
+                ColorSpace::LinearDisplayP3,
+                1.0,
+                false,
+            )
+            .expect("Cherenkov HDR render must skip evicted op without failing frame");
+
+        // Explicit unregistration clears evicted tracking so stale draws are rejected again.
+        runtime.unregister_cached_image(icon_evicted);
+        let after_unreg = runtime
+            .render(&submission, &target_srgb, PixelFormat::Rgba8, false)
+            .expect_err("explicitly unregistered image_id must be rejected");
+        assert!(matches!(
+            after_unreg,
+            RenderRuntimeError::InvalidCachedImage(58)
+        ));
     }
 }

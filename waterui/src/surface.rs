@@ -163,7 +163,7 @@ impl SceneReplaySink {
                 error!("scene replay mailbox mutex poisoned during register_cached_image");
                 return;
             };
-            let cmd = ImageCommand::Register {
+            let mut pending_cmd = Some(ImageCommand::Register {
                 image_id,
                 width,
                 height,
@@ -171,20 +171,31 @@ impl SceneReplaySink {
                 format,
                 color_space,
                 premultiplied,
-            };
-            // Coalesce repeated updates to the same image_id (e.g., animated canvas or video frames)
-            // so background tabs or throttled surfaces never accumulate unbounded frame buffers.
-            if let Some(existing) = inner.images.iter_mut().rev().find(|entry| {
-                matches!(
-                    entry,
+            });
+            // Coalesce repeated Register updates to the same image_id (e.g., animated
+            // canvas or video frames) while preserving ordering across any intervening
+            // Unregister for that image_id so background tabs or throttled surfaces
+            // never accumulate unbounded frame buffers.
+            for entry in inner.images.iter_mut().rev() {
+                match entry {
                     ImageCommand::Register {
                         image_id: existing_id,
                         ..
-                    } if *existing_id == image_id
-                )
-            }) {
-                *existing = cmd;
-            } else {
+                    } if *existing_id == image_id => {
+                        if let Some(cmd) = pending_cmd.take() {
+                            *entry = cmd;
+                        }
+                        break;
+                    }
+                    ImageCommand::Unregister {
+                        image_id: existing_id,
+                    } if *existing_id == image_id => {
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            if let Some(cmd) = pending_cmd {
                 inner.images.push_back(cmd);
             }
             inner.redraw.clone()
@@ -196,12 +207,39 @@ impl SceneReplaySink {
 
     /// Removes an image from Cherenkov's GPU image cache.
     pub fn unregister_cached_image(&self, image_id: u64) {
-        let Ok(mut inner) = self.inner.lock() else {
-            return;
+        let redraw = {
+            let Ok(mut inner) = self.inner.lock() else {
+                return;
+            };
+            // Drop stale pending uploads for this image_id so we never upload
+            // bytes that are immediately unregistered in the same drain.
+            inner.images.retain(|entry| {
+                !matches!(
+                    entry,
+                    ImageCommand::Register {
+                        image_id: existing_id,
+                        ..
+                    } if *existing_id == image_id
+                )
+            });
+            let already_unregistered = inner.images.iter().any(|entry| {
+                matches!(
+                    entry,
+                    ImageCommand::Unregister {
+                        image_id: existing_id,
+                    } if *existing_id == image_id
+                )
+            });
+            if !already_unregistered {
+                inner
+                    .images
+                    .push_back(ImageCommand::Unregister { image_id });
+            }
+            inner.redraw.clone()
         };
-        inner
-            .images
-            .push_back(ImageCommand::Unregister { image_id });
+        if let Some(handle) = redraw {
+            handle.request_redraw();
+        }
     }
 
     /// Sets a smooth scroll target offset in physical pixels (interpolated at 120Hz).
@@ -273,7 +311,8 @@ impl SceneReplaySink {
     }
 
     /// Drains any queued font and image registrations into `runtime` and returns
-    /// the latest [`SceneSubmission`] if its generation advanced past `last_generation`.
+    /// the latest [`SceneSubmission`] if its generation advanced past `last_generation`
+    /// or any cached image/font resource updated in place.
     ///
     /// Used by offscreen visual end-to-end tests to replay the exact production
     /// scene stream through Cherenkov's [`RenderRuntime`].
@@ -283,8 +322,8 @@ impl SceneReplaySink {
         last_generation: &mut u64,
         viewport_px: (u32, u32),
     ) -> Option<SceneSubmission> {
-        let work = self.take_pending_updates(*last_generation, viewport_px);
-        MonelGpuSurface::process_resources(runtime, &work);
+        let mut work = self.take_pending_updates(*last_generation, viewport_px);
+        MonelGpuSurface::process_resources(runtime, &mut work);
         if work.generation > *last_generation {
             *last_generation = work.generation;
         }
@@ -302,9 +341,18 @@ impl SceneReplaySink {
         }
     }
 
-    fn install_redraw(&self, redraw: RedrawHandle) {
-        if let Ok(mut inner) = self.inner.lock() {
-            inner.redraw = Some(redraw);
+    fn install_redraw(&self, redraw: &RedrawHandle) {
+        let should_wake = {
+            let Ok(mut inner) = self.inner.lock() else {
+                return;
+            };
+            let pending =
+                inner.submission.is_some() || !inner.images.is_empty() || !inner.fonts.is_empty();
+            inner.redraw = Some(redraw.clone());
+            pending
+        };
+        if should_wake {
+            redraw.request_redraw();
         }
     }
 
@@ -319,7 +367,8 @@ impl SceneReplaySink {
         inner.viewport_px = viewport_px;
         let fonts: Vec<_> = inner.fonts.drain(..).collect();
         let images: Vec<_> = inner.images.drain(..).collect();
-        let submission = if inner.submission_generation > last_generation {
+        let resources_dirty = !fonts.is_empty() || !images.is_empty();
+        let submission = if inner.submission_generation > last_generation || resources_dirty {
             inner.submission.clone()
         } else {
             None
@@ -329,6 +378,7 @@ impl SceneReplaySink {
             generation: inner.submission_generation,
             fonts,
             images,
+            resources_dirty,
             scroll_current: inner.scroll_current,
             scroll_target: inner.scroll_target,
         }
@@ -347,8 +397,15 @@ struct PendingSurfaceWork {
     generation: u64,
     fonts: Vec<FontCommand>,
     images: Vec<ImageCommand>,
+    resources_dirty: bool,
     scroll_current: [f32; 2],
     scroll_target: [f32; 2],
+}
+
+impl PendingSurfaceWork {
+    const fn needs_scene_render(&self, last_rendered_generation: u64, resized: bool) -> bool {
+        self.generation > last_rendered_generation || self.resources_dirty || resized
+    }
 }
 
 struct BlitPipeline {
@@ -552,24 +609,24 @@ impl MonelGpuSurface {
         Some((size, needs_alloc))
     }
 
-    fn process_resources(runtime: &RenderRuntime, work: &PendingSurfaceWork) {
-        for font in &work.fonts {
+    fn process_resources(runtime: &RenderRuntime, work: &mut PendingSurfaceWork) {
+        for font in work.fonts.drain(..) {
             match font {
                 FontCommand::Register {
                     font_id,
                     data,
                     face_index,
                 } => {
-                    if let Err(err) = runtime.register_font(*font_id, data, *face_index) {
+                    if let Err(err) = runtime.register_font(font_id, &data, face_index) {
                         warn!(font_id, error = %err, "failed to register font in MonelGpuSurface");
                     }
                 }
                 FontCommand::Unregister { font_id } => {
-                    runtime.unregister_font(*font_id);
+                    runtime.unregister_font(font_id);
                 }
             }
         }
-        for image in &work.images {
+        for image in work.images.drain(..) {
             match image {
                 ImageCommand::Register {
                     image_id,
@@ -580,14 +637,14 @@ impl MonelGpuSurface {
                     color_space,
                     premultiplied,
                 } => {
-                    if let Err(err) = runtime.register_cached_image(
-                        *image_id,
-                        *width,
-                        *height,
+                    if let Err(err) = runtime.replace_cached_image_owned(
+                        image_id,
+                        width,
+                        height,
                         bytes,
-                        *format,
-                        *color_space,
-                        *premultiplied,
+                        format,
+                        color_space,
+                        premultiplied,
                     ) {
                         warn!(
                             image_id,
@@ -597,7 +654,7 @@ impl MonelGpuSurface {
                     }
                 }
                 ImageCommand::Unregister { image_id } => {
-                    runtime.unregister_cached_image(*image_id);
+                    runtime.unregister_cached_image(image_id);
                 }
             }
         }
@@ -608,7 +665,7 @@ impl GpuContent for MonelGpuSurface {
     type Params = ();
 
     fn setup(&mut self, gpu: &Context<'_>) {
-        self.sink.install_redraw(gpu.redraw().clone());
+        self.sink.install_redraw(gpu.redraw());
         self.offscreen = None;
         self.blit_bind_group = None;
         self.last_size = None;
@@ -655,7 +712,7 @@ impl GpuContent for MonelGpuSurface {
             return;
         };
 
-        let work = self
+        let mut work = self
             .sink
             .take_pending_updates(self.last_rendered_generation, (width, height));
 
@@ -664,9 +721,10 @@ impl GpuContent for MonelGpuSurface {
         }
 
         if let Some(runtime) = &self.runtime {
-            Self::process_resources(runtime, &work);
+            Self::process_resources(runtime, &mut work);
 
-            let needs_scene_render = work.generation > self.last_rendered_generation || resized;
+            let needs_scene_render =
+                work.needs_scene_render(self.last_rendered_generation, resized);
             if needs_scene_render
                 && let (Some(submission), Some(target)) = (&self.last_submission, &self.offscreen)
             {
@@ -853,5 +911,259 @@ mod tests {
                 "RenderRuntime produced wgpu validation error without BGRA8UNORM_STORAGE: {err:?}"
             );
         }
+    }
+
+    fn make_cached_image_scene(image_id: u64, width: u32, height: u32) -> SceneSubmission {
+        use kurbo::Rect;
+        use monel_gpu_process::scene::{CachedImageDraw, CherenkovScene, PageExtent, Transform2d};
+
+        let extent =
+            PageExtent::new(f64::from(width), f64::from(height)).expect("valid test extent");
+        let mut scene = CherenkovScene::new(extent);
+        scene.draw_cached_image(CachedImageDraw {
+            image_id,
+            destination: Rect::new(0.0, 0.0, f64::from(width), f64::from(height)),
+            image_transform: Transform2d::IDENTITY,
+            interpolation_quality: 1,
+            composite_operator: 2, // SourceOver
+            blend_mode: 1,         // Normal
+            is_opaque: true,
+        });
+        scene.finish_submission()
+    }
+
+    #[test]
+    fn cached_image_update_marks_scene_dirty_without_generation_bump() {
+        let sink = SceneReplaySink::new();
+        let video_id = 0x8000_0000_0000_0001_u64;
+
+        sink.register_cached_image(
+            video_id,
+            2,
+            2,
+            [0, 0, 255, 255].repeat(4),
+            PixelFormat::Bgra8,
+            ColorSpace::Srgb,
+            true,
+        );
+        sink.submit_scene(make_cached_image_scene(video_id, 2, 2));
+
+        let first = sink.take_pending_updates(0, (2, 2));
+        assert_eq!(first.generation, 1);
+        assert!(first.submission.is_some());
+        assert!(first.needs_scene_render(0, false));
+
+        // Idle drain with no new scene or resource updates must skip re-render.
+        let idle = sink.take_pending_updates(1, (2, 2));
+        assert_eq!(idle.generation, 1);
+        assert!(!idle.resources_dirty);
+        assert!(idle.submission.is_none());
+        assert!(!idle.needs_scene_render(1, false));
+
+        // In-place cached image update must trigger scene re-render with generation unchanged.
+        sink.register_cached_image(
+            video_id,
+            2,
+            2,
+            [0, 255, 0, 255].repeat(4),
+            PixelFormat::Bgra8,
+            ColorSpace::Srgb,
+            true,
+        );
+        let updated = sink.take_pending_updates(1, (2, 2));
+        assert_eq!(updated.generation, 1);
+        assert!(updated.resources_dirty);
+        assert_eq!(updated.images.len(), 1);
+        assert!(updated.submission.is_some());
+        assert!(updated.needs_scene_render(1, false));
+
+        // Subsequent idle drain must clear dirty state again.
+        let idle_after = sink.take_pending_updates(1, (2, 2));
+        assert!(!idle_after.resources_dirty);
+        assert!(idle_after.submission.is_none());
+        assert!(!idle_after.needs_scene_render(1, false));
+    }
+
+    #[test]
+    fn register_cached_image_coalesces_same_id_and_preserves_unregister_order() {
+        let sink = SceneReplaySink::new();
+        let video_id = 0x8000_0000_0000_0007_u64;
+        let other_id = 42_u64;
+
+        sink.register_cached_image(
+            video_id,
+            2,
+            2,
+            vec![1; 16],
+            PixelFormat::Bgra8,
+            ColorSpace::Srgb,
+            true,
+        );
+        sink.register_cached_image(
+            other_id,
+            1,
+            1,
+            vec![9; 4],
+            PixelFormat::Rgba8,
+            ColorSpace::Srgb,
+            true,
+        );
+        sink.register_cached_image(
+            video_id,
+            2,
+            2,
+            vec![2; 16],
+            PixelFormat::Bgra8,
+            ColorSpace::Srgb,
+            true,
+        );
+        sink.register_cached_image(
+            video_id,
+            4,
+            4,
+            vec![3; 64],
+            PixelFormat::Bgra8,
+            ColorSpace::Srgb,
+            true,
+        );
+
+        let work = sink.take_pending_updates(0, (4, 4));
+        assert_eq!(work.images.len(), 2);
+        assert!(matches!(
+            &work.images[0],
+            ImageCommand::Register {
+                image_id,
+                width: 4,
+                height: 4,
+                bytes,
+                ..
+            } if *image_id == video_id && bytes.len() == 64 && bytes[0] == 3
+        ));
+        assert!(matches!(
+            &work.images[1],
+            ImageCommand::Register { image_id, .. } if *image_id == other_id
+        ));
+
+        // Stale pending Register is dropped by Unregister, and a subsequent Register stays ordered after Unregister.
+        sink.register_cached_image(
+            video_id,
+            2,
+            2,
+            vec![4; 16],
+            PixelFormat::Bgra8,
+            ColorSpace::Srgb,
+            true,
+        );
+        sink.unregister_cached_image(video_id);
+        sink.register_cached_image(
+            video_id,
+            2,
+            2,
+            vec![5; 16],
+            PixelFormat::Bgra8,
+            ColorSpace::Srgb,
+            true,
+        );
+        let ordered = sink.take_pending_updates(0, (4, 4));
+        assert_eq!(ordered.images.len(), 2);
+        assert!(matches!(
+            ordered.images[0],
+            ImageCommand::Unregister { image_id } if image_id == video_id
+        ));
+        assert!(matches!(
+            &ordered.images[1],
+            ImageCommand::Register {
+                image_id,
+                bytes,
+                ..
+            } if *image_id == video_id && bytes[0] == 5
+        ));
+    }
+
+    #[test]
+    fn drain_into_runtime_rerenders_retained_scene_on_in_place_video_frame_update() {
+        use monel_gpu_process::renderer::readback_rgba8;
+
+        let Ok(runtime) = RenderRuntime::new() else {
+            return;
+        };
+        let sink = SceneReplaySink::new();
+        let video_id = 0x8000_0000_0000_0099_u64;
+        let width = 16_u32;
+        let height = 16_u32;
+        let pixel_count = (width * height) as usize;
+
+        // Frame 1: solid red in BGRA8 ([B=0, G=0, R=255, A=255]).
+        sink.register_cached_image(
+            video_id,
+            width,
+            height,
+            [0_u8, 0, 255, 255].repeat(pixel_count),
+            PixelFormat::Bgra8,
+            ColorSpace::Srgb,
+            true,
+        );
+        sink.submit_scene(make_cached_image_scene(video_id, width, height));
+
+        let target = PageTexture::new(
+            runtime.device(),
+            RenderSize {
+                width: NonZeroU32::new(width).expect("nonzero width"),
+                height: NonZeroU32::new(height).expect("nonzero height"),
+            },
+            Some("video_in_place_update_test"),
+        );
+
+        let mut last_gen = 0_u64;
+        let sub1 = sink
+            .drain_into_runtime(&runtime, &mut last_gen, (width, height))
+            .expect("initial scene submission");
+        assert_eq!(last_gen, 1);
+        runtime
+            .render(&sub1, &target, PixelFormat::Rgba8, false)
+            .expect("render initial video frame");
+        let px1 = readback_rgba8(runtime.device(), runtime.queue(), &target);
+        assert!(
+            px1[0] > 230 && px1[1] < 20 && px1[2] < 20,
+            "initial frame must be red, got {:?}",
+            &px1[0..4]
+        );
+
+        // Queue two back-to-back in-place video frames (green, then blue) with ZERO submit_scene calls.
+        sink.register_cached_image(
+            video_id,
+            width,
+            height,
+            [0_u8, 255, 0, 255].repeat(pixel_count),
+            PixelFormat::Bgra8,
+            ColorSpace::Srgb,
+            true,
+        );
+        sink.register_cached_image(
+            video_id,
+            width,
+            height,
+            [255_u8, 0, 0, 255].repeat(pixel_count),
+            PixelFormat::Bgra8,
+            ColorSpace::Srgb,
+            true,
+        );
+
+        let sub2 = sink
+            .drain_into_runtime(&runtime, &mut last_gen, (width, height))
+            .expect("in-place video frame update must trigger retained scene re-render");
+        assert_eq!(
+            last_gen, 1,
+            "generation stays unchanged when only cached video texture updated"
+        );
+        runtime
+            .render(&sub2, &target, PixelFormat::Rgba8, false)
+            .expect("re-render retained scene with updated video texture");
+        let px2 = readback_rgba8(runtime.device(), runtime.queue(), &target);
+        assert!(
+            px2[2] > 230 && px2[0] < 20 && px2[1] < 20,
+            "coalesced in-place update must render blue frame, got {:?}",
+            &px2[0..4]
+        );
     }
 }
