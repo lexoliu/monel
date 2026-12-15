@@ -111,6 +111,10 @@ jobs:
           cargo test \
             -p monel \
             -p monel-browser \
+            -p monel-browser-app \
+            -p monel-ipc \
+            -p monel-sandbox \
+            -p monel-waterui \
             -p monel-network \
             -p monel-platform \
             -p monel-process \
