@@ -4862,7 +4862,13 @@ impl RenderWorker {
                 || node.cached_size != Some((phys_w, phys_h))
                 || node.cached_format != Some(node_wgpu_fmt)
             {
-                work.push((layer_id, Arc::clone(submission), phys_w, phys_h, use_sdr_direct));
+                work.push((
+                    layer_id,
+                    Arc::clone(submission),
+                    phys_w,
+                    phys_h,
+                    use_sdr_direct,
+                ));
             }
         }
         work
@@ -7470,7 +7476,9 @@ fn validate_fonts(
             SceneOp::Clip { children, .. }
             | SceneOp::Transform { children, .. }
             | SceneOp::Group { children, .. }
-            | SceneOp::ImageMask { children, .. } => validate_fonts(children, fonts, rejected_fonts)?,
+            | SceneOp::ImageMask { children, .. } => {
+                validate_fonts(children, fonts, rejected_fonts)?
+            }
             _ => {}
         }
     }
@@ -18078,9 +18086,11 @@ fn ops_require_wide_or_hdr(ops: &[SceneOp], cached_images: &CachedImageCache) ->
         SceneOp::ExternalImage { image, .. } | SceneOp::ExternalPatternStroke { image, .. } => {
             image.format.is_hdr_or_wide()
         }
-        SceneOp::CachedImage { image_id, .. } => cached_images.get_blit(*image_id).is_some_and(
-            |b| b.source_kind != SOURCE_KIND_PREMUL_SRGB && b.source_kind != SOURCE_KIND_OPAQUE_SRGB,
-        ),
+        SceneOp::CachedImage { image_id, .. } => {
+            cached_images.get_blit(*image_id).is_some_and(|b| {
+                b.source_kind != SOURCE_KIND_PREMUL_SRGB && b.source_kind != SOURCE_KIND_OPAQUE_SRGB
+            })
+        }
         SceneOp::FilteredImage { .. } => true,
         SceneOp::Clip { children, .. }
         | SceneOp::Transform { children, .. }
