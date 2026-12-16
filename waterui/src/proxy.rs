@@ -66,7 +66,7 @@ impl MonelProxy {
         config: &MonelConfig,
         backend: &Arc<dyn MonelEngineBackend>,
     ) -> Result<Self, MonelError> {
-        let (updates_tx, updates_rx) = async_channel::bounded(256);
+        let (updates_tx, updates_rx) = async_channel::bounded(2048);
         let scene_sink = SceneReplaySink::new();
         let sink = MonelEngineSink::new(updates_tx.clone(), scene_sink.clone());
 
@@ -105,7 +105,7 @@ impl MonelProxy {
     /// placing any startup error into `engine_status` as [`EngineStatus::Crashed`].
     #[must_use]
     pub fn start_resilient(config: &MonelConfig, backend: &Arc<dyn MonelEngineBackend>) -> Self {
-        let (updates_tx, updates_rx) = async_channel::bounded(256);
+        let (updates_tx, updates_rx) = async_channel::bounded(2048);
         let scene_sink = SceneReplaySink::new();
         let sink = MonelEngineSink::new(updates_tx.clone(), scene_sink.clone());
 

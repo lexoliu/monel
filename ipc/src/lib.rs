@@ -141,6 +141,12 @@ pub const MAX_LAYER_CHILDREN: usize = 4096;
 /// Maximum Gaussian blur or backdrop-blur sigma permitted on a retained layer (`256.0`).
 pub const MAX_LAYER_BLUR_SIGMA: f32 = 256.0;
 
+/// Maximum number of compositor-accelerated CSS animations per retained layer (`16`).
+pub const MAX_ANIMATIONS_PER_LAYER: usize = 16;
+
+/// Maximum number of keyframes per compositor-accelerated layer animation (`64`).
+pub const MAX_KEYFRAMES_PER_ANIMATION: usize = 64;
+
 /// Computes the disjoint GPU image slot identifier (`0x2000_0000_0000_0000 | canvas_id`)
 /// for a Remote 2D Canvas.
 pub const fn canvas_2d_image_id(canvas_id: u64) -> u64 {
@@ -170,14 +176,21 @@ pub use framing::{
     read_frame_async_with_limit, read_frame_with_limit, write_frame, write_frame_async,
     write_frame_async_with_limit, write_frame_with_limit,
 };
-pub use layers::{LayerContentKind, LayerMutation, LayerProperties, validate_layer_tree_acyclic};
+pub use layers::{
+    LayerAnimation, LayerAnimationDirection, LayerAnimationFillMode, LayerAnimationKeyframe,
+    LayerAnimationValue, LayerContentKind, LayerMutation, LayerProperties, LayerTimingFunction,
+    validate_layer_tree_acyclic,
+};
 pub use lease::{LeaseKind, LeaseMetadata, LeaseTable, LeaseToken};
 pub use messages::{
     CursorKind, EngineToHost, HostToEngine, ImagePixelFormat, MODIFIER_ALT, MODIFIER_CAPS_LOCK,
     MODIFIER_CONTROL, MODIFIER_META, MODIFIER_REPEAT, MODIFIER_SHIFT, MODIFIER_VALID_MASK,
     MediaControlAction, PointerButtonKind, ShmSliceRef,
 };
-pub use packed_draw::{decode_packed_draw_ops, encode_packed_draw_ops};
+pub use packed_draw::{
+    decode_packed_draw_ops, encode_packed_draw_ops, for_each_packed_draw_op,
+    validate_packed_draw_ops, validate_packed_draw_ops_with_resources,
+};
 pub use phase2::{
     Gpu3dApiKind, Gpu3dCommand, Gpu3dCreateContext, Gpu3dDestroyContext, Gpu3dErrorCode,
     Gpu3dPresentFrame, Gpu3dReply, Gpu3dSubmitCommands, IdbClearStore, IdbDeleteRecord,

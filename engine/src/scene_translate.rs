@@ -8,7 +8,9 @@ use kurbo::{Point, Rect, RoundedRectRadii};
 use monel_gpu_process::scene::{
     CachedImageDraw, CherenkovScene, ColorF32 as GpuColorF32, ColorSpace as GpuColorSpace,
     GradientDefinition, GradientGeometry, GradientStop as GpuGradientStop, InterpolationQuality,
-    PageExtent, PixelFormat, PositionedGlyph as GpuPositionedGlyph, RetainedLayerProps, Rgba8,
+    PageExtent, PixelFormat, PositionedGlyph as GpuPositionedGlyph, RetainedAnimationDirection,
+    RetainedAnimationFillMode, RetainedAnimationKeyframe, RetainedAnimationValue,
+    RetainedLayerAnimation, RetainedLayerProps, RetainedTimingFunction, Rgba8,
     SceneConfigurationError, SceneSubmission, StrokeCap as GpuStrokeCap,
     StrokeJoin as GpuStrokeJoin, Transform2d as GpuTransform2d,
     VariationSetting as GpuVariationSetting,
@@ -18,7 +20,11 @@ use monel_ipc::draw::{
     GradientSpread, GradientStop, ImageSampling, PathElement, RectF64, SceneReplaySummary,
     StrokeCap, StrokeJoin, Transform2d, VideoPlaneFormat, validate_draw_ops,
 };
-use monel_ipc::{ImagePixelFormat, MAX_SCALE, MAX_VIEWPORT_DIM, ValidationError};
+use monel_ipc::{
+    ImagePixelFormat, LayerAnimation, LayerAnimationDirection, LayerAnimationFillMode,
+    LayerAnimationValue, LayerTimingFunction, MAX_SCALE, MAX_VIEWPORT_DIM, ValidationError,
+    for_each_packed_draw_op,
+};
 use thiserror::Error;
 
 /// Metadata stored for one font registered via `EngineToHost::RegisterFont`.
@@ -287,6 +293,63 @@ pub const fn ipc_sampling_to_gpu(sampling: ImageSampling) -> InterpolationQualit
     }
 }
 
+fn translate_layer_animation(anim: &LayerAnimation) -> RetainedLayerAnimation {
+    let direction = match anim.direction {
+        LayerAnimationDirection::Normal => RetainedAnimationDirection::Normal,
+        LayerAnimationDirection::Reverse => RetainedAnimationDirection::Reverse,
+        LayerAnimationDirection::Alternate => RetainedAnimationDirection::Alternate,
+        LayerAnimationDirection::AlternateReverse => RetainedAnimationDirection::AlternateReverse,
+    };
+    let fill_mode = match anim.fill_mode {
+        LayerAnimationFillMode::None => RetainedAnimationFillMode::None,
+        LayerAnimationFillMode::Forwards => RetainedAnimationFillMode::Forwards,
+        LayerAnimationFillMode::Backwards => RetainedAnimationFillMode::Backwards,
+        LayerAnimationFillMode::Both => RetainedAnimationFillMode::Both,
+    };
+    let keyframes = anim
+        .keyframes
+        .iter()
+        .map(|kf| {
+            let value = match kf.value {
+                LayerAnimationValue::Opacity { value } => RetainedAnimationValue::Opacity(value),
+                LayerAnimationValue::Transform {
+                    tx,
+                    ty,
+                    rotate_rad,
+                    sx,
+                    sy,
+                } => RetainedAnimationValue::Transform {
+                    tx,
+                    ty,
+                    rotate_rad,
+                    sx,
+                    sy,
+                },
+            };
+            let timing = match kf.timing {
+                LayerTimingFunction::Linear => RetainedTimingFunction::Linear,
+                LayerTimingFunction::CubicBezier { x1, y1, x2, y2 } => {
+                    RetainedTimingFunction::CubicBezier { x1, y1, x2, y2 }
+                }
+            };
+            RetainedAnimationKeyframe {
+                offset: kf.offset,
+                value,
+                timing,
+            }
+        })
+        .collect();
+    RetainedLayerAnimation {
+        duration_s: anim.duration_s,
+        elapsed_s: anim.elapsed_s,
+        iteration_count: anim.iteration_count,
+        direction,
+        fill_mode,
+        paused: anim.paused,
+        keyframes,
+    }
+}
+
 /// Converts validated IPC [`monel_ipc::LayerProperties`] into GPU-process
 /// [`RetainedLayerProps`].
 pub fn translate_layer_properties(props: &monel_ipc::LayerProperties) -> RetainedLayerProps {
@@ -304,6 +367,11 @@ pub fn translate_layer_properties(props: &monel_ipc::LayerProperties) -> Retaine
         blur_sigma: props.blur_sigma,
         backdrop_blur_sigma: props.backdrop_blur_sigma,
         z_order: props.z_order,
+        animations: props
+            .animations
+            .iter()
+            .map(translate_layer_animation)
+            .collect(),
     }
 }
 
@@ -407,6 +475,66 @@ pub fn translate_prevalidated_frame(
 ) -> Result<TranslatedFrame, SceneTranslateError> {
     validate_frame_viewport(width, height, scale)?;
     translate_prevalidated_frame_inner(width, height, scale, ops, resources, summary)
+}
+
+/// Streams a compact binary `packed_ops` display list that has already been
+/// validated by `monel_ipc::ProtocolSession` directly into a [`CherenkovScene`]
+/// without allocating a temporary `Vec<DrawOp>` or per-op `Vec<PathElement>`s.
+///
+/// # Errors
+///
+/// Returns [`SceneTranslateError`] when viewport parameters are invalid, the
+/// binary stream fails framing checks or `expected_op_count` mismatch, or any
+/// operation references an unregistered resource.
+pub fn translate_prevalidated_packed_frame(
+    width: u32,
+    height: u32,
+    scale: f32,
+    packed_ops: &[u8],
+    expected_op_count: u32,
+    resources: &SceneResourceTable,
+) -> Result<SceneSubmission, SceneTranslateError> {
+    validate_frame_viewport(width, height, scale)?;
+    let physical_width = (f64::from(width) * f64::from(scale)).max(1.0);
+    let physical_height = (f64::from(height) * f64::from(scale)).max(1.0);
+    let extent = PageExtent::new(physical_width, physical_height)?;
+    let mut scene = CherenkovScene::new(extent);
+    if (scale - 1.0).abs() > f32::EPSILON {
+        let scale_f64 = f64::from(scale);
+        scene.scale(scale_f64, scale_f64);
+    }
+
+    let mut state = TrackedGraphicsState::default();
+    let mut scratch = TranslateScratch {
+        state_stack: Vec::with_capacity(16),
+        glyphs: Vec::new(),
+        variations: Vec::new(),
+    };
+
+    let decoded_count = for_each_packed_draw_op(
+        packed_ops,
+        SceneTranslateError::Validation,
+        |op_index, op| {
+            translate_op(
+                op_index,
+                op,
+                resources,
+                &mut scene,
+                &mut state,
+                &mut scratch,
+            )
+        },
+    )?;
+    if decoded_count != expected_op_count as usize {
+        return Err(SceneTranslateError::Validation(
+            ValidationError::InvalidValue {
+                field: "op_count",
+                reason: "declared op_count does not match packed_ops entry count",
+            },
+        ));
+    }
+
+    Ok(scene.finish_submission())
 }
 
 fn translate_prevalidated_frame_inner(
@@ -1691,6 +1819,7 @@ mod tests {
             blur_sigma: Some(3.0),
             backdrop_blur_sigma: Some(6.0),
             z_order: -2,
+            animations: Vec::new(),
         };
         let gpu = translate_layer_properties(&props);
         assert_eq!(gpu.bounds, Rect::new(10.0, 20.0, 110.0, 70.0));

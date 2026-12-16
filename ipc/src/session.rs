@@ -404,6 +404,7 @@ impl ProtocolSession {
             | HostToEngine::Stop { page_id }
             | HostToEngine::GoBack { page_id }
             | HostToEngine::GoForward { page_id }
+            | HostToEngine::VsyncTick { page_id, .. }
             | HostToEngine::PointerMove { page_id, .. }
             | HostToEngine::PointerButton { page_id, .. }
             | HostToEngine::Wheel { page_id, .. }
@@ -797,6 +798,7 @@ impl ProtocolSession {
             EngineToHost::NavigationStarted { page_id, .. }
             | EngineToHost::NavigationCommitted { page_id, .. }
             | EngineToHost::LoadProgress { page_id, .. }
+            | EngineToHost::SetVsyncActive { page_id, .. }
             | EngineToHost::TitleChanged { page_id, .. }
             | EngineToHost::NavigationFinished { page_id, .. }
             | EngineToHost::NavigationFailed { page_id, .. }
@@ -1224,18 +1226,17 @@ impl ProtocolSession {
                 actual: generation,
             });
         }
-        let ops = crate::packed_draw::decode_packed_draw_ops_raw(packed_ops)?;
-        if ops.len() != op_count as usize {
+        let summary = crate::packed_draw::validate_packed_draw_ops_with_resources(
+            packed_ops,
+            &self.registered_fonts,
+            &self.registered_images,
+        )?;
+        if summary.op_count != op_count as usize {
             return Err(SessionError::Validation(ValidationError::InvalidValue {
                 field: "op_count",
                 reason: "declared op_count does not match packed_ops entry count",
             }));
         }
-        let _ = SceneReplay::validate_ops_with_resources(
-            &ops,
-            &self.registered_fonts,
-            &self.registered_images,
-        )?;
         if let Some(canvas) = self.canvases.get_mut(&(page_id, canvas_id)) {
             canvas.last_generation = generation;
         }
@@ -1383,18 +1384,17 @@ impl ProtocolSession {
                 content_size,
             } => {
                 validate_layer_content_header(packed_ops, *op_count, *content_size)?;
-                let ops = crate::packed_draw::decode_packed_draw_ops_raw(packed_ops)?;
-                if ops.len() != *op_count as usize {
+                let summary = crate::packed_draw::validate_packed_draw_ops_with_resources(
+                    packed_ops,
+                    &self.registered_fonts,
+                    &self.registered_images,
+                )?;
+                if summary.op_count != *op_count as usize {
                     return Err(SessionError::Validation(ValidationError::InvalidValue {
                         field: "layer.content.op_count",
                         reason: "declared op_count does not match packed_ops entry count",
                     }));
                 }
-                let _ = SceneReplay::validate_ops_with_resources(
-                    &ops,
-                    &self.registered_fonts,
-                    &self.registered_images,
-                )?;
                 Ok(())
             }
             LayerContentKind::ExternalSlot { image_id, .. } => {

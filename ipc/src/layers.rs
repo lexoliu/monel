@@ -10,9 +10,227 @@ use crate::draw::{
 };
 use crate::error::ValidationError;
 use crate::{
-    MAX_DRAW_OPS_PER_FRAME, MAX_LAYER_BLUR_SIGMA, MAX_LAYER_CHILDREN,
-    MAX_LAYER_MUTATIONS_PER_COMMIT, MAX_LAYERS_PER_PAGE, MAX_MESSAGE_BYTES, MAX_VIEWPORT_DIM,
+    MAX_ANIMATIONS_PER_LAYER, MAX_DRAW_OPS_PER_FRAME, MAX_KEYFRAMES_PER_ANIMATION,
+    MAX_LAYER_BLUR_SIGMA, MAX_LAYER_CHILDREN, MAX_LAYER_MUTATIONS_PER_COMMIT, MAX_LAYERS_PER_PAGE,
+    MAX_MESSAGE_BYTES, MAX_VIEWPORT_DIM,
 };
+
+/// Easing curve between consecutive keyframes of a compositor-accelerated animation.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type")]
+pub enum LayerTimingFunction {
+    /// Linear interpolation (`t -> t`).
+    Linear,
+    /// CSS `cubic-bezier(x1, y1, x2, y2)` with `x1, x2 in 0.0..=1.0`.
+    CubicBezier {
+        /// First control point X (`0.0..=1.0`).
+        x1: f64,
+        /// First control point Y (finite).
+        y1: f64,
+        /// Second control point X (`0.0..=1.0`).
+        x2: f64,
+        /// Second control point Y (finite).
+        y2: f64,
+    },
+}
+
+impl LayerTimingFunction {
+    /// Validates finite coordinates and CSS `x1, x2 in 0.0..=1.0`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ValidationError`] on non-finite or out-of-range control points.
+    pub fn validate(&self) -> Result<(), ValidationError> {
+        match *self {
+            Self::Linear => Ok(()),
+            Self::CubicBezier { x1, y1, x2, y2 } => {
+                check_finite_f64(x1, "layer.animation.timing.x1")?;
+                check_finite_f64(y1, "layer.animation.timing.y1")?;
+                check_finite_f64(x2, "layer.animation.timing.x2")?;
+                check_finite_f64(y2, "layer.animation.timing.y2")?;
+                if !(0.0..=1.0).contains(&x1) || !(0.0..=1.0).contains(&x2) {
+                    return Err(ValidationError::InvalidValue {
+                        field: "layer.animation.timing",
+                        reason: "cubic-bezier x1 and x2 must be in 0.0..=1.0",
+                    });
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+/// Animated property value stored at one keyframe.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type")]
+pub enum LayerAnimationValue {
+    /// Layer opacity in `0.0..=1.0`.
+    Opacity {
+        /// Target opacity.
+        value: f32,
+    },
+    /// Decomposed 2D transform (`translate(tx, ty) rotate(rotate_rad) scale(sx, sy)`).
+    Transform {
+        /// Horizontal translation in logical CSS pixels.
+        tx: f64,
+        /// Vertical translation in logical CSS pixels.
+        ty: f64,
+        /// Rotation angle in radians.
+        rotate_rad: f64,
+        /// Horizontal scale factor (finite, non-zero).
+        sx: f64,
+        /// Vertical scale factor (finite, non-zero).
+        sy: f64,
+    },
+}
+
+impl LayerAnimationValue {
+    const fn is_opacity(self) -> bool {
+        matches!(self, Self::Opacity { .. })
+    }
+
+    /// Validates numeric finiteness and bounds.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ValidationError`] if any channel is non-finite or out of range.
+    pub fn validate(&self) -> Result<(), ValidationError> {
+        match *self {
+            Self::Opacity { value } => check_unit_f32(value, "layer.animation.keyframe.opacity"),
+            Self::Transform {
+                tx,
+                ty,
+                rotate_rad,
+                sx,
+                sy,
+            } => {
+                check_finite_f64(tx, "layer.animation.keyframe.tx")?;
+                check_finite_f64(ty, "layer.animation.keyframe.ty")?;
+                check_finite_f64(rotate_rad, "layer.animation.keyframe.rotate_rad")?;
+                check_finite_f64(sx, "layer.animation.keyframe.sx")?;
+                check_finite_f64(sy, "layer.animation.keyframe.sy")?;
+                Ok(())
+            }
+        }
+    }
+}
+
+/// Single keyframe in a compositor-accelerated [`LayerAnimation`].
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct LayerAnimationKeyframe {
+    /// Normalized offset in `0.0..=1.0`, monotonically non-decreasing.
+    pub offset: f64,
+    /// Property value at `offset`.
+    pub value: LayerAnimationValue,
+    /// Timing function easing from this keyframe to the next.
+    pub timing: LayerTimingFunction,
+}
+
+/// CSS `animation-direction` for a compositor-accelerated [`LayerAnimation`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum LayerAnimationDirection {
+    /// Plays forwards (`0 -> 1`) on every iteration.
+    Normal,
+    /// Plays backwards (`1 -> 0`) on every iteration.
+    Reverse,
+    /// Alternates forwards on even iterations and backwards on odd iterations.
+    Alternate,
+    /// Alternates backwards on even iterations and forwards on odd iterations.
+    AlternateReverse,
+}
+
+/// CSS `animation-fill-mode` for a compositor-accelerated [`LayerAnimation`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum LayerAnimationFillMode {
+    /// Does not apply styles outside the active interval.
+    None,
+    /// Retains the final keyframe after completion.
+    Forwards,
+    /// Applies the initial keyframe during negative elapsed delay.
+    Backwards,
+    /// Applies both `Backwards` and `Forwards`.
+    Both,
+}
+
+/// Bounded compositor-accelerated CSS `transform` or `opacity` animation executed
+/// directly on Process 1's GPU display-link cadence with zero main-thread repaints.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LayerAnimation {
+    /// Single-iteration duration in seconds (strictly positive, finite).
+    pub duration_s: f64,
+    /// Elapsed active time accrued at commit time in seconds (negative during delay).
+    pub elapsed_s: f64,
+    /// Number of iterations (`> 0.0`, or `-1.0` for infinite).
+    pub iteration_count: f64,
+    /// Playback direction.
+    pub direction: LayerAnimationDirection,
+    /// Fill mode outside the active interval.
+    pub fill_mode: LayerAnimationFillMode,
+    /// Whether the animation is currently paused at `elapsed_s`.
+    pub paused: bool,
+    /// Sorted keyframes (`2..=MAX_KEYFRAMES_PER_ANIMATION`) of a single value kind.
+    pub keyframes: Vec<LayerAnimationKeyframe>,
+}
+
+impl LayerAnimation {
+    /// Validates duration, elapsed time, iteration count, keyframe ordering, and value bounds.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ValidationError`] on any invalid field or out-of-bounds keyframe list.
+    pub fn validate(&self) -> Result<(), ValidationError> {
+        check_finite_f64(self.duration_s, "layer.animation.duration_s")?;
+        if self.duration_s <= 0.0 {
+            return Err(ValidationError::InvalidValue {
+                field: "layer.animation.duration_s",
+                reason: "animation duration_s must be strictly positive",
+            });
+        }
+        check_finite_f64(self.elapsed_s, "layer.animation.elapsed_s")?;
+        check_finite_f64(self.iteration_count, "layer.animation.iteration_count")?;
+        let is_infinite = (self.iteration_count + 1.0).abs() <= f64::EPSILON;
+        if !is_infinite && self.iteration_count <= 0.0 {
+            return Err(ValidationError::InvalidValue {
+                field: "layer.animation.iteration_count",
+                reason: "iteration_count must be strictly positive or -1.0 for infinite",
+            });
+        }
+        if self.keyframes.len() < 2 {
+            return Err(ValidationError::InvalidValue {
+                field: "layer.animation.keyframes",
+                reason: "animation must contain at least 2 keyframes",
+            });
+        }
+        if self.keyframes.len() > MAX_KEYFRAMES_PER_ANIMATION {
+            return Err(ValidationError::LengthExceeded {
+                field: "layer.animation.keyframes",
+                len: self.keyframes.len(),
+                max: MAX_KEYFRAMES_PER_ANIMATION,
+            });
+        }
+        let first_is_opacity = self.keyframes[0].value.is_opacity();
+        let mut prev_offset = -1.0_f64;
+        for kf in &self.keyframes {
+            check_finite_f64(kf.offset, "layer.animation.keyframe.offset")?;
+            if !(0.0..=1.0).contains(&kf.offset) || kf.offset < prev_offset {
+                return Err(ValidationError::InvalidValue {
+                    field: "layer.animation.keyframe.offset",
+                    reason: "keyframe offsets must be monotonically non-decreasing in 0.0..=1.0",
+                });
+            }
+            prev_offset = kf.offset;
+            if kf.value.is_opacity() != first_is_opacity {
+                return Err(ValidationError::InvalidValue {
+                    field: "layer.animation.keyframes",
+                    reason: "all keyframes in a layer animation must share the same value kind",
+                });
+            }
+            kf.value.validate()?;
+            kf.timing.validate()?;
+        }
+        Ok(())
+    }
+}
 
 /// Visual and geometric properties of one retained compositing layer.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -39,6 +257,9 @@ pub struct LayerProperties {
     pub backdrop_blur_sigma: Option<f32>,
     /// Stacking order hint among sibling layers.
     pub z_order: i32,
+    /// Active compositor-accelerated CSS `transform`/`opacity` animations (`<= MAX_ANIMATIONS_PER_LAYER`).
+    #[serde(default)]
+    pub animations: Vec<LayerAnimation>,
 }
 
 impl LayerProperties {
@@ -66,6 +287,16 @@ impl LayerProperties {
         }
         if let Some(sigma) = self.backdrop_blur_sigma {
             validate_layer_blur_sigma(sigma, "layer.backdrop_blur_sigma")?;
+        }
+        if self.animations.len() > MAX_ANIMATIONS_PER_LAYER {
+            return Err(ValidationError::LengthExceeded {
+                field: "layer.animations",
+                len: self.animations.len(),
+                max: MAX_ANIMATIONS_PER_LAYER,
+            });
+        }
+        for anim in &self.animations {
+            anim.validate()?;
         }
         Ok(())
     }
@@ -116,8 +347,8 @@ impl LayerContentKind {
                 content_size,
             } => {
                 validate_layer_content_header(packed_ops, *op_count, *content_size)?;
-                let ops = crate::packed_draw::decode_packed_draw_ops(packed_ops)?;
-                if ops.len() != *op_count as usize {
+                let summary = crate::packed_draw::validate_packed_draw_ops(packed_ops)?;
+                if summary.op_count != *op_count as usize {
                     return Err(ValidationError::InvalidValue {
                         field: "layer.content.op_count",
                         reason: "declared op_count does not match packed_ops entry count",

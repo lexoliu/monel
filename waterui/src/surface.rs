@@ -112,6 +112,14 @@ pub enum DrainedFrame {
     },
 }
 
+type VsyncCallback = Arc<dyn Fn(u32) + Send + Sync>;
+
+#[derive(Default)]
+struct VsyncState {
+    active: bool,
+    callback: Option<VsyncCallback>,
+}
+
 struct MailboxInner {
     submission: Option<SceneSubmission>,
     submission_generation: u64,
@@ -129,6 +137,7 @@ struct MailboxInner {
     viewport_px: (u32, u32),
     redraw: Option<RedrawHandle>,
     runtime: Option<Arc<RenderRuntime>>,
+    vsync: VsyncState,
 }
 
 impl Default for MailboxInner {
@@ -150,6 +159,7 @@ impl Default for MailboxInner {
             viewport_px: (0, 0),
             redraw: None,
             runtime: None,
+            vsync: VsyncState::default(),
         }
     }
 }
@@ -230,6 +240,46 @@ impl SceneReplaySink {
     #[must_use]
     pub fn has_redraw_handle(&self) -> bool {
         self.inner.lock().is_ok_and(|inner| inner.redraw.is_some())
+    }
+
+    /// Registers a non-blocking callback invoked on each presentation `VSync` while
+    /// the engine has requested active display-link ticks.
+    pub fn set_vsync_callback(&self, callback: Arc<dyn Fn(u32) + Send + Sync>) {
+        if let Ok(mut inner) = self.inner.lock() {
+            inner.vsync.callback = Some(callback);
+        }
+    }
+
+    /// Enables or disables hardware display-link `VSync` delivery to the engine.
+    pub fn set_vsync_active(&self, active: bool) {
+        let redraw = {
+            let Ok(mut inner) = self.inner.lock() else {
+                return;
+            };
+            let was_active = inner.vsync.active;
+            inner.vsync.active = active;
+            if active && !was_active {
+                inner.redraw.clone()
+            } else {
+                None
+            }
+        };
+        if let Some(handle) = redraw {
+            handle.request_redraw();
+        }
+    }
+
+    fn take_vsync_state(&self) -> (bool, Option<VsyncCallback>) {
+        self.inner.lock().map_or((false, None), |inner| {
+            (
+                inner.vsync.active,
+                if inner.vsync.active {
+                    inner.vsync.callback.clone()
+                } else {
+                    None
+                },
+            )
+        })
     }
 
     /// Submits a completed Cherenkov flat scene for zero-copy GPU rendering,
@@ -1317,6 +1367,7 @@ impl GpuContent for MonelGpuSurface {
         self.blit_pipeline = Some(BlitPipeline::new(gpu.device(), gpu.format()));
     }
 
+    #[allow(clippy::too_many_lines)]
     fn render(&mut self, frame: &mut Frame<'_>) {
         let width = frame.width();
         let height = frame.height();
@@ -1339,7 +1390,7 @@ impl GpuContent for MonelGpuSurface {
             return;
         };
 
-        let (scroll_current, scroll_target) = {
+        let (scroll_current, scroll_target, retained_animating) = {
             let _drain_guard = self
                 .sink
                 .drain_lock
@@ -1353,11 +1404,16 @@ impl GpuContent for MonelGpuSurface {
                 self.last_submission = Some(submission);
             }
 
+            let mut retained_animating = false;
             if let Some(runtime) = &self.runtime {
                 Self::process_resources(runtime, &mut work);
 
-                let needs_scene_render =
-                    work.needs_scene_render(self.last_rendered_generation, resized);
+                let animations_active = work.active_mode == ActiveRenderMode::RetainedLayers
+                    && work.has_retained_state
+                    && runtime.has_active_retained_animations();
+                let needs_scene_render = work
+                    .needs_scene_render(self.last_rendered_generation, resized)
+                    || animations_active;
                 if needs_scene_render && let Some(target) = &self.offscreen {
                     match work.active_mode {
                         ActiveRenderMode::FlatScene => {
@@ -1411,19 +1467,29 @@ impl GpuContent for MonelGpuSurface {
                         }
                     }
                 }
+                retained_animating = work.active_mode == ActiveRenderMode::RetainedLayers
+                    && work.has_retained_state
+                    && runtime.has_active_retained_animations();
             }
-            (work.scroll_current, work.scroll_target)
+            (work.scroll_current, work.scroll_target, retained_animating)
         };
 
-        // Smooth 120Hz scroll interpolation.
-        let (next_scroll, animating) =
-            step_smooth_scroll(scroll_current, scroll_target, frame.delta().as_secs_f32());
+        // Smooth 120Hz scroll interpolation and native display-link compositor animations.
+        let dt = frame.delta().as_secs_f32();
+        let (next_scroll, animating) = step_smooth_scroll(scroll_current, scroll_target, dt);
         self.sink.store_scroll_current(next_scroll);
-        if animating {
-            frame.request_redraw();
-        }
 
         self.blit_to_frame(frame, next_scroll);
+
+        let (vsync_active, vsync_cb) = self.sink.take_vsync_state();
+        if let Some(cb) = vsync_cb {
+            // Detect 120Hz ProMotion vs 60Hz displays cleanly from consecutive display-link deltas.
+            let nominal_fps = if dt > 0.004 && dt < 0.011 { 120 } else { 60 };
+            cb(nominal_fps);
+        }
+        if animating || retained_animating || vsync_active {
+            frame.request_redraw();
+        }
     }
 
     fn is_opaque(&self) -> bool {
@@ -2209,6 +2275,7 @@ mod tests {
             blur_sigma: None,
             backdrop_blur_sigma: None,
             z_order: 0,
+            animations: Vec::new(),
         };
         sink.submit_retained_layer_commit(
             1,
@@ -2425,6 +2492,7 @@ mod tests {
             blur_sigma: None,
             backdrop_blur_sigma: None,
             z_order: 0,
+            animations: Vec::new(),
         };
 
         sink.submit_retained_layer_commit(

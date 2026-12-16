@@ -18,7 +18,7 @@ use monel_ipc::{
     ImagePixelFormat, IpcEnvelope, IpcError, LayerContentKind, LayerMutation, MAX_MESSAGE_BYTES,
     MAX_SCALE, MAX_VIEWPORT_DIM, MODIFIER_ALT, MODIFIER_CONTROL, MODIFIER_META, MODIFIER_REPEAT,
     MODIFIER_SHIFT, PROTOCOL_VERSION, PointerButtonKind, ProtocolSession, canvas_2d_image_id,
-    decode_packed_draw_ops, write_frame_async_with_limit,
+    write_frame_async_with_limit,
 };
 use monel_sandbox::{
     EngineSupervisor, SandboxMode as HeelSandboxMode, TabId, TokioEngineStdin, TokioEngineStdout,
@@ -41,7 +41,7 @@ use crate::phase2_adapters::{Gpu3dBridgeAdapter, WebRtcBrokerAdapter, gpu3d_imag
 use crate::phase2_broker::{Phase2Broker, Phase2BrokerConfig, ZenwaveFallbackSwInterceptor};
 use crate::scene_translate::{
     SceneResourceTable, ipc_color_space_to_gpu, ipc_pixel_format_to_gpu, ipc_sampling_to_gpu,
-    translate_frame, translate_layer_properties, translate_prevalidated_frame,
+    translate_layer_properties, translate_prevalidated_frame, translate_prevalidated_packed_frame,
 };
 use crate::ws_broker::WebSocketBroker;
 
@@ -289,6 +289,7 @@ enum HostCommand {
     Input(MonelInputEvent),
     UnregisterFont(u64),
     UnregisterImage(u64),
+    VsyncTick(u32),
     Restart,
     Shutdown,
 }
@@ -494,6 +495,11 @@ impl MonelEngineBackend for SandboxedWebCoreBackend {
             .map_err(|err| MonelError::Backend(format!("network broker init failed: {err}")))?;
 
         let (command_tx, command_rx) = mpsc::unbounded_channel();
+        let vsync_tx = command_tx.clone();
+        sink.scene_sink()
+            .set_vsync_callback(Arc::new(move |nominal_fps| {
+                let _ = vsync_tx.send(HostCommand::VsyncTick(nominal_fps));
+            }));
         let zoom = clamp_zoom(config.initial_zoom);
 
         {
@@ -1260,6 +1266,13 @@ impl HostActor {
                 self.sink.scene_sink().unregister_cached_image(image_id);
                 self.sync_resource_counts();
             }
+            HostCommand::VsyncTick(nominal_fps) => {
+                live.send(HostToEngine::VsyncTick {
+                    page_id: PRIMARY_PAGE_ID,
+                    nominal_fps: nominal_fps.clamp(1, 240),
+                })
+                .await?;
+            }
             HostCommand::Restart | HostCommand::Shutdown => {}
         }
         Ok(())
@@ -1369,6 +1382,10 @@ impl HostActor {
             | EngineToHost::JsResult { .. }
             | EngineToHost::Error { .. } => {
                 self.handle_engine_ui_event(envelope.payload);
+                Ok(())
+            }
+            EngineToHost::SetVsyncActive { active, .. } => {
+                self.sink.scene_sink().set_vsync_active(active);
                 Ok(())
             }
             EngineToHost::FetchRequest {
@@ -1901,26 +1918,25 @@ impl HostActor {
                 "Canvas2DCommitOps({canvas_id}) referenced unknown active canvas"
             ));
         };
-        let ops = decode_packed_draw_ops(packed_ops)
-            .map_err(|err| format!("Canvas2DCommitOps({canvas_id}) decode failed: {err}"))?;
-        if ops.len() != op_count as usize {
-            return Err(format!(
-                "Canvas2DCommitOps({canvas_id}) op_count mismatch: declared {op_count}, decoded {}",
-                ops.len()
-            ));
-        }
-        let translated = translate_frame(width, height, 1.0, &ops, &self.resources)
-            .map_err(|err| format!("Canvas2DCommitOps({canvas_id}) translation failed: {err}"))?;
+        let submission = translate_prevalidated_packed_frame(
+            width,
+            height,
+            1.0,
+            packed_ops,
+            op_count,
+            &self.resources,
+        )
+        .map_err(|err| format!("Canvas2DCommitOps({canvas_id}) translation failed: {err}"))?;
         trace!(
             canvas_id,
             generation,
             reset,
-            ops = translated.summary.op_count,
+            ops = op_count,
             "committing Remote 2D Canvas draw ops"
         );
         self.sink
             .scene_sink()
-            .commit_canvas_2d_ops(canvas_id, translated.submission, reset);
+            .commit_canvas_2d_ops(canvas_id, submission, reset);
         Ok(())
     }
 
@@ -2294,29 +2310,19 @@ impl HostActor {
                         op_count,
                         content_size,
                     } => {
-                        let ops = decode_packed_draw_ops(&packed_ops).map_err(|err| {
-                            format!(
-                                "CommitLayerTree(layer={layer_id}) packed_ops decode failed: {err}"
-                            )
-                        })?;
-                        if ops.len() != op_count as usize {
-                            return Err(format!(
-                                "CommitLayerTree(layer={layer_id}) op_count mismatch: declared {op_count}, decoded {}",
-                                ops.len()
-                            ));
-                        }
-                        let translated = translate_frame(
+                        let submission = translate_prevalidated_packed_frame(
                             content_size[0],
                             content_size[1],
                             1.0,
-                            &ops,
+                            &packed_ops,
+                            op_count,
                             &self.resources,
                         )
                         .map_err(|err| {
                             format!("CommitLayerTree(layer={layer_id}) translation failed: {err}")
                         })?;
                         RetainedLayerContent::Picture {
-                            submission: Arc::new(translated.submission),
+                            submission: Arc::new(submission),
                             content_size,
                         }
                     }
@@ -2624,6 +2630,7 @@ impl HostActor {
         for image_id in self.resources.image_ids() {
             self.sink.scene_sink().unregister_cached_image(image_id);
         }
+        self.sink.scene_sink().set_vsync_active(false);
         self.sink.scene_sink().clear_retained_layers();
         self.resources.clear();
         self.sync_resource_counts();
@@ -2720,12 +2727,19 @@ const fn map_sandbox_mode(mode: UiSandboxMode) -> HeelSandboxMode {
 }
 
 fn apply_sandbox_mode(base: &WebCoreSandboxConfig, mode: HeelSandboxMode) -> WebCoreSandboxConfig {
-    if base.mode() == mode {
+    let perf_log = std::env::var("MONEL_PERF_LOG").ok();
+    if base.mode() == mode && perf_log.is_none() {
         return base.clone();
+    }
+    let mut envs: Vec<(String, String)> = base.envs().to_vec();
+    if let Some(val) = perf_log
+        && !envs.iter().any(|(k, _)| k == "MONEL_PERF_LOG")
+    {
+        envs.push(("MONEL_PERF_LOG".to_owned(), val));
     }
     WebCoreSandboxConfig::builder(base.executable())
         .args(base.args().iter().cloned())
-        .envs(base.envs().iter().cloned())
+        .envs(envs)
         .library_dirs(base.library_dirs().iter().cloned())
         .read_only_paths(base.extra_read_only_paths().iter().cloned())
         .resource_limits(base.limits())
