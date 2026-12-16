@@ -11103,23 +11103,11 @@ fn collect_retained_external_slot_direct_blit(
     let (pipeline, opaque_src) =
         select_retained_blit_pipeline(target_format, output_space, blit.source_kind)?;
     let nearest = matches!(sampling, InterpolationQuality::Nearest);
-    let src_w = if src_size[0] > 0 {
-        src_size[0]
-    } else {
-        blit.width
-    };
-    let src_h = if src_size[1] > 0 {
-        src_size[1]
-    } else {
-        blit.height
-    };
-    if !nearest && (src_w != blit.width || src_h != blit.height) {
-        return None;
-    }
+    let _ = src_size;
     let image_to_device = layer_to_device
         * Affine::scale_non_uniform(
-            local_bounds.width() / f64::from(src_w.max(1)),
-            local_bounds.height() / f64::from(src_h.max(1)),
+            local_bounds.width() / f64::from(blit.width.max(1)),
+            local_bounds.height() / f64::from(blit.height.max(1)),
         );
     push_retained_quad_op(
         ops,

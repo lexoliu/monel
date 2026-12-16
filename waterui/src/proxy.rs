@@ -363,6 +363,23 @@ impl MonelProxy {
         self.backend.dispatch_input(event);
     }
 
+    /// Reads plain text from the host system clipboard on a background thread
+    /// (via `waterkit-clipboard`) and dispatches it to the sandboxed engine as
+    /// [`MonelInputEvent::Paste`] so Process 2 never requires pasteboard access.
+    pub fn paste_from_clipboard(&self) {
+        let backend = Arc::clone(&self.backend);
+        std::thread::spawn(move || {
+            let Ok(clipboard) = waterkit_clipboard::Clipboard::new() else {
+                return;
+            };
+            if let Ok(Some(text)) = pollster::block_on(clipboard.text())
+                && !text.is_empty()
+            {
+                backend.dispatch_input(MonelInputEvent::Paste(text));
+            }
+        });
+    }
+
     /// Shuts down the backend session cleanly.
     pub fn shutdown(&self) {
         self.backend.shutdown();

@@ -504,6 +504,77 @@ pub const fn is_host_shortcut_candidate(
     has_command
         && matches!(
             code,
-            Code::KeyT | Code::KeyW | Code::KeyF | Code::KeyL | Code::KeyR | Code::KeyQ
+            Code::KeyT
+                | Code::KeyW
+                | Code::KeyF
+                | Code::KeyL
+                | Code::KeyR
+                | Code::KeyQ
+                | Code::BracketLeft
+                | Code::BracketRight
+                | Code::Equal
+                | Code::Minus
+                | Code::Digit0
+                | Code::KeyD
+                | Code::KeyJ
+                | Code::KeyY
+                | Code::Comma
         )
+}
+
+/// Returns `true` if a key-press event represents a platform Paste shortcut
+/// (`Cmd+V` on Apple platforms, `Ctrl+V` elsewhere) without `Alt`.
+#[must_use]
+pub const fn is_paste_shortcut(code: Code, modifiers: Modifiers) -> bool {
+    if !matches!(code, Code::KeyV) || modifiers.contains(Modifiers::ALT) {
+        return false;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        modifiers.contains(Modifiers::META)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        modifiers.contains(Modifiers::CONTROL)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn host_shortcuts_bubble_navigation_and_paste_shortcut_matches_platform() {
+        assert!(is_host_shortcut_candidate(
+            Code::BracketLeft,
+            Modifiers::META,
+            false
+        ));
+        assert!(is_host_shortcut_candidate(
+            Code::BracketRight,
+            Modifiers::META,
+            false
+        ));
+        assert!(!is_host_shortcut_candidate(
+            Code::KeyV,
+            Modifiers::META,
+            false
+        ));
+        #[cfg(target_os = "macos")]
+        {
+            assert!(is_paste_shortcut(Code::KeyV, Modifiers::META));
+            assert!(!is_paste_shortcut(
+                Code::KeyV,
+                Modifiers::META | Modifiers::ALT
+            ));
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            assert!(is_paste_shortcut(Code::KeyV, Modifiers::CONTROL));
+            assert!(!is_paste_shortcut(
+                Code::KeyV,
+                Modifiers::CONTROL | Modifiers::ALT
+            ));
+        }
+    }
 }

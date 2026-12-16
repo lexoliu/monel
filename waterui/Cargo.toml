@@ -14,14 +14,13 @@ bytemuck = { version = "1.23", features = ["derive"] }
 cherenkov-gpu = { version = "0.1.0" }
 kurbo = "0.13.1"
 monel-gpu-process = { workspace = true, features = ["rendering"] }
+pollster = "1.0"
 thiserror = "2.0"
 tracing = "0.1"
 url = "2.5"
+waterkit-clipboard = { workspace = true }
 waterui = { version = "=0.6.1" }
 wgpu = { version = "31.0.1" }
-
-[dev-dependencies]
-pollster = "1.0"
 
 [lints]
 workspace = true
