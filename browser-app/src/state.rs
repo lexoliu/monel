@@ -721,8 +721,13 @@ impl BrowserState {
         if self.active_url.snapshot() != url {
             self.active_url.set(url.clone());
         }
-        if self.omnibox_text.snapshot() != url {
-            self.omnibox_text.set(url);
+        let omnibox_display = if url.as_str() == NEWTAB_URL {
+            Str::from_static("")
+        } else {
+            url
+        };
+        if self.omnibox_text.snapshot() != omnibox_display {
+            self.omnibox_text.set(omnibox_display);
         }
         if self.active_title.snapshot() != title {
             self.active_title.set(title);

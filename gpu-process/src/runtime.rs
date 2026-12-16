@@ -11573,16 +11573,39 @@ fn collect_retained_direct_blit_node(
         layer_to_device * Affine::translate((-props.scroll_offset[0], -props.scroll_offset[1]));
     let local_bounds = Rect::new(0.0, 0.0, props.bounds.width(), props.bounds.height());
 
+    let mut sorted_children = node.children.clone();
+    sorted_children.sort_by_key(|child_id| {
+        tree.nodes
+            .get(child_id)
+            .map_or(0, |child| child.properties.z_order)
+    });
+    let has_visible_children = sorted_children.iter().any(|child_id| {
+        tree.nodes.get(child_id).is_some_and(|child| {
+            !child.properties.opacity.is_finite() || child.properties.opacity > 0.0
+        })
+    });
+
     let mut node_clip =
         if props.masks_to_bounds && local_bounds.width() > 0.0 && local_bounds.height() > 0.0 {
-            let dev_mask =
+            if let Some(dev_mask) =
                 axis_aligned_device_rect(&SceneShape::Rect(local_bounds), layer_to_device)
-                    .ok_or("rotated_masks_to_bounds")?;
-            let clipped = active_clip.intersect(dev_mask);
-            if clipped.width() <= 0.0 || clipped.height() <= 0.0 {
-                return Ok(());
+            {
+                let clipped = active_clip.intersect(dev_mask);
+                if clipped.width() <= 0.0 || clipped.height() <= 0.0 {
+                    return Ok(());
+                }
+                clipped
+            } else if !has_visible_children {
+                // Leaf rotated layer: its own textured quad is already bounded to local_bounds.
+                let dev_bbox = transformed_rect_device_bbox(local_bounds, layer_to_device);
+                let clipped = active_clip.intersect(dev_bbox);
+                if clipped.width() <= 0.0 || clipped.height() <= 0.0 {
+                    return Ok(());
+                }
+                active_clip
+            } else {
+                return Err("rotated_masks_to_bounds");
             }
-            clipped
         } else {
             active_clip
         };
@@ -11602,13 +11625,6 @@ fn collect_retained_direct_blit_node(
     // Only reject blend / backdrop_blur after visibility culling so offscreen
     // clipped layers do not force a fullscreen Cherenkov fallback.
     retained_layer_props_direct_eligible(props)?;
-
-    let mut sorted_children = node.children.clone();
-    sorted_children.sort_by_key(|child_id| {
-        tree.nodes
-            .get(child_id)
-            .map_or(0, |child| child.properties.z_order)
-    });
 
     let blur_sigma_dev = props
         .blur_sigma
