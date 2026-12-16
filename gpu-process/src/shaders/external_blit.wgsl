@@ -4,15 +4,21 @@
 struct VsIn {
     @location(0) pos_ndc: vec2<f32>,
     @location(1) uv: vec2<f32>,
-    @location(2) alpha: f32,
-    @location(3) opaque_src: f32,
+    @location(2) params: vec2<f32>, // x = alpha, y = opaque_src
+    @location(3) clip_rect: vec4<f32>,
+    @location(4) clip_radii: vec4<f32>,
+    @location(5) clip_rect2: vec4<f32>,
+    @location(6) clip_radii2: vec4<f32>,
 }
 
 struct VsOut {
     @builtin(position) pos: vec4<f32>,
     @location(0) uv: vec2<f32>,
-    @location(1) alpha: f32,
-    @location(2) opaque_src: f32,
+    @location(1) params: vec2<f32>,
+    @location(2) clip_rect: vec4<f32>,
+    @location(3) clip_radii: vec4<f32>,
+    @location(4) clip_rect2: vec4<f32>,
+    @location(5) clip_radii2: vec4<f32>,
 }
 
 @vertex
@@ -20,9 +26,38 @@ fn vs_main(v: VsIn) -> VsOut {
     var out: VsOut;
     out.pos = vec4<f32>(v.pos_ndc, 0.0, 1.0);
     out.uv = v.uv;
-    out.alpha = v.alpha;
-    out.opaque_src = v.opaque_src;
+    out.params = v.params;
+    out.clip_rect = v.clip_rect;
+    out.clip_radii = v.clip_radii;
+    out.clip_rect2 = v.clip_rect2;
+    out.clip_radii2 = v.clip_radii2;
     return out;
+}
+
+// Analytical anti-aliased SDF coverage for an axis-aligned rounded rectangle
+// clip_rect = (x0, y0, x1, y1), clip_radii = (tl, tr, br, bl) in device px.
+fn rounded_clip_coverage(frag_xy: vec2<f32>, clip_rect: vec4<f32>, clip_radii: vec4<f32>) -> f32 {
+    let max_r = max(max(clip_radii.x, clip_radii.y), max(clip_radii.z, clip_radii.w));
+    if max_r <= 0.0 {
+        return 1.0;
+    }
+    let half_size = max(0.5 * (clip_rect.zw - clip_rect.xy), vec2<f32>(0.0));
+    let center = 0.5 * (clip_rect.xy + clip_rect.zw);
+    let p = frag_xy - center;
+    var r = clip_radii.z;
+    if p.x < 0.0 {
+        if p.y < 0.0 {
+            r = clip_radii.x;
+        } else {
+            r = clip_radii.w;
+        }
+    } else if p.y < 0.0 {
+        r = clip_radii.y;
+    }
+    r = min(r, min(half_size.x, half_size.y));
+    let q = abs(p) - half_size + vec2<f32>(r);
+    let dist = length(max(q, vec2<f32>(0.0))) + min(max(q.x, q.y), 0.0) - r;
+    return clamp(0.5 - dist, 0.0, 1.0);
 }
 
 fn srgb_to_linear_channel(v: f32) -> f32 {
@@ -90,58 +125,103 @@ fn srgb_premul_to_p3_premul(c: vec4<f32>) -> vec4<f32> {
 
 @fragment
 fn fs_premul(in: VsOut) -> @location(0) vec4<f32> {
+    let cov = min(
+        rounded_clip_coverage(in.pos.xy, in.clip_rect, in.clip_radii),
+        rounded_clip_coverage(in.pos.xy, in.clip_rect2, in.clip_radii2),
+    );
+    if cov <= 0.0 {
+        discard;
+    }
     var c = textureSample(src_tex, src_sampler, in.uv);
-    if in.opaque_src > 0.5 {
+    if in.params.y > 0.5 {
         c.a = 1.0;
     }
-    return clamp(c * in.alpha, vec4<f32>(0.0), vec4<f32>(1.0));
+    return clamp(c * (in.params.x * cov), vec4<f32>(0.0), vec4<f32>(1.0));
 }
 
 @fragment
 fn fs_premul_srgb_to_p3(in: VsOut) -> @location(0) vec4<f32> {
+    let cov = min(
+        rounded_clip_coverage(in.pos.xy, in.clip_rect, in.clip_radii),
+        rounded_clip_coverage(in.pos.xy, in.clip_rect2, in.clip_radii2),
+    );
+    if cov <= 0.0 {
+        discard;
+    }
     var c = textureSample(src_tex, src_sampler, in.uv);
-    if in.opaque_src > 0.5 {
+    if in.params.y > 0.5 {
         c.a = 1.0;
     }
     let p3 = srgb_premul_to_p3_premul(c);
-    return clamp(p3 * in.alpha, vec4<f32>(0.0), vec4<f32>(1.0));
+    return clamp(p3 * (in.params.x * cov), vec4<f32>(0.0), vec4<f32>(1.0));
 }
 
 @fragment
 fn fs_premul_linear_p3(in: VsOut) -> @location(0) vec4<f32> {
+    let cov = min(
+        rounded_clip_coverage(in.pos.xy, in.clip_rect, in.clip_radii),
+        rounded_clip_coverage(in.pos.xy, in.clip_rect2, in.clip_radii2),
+    );
+    if cov <= 0.0 {
+        discard;
+    }
     var c = textureSample(src_tex, src_sampler, in.uv);
-    if in.opaque_src > 0.5 {
+    if in.params.y > 0.5 {
         c.a = 1.0;
     }
-    return vec4<f32>(c.rgb * in.alpha, clamp(c.a * in.alpha, 0.0, 1.0));
+    let a = in.params.x * cov;
+    return vec4<f32>(c.rgb * a, clamp(c.a * a, 0.0, 1.0));
 }
 
 @fragment
 fn fs_premul_srgb_to_linear_p3(in: VsOut) -> @location(0) vec4<f32> {
+    let cov = min(
+        rounded_clip_coverage(in.pos.xy, in.clip_rect, in.clip_radii),
+        rounded_clip_coverage(in.pos.xy, in.clip_rect2, in.clip_radii2),
+    );
+    if cov <= 0.0 {
+        discard;
+    }
     var c = textureSample(src_tex, src_sampler, in.uv);
-    if in.opaque_src > 0.5 {
+    if in.params.y > 0.5 {
         c.a = 1.0;
     }
     let p3_lin = srgb_premul_to_linear_p3_premul(c);
-    return vec4<f32>(p3_lin.rgb * in.alpha, clamp(p3_lin.a * in.alpha, 0.0, 1.0));
+    let a = in.params.x * cov;
+    return vec4<f32>(p3_lin.rgb * a, clamp(p3_lin.a * a, 0.0, 1.0));
 }
 
 @fragment
 fn fs_premul_p3_to_linear_p3(in: VsOut) -> @location(0) vec4<f32> {
+    let cov = min(
+        rounded_clip_coverage(in.pos.xy, in.clip_rect, in.clip_radii),
+        rounded_clip_coverage(in.pos.xy, in.clip_rect2, in.clip_radii2),
+    );
+    if cov <= 0.0 {
+        discard;
+    }
     var c = textureSample(src_tex, src_sampler, in.uv);
-    if in.opaque_src > 0.5 {
+    if in.params.y > 0.5 {
         c.a = 1.0;
     }
     let p3_lin = p3_premul_to_linear_p3_premul(c);
-    return vec4<f32>(p3_lin.rgb * in.alpha, clamp(p3_lin.a * in.alpha, 0.0, 1.0));
+    let a = in.params.x * cov;
+    return vec4<f32>(p3_lin.rgb * a, clamp(p3_lin.a * a, 0.0, 1.0));
 }
 
 @fragment
 fn fs_opaque(in: VsOut) -> @location(0) vec4<f32> {
+    let cov = min(
+        rounded_clip_coverage(in.pos.xy, in.clip_rect, in.clip_radii),
+        rounded_clip_coverage(in.pos.xy, in.clip_rect2, in.clip_radii2),
+    );
+    if cov <= 0.0 {
+        discard;
+    }
     var c = textureSample(src_tex, src_sampler, in.uv);
-    if in.opaque_src > 0.5 {
+    if in.params.y > 0.5 {
         c.a = 1.0;
     }
-    let scaled = clamp(c * in.alpha, vec4<f32>(0.0), vec4<f32>(1.0));
+    let scaled = clamp(c * (in.params.x * cov), vec4<f32>(0.0), vec4<f32>(1.0));
     return vec4<f32>(scaled.rgb, 1.0);
 }
