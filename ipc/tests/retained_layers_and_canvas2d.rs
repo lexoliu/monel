@@ -6,11 +6,13 @@ use std::io::Cursor;
 use monel_ipc::{
     BlendMode, CANVAS_2D_IMAGE_ID_BASE, ColorF32, ColorSpace, CornerRadii, DrawOp, EngineToHost,
     GPU_3D_IMAGE_ID_BASE, GPU_SLOT_NAMESPACE_MASK, HostToEngine, ImagePixelFormat, ImageSampling,
-    IpcEnvelope, LayerContentKind, LayerMutation, LayerProperties, MAX_CANVAS_2D_DIM,
-    MAX_CANVASES_PER_PAGE, MAX_LAYER_BLUR_SIGMA, MAX_LAYERS_PER_PAGE, PROTOCOL_VERSION,
+    IpcEnvelope, LayerAnimation, LayerAnimationDirection, LayerAnimationFillMode,
+    LayerAnimationKeyframe, LayerAnimationValue, LayerContentKind, LayerMutation, LayerProperties,
+    LayerTimingFunction, MAX_ANIMATIONS_PER_LAYER, MAX_CANVAS_2D_DIM, MAX_CANVASES_PER_PAGE,
+    MAX_KEYFRAMES_PER_ANIMATION, MAX_LAYER_BLUR_SIGMA, MAX_LAYERS_PER_PAGE, PROTOCOL_VERSION,
     ProtocolSession, RectF64, SessionError, Transform2d, VIDEO_IMAGE_ID_BASE, Validate,
     ValidationError, canvas_2d_image_id, encode_packed_draw_ops, read_frame,
-    validate_layer_tree_acyclic, write_frame,
+    validate_layer_tree_acyclic, validate_packed_draw_ops, write_frame,
 };
 
 fn sample_layer_properties() -> LayerProperties {
@@ -29,6 +31,7 @@ fn sample_layer_properties() -> LayerProperties {
         blur_sigma: Some(4.0),
         backdrop_blur_sigma: Some(8.0),
         z_order: 2,
+        animations: Vec::new(),
     }
 }
 
@@ -1043,4 +1046,213 @@ fn flat_commit_frame_clears_retained_layers_and_requires_recreate() {
     commit_layer_tree_create_and_update(&mut session, 5, 19, true)
         .expect("fresh CommitLayerTree after CommitFrame recreates L19");
     assert_eq!(session.page_layer_count(1), 1);
+}
+
+fn sample_transform_roll_animation() -> LayerAnimation {
+    LayerAnimation {
+        duration_s: 2.5,
+        elapsed_s: 0.0,
+        iteration_count: 1.0,
+        direction: LayerAnimationDirection::Normal,
+        fill_mode: LayerAnimationFillMode::Forwards,
+        paused: false,
+        keyframes: vec![
+            LayerAnimationKeyframe {
+                offset: 0.0,
+                value: LayerAnimationValue::Transform {
+                    tx: 0.0,
+                    ty: 0.0,
+                    rotate_rad: 0.0,
+                    sx: 1.0,
+                    sy: 1.0,
+                },
+                timing: LayerTimingFunction::Linear,
+            },
+            LayerAnimationKeyframe {
+                offset: 1.0,
+                value: LayerAnimationValue::Transform {
+                    tx: -1186.0,
+                    ty: 0.0,
+                    rotate_rad: 0.0,
+                    sx: 1.0,
+                    sy: 1.0,
+                },
+                timing: LayerTimingFunction::Linear,
+            },
+        ],
+    }
+}
+
+#[test]
+fn layer_animation_roundtrip_and_negative_validation() {
+    let mut valid_props = sample_layer_properties();
+    valid_props
+        .animations
+        .push(sample_transform_roll_animation());
+    valid_props.validate().expect("valid roll animation passes");
+
+    let env = IpcEnvelope::new(
+        1,
+        EngineToHost::CommitLayerTree {
+            page_id: 1,
+            generation: 1,
+            viewport_width: 1280,
+            viewport_height: 720,
+            scale: 2.0,
+            root_layers: vec![1],
+            mutations: vec![LayerMutation::Create {
+                layer_id: 1,
+                parent_id: None,
+                properties: valid_props,
+            }],
+        },
+    );
+    let mut wire = Vec::new();
+    write_frame(&mut wire, &env).expect("encode layer animation commit");
+    let decoded: IpcEnvelope<EngineToHost> =
+        read_frame(&mut Cursor::new(&wire)).expect("decode layer animation commit");
+    assert_eq!(decoded, env);
+
+    // Negative: non-positive duration.
+    let mut bad = sample_transform_roll_animation();
+    bad.duration_s = 0.0;
+    assert!(bad.validate().is_err());
+
+    // Negative: non-finite elapsed_s.
+    let mut bad = sample_transform_roll_animation();
+    bad.elapsed_s = f64::NAN;
+    assert!(bad.validate().is_err());
+
+    // Negative: invalid iteration_count.
+    let mut bad = sample_transform_roll_animation();
+    bad.iteration_count = -2.0;
+    assert!(bad.validate().is_err());
+
+    // Negative: fewer than 2 keyframes.
+    let mut bad = sample_transform_roll_animation();
+    bad.keyframes.truncate(1);
+    assert!(bad.validate().is_err());
+
+    // Negative: exceeds MAX_KEYFRAMES_PER_ANIMATION.
+    let mut bad = sample_transform_roll_animation();
+    let max_kf_f64 = f64::from(u32::try_from(MAX_KEYFRAMES_PER_ANIMATION).expect("fits u32"));
+    bad.keyframes = (0..=MAX_KEYFRAMES_PER_ANIMATION)
+        .map(|i| LayerAnimationKeyframe {
+            offset: f64::from(u32::try_from(i).expect("fits u32")) / max_kf_f64,
+            value: LayerAnimationValue::Opacity { value: 0.5 },
+            timing: LayerTimingFunction::Linear,
+        })
+        .collect();
+    assert!(matches!(
+        bad.validate(),
+        Err(ValidationError::LengthExceeded { .. })
+    ));
+
+    // Negative: non-monotonic keyframe offsets.
+    let mut bad = sample_transform_roll_animation();
+    bad.keyframes[0].offset = 0.6;
+    bad.keyframes[1].offset = 0.4;
+    assert!(bad.validate().is_err());
+
+    // Negative: mixed Opacity and Transform keyframes.
+    let mut bad = sample_transform_roll_animation();
+    bad.keyframes[1].value = LayerAnimationValue::Opacity { value: 0.5 };
+    assert!(bad.validate().is_err());
+
+    // Negative: cubic-bezier x1 out of 0..=1.
+    let mut bad = sample_transform_roll_animation();
+    bad.keyframes[0].timing = LayerTimingFunction::CubicBezier {
+        x1: 1.5,
+        y1: 0.0,
+        x2: 0.5,
+        y2: 1.0,
+    };
+    assert!(bad.validate().is_err());
+
+    // Negative: exceeds MAX_ANIMATIONS_PER_LAYER.
+    let mut too_many = sample_layer_properties();
+    for _ in 0..=MAX_ANIMATIONS_PER_LAYER {
+        too_many.animations.push(sample_transform_roll_animation());
+    }
+    assert!(matches!(
+        too_many.validate(),
+        Err(ValidationError::LengthExceeded { .. })
+    ));
+}
+
+#[test]
+fn streaming_packed_draw_ops_validator_matches_full_decode() {
+    let (packed, count) = sample_rect_packed_ops();
+    let summary = validate_packed_draw_ops(&packed).expect("valid packed ops");
+    assert_eq!(summary.op_count, count as usize);
+    assert_eq!(summary.draw_call_count, 1);
+
+    // Truncated stream must be rejected.
+    assert!(validate_packed_draw_ops(&packed[..packed.len() - 1]).is_err());
+
+    // Trailing garbage byte must be rejected.
+    let mut with_trailing = packed;
+    with_trailing.push(0xAA);
+    assert!(validate_packed_draw_ops(&with_trailing).is_err());
+}
+
+#[test]
+fn vsync_ipc_roundtrip_and_negative_validation() {
+    let tick = HostToEngine::VsyncTick {
+        page_id: 1,
+        nominal_fps: 60,
+    };
+    tick.validate().expect("valid 60Hz VsyncTick");
+    let mut framed = Vec::new();
+    write_frame(&mut framed, &IpcEnvelope::new(1, tick.clone())).expect("encode VsyncTick");
+    let decoded: IpcEnvelope<HostToEngine> =
+        read_frame(&mut Cursor::new(&framed)).expect("decode VsyncTick");
+    assert_eq!(decoded.payload, tick);
+
+    // Negative: zero page_id or out-of-range nominal_fps must be rejected.
+    assert!(
+        HostToEngine::VsyncTick {
+            page_id: 0,
+            nominal_fps: 60,
+        }
+        .validate()
+        .is_err()
+    );
+    assert!(
+        HostToEngine::VsyncTick {
+            page_id: 1,
+            nominal_fps: 0,
+        }
+        .validate()
+        .is_err()
+    );
+    assert!(
+        HostToEngine::VsyncTick {
+            page_id: 1,
+            nominal_fps: 241,
+        }
+        .validate()
+        .is_err()
+    );
+
+    let active = EngineToHost::SetVsyncActive {
+        page_id: 1,
+        active: true,
+    };
+    active.validate().expect("valid SetVsyncActive");
+    let mut framed_e = Vec::new();
+    write_frame(&mut framed_e, &IpcEnvelope::new(2, active.clone()))
+        .expect("encode SetVsyncActive");
+    let decoded_e: IpcEnvelope<EngineToHost> =
+        read_frame(&mut Cursor::new(&framed_e)).expect("decode SetVsyncActive");
+    assert_eq!(decoded_e.payload, active);
+
+    assert!(
+        EngineToHost::SetVsyncActive {
+            page_id: 0,
+            active: true,
+        }
+        .validate()
+        .is_err()
+    );
 }

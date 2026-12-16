@@ -5,10 +5,13 @@
 //! hot frame-submission path while enforcing exact bounds, finite-float,
 //! enum-tag, truncation, and trailing-byte validation before dispatch.
 
+use std::collections::BTreeSet;
+
 use crate::draw::{
     BlendMode, ColorF32, ColorSpace, CompositeOperator, CornerRadii, DrawOp, FillRule,
-    GradientSpread, GradientStop, ImageSampling, PathElement, PositionedGlyph, RectF64, StrokeCap,
-    StrokeJoin, StrokeStyle, Transform2d, VariationSetting, VideoPlaneFormat, validate_draw_ops,
+    GradientSpread, GradientStop, ImageSampling, PathElement, PositionedGlyph, RectF64,
+    SceneReplay, SceneReplaySummary, StrokeCap, StrokeJoin, StrokeStyle, Transform2d,
+    VariationSetting, VideoPlaneFormat, validate_draw_ops,
 };
 use crate::error::ValidationError;
 use crate::{
@@ -102,6 +105,308 @@ pub(crate) fn decode_packed_draw_ops_raw(bytes: &[u8]) -> Result<Vec<DrawOp>, Va
         });
     }
     Ok(ops)
+}
+
+/// Streams a compact binary [`DrawOp`] payload, invoking `on_op` for each
+/// operation while reusing internal scratch vectors across operations to avoid
+/// per-operation heap allocations (crucial on 60,000+ op `Canvas2D` frames).
+///
+/// Enforces binary framing, collection caps, enum tags, truncation, and
+/// trailing-byte validation identically to [`decode_packed_draw_ops_raw`].
+///
+/// # Errors
+///
+/// Returns [`ValidationError`] if the binary stream is malformed, or the
+/// caller's error `E` mapped via `map_validation`.
+pub fn for_each_packed_draw_op<E, F, M>(
+    bytes: &[u8],
+    mut map_validation: M,
+    mut on_op: F,
+) -> Result<usize, E>
+where
+    F: FnMut(usize, &DrawOp) -> Result<(), E>,
+    M: FnMut(ValidationError) -> E,
+{
+    let mut cursor = BinaryCursor::new(bytes);
+    let op_count = cursor
+        .read_u32("packed_ops.op_count")
+        .map_err(&mut map_validation)? as usize;
+    if op_count > MAX_DRAW_OPS_PER_FRAME {
+        return Err(map_validation(ValidationError::TooManyDrawOps {
+            count: op_count,
+            max: MAX_DRAW_OPS_PER_FRAME,
+        }));
+    }
+    let mut scratch = PackedDecodeScratch::default();
+    for index in 0..op_count {
+        let mut op =
+            decode_op_with_scratch(&mut cursor, &mut scratch).map_err(&mut map_validation)?;
+        let res = on_op(index, &op);
+        scratch.recycle(&mut op);
+        res?;
+    }
+    if cursor.remaining() != 0 {
+        return Err(map_validation(ValidationError::InvalidValue {
+            field: "packed_ops",
+            reason: "unexpected trailing bytes after packed draw operations",
+        }));
+    }
+    Ok(op_count)
+}
+
+/// Validates a compact binary [`DrawOp`] stream in a single streaming pass with
+/// zero per-operation heap allocations, enforcing identical bounds, semantic,
+/// and graphics-state stack checks to [`decode_packed_draw_ops`].
+///
+/// # Errors
+///
+/// Returns [`ValidationError`] on any malformed encoding, exceeded bound,
+/// invalid op, or unbalanced stack.
+pub fn validate_packed_draw_ops(bytes: &[u8]) -> Result<SceneReplaySummary, ValidationError> {
+    validate_packed_draw_ops_internal(bytes, None, None)
+}
+
+/// Validates a compact binary [`DrawOp`] stream in a single streaming pass with
+/// zero per-operation heap allocations, also verifying that every referenced
+/// font and image ID is registered.
+///
+/// # Errors
+///
+/// Returns [`ValidationError`] on any malformed encoding, exceeded bound,
+/// invalid op, unbalanced stack, or unregistered resource.
+pub fn validate_packed_draw_ops_with_resources(
+    bytes: &[u8],
+    registered_fonts: &BTreeSet<u64>,
+    registered_images: &BTreeSet<u64>,
+) -> Result<SceneReplaySummary, ValidationError> {
+    validate_packed_draw_ops_internal(bytes, Some(registered_fonts), Some(registered_images))
+}
+
+fn validate_packed_draw_ops_internal(
+    bytes: &[u8],
+    registered_fonts: Option<&BTreeSet<u64>>,
+    registered_images: Option<&BTreeSet<u64>>,
+) -> Result<SceneReplaySummary, ValidationError> {
+    let mut replay = SceneReplay::new();
+    let _ = for_each_packed_draw_op(
+        bytes,
+        |err| err,
+        |index, op| replay.step(index, op, registered_fonts, registered_images),
+    )?;
+    replay.finish()
+}
+
+#[derive(Default)]
+struct PackedDecodeScratch {
+    path_elements: Vec<PathElement>,
+    dash_pattern: Vec<f64>,
+    glyphs: Vec<PositionedGlyph>,
+    variations: Vec<VariationSetting>,
+    gradient_stops: Vec<GradientStop>,
+}
+
+impl PackedDecodeScratch {
+    fn recycle(&mut self, op: &mut DrawOp) {
+        match op {
+            DrawOp::ClipPath { elements, .. }
+            | DrawOp::FillPath { elements, .. }
+            | DrawOp::StrokePath { elements } => {
+                elements.clear();
+                self.path_elements = std::mem::take(elements);
+            }
+            DrawOp::SetStrokeStyle { style } => {
+                style.dash_pattern.clear();
+                self.dash_pattern = std::mem::take(&mut style.dash_pattern);
+            }
+            DrawOp::DrawGlyphs {
+                glyphs, variations, ..
+            } => {
+                glyphs.clear();
+                variations.clear();
+                self.glyphs = std::mem::take(glyphs);
+                self.variations = std::mem::take(variations);
+            }
+            DrawOp::FillLinearGradient { stops, .. } | DrawOp::FillRadialGradient { stops, .. } => {
+                stops.clear();
+                self.gradient_stops = std::mem::take(stops);
+            }
+            _ => {}
+        }
+    }
+}
+
+#[allow(
+    clippy::too_many_lines,
+    reason = "single dispatch switch across packed draw opcodes reusing scratch buffers"
+)]
+fn decode_op_with_scratch(
+    cursor: &mut BinaryCursor<'_>,
+    scratch: &mut PackedDecodeScratch,
+) -> Result<DrawOp, ValidationError> {
+    let tag = cursor.read_u8("packed_ops.op_tag")?;
+    match tag {
+        OP_CLIP_PATH => {
+            let fill_rule = decode_fill_rule(cursor.read_u8("clip_path.fill_rule")?)?;
+            let mut elements = std::mem::take(&mut scratch.path_elements);
+            cursor.read_path_elements_into(&mut elements)?;
+            Ok(DrawOp::ClipPath {
+                fill_rule,
+                elements,
+            })
+        }
+        OP_FILL_PATH => {
+            let fill_rule = decode_fill_rule(cursor.read_u8("fill_path.fill_rule")?)?;
+            let mut elements = std::mem::take(&mut scratch.path_elements);
+            cursor.read_path_elements_into(&mut elements)?;
+            Ok(DrawOp::FillPath {
+                fill_rule,
+                elements,
+            })
+        }
+        OP_STROKE_PATH => {
+            let mut elements = std::mem::take(&mut scratch.path_elements);
+            cursor.read_path_elements_into(&mut elements)?;
+            Ok(DrawOp::StrokePath { elements })
+        }
+        OP_SET_STROKE_STYLE => {
+            let width = f64::from(cursor.read_f32("stroke.width")?);
+            let cap = decode_stroke_cap(cursor.read_u8("stroke.cap")?)?;
+            let join = decode_stroke_join(cursor.read_u8("stroke.join")?)?;
+            let miter_limit = f64::from(cursor.read_f32("stroke.miter_limit")?);
+            let dash_offset = f64::from(cursor.read_f32("stroke.dash_offset")?);
+            let dash_count = cursor.read_u32("stroke.dash_pattern")? as usize;
+            if dash_count > MAX_DASH_PATTERN_LEN {
+                return Err(ValidationError::LengthExceeded {
+                    field: "stroke.dash_pattern",
+                    len: dash_count,
+                    max: MAX_DASH_PATTERN_LEN,
+                });
+            }
+            let mut dash_pattern = std::mem::take(&mut scratch.dash_pattern);
+            dash_pattern.clear();
+            dash_pattern.reserve(dash_count.min(cursor.remaining() / 4));
+            for _ in 0..dash_count {
+                dash_pattern.push(f64::from(cursor.read_f32("stroke.dash_pattern")?));
+            }
+            Ok(DrawOp::SetStrokeStyle {
+                style: StrokeStyle {
+                    width,
+                    cap,
+                    join,
+                    miter_limit,
+                    dash_pattern,
+                    dash_offset,
+                },
+            })
+        }
+        OP_DRAW_GLYPHS => decode_draw_glyphs_with_scratch(cursor, scratch),
+        OP_FILL_LINEAR_GRADIENT => {
+            let rect = cursor.read_rect("linear_gradient.rect")?;
+            let start_x = cursor.read_f64("linear_gradient.start_x")?;
+            let start_y = cursor.read_f64("linear_gradient.start_y")?;
+            let end_x = cursor.read_f64("linear_gradient.end_x")?;
+            let end_y = cursor.read_f64("linear_gradient.end_y")?;
+            let spread = decode_gradient_spread(cursor.read_u8("linear_gradient.spread")?)?;
+            let mut stops = std::mem::take(&mut scratch.gradient_stops);
+            cursor.read_gradient_stops_into(&mut stops)?;
+            Ok(DrawOp::FillLinearGradient {
+                rect,
+                start_x,
+                start_y,
+                end_x,
+                end_y,
+                spread,
+                stops,
+            })
+        }
+        OP_FILL_RADIAL_GRADIENT => {
+            let rect = cursor.read_rect("radial_gradient.rect")?;
+            let start_x = cursor.read_f64("radial_gradient.start_x")?;
+            let start_y = cursor.read_f64("radial_gradient.start_y")?;
+            let start_radius = cursor.read_f32("radial_gradient.start_radius")?;
+            let end_x = cursor.read_f64("radial_gradient.end_x")?;
+            let end_y = cursor.read_f64("radial_gradient.end_y")?;
+            let end_radius = cursor.read_f32("radial_gradient.end_radius")?;
+            let aspect_ratio = cursor.read_f32("radial_gradient.aspect_ratio")?;
+            let spread = decode_gradient_spread(cursor.read_u8("radial_gradient.spread")?)?;
+            let mut stops = std::mem::take(&mut scratch.gradient_stops);
+            cursor.read_gradient_stops_into(&mut stops)?;
+            Ok(DrawOp::FillRadialGradient {
+                rect,
+                start_x,
+                start_y,
+                start_radius,
+                end_x,
+                end_y,
+                end_radius,
+                aspect_ratio,
+                spread,
+                stops,
+            })
+        }
+        OP_SAVE..=OP_END_TRANSPARENCY_LAYER => decode_state_op(cursor, tag),
+        OP_FILL_RECT..=OP_FILL_RADIAL_GRADIENT => decode_primitive_op(cursor, tag),
+        _ => Err(ValidationError::InvalidValue {
+            field: "packed_ops.op_tag",
+            reason: "unknown packed DrawOp opcode tag",
+        }),
+    }
+}
+
+fn decode_draw_glyphs_with_scratch(
+    cursor: &mut BinaryCursor<'_>,
+    scratch: &mut PackedDecodeScratch,
+) -> Result<DrawOp, ValidationError> {
+    let font_id = cursor.read_u64("draw_glyphs.font_id")?;
+    let font_size = cursor.read_f32("draw_glyphs.font_size")?;
+    let synthetic_oblique_skew = cursor.read_f32("draw_glyphs.synthetic_oblique_skew")?;
+    let synthetic_bold_px = cursor.read_f32("draw_glyphs.synthetic_bold_px")?;
+
+    let glyph_count = cursor.read_u32("draw_glyphs.glyphs")? as usize;
+    if glyph_count > MAX_GLYPHS_PER_RUN {
+        return Err(ValidationError::LengthExceeded {
+            field: "draw_glyphs.glyphs",
+            len: glyph_count,
+            max: MAX_GLYPHS_PER_RUN,
+        });
+    }
+    let mut glyphs = std::mem::take(&mut scratch.glyphs);
+    glyphs.clear();
+    glyphs.reserve(glyph_count.min(cursor.remaining() / 12));
+    for _ in 0..glyph_count {
+        glyphs.push(PositionedGlyph {
+            glyph_id: cursor.read_u32("glyph.glyph_id")?,
+            x: cursor.read_f32("glyph.x")?,
+            y: cursor.read_f32("glyph.y")?,
+        });
+    }
+
+    let var_count = cursor.read_u32("draw_glyphs.variations")? as usize;
+    if var_count > MAX_VARIATIONS_PER_RUN {
+        return Err(ValidationError::LengthExceeded {
+            field: "draw_glyphs.variations",
+            len: var_count,
+            max: MAX_VARIATIONS_PER_RUN,
+        });
+    }
+    let mut variations = std::mem::take(&mut scratch.variations);
+    variations.clear();
+    variations.reserve(var_count.min(cursor.remaining() / 8));
+    for _ in 0..var_count {
+        variations.push(VariationSetting {
+            tag: cursor.read_u32("variation.tag")?,
+            value: cursor.read_f32("variation.value")?,
+        });
+    }
+
+    Ok(DrawOp::DrawGlyphs {
+        font_id,
+        font_size,
+        glyphs,
+        variations,
+        synthetic_oblique_skew,
+        synthetic_bold_px,
+    })
 }
 
 // ============================================================================
@@ -552,6 +857,15 @@ impl<'a> BinaryCursor<'a> {
     }
 
     fn read_path_elements(&mut self) -> Result<Vec<PathElement>, ValidationError> {
+        let mut elements = Vec::new();
+        self.read_path_elements_into(&mut elements)?;
+        Ok(elements)
+    }
+
+    fn read_path_elements_into(
+        &mut self,
+        elements: &mut Vec<PathElement>,
+    ) -> Result<(), ValidationError> {
         let count = self.read_u32("path.elements")? as usize;
         if count > MAX_PATH_ELEMENTS_PER_OP {
             return Err(ValidationError::LengthExceeded {
@@ -560,7 +874,8 @@ impl<'a> BinaryCursor<'a> {
                 max: MAX_PATH_ELEMENTS_PER_OP,
             });
         }
-        let mut elements = Vec::with_capacity(count.min(self.remaining()));
+        elements.clear();
+        elements.reserve(count.min(self.remaining()));
         for _ in 0..count {
             let tag = self.read_u8("path.element.tag")?;
             let el = match tag {
@@ -596,10 +911,19 @@ impl<'a> BinaryCursor<'a> {
             };
             elements.push(el);
         }
-        Ok(elements)
+        Ok(())
     }
 
     fn read_gradient_stops(&mut self) -> Result<Vec<GradientStop>, ValidationError> {
+        let mut stops = Vec::new();
+        self.read_gradient_stops_into(&mut stops)?;
+        Ok(stops)
+    }
+
+    fn read_gradient_stops_into(
+        &mut self,
+        stops: &mut Vec<GradientStop>,
+    ) -> Result<(), ValidationError> {
         let count = self.read_u32("gradient.stops")? as usize;
         if count > MAX_GRADIENT_STOPS {
             return Err(ValidationError::LengthExceeded {
@@ -608,13 +932,14 @@ impl<'a> BinaryCursor<'a> {
                 max: MAX_GRADIENT_STOPS,
             });
         }
-        let mut stops = Vec::with_capacity(count.min(self.remaining() / 21));
+        stops.clear();
+        stops.reserve(count.min(self.remaining() / 21));
         for _ in 0..count {
             let offset = self.read_f32("gradient.stop.offset")?;
             let color = self.read_color("gradient.stop.color")?;
             stops.push(GradientStop { offset, color });
         }
-        Ok(stops)
+        Ok(())
     }
 }
 

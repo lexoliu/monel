@@ -769,13 +769,18 @@ async fn stream_http_response(
     let metadata = receiving.metadata();
     let status = metadata.status().as_u16().clamp(100, 599);
     let response_headers = collect_response_headers(metadata.headers());
+    let default_mime = if status == 304 {
+        ""
+    } else {
+        "application/octet-stream"
+    };
     let mime_type = metadata
         .headers()
         .get(CONTENT_TYPE)
         .and_then(|val| val.to_str().ok())
         .map_or_else(
-            || "application/octet-stream".to_owned(),
-            |ct| extract_mime_type(ct, "application/octet-stream"),
+            || default_mime.to_owned(),
+            |ct| extract_mime_type(ct, default_mime),
         );
 
     if crate::avif_transcode::should_attempt_avif_transcode(status, &mime_type, final_url) {

@@ -453,6 +453,13 @@ pub enum HostToEngine {
         /// Page zoom factor.
         zoom: f32,
     },
+    /// Delivers a display `VSync` refresh tick from Process 1's presentation link.
+    VsyncTick {
+        /// Target page identifier.
+        page_id: u64,
+        /// Nominal display refresh rate in Hz (`1..=240`).
+        nominal_fps: u32,
+    },
     /// Delivers HTTP response status, final URL, headers, and MIME type for an in-flight fetch.
     FetchResponseHead {
         /// Fetch request correlation identifier.
@@ -670,6 +677,7 @@ impl HostToEngine {
             Self::EvalJs { .. } => "EvalJs",
             Self::FindInPage { .. } => "FindInPage",
             Self::SetZoom { .. } => "SetZoom",
+            Self::VsyncTick { .. } => "VsyncTick",
             Self::FetchResponseHead { .. } => "FetchResponseHead",
             Self::FetchResponseChunk { .. } => "FetchResponseChunk",
             Self::FetchResponseComplete { .. } => "FetchResponseComplete",
@@ -692,6 +700,7 @@ impl HostToEngine {
 }
 
 impl Validate for HostToEngine {
+    #[allow(clippy::too_many_lines)]
     fn validate(&self) -> Result<(), ValidationError> {
         match self {
             Self::Hello {
@@ -757,6 +766,21 @@ impl Validate for HostToEngine {
                     return Err(ValidationError::InvalidFloat {
                         field: "zoom",
                         value: f64::from(*zoom),
+                    });
+                }
+                Ok(())
+            }
+            Self::VsyncTick {
+                page_id,
+                nominal_fps,
+            } => {
+                check_non_zero_id(*page_id, "page_id")?;
+                if *nominal_fps == 0 || *nominal_fps > 240 {
+                    return Err(ValidationError::OutOfRange {
+                        field: "nominal_fps",
+                        value: u64::from(*nominal_fps),
+                        min: 1,
+                        max: 240,
                     });
                 }
                 Ok(())
@@ -1009,6 +1033,13 @@ pub enum EngineToHost {
         page_id: u64,
         /// Progress fraction in `0.0..=1.0`.
         progress: f32,
+    },
+    /// Requests Process 1 to start or stop delivering display `VSync` ticks.
+    SetVsyncActive {
+        /// Source page identifier.
+        page_id: u64,
+        /// `true` while `DisplayRefreshMonitor` has active animation / `rAF` clients.
+        active: bool,
     },
     /// Document title changed.
     TitleChanged {
@@ -1420,6 +1451,7 @@ impl EngineToHost {
             Self::NavigationStarted { .. } => "NavigationStarted",
             Self::NavigationCommitted { .. } => "NavigationCommitted",
             Self::LoadProgress { .. } => "LoadProgress",
+            Self::SetVsyncActive { .. } => "SetVsyncActive",
             Self::TitleChanged { .. } => "TitleChanged",
             Self::NavigationFinished { .. } => "NavigationFinished",
             Self::NavigationFailed { .. } => "NavigationFailed",
@@ -1461,6 +1493,7 @@ impl EngineToHost {
 }
 
 impl Validate for EngineToHost {
+    #[allow(clippy::too_many_lines)]
     fn validate(&self) -> Result<(), ValidationError> {
         match self {
             Self::Ready {
@@ -1473,6 +1506,7 @@ impl Validate for EngineToHost {
             | Self::OpenNewTab { .. }
             | Self::ImeCaretChanged { .. }
             | Self::LoadProgress { .. }
+            | Self::SetVsyncActive { .. }
             | Self::TitleChanged { .. }
             | Self::NavigationFailed { .. }
             | Self::CursorChanged { .. }
@@ -1716,7 +1750,9 @@ impl EngineToHost {
                 check_bounded_len(url.len(), "url", MAX_URL_BYTES)?;
                 check_bounded_len(error.len(), "error", MAX_ERROR_BYTES)
             }
-            Self::CursorChanged { page_id, .. } => check_non_zero_id(*page_id, "page_id"),
+            Self::CursorChanged { page_id, .. } | Self::SetVsyncActive { page_id, .. } => {
+                check_non_zero_id(*page_id, "page_id")
+            }
             Self::DownloadRequested {
                 page_id,
                 url,
@@ -1913,7 +1949,7 @@ fn validate_commit_frame_packed(
 ) -> Result<(), ValidationError> {
     validate_commit_frame_header(page_id, generation, width, height, scale, lease_id)?;
     check_bounded_len(packed_ops.len(), "packed_ops", MAX_MESSAGE_BYTES)?;
-    let _ = crate::packed_draw::decode_packed_draw_ops(packed_ops)?;
+    let _ = crate::packed_draw::validate_packed_draw_ops(packed_ops)?;
     Ok(())
 }
 
@@ -2012,8 +2048,8 @@ fn validate_canvas2d_commit_ops(
     op_count: u32,
 ) -> Result<(), ValidationError> {
     validate_canvas2d_commit_ops_header(page_id, canvas_id, generation, packed_ops, op_count)?;
-    let ops = crate::packed_draw::decode_packed_draw_ops(packed_ops)?;
-    if ops.len() != op_count as usize {
+    let summary = crate::packed_draw::validate_packed_draw_ops(packed_ops)?;
+    if summary.op_count != op_count as usize {
         return Err(ValidationError::InvalidValue {
             field: "op_count",
             reason: "declared op_count does not match packed_ops entry count",

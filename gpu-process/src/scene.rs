@@ -803,6 +803,307 @@ impl InterpolationQuality {
     }
 }
 
+/// Easing curve between consecutive keyframes of a compositor-accelerated animation.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum RetainedTimingFunction {
+    /// Linear interpolation (`t -> t`).
+    Linear,
+    /// CSS `cubic-bezier(x1, y1, x2, y2)` with `x1, x2 in 0.0..=1.0`.
+    CubicBezier {
+        /// First control point X (`0.0..=1.0`).
+        x1: f64,
+        /// First control point Y.
+        y1: f64,
+        /// Second control point X (`0.0..=1.0`).
+        x2: f64,
+        /// Second control point Y.
+        y2: f64,
+    },
+}
+
+impl RetainedTimingFunction {
+    /// Evaluates the easing curve for normalized input progress `t in 0.0..=1.0`.
+    #[must_use]
+    pub fn sample(self, t: f64) -> f64 {
+        let t = t.clamp(0.0, 1.0);
+        match self {
+            Self::Linear => t,
+            Self::CubicBezier { x1, y1, x2, y2 } => {
+                if t <= 0.0 {
+                    return 0.0;
+                }
+                if t >= 1.0 {
+                    return 1.0;
+                }
+                // Solve B_x(u) = t via Newton-Raphson with bisection fallback.
+                let cx = 3.0 * x1;
+                let bx = 3.0 * (x2 - x1) - cx;
+                let ax = 1.0 - cx - bx;
+                let cy = 3.0 * y1;
+                let by = 3.0 * (y2 - y1) - cy;
+                let ay = 1.0 - cy - by;
+
+                let eval_x = |u: f64| ((ax * u + bx) * u + cx) * u;
+                let eval_y = |u: f64| ((ay * u + by) * u + cy) * u;
+                let deriv_x = |u: f64| (3.0 * ax * u + 2.0 * bx) * u + cx;
+
+                let mut u = t;
+                let mut converged = false;
+                for _ in 0..8 {
+                    let err = eval_x(u) - t;
+                    if err.abs() < 1e-6 {
+                        converged = true;
+                        break;
+                    }
+                    let d = deriv_x(u);
+                    if d.abs() < 1e-6 {
+                        break;
+                    }
+                    u = (u - err / d).clamp(0.0, 1.0);
+                }
+                if !converged {
+                    let mut lo = 0.0_f64;
+                    let mut hi = 1.0_f64;
+                    u = t;
+                    for _ in 0..20 {
+                        let x = eval_x(u);
+                        if (x - t).abs() < 1e-6 {
+                            break;
+                        }
+                        if x < t {
+                            lo = u;
+                        } else {
+                            hi = u;
+                        }
+                        u = f64::midpoint(lo, hi);
+                    }
+                }
+                eval_y(u)
+            }
+        }
+    }
+}
+
+/// Animated property value stored at one keyframe.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum RetainedAnimationValue {
+    /// Layer opacity in `0.0..=1.0`.
+    Opacity(f32),
+    /// Decomposed 2D transform (`translate(tx, ty) rotate(rotate_rad) scale(sx, sy)`).
+    Transform {
+        /// Horizontal translation in logical CSS pixels.
+        tx: f64,
+        /// Vertical translation in logical CSS pixels.
+        ty: f64,
+        /// Rotation angle in radians.
+        rotate_rad: f64,
+        /// Horizontal scale factor.
+        sx: f64,
+        /// Vertical scale factor.
+        sy: f64,
+    },
+}
+
+/// Single keyframe in a [`RetainedLayerAnimation`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RetainedAnimationKeyframe {
+    /// Normalized offset in `0.0..=1.0`.
+    pub offset: f64,
+    /// Value at `offset`.
+    pub value: RetainedAnimationValue,
+    /// Easing curve to the next keyframe.
+    pub timing: RetainedTimingFunction,
+}
+
+/// Playback direction for a [`RetainedLayerAnimation`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RetainedAnimationDirection {
+    /// Forwards (`0 -> 1`).
+    Normal,
+    /// Backwards (`1 -> 0`).
+    Reverse,
+    /// Alternates forwards/backwards starting forwards.
+    Alternate,
+    /// Alternates backwards/forwards starting backwards.
+    AlternateReverse,
+}
+
+/// Fill mode outside the active interval for a [`RetainedLayerAnimation`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RetainedAnimationFillMode {
+    /// No effect outside active interval.
+    None,
+    /// Retains final keyframe after completion.
+    Forwards,
+    /// Applies initial keyframe during pre-start delay.
+    Backwards,
+    /// Applies both `Backwards` and `Forwards`.
+    Both,
+}
+
+/// Compositor-accelerated CSS `transform` or `opacity` animation executed on
+/// Process 1's native display-link cadence.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RetainedLayerAnimation {
+    /// Duration of one iteration in seconds (`> 0.0`).
+    pub duration_s: f64,
+    /// Elapsed active time at commit in seconds (negative during delay).
+    pub elapsed_s: f64,
+    /// Iteration count (`> 0.0`, or `-1.0` for infinite).
+    pub iteration_count: f64,
+    /// Playback direction.
+    pub direction: RetainedAnimationDirection,
+    /// Fill mode outside the active interval.
+    pub fill_mode: RetainedAnimationFillMode,
+    /// Whether the animation is paused at `elapsed_s`.
+    pub paused: bool,
+    /// Sorted keyframes (`len >= 2`).
+    pub keyframes: Vec<RetainedAnimationKeyframe>,
+}
+
+impl RetainedLayerAnimation {
+    /// Evaluates this animation at `delta_s` seconds after commit.
+    ///
+    /// Returns `(sampled_value, still_running)` where `still_running` is `true`
+    /// while the compositor must continue requesting vsync redraws.
+    #[must_use]
+    pub fn evaluate(&self, delta_s: f64) -> (Option<RetainedAnimationValue>, bool) {
+        if self.keyframes.len() < 2 || !self.duration_s.is_finite() || self.duration_s <= 0.0 {
+            return (None, false);
+        }
+        let elapsed = if self.paused {
+            self.elapsed_s
+        } else {
+            self.elapsed_s + delta_s.max(0.0)
+        };
+        let infinite = self.iteration_count < 0.0;
+        let total_duration = if infinite {
+            f64::INFINITY
+        } else {
+            self.duration_s * self.iteration_count
+        };
+
+        let (raw_progress, iteration_idx, still_running) = if elapsed < 0.0 {
+            let fills_back = matches!(
+                self.fill_mode,
+                RetainedAnimationFillMode::Backwards | RetainedAnimationFillMode::Both
+            );
+            if !fills_back {
+                return (None, !self.paused);
+            }
+            (0.0, 0_u64, !self.paused)
+        } else if !infinite && elapsed >= total_duration {
+            let fills_fwd = matches!(
+                self.fill_mode,
+                RetainedAnimationFillMode::Forwards | RetainedAnimationFillMode::Both
+            );
+            if !fills_fwd {
+                return (None, false);
+            }
+            let whole = self.iteration_count.floor();
+            let frac = self.iteration_count - whole;
+            if frac <= 1e-9 && whole >= 1.0 {
+                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                let last_iter = (whole as u64).saturating_sub(1);
+                (1.0, last_iter, false)
+            } else {
+                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                let last_iter = whole.max(0.0) as u64;
+                (frac.clamp(0.0, 1.0), last_iter, false)
+            }
+        } else {
+            let scaled = elapsed / self.duration_s;
+            let iter_floor = scaled.floor().max(0.0);
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let iter_idx = iter_floor as u64;
+            (
+                (scaled - iter_floor).clamp(0.0, 1.0),
+                iter_idx,
+                !self.paused,
+            )
+        };
+
+        let reversed = match self.direction {
+            RetainedAnimationDirection::Normal => false,
+            RetainedAnimationDirection::Reverse => true,
+            RetainedAnimationDirection::Alternate => (iteration_idx % 2) == 1,
+            RetainedAnimationDirection::AlternateReverse => (iteration_idx % 2) == 0,
+        };
+        let directed_progress = if reversed {
+            1.0 - raw_progress
+        } else {
+            raw_progress
+        };
+
+        let value = sample_keyframes(&self.keyframes, directed_progress);
+        (Some(value), still_running)
+    }
+}
+
+fn sample_keyframes(
+    keyframes: &[RetainedAnimationKeyframe],
+    progress: f64,
+) -> RetainedAnimationValue {
+    let p = progress.clamp(0.0, 1.0);
+    if p <= keyframes[0].offset {
+        return keyframes[0].value;
+    }
+    let last = keyframes.len() - 1;
+    if p >= keyframes[last].offset {
+        return keyframes[last].value;
+    }
+    let mut idx = 0usize;
+    while idx + 1 < last && keyframes[idx + 1].offset <= p {
+        idx += 1;
+    }
+    let k0 = &keyframes[idx];
+    let k1 = &keyframes[idx + 1];
+    let span = k1.offset - k0.offset;
+    let local_t = if span <= 1e-12 {
+        1.0
+    } else {
+        k0.timing.sample((p - k0.offset) / span)
+    };
+    match (k0.value, k1.value) {
+        (RetainedAnimationValue::Opacity(a), RetainedAnimationValue::Opacity(b)) => {
+            #[allow(clippy::cast_possible_truncation)]
+            let v = (f64::from(a) + (f64::from(b) - f64::from(a)) * local_t).clamp(0.0, 1.0) as f32;
+            RetainedAnimationValue::Opacity(v)
+        }
+        (
+            RetainedAnimationValue::Transform {
+                tx: tx0,
+                ty: ty0,
+                rotate_rad: r0,
+                sx: sx0,
+                sy: sy0,
+            },
+            RetainedAnimationValue::Transform {
+                tx: tx1,
+                ty: ty1,
+                rotate_rad: r1,
+                sx: sx1,
+                sy: sy1,
+            },
+        ) => {
+            let mut dr = r1 - r0;
+            if dr > std::f64::consts::PI {
+                dr -= std::f64::consts::TAU;
+            } else if dr < -std::f64::consts::PI {
+                dr += std::f64::consts::TAU;
+            }
+            RetainedAnimationValue::Transform {
+                tx: tx0 + (tx1 - tx0) * local_t,
+                ty: ty0 + (ty1 - ty0) * local_t,
+                rotate_rad: r0 + dr * local_t,
+                sx: sx0 + (sx1 - sx0) * local_t,
+                sy: sy0 + (sy1 - sy0) * local_t,
+            }
+        }
+        _ => k0.value,
+    }
+}
+
 /// Geometry, clipping, transform, opacity, and filter properties for one
 /// retained compositor layer inside Process 1 Cherenkov.
 #[derive(Debug, Clone)]
@@ -829,6 +1130,54 @@ pub struct RetainedLayerProps {
     pub backdrop_blur_sigma: Option<f32>,
     /// Stacking order relative to sibling layers.
     pub z_order: i32,
+    /// Active compositor-accelerated CSS `transform` and `opacity` animations.
+    pub animations: Vec<RetainedLayerAnimation>,
+}
+
+impl RetainedLayerProps {
+    /// Evaluates active animations at `delta_s` seconds since commit, returning
+    /// `(effective_transform, effective_opacity, any_running)`.
+    #[must_use]
+    pub fn evaluate_animations(&self, delta_s: f64) -> (Transform2d, f32, bool) {
+        let mut transform = self.transform;
+        let mut opacity = if self.opacity.is_finite() {
+            self.opacity.clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        let mut any_running = false;
+        for anim in &self.animations {
+            let (sampled, running) = anim.evaluate(delta_s);
+            if running {
+                any_running = true;
+            }
+            if let Some(value) = sampled {
+                match value {
+                    RetainedAnimationValue::Opacity(v) => {
+                        opacity = v.clamp(0.0, 1.0);
+                    }
+                    RetainedAnimationValue::Transform {
+                        tx,
+                        ty,
+                        rotate_rad,
+                        sx,
+                        sy,
+                    } => {
+                        let (sin_r, cos_r) = rotate_rad.sin_cos();
+                        transform = Transform2d {
+                            a: cos_r * sx,
+                            b: sin_r * sx,
+                            c: -sin_r * sy,
+                            d: cos_r * sy,
+                            e: tx,
+                            f: ty,
+                        };
+                    }
+                }
+            }
+        }
+        (transform, opacity, any_running)
+    }
 }
 
 impl Default for RetainedLayerProps {
@@ -845,6 +1194,7 @@ impl Default for RetainedLayerProps {
             blur_sigma: None,
             backdrop_blur_sigma: None,
             z_order: 0,
+            animations: Vec::new(),
         }
     }
 }
@@ -5652,5 +6002,59 @@ mod tests {
     fn page_extent_pixel_size_rejects_oversized_dimensions() {
         let oversized = PageExtent::new(f64::from(u32::MAX) + 1024.0, 16.0).expect("finite");
         let _ = oversized.pixel_size();
+    }
+
+    #[test]
+    fn retained_layer_animation_evaluates_roll_and_cubic_bezier() {
+        let mut props = super::RetainedLayerProps::default();
+        props.animations.push(super::RetainedLayerAnimation {
+            duration_s: 2.0,
+            elapsed_s: 0.0,
+            iteration_count: 1.0,
+            direction: super::RetainedAnimationDirection::Normal,
+            fill_mode: super::RetainedAnimationFillMode::Forwards,
+            paused: false,
+            keyframes: vec![
+                super::RetainedAnimationKeyframe {
+                    offset: 0.0,
+                    value: super::RetainedAnimationValue::Transform {
+                        tx: 0.0,
+                        ty: 0.0,
+                        rotate_rad: 0.0,
+                        sx: 1.0,
+                        sy: 1.0,
+                    },
+                    timing: super::RetainedTimingFunction::Linear,
+                },
+                super::RetainedAnimationKeyframe {
+                    offset: 1.0,
+                    value: super::RetainedAnimationValue::Transform {
+                        tx: -1000.0,
+                        ty: 0.0,
+                        rotate_rad: 0.0,
+                        sx: 1.0,
+                        sy: 1.0,
+                    },
+                    timing: super::RetainedTimingFunction::Linear,
+                },
+            ],
+        });
+        let (tf_mid, op_mid, running_mid) = props.evaluate_animations(1.0);
+        assert!(running_mid);
+        assert!((tf_mid.e - (-500.0)).abs() < 1e-6);
+        assert!((op_mid - 1.0).abs() < 1e-6);
+
+        let (tf_end, _, running_end) = props.evaluate_animations(2.5);
+        assert!(!running_end);
+        assert!((tf_end.e - (-1000.0)).abs() < 1e-6);
+
+        // Cubic-bezier ease-in-out at t=0.5 must equal 0.5 symmetrically.
+        let ease_in_out = super::RetainedTimingFunction::CubicBezier {
+            x1: 0.42,
+            y1: 0.0,
+            x2: 0.58,
+            y2: 1.0,
+        };
+        assert!((ease_in_out.sample(0.5) - 0.5).abs() < 1e-4);
     }
 }
