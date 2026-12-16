@@ -41,6 +41,7 @@ pub struct MonelProxy {
     zoom: Binding<f32>,
     find_matches: Binding<(u32, u32)>,
     ime_caret: ImeCaretCell,
+    input_active: Rc<std::cell::Cell<bool>>,
     event_listeners: Rc<RefCell<Vec<EventListener>>>,
 }
 
@@ -85,6 +86,7 @@ impl MonelProxy {
             zoom: Binding::f32(clamp_zoom(config.initial_zoom)),
             find_matches: binding((0_u32, 0_u32)),
             ime_caret: Rc::new(std::cell::Cell::new(None)),
+            input_active: Rc::new(std::cell::Cell::new(true)),
             event_listeners: Rc::new(RefCell::new(Vec::new())),
         };
 
@@ -123,6 +125,7 @@ impl MonelProxy {
             zoom: Binding::f32(clamp_zoom(config.initial_zoom)),
             find_matches: binding((0_u32, 0_u32)),
             ime_caret: Rc::new(std::cell::Cell::new(None)),
+            input_active: Rc::new(std::cell::Cell::new(true)),
             event_listeners: Rc::new(RefCell::new(Vec::new())),
         };
 
@@ -141,6 +144,22 @@ impl MonelProxy {
     /// Registers a listener invoked whenever the engine emits a [`MonelEvent`].
     pub fn add_event_listener(&self, listener: impl Fn(MonelEvent) + 'static) {
         self.event_listeners.borrow_mut().push(Rc::new(listener));
+    }
+
+    /// Controls whether this surface accepts interactive keyboard, IME, pointer,
+    /// and scroll input (used by multi-tab hosts to prevent inactive hidden tabs
+    /// from retaining native first-responder input focus).
+    pub fn set_input_active(&self, active: bool) {
+        let prev = self.input_active.replace(active);
+        if prev && !active {
+            self.send_input(MonelInputEvent::Focus(false));
+        }
+    }
+
+    /// Returns whether this surface currently accepts interactive input events.
+    #[must_use]
+    pub fn is_input_active(&self) -> bool {
+        self.input_active.get()
     }
 
     /// Reactive URL of the active document.
@@ -344,6 +363,23 @@ impl MonelProxy {
         self.backend.dispatch_input(event);
     }
 
+    /// Reads plain text from the host system clipboard on a background thread
+    /// (via `waterkit-clipboard`) and dispatches it to the sandboxed engine as
+    /// [`MonelInputEvent::Paste`] so Process 2 never requires pasteboard access.
+    pub fn paste_from_clipboard(&self) {
+        let backend = Arc::clone(&self.backend);
+        std::thread::spawn(move || {
+            let Ok(clipboard) = waterkit_clipboard::Clipboard::new() else {
+                return;
+            };
+            if let Ok(Some(text)) = pollster::block_on(clipboard.text())
+                && !text.is_empty()
+            {
+                backend.dispatch_input(MonelInputEvent::Paste(text));
+            }
+        });
+    }
+
     /// Shuts down the backend session cleanly.
     pub fn shutdown(&self) {
         self.backend.shutdown();
@@ -442,5 +478,81 @@ impl MonelProxy {
         for listener in listeners {
             listener(event.clone());
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Arc, Mutex};
+
+    use crate::backend::{JsEvalReply, MonelEngineBackend, MonelEngineSink};
+    use crate::proxy::MonelProxy;
+    use crate::types::{MonelConfig, MonelError, MonelInputEvent};
+
+    struct RecordingBackend {
+        inputs: Arc<Mutex<Vec<MonelInputEvent>>>,
+    }
+
+    impl MonelEngineBackend for RecordingBackend {
+        fn start(&self, _config: &MonelConfig, _sink: MonelEngineSink) -> Result<(), MonelError> {
+            Ok(())
+        }
+        fn navigate(&self, _url: &str) -> Result<(), MonelError> {
+            Ok(())
+        }
+        fn load_html(&self, _html: &str, _base_url: &str) -> Result<(), MonelError> {
+            Ok(())
+        }
+        fn go_back(&self) -> Result<(), MonelError> {
+            Ok(())
+        }
+        fn go_forward(&self) -> Result<(), MonelError> {
+            Ok(())
+        }
+        fn reload(&self) -> Result<(), MonelError> {
+            Ok(())
+        }
+        fn stop(&self) -> Result<(), MonelError> {
+            Ok(())
+        }
+        fn set_zoom(&self, _zoom: f32) -> Result<(), MonelError> {
+            Ok(())
+        }
+        fn find_in_page(&self, _query: &str, _forward: bool) -> Result<(), MonelError> {
+            Ok(())
+        }
+        fn restart(&self) -> Result<(), MonelError> {
+            Ok(())
+        }
+        fn eval_js(&self, _script: &str, reply: JsEvalReply) {
+            reply.resolve(Ok(String::new()));
+        }
+        fn dispatch_input(&self, event: MonelInputEvent) {
+            self.inputs.lock().expect("lock").push(event);
+        }
+    }
+
+    #[test]
+    fn set_input_active_toggles_flag_and_blurs_on_deactivation() {
+        let inputs = Arc::new(Mutex::new(Vec::new()));
+        let backend: Arc<dyn MonelEngineBackend> = Arc::new(RecordingBackend {
+            inputs: Arc::clone(&inputs),
+        });
+        let proxy = MonelProxy::start_resilient(&MonelConfig::new("about:blank"), &backend);
+        assert!(proxy.is_input_active());
+
+        proxy.set_input_active(false);
+        assert!(!proxy.is_input_active());
+        assert_eq!(
+            *inputs.lock().expect("lock"),
+            vec![MonelInputEvent::Focus(false)]
+        );
+
+        // Idempotent deactivation must not spam Focus(false).
+        proxy.set_input_active(false);
+        assert_eq!(inputs.lock().expect("lock").len(), 1);
+
+        proxy.set_input_active(true);
+        assert!(proxy.is_input_active());
     }
 }

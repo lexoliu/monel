@@ -696,6 +696,14 @@ impl BrowserState {
 
     /// Syncs the active tab's [`MonelProxy`] signals into top-level bindings.
     pub fn sync_active_tab_signals(&self) {
+        let active_id = self.active_tab_id.snapshot();
+        for idx in 0..self.tabs.len() {
+            if let Some(tab) = self.tabs.get(idx) {
+                let is_active_web =
+                    tab.id == active_id && tab.url().snapshot().as_str() != NEWTAB_URL;
+                tab.proxy.set_input_active(is_active_web);
+            }
+        }
         let Some(proxy) = self.active_proxy() else {
             return;
         };
@@ -713,8 +721,13 @@ impl BrowserState {
         if self.active_url.snapshot() != url {
             self.active_url.set(url.clone());
         }
-        if self.omnibox_text.snapshot() != url {
-            self.omnibox_text.set(url);
+        let omnibox_display = if url.as_str() == NEWTAB_URL {
+            Str::from_static("")
+        } else {
+            url
+        };
+        if self.omnibox_text.snapshot() != omnibox_display {
+            self.omnibox_text.set(omnibox_display);
         }
         if self.active_title.snapshot() != title {
             self.active_title.set(title);

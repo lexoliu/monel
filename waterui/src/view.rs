@@ -17,7 +17,8 @@ use crate::backend::{LocalSceneBackend, MonelEngineBackend};
 use crate::proxy::MonelProxy;
 use crate::surface::MonelGpuSurface;
 use crate::types::{
-    EngineStatus, MonelConfig, MonelEvent, is_host_shortcut_candidate, translate_surface_input,
+    EngineStatus, MonelConfig, MonelEvent, is_host_shortcut_candidate, is_paste_shortcut,
+    translate_surface_input,
 };
 
 type EventHandler = Rc<dyn Fn(MonelEvent)>;
@@ -195,6 +196,22 @@ impl View for MonelSurfaceView {
                 frame_proxy.pump_updates();
             })
             .on_input(move |event: &SurfaceInputEvent| {
+                if !input_proxy.is_input_active()
+                    && !matches!(event, SurfaceInputEvent::Resize { .. })
+                {
+                    return SurfaceInputHandling::Ignored;
+                }
+                if let SurfaceInputEvent::Key {
+                    pressed: true,
+                    code,
+                    modifiers,
+                    ..
+                } = event
+                    && is_paste_shortcut(*code, *modifiers)
+                {
+                    input_proxy.paste_from_clipboard();
+                    return SurfaceInputHandling::Handled;
+                }
                 let translated = translate_surface_input(event);
                 input_proxy.send_input(translated);
                 match event {

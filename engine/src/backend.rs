@@ -547,6 +547,7 @@ impl MonelEngineBackend for SandboxedWebCoreBackend {
             phase2_req_tx,
             active_gpu3d_image_ids: BTreeSet::new(),
             active_canvas2d: BTreeMap::new(),
+            deferred_video_unregisters: DeferredVideoUnregisters::default(),
             ws_broker,
             sink,
             shared: Arc::clone(&self.shared),
@@ -810,6 +811,7 @@ struct HostActor {
     phase2_req_tx: mpsc::UnboundedSender<Phase2WorkerCommand>,
     active_gpu3d_image_ids: BTreeSet<u64>,
     active_canvas2d: BTreeMap<u64, (u32, u32, ImagePixelFormat)>,
+    deferred_video_unregisters: DeferredVideoUnregisters,
     ws_broker: WebSocketBroker,
     sink: MonelEngineSink,
     shared: Arc<Mutex<SharedState>>,
@@ -2095,6 +2097,7 @@ impl HostActor {
             "submitting translated Cherenkov scene to MonelEngineSink"
         );
         self.sink.scene_sink().submit_scene(translated.submission);
+        self.flush_deferred_video_unregisters(Some(&mut live.session));
 
         // Hold the active frame lease until superseded by the next frame or crash.
         if let Some(prev_lease) = self.active_frame_lease.take() {
@@ -2245,6 +2248,7 @@ impl HostActor {
                 mutations: translated_mutations,
             },
         );
+        self.flush_deferred_video_unregisters(Some(&mut live.session));
 
         // Release any prior flat-frame lease when transitioning to retained layers.
         if let Some(prev_lease) = self.active_frame_lease.take() {
@@ -2343,15 +2347,28 @@ impl HostActor {
         match event {
             MediaBrokerEvent::Output(output) => self.apply_media_output(live, output).await,
             MediaBrokerEvent::UnregisterImages(image_ids) => {
-                for image_id in image_ids {
-                    live.session.unregister_host_image(image_id);
-                    self.resources.unregister_image(image_id);
-                    self.sink.scene_sink().unregister_cached_image(image_id);
-                }
-                self.sync_resource_counts();
+                // Defer host video-frame unregistration for two committed frames
+                // from MonelWebCore so any in-flight retained layer referencing a
+                // destroyed player's video slot never triggers an unregistered-image error.
+                self.deferred_video_unregisters.schedule(image_ids);
                 Ok(())
             }
         }
+    }
+
+    fn flush_deferred_video_unregisters(&mut self, mut session: Option<&mut ProtocolSession>) {
+        let ready = self.deferred_video_unregisters.advance_commit();
+        if ready.is_empty() {
+            return;
+        }
+        for image_id in ready {
+            if let Some(sess) = session.as_deref_mut() {
+                sess.unregister_host_image(image_id);
+            }
+            self.resources.unregister_image(image_id);
+            self.sink.scene_sink().unregister_cached_image(image_id);
+        }
+        self.sync_resource_counts();
     }
 
     async fn apply_media_output(
@@ -2360,6 +2377,7 @@ impl HostActor {
         output: MediaBrokerOutput,
     ) -> Result<(), String> {
         for upload in output.frame_uploads {
+            self.deferred_video_unregisters.cancel(upload.image_id);
             live.session.register_host_image(upload.image_id);
             self.resources.register_image(
                 upload.image_id,
@@ -2592,6 +2610,7 @@ impl HostActor {
     }
 
     fn clear_registered_resources(&mut self) {
+        self.deferred_video_unregisters.clear();
         let canvas_ids: Vec<u64> = self.active_canvas2d.keys().copied().collect();
         self.active_canvas2d.clear();
         for canvas_id in canvas_ids {
@@ -2901,6 +2920,47 @@ pub fn is_valid_executable_file(path: &Path) -> bool {
     std::fs::metadata(path).is_ok_and(|meta| meta.is_file())
 }
 
+#[derive(Default)]
+struct DeferredVideoUnregisters {
+    entries: Vec<(u64, u8)>,
+}
+
+impl DeferredVideoUnregisters {
+    const GRACE_COMMITS: u8 = 2;
+
+    fn schedule(&mut self, image_ids: impl IntoIterator<Item = u64>) {
+        for image_id in image_ids {
+            if let Some((_, remaining)) = self.entries.iter_mut().find(|(id, _)| *id == image_id) {
+                *remaining = Self::GRACE_COMMITS;
+            } else {
+                self.entries.push((image_id, Self::GRACE_COMMITS));
+            }
+        }
+    }
+
+    fn cancel(&mut self, image_id: u64) {
+        self.entries.retain(|(id, _)| *id != image_id);
+    }
+
+    fn advance_commit(&mut self) -> Vec<u64> {
+        let mut ready = Vec::new();
+        self.entries.retain_mut(|(id, remaining)| {
+            if *remaining <= 1 {
+                ready.push(*id);
+                false
+            } else {
+                *remaining -= 1;
+                true
+            }
+        });
+        ready
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2952,5 +3012,18 @@ mod tests {
         assert!(validate_navigation_url("data:text/html,<h1>hi</h1>").is_ok());
         assert!(validate_navigation_url("about:blank").is_ok());
         assert!(validate_navigation_url("monel://newtab").is_ok());
+    }
+
+    #[test]
+    fn deferred_video_unregisters_wait_two_commits_and_cancel_on_reuse() {
+        let mut pending = DeferredVideoUnregisters::default();
+        pending.schedule([0x8000_0000_0000_0001, 0x8000_0000_0000_0002]);
+        assert_eq!(pending.advance_commit(), Vec::<u64>::new());
+
+        // Re-uploading a frame for player 2 cancels its pending unregister.
+        pending.cancel(0x8000_0000_0000_0002);
+        let ready = pending.advance_commit();
+        assert_eq!(ready, vec![0x8000_0000_0000_0001]);
+        assert_eq!(pending.advance_commit(), Vec::<u64>::new());
     }
 }

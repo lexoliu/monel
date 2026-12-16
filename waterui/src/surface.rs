@@ -443,14 +443,16 @@ impl SceneReplaySink {
         }
     }
 
-    /// Clears all retained compositing layers and cached layer textures on the
-    /// next GPU drain (used on navigation teardown, crash containment, or restart).
+    /// Clears all retained compositing layers, queued flat scenes, and cached
+    /// layer textures on the next GPU drain (used on navigation teardown, crash
+    /// containment, or restart).
     pub fn clear_retained_layers(&self) {
         let redraw = {
             let Ok(mut inner) = self.inner.lock() else {
                 return;
             };
             inner.retained_commits.clear();
+            inner.submission = None;
             inner.clear_retained_pending = true;
             inner.has_retained_state = false;
             inner.active_mode = ActiveRenderMode::FlatScene;
@@ -2653,5 +2655,29 @@ mod tests {
                 ..
             } if pixels[0] == 5
         ));
+    }
+
+    #[test]
+    fn clear_retained_layers_also_clears_stale_flat_submission() {
+        let sink = SceneReplaySink::new();
+        sink.submit_scene(make_cached_image_scene(1, 320, 200));
+        sink.submit_retained_layer_commit(
+            1,
+            RetainedLayerCommit {
+                viewport_width: 320,
+                viewport_height: 200,
+                scale: 1.0,
+                root_layers: Vec::new(),
+                mutations: Vec::new(),
+            },
+        );
+
+        sink.clear_retained_layers();
+
+        let work = sink.take_pending_updates(0, (320, 200));
+        assert!(work.clear_retained);
+        assert!(work.submission.is_none());
+        assert_eq!(work.retained_commits.len(), 0);
+        assert!(!work.has_retained_state);
     }
 }
