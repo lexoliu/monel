@@ -28,6 +28,7 @@
 - H.264 and H.265 are hardware-codec-only. Do not add software decoding for these codecs.
 - Select platform implementations at compile time through traits and associated types. Do not expose runtime platform enums or untyped native handles.
 - Preserve the WebKit multi-process architecture and add the isolated engine process required by the memory-safety boundary.
+- Minimize modifications to upstream WebKit sources; keep Monel-specific integration isolated to Monel port and host files so upstream WebKit can be updated cleanly at any time.
 - Use Clang for all C and C++ compilation across local builds and CI (with LLD on Linux). Do not build WebKit or the CXX bridge with GCC.
 
 ## Implementation Discipline
