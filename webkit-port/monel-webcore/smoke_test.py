@@ -1,0 +1,732 @@
+#!/usr/bin/env python3
+"""End-to-end IPC smoke test for the standalone MonelWebCore daemon."""
+
+import json
+import math
+import os
+import queue
+import struct
+import subprocess
+import sys
+import threading
+import time
+
+
+class MsgPackError(Exception):
+    pass
+
+
+def pack_msgpack(obj):
+    if obj is None:
+        return b"\xc0"
+    if isinstance(obj, bool):
+        return b"\xc3" if obj else b"\xc2"
+    if isinstance(obj, int):
+        if obj >= 0:
+            if obj <= 0x7F:
+                return bytes([obj])
+            if obj <= 0xFF:
+                return b"\xcc" + struct.pack(">B", obj)
+            if obj <= 0xFFFF:
+                return b"\xcd" + struct.pack(">H", obj)
+            if obj <= 0xFFFFFFFF:
+                return b"\xce" + struct.pack(">I", obj)
+            return b"\xcf" + struct.pack(">Q", obj)
+        if obj >= -32:
+            return struct.pack(">b", obj)
+        if obj >= -128:
+            return b"\xd0" + struct.pack(">b", obj)
+        if obj >= -32768:
+            return b"\xd1" + struct.pack(">h", obj)
+        if obj >= -2147483648:
+            return b"\xd2" + struct.pack(">i", obj)
+        return b"\xd3" + struct.pack(">q", obj)
+    if isinstance(obj, float):
+        return b"\xcb" + struct.pack(">d", obj)
+    if isinstance(obj, str):
+        raw = obj.encode("utf-8")
+        n = len(raw)
+        if n <= 31:
+            hdr = bytes([0xA0 | n])
+        elif n <= 0xFF:
+            hdr = b"\xd9" + struct.pack(">B", n)
+        elif n <= 0xFFFF:
+            hdr = b"\xda" + struct.pack(">H", n)
+        else:
+            hdr = b"\xdb" + struct.pack(">I", n)
+        return hdr + raw
+    if isinstance(obj, (bytes, bytearray)):
+        raw = bytes(obj)
+        n = len(raw)
+        if n <= 0xFF:
+            hdr = b"\xc4" + struct.pack(">B", n)
+        elif n <= 0xFFFF:
+            hdr = b"\xc5" + struct.pack(">H", n)
+        else:
+            hdr = b"\xc6" + struct.pack(">I", n)
+        return hdr + raw
+    if isinstance(obj, (list, tuple)):
+        n = len(obj)
+        if n <= 15:
+            hdr = bytes([0x90 | n])
+        elif n <= 0xFFFF:
+            hdr = b"\xdc" + struct.pack(">H", n)
+        else:
+            hdr = b"\xdd" + struct.pack(">I", n)
+        return hdr + b"".join(pack_msgpack(x) for x in obj)
+    if isinstance(obj, dict):
+        n = len(obj)
+        if n <= 15:
+            hdr = bytes([0x80 | n])
+        elif n <= 0xFFFF:
+            hdr = b"\xde" + struct.pack(">H", n)
+        else:
+            hdr = b"\xdf" + struct.pack(">I", n)
+        parts = [hdr]
+        for k, v in obj.items():
+            parts.append(pack_msgpack(k))
+            parts.append(pack_msgpack(v))
+        return b"".join(parts)
+    raise TypeError(f"Unsupported type: {type(obj)}")
+
+
+def unpack_msgpack(buf):
+    view = memoryview(buf)
+    pos = 0
+
+    def read(n):
+        nonlocal pos
+        if pos + n > len(view):
+            raise MsgPackError("unexpected EOF")
+        chunk = view[pos : pos + n]
+        pos += n
+        return chunk
+
+    def decode():
+        b = read(1)[0]
+        if b <= 0x7F:
+            return b
+        if b >= 0xE0:
+            return struct.unpack(">b", bytes([b]))[0]
+        if (b & 0xF0) == 0x80:
+            count = b & 0x0F
+            return {decode(): decode() for _ in range(count)}
+        if (b & 0xF0) == 0x90:
+            count = b & 0x0F
+            return [decode() for _ in range(count)]
+        if (b & 0xE0) == 0xA0:
+            n = b & 0x1F
+            return bytes(read(n)).decode("utf-8")
+        if b == 0xC0:
+            return None
+        if b == 0xC2:
+            return False
+        if b == 0xC3:
+            return True
+        if b == 0xC4:
+            n = read(1)[0]
+            return bytes(read(n))
+        if b == 0xC5:
+            n = struct.unpack(">H", read(2))[0]
+            return bytes(read(n))
+        if b == 0xC6:
+            n = struct.unpack(">I", read(4))[0]
+            return bytes(read(n))
+        if b == 0xCA:
+            return struct.unpack(">f", read(4))[0]
+        if b == 0xCB:
+            return struct.unpack(">d", read(8))[0]
+        if b == 0xCC:
+            return read(1)[0]
+        if b == 0xCD:
+            return struct.unpack(">H", read(2))[0]
+        if b == 0xCE:
+            return struct.unpack(">I", read(4))[0]
+        if b == 0xCF:
+            return struct.unpack(">Q", read(8))[0]
+        if b == 0xD0:
+            return struct.unpack(">b", read(1))[0]
+        if b == 0xD1:
+            return struct.unpack(">h", read(2))[0]
+        if b == 0xD2:
+            return struct.unpack(">i", read(4))[0]
+        if b == 0xD3:
+            return struct.unpack(">q", read(8))[0]
+        if b == 0xD9:
+            n = read(1)[0]
+            return bytes(read(n)).decode("utf-8")
+        if b == 0xDA:
+            n = struct.unpack(">H", read(2))[0]
+            return bytes(read(n)).decode("utf-8")
+        if b == 0xDB:
+            n = struct.unpack(">I", read(4))[0]
+            return bytes(read(n)).decode("utf-8")
+        if b == 0xDC:
+            n = struct.unpack(">H", read(2))[0]
+            return [decode() for _ in range(n)]
+        if b == 0xDD:
+            n = struct.unpack(">I", read(4))[0]
+            return [decode() for _ in range(n)]
+        if b == 0xDE:
+            n = struct.unpack(">H", read(2))[0]
+            return {decode(): decode() for _ in range(n)}
+        if b == 0xDF:
+            n = struct.unpack(">I", read(4))[0]
+            return {decode(): decode() for _ in range(n)}
+        raise MsgPackError(f"unsupported tag 0x{b:02x}")
+
+    val = decode()
+    if pos != len(view):
+        raise MsgPackError(f"trailing bytes: {len(view) - pos}")
+    return val
+
+
+class DaemonClient:
+    def __init__(self, binary_path):
+        self.proc = subprocess.Popen(
+            [binary_path],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        self.seq = 1
+        self.events = []
+        self._frames = queue.Queue()
+        self._reader_thread = threading.Thread(target=self._reader_loop, daemon=True)
+        self._reader_thread.start()
+
+    def _read_stream_exact(self, stream, n):
+        out = bytearray()
+        while len(out) < n:
+            chunk = stream.read(n - len(out))
+            if not chunk:
+                raise EOFError("MonelWebCore closed stdout unexpectedly")
+            out.extend(chunk)
+        return bytes(out)
+
+    def _reader_loop(self):
+        try:
+            while True:
+                hdr = self._read_stream_exact(self.proc.stdout, 4)
+                length = struct.unpack("<I", hdr)[0]
+                if not (0 < length <= 8 * 1024 * 1024):
+                    raise ValueError(f"invalid frame length {length}")
+                body = self._read_stream_exact(self.proc.stdout, length)
+                self._frames.put((body, None))
+        except Exception as exc:
+            self._frames.put((None, exc))
+
+    def send(self, payload):
+        env = {"version": 1, "seq": self.seq, "payload": payload}
+        self.seq += 1
+        body = pack_msgpack(env)
+        frame = struct.pack("<I", len(body)) + body
+        self.proc.stdin.write(frame)
+        self.proc.stdin.flush()
+
+    def recv(self, timeout=10.0):
+        try:
+            body, err = self._frames.get(timeout=timeout)
+        except queue.Empty as exc:
+            raise TimeoutError("Timed out reading IPC frame from MonelWebCore") from exc
+        if err is not None:
+            raise err
+        env = unpack_msgpack(body)
+        assert env["version"] == 1, f"bad version {env}"
+        self.events.append(env["payload"])
+        return env["payload"]
+
+    def wait_for(self, predicate, timeout=10.0):
+        deadline = time.monotonic() + timeout
+        while True:
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                seen = [e.get("type") for e in self.events]
+                raise TimeoutError(f"Condition not met within {timeout}s; seen={seen}")
+            msg = self.recv(timeout=rem)
+            if predicate(msg):
+                return msg
+
+    def close(self):
+        stderr_data = b""
+        try:
+            self.proc.stdin.close()
+        except OSError:
+            pass
+        rc = self.proc.wait(timeout=10.0)
+        if self.proc.stderr:
+            stderr_data = self.proc.stderr.read()
+        return rc, stderr_data.decode("utf-8", errors="replace")
+
+
+PACKED_OP_NAMES = {
+    0: "Save",
+    1: "Restore",
+    2: "ConcatTransform",
+    3: "ClipRect",
+    4: "ClipRoundedRect",
+    5: "ClipPath",
+    6: "SetFillColor",
+    7: "SetStrokeColor",
+    8: "SetStrokeStyle",
+    9: "SetAlpha",
+    10: "SetCompositeMode",
+    11: "SetDropShadow",
+    12: "ClearDropShadow",
+    13: "BeginTransparencyLayer",
+    14: "EndTransparencyLayer",
+    15: "FillRect",
+    16: "FillRoundedRect",
+    17: "FillPath",
+    18: "StrokePath",
+    19: "DrawGlyphs",
+    20: "DrawImage",
+    21: "DrawVideoPlane",
+    22: "FillLinearGradient",
+    23: "FillRadialGradient",
+}
+
+
+def decode_packed_op_types(data):
+    pos = 0
+    n = len(data)
+
+    def skip(count):
+        nonlocal pos
+        if pos + count > n:
+            raise ValueError(f"truncated packed_ops at offset {pos}, need {count}, len={n}")
+        pos += count
+
+    def read_u8():
+        nonlocal pos
+        if pos + 1 > n:
+            raise ValueError("truncated u8 in packed_ops")
+        v = data[pos]
+        pos += 1
+        return v
+
+    def read_u32():
+        nonlocal pos
+        if pos + 4 > n:
+            raise ValueError("truncated u32 in packed_ops")
+        v = struct.unpack_from("<I", data, pos)[0]
+        pos += 4
+        return v
+
+    def skip_path():
+        count = read_u32()
+        for _ in range(count):
+            tag = read_u8()
+            if tag in (0, 1):
+                skip(16)
+            elif tag == 2:
+                skip(32)
+            elif tag == 3:
+                skip(48)
+            elif tag == 4:
+                pass
+            else:
+                raise ValueError(f"unknown path tag {tag}")
+
+    op_count = read_u32()
+    types = []
+    for _ in range(op_count):
+        tag = read_u8()
+        if tag not in PACKED_OP_NAMES:
+            raise ValueError(f"unknown packed op tag {tag}")
+        types.append(PACKED_OP_NAMES[tag])
+        if tag in (0, 1, 12, 14):
+            pass
+        elif tag == 2:
+            skip(48)
+        elif tag in (3, 15):
+            skip(32)
+        elif tag in (4, 16):
+            skip(64)
+        elif tag in (5, 17):
+            read_u8()
+            skip_path()
+        elif tag in (6, 7):
+            skip(17)
+        elif tag == 8:
+            skip(14)
+            dash_count = read_u32()
+            skip(dash_count * 4)
+        elif tag == 9:
+            skip(4)
+        elif tag == 10:
+            skip(2)
+        elif tag == 11:
+            skip(24 + 17 + 4)
+        elif tag == 13:
+            skip(6)
+            has_blur = read_u8()
+            if has_blur == 1:
+                skip(4)
+            elif has_blur != 0:
+                raise ValueError(f"bad has_blur {has_blur}")
+        elif tag == 18:
+            skip_path()
+        elif tag == 19:
+            skip(8 + 12)
+            gn = read_u32()
+            skip(gn * 12)
+            vn = read_u32()
+            skip(vn * 8)
+        elif tag == 20:
+            skip(8 + 32 + 32 + 1 + 4)
+        elif tag == 21:
+            skip(8 + 4 + 4 + 1 + 32 + 32 + 4)
+        elif tag == 22:
+            skip(32 + 32 + 1)
+            sn = read_u32()
+            skip(sn * 21)
+        elif tag == 23:
+            skip(32 + 16 + 4 + 16 + 4 + 4 + 1)
+            sn = read_u32()
+            skip(sn * 21)
+    if pos != n:
+        raise ValueError(f"trailing bytes in packed_ops: pos={pos}, len={n}")
+    return types
+
+
+def frame_op_types(msg):
+    if msg["type"] == "CommitFrame":
+        return [op["type"] for op in msg["ops"]]
+    if msg["type"] == "CommitFramePacked":
+        return decode_packed_op_types(msg["packed_ops"])
+    return []
+
+
+def is_commit_frame(msg):
+    return msg["type"] in ("CommitFrame", "CommitFramePacked")
+
+
+def main():
+    binary = sys.argv[1] if len(sys.argv) > 1 else "/home/ubuntu/repos/monel/build-webkit-linux/bin/MonelWebCore"
+    client = DaemonClient(binary)
+
+    # 1. Handshake
+    client.send({"type": "Hello", "protocol_version": 1, "max_message_bytes": 8 * 1024 * 1024})
+    ready = client.wait_for(lambda m: m["type"] == "Ready")
+    assert ready["protocol_version"] == 1
+    assert ready["engine_name"] == "monel-webcore"
+    print(f"[PASS] Handshake: {ready}")
+
+    # 2. Negative check: unknown command returns Error without crashing
+    client.send({"type": "BogusUnknownCommand"})
+    err = client.wait_for(lambda m: m["type"] == "Error")
+    assert err["code"] != 0
+    print(f"[PASS] Negative malformed command rejected: code={err['code']} msg={err['message']}")
+
+    # 3. CreatePage(800, 600)
+    client.send({"type": "CreatePage", "page_id": 1, "width": 800, "height": 600, "scale": 1.0})
+
+    # 4. LoadHtml with CSS flexbox, rounded button, text, and inline <script>
+    html = """<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <title>Initial Title</title>
+  <style>
+    body {
+      margin: 0;
+      padding: 24px;
+      background: #f5f7fb;
+      font-family: sans-serif;
+      display: flex;
+      flex-direction: column;
+      gap: 16px;
+    }
+    .card {
+      background: #ffffff;
+      border-radius: 16px;
+      padding: 20px;
+      border: 2px solid #d0d7de;
+    }
+    #btn {
+      width: 220px;
+      height: 48px;
+      background: #2563eb;
+      color: #ffffff;
+      border: none;
+      border-radius: 12px;
+      font-size: 16px;
+      cursor: pointer;
+    }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <h1 id="heading">Before Script</h1>
+    <p>Direct WebCore to Cherenkov IPC pipeline.</p>
+    <button id="btn">Click Me</button>
+  </div>
+  <script>
+    window.__clicked = false;
+    document.getElementById("heading").textContent = "Hello from MonelWebCore";
+    document.title = "Monel WebCore Live";
+    document.getElementById("btn").addEventListener("click", function() {
+      window.__clicked = true;
+      this.textContent = "Clicked!";
+      this.style.background = "#16a34a";
+    });
+  </script>
+</body>
+</html>
+"""
+    load_event_start = len(client.events)
+    client.send({"type": "LoadHtml", "page_id": 1, "html": html, "base_url": "https://example.test/"})
+
+    def has_since(idx, pred):
+        return any(pred(e) for e in client.events[idx:])
+
+    while not (
+        has_since(load_event_start, lambda m: m["type"] == "TitleChanged" and m["title"] == "Monel WebCore Live")
+        and has_since(load_event_start, lambda m: is_commit_frame(m) and "DrawGlyphs" in frame_op_types(m))
+    ):
+        client.recv(timeout=10.0)
+
+    titles = [m["title"] for m in client.events[load_event_start:] if m["type"] == "TitleChanged"]
+    assert "Monel WebCore Live" in titles, f"Expected updated title in {titles}"
+    print(f"[PASS] TitleChanged observed: {titles}")
+
+    fonts = [m for m in client.events if m["type"] == "RegisterFont"]
+    assert len(fonts) >= 1, "Expected at least one RegisterFont event"
+    for f in fonts:
+        assert f["font_id"] > 0
+        assert isinstance(f["sfnt_bytes"], bytes) and len(f["sfnt_bytes"]) > 100
+    print(f"[PASS] RegisterFont emitted: count={len(fonts)}, first_sfnt_bytes={len(fonts[0]['sfnt_bytes'])}")
+
+    frames = [m for m in client.events if is_commit_frame(m)]
+    assert len(frames) >= 1, "Expected at least one CommitFramePacked/CommitFrame event"
+    latest_frame = frames[-1]
+    assert latest_frame["type"] == "CommitFramePacked", f"Expected CommitFramePacked, got {latest_frame['type']}"
+    op_types = frame_op_types(latest_frame)
+    counts = {}
+    for t in op_types:
+        counts[t] = counts.get(t, 0) + 1
+    assert counts.get("FillRect", 0) > 0, f"Expected FillRect ops, got {counts}"
+    assert counts.get("FillRoundedRect", 0) > 0 or counts.get("FillPath", 0) > 0, f"Expected rounded geometry ops, got {counts}"
+    assert counts.get("DrawGlyphs", 0) > 0, f"Expected DrawGlyphs ops, got {counts}"
+    assert counts.get("Save", 0) == counts.get("Restore", 0), f"Unbalanced Save/Restore: {counts}"
+    print(f"[PASS] {latest_frame['type']} gen={latest_frame['generation']} packed_bytes={len(latest_frame['packed_ops'])} total_ops={len(op_types)} breakdown={counts}")
+
+    # 5. EvalJs("document.title")
+    client.send({"type": "EvalJs", "page_id": 1, "request_id": 101, "script": "document.title"})
+    js_title = client.wait_for(lambda m: m["type"] == "JsResult" and m["request_id"] == 101)
+    assert js_title["ok"] is True and json.loads(js_title["value"]) == "Monel WebCore Live", js_title
+    print(f"[PASS] EvalJs(document.title) -> {js_title}")
+
+    # 6. EvalJs to get button center, then dispatch PointerButton click
+    client.send({
+        "type": "EvalJs",
+        "page_id": 1,
+        "request_id": 102,
+        "script": "(() => { const r = document.getElementById('btn').getBoundingClientRect(); return {x: r.left + r.width/2, y: r.top + r.height/2}; })()",
+    })
+    js_rect = client.wait_for(lambda m: m["type"] == "JsResult" and m["request_id"] == 102)
+    assert js_rect["ok"] is True, js_rect
+    pos = json.loads(js_rect["value"])
+    assert math.isfinite(pos["x"]) and math.isfinite(pos["y"])
+
+    prev_gen = latest_frame["generation"]
+    client.send({"type": "PointerMove", "page_id": 1, "x": pos["x"], "y": pos["y"]})
+    client.send({
+        "type": "PointerButton",
+        "page_id": 1,
+        "x": pos["x"],
+        "y": pos["y"],
+        "button": "Primary",
+        "pressed": True,
+        "click_count": 1,
+    })
+    client.send({
+        "type": "PointerButton",
+        "page_id": 1,
+        "x": pos["x"],
+        "y": pos["y"],
+        "button": "Primary",
+        "pressed": False,
+        "click_count": 1,
+    })
+
+    client.send({"type": "EvalJs", "page_id": 1, "request_id": 103, "script": "JSON.stringify({clicked: window.__clicked, label: document.getElementById('btn').textContent})"})
+    js_click = client.wait_for(lambda m: m["type"] == "JsResult" and m["request_id"] == 103)
+    assert js_click["ok"] is True, js_click
+    click_state = json.loads(json.loads(js_click["value"]))
+    assert click_state["clicked"] is True and click_state["label"] == "Clicked!", click_state
+    new_frame = client.wait_for(lambda m: is_commit_frame(m) and m["generation"] > prev_gen)
+    print(f"[PASS] PointerButton click mutated DOM: {click_state}, new {new_frame['type']} gen={new_frame['generation']} ops={len(frame_op_types(new_frame))}")
+
+    # 7. Keyboard text input, Backspace, Space, Key+TextInput dedup, and IndexedDB access
+    client.send({
+        "type": "LoadHtml",
+        "page_id": 1,
+        "html": '<!doctype html><html><body style="margin:0"><input id="q" style="position:fixed;left:10px;top:10px;width:300px;height:40px;font-size:20px" /></body></html>',
+        "base_url": "https://example.test/input",
+    })
+    client.wait_for(lambda m: m["type"] == "NavigationFinished" and m["url"] == "https://example.test/input")
+    # Verify static page stops spinning idle repaints
+    time.sleep(0.05)
+    while True:
+        try:
+            client.recv(timeout=0.05)
+        except TimeoutError:
+            break
+    frames_before_idle = len([e for e in client.events if is_commit_frame(e)])
+    t_idle = time.monotonic()
+    while time.monotonic() - t_idle < 0.35:
+        try:
+            client.recv(timeout=0.05)
+        except TimeoutError:
+            pass
+    idle_frames = len([e for e in client.events if is_commit_frame(e)]) - frames_before_idle
+    assert idle_frames <= 1, f"Static page kept spinning idle repaints: {idle_frames}"
+
+    client.send({"type": "PointerButton", "page_id": 1, "x": 80.0, "y": 30.0, "button": "Primary", "pressed": True, "click_count": 1})
+    client.send({"type": "PointerButton", "page_id": 1, "x": 80.0, "y": 30.0, "button": "Primary", "pressed": False, "click_count": 1})
+    for key, code, paired_text in [
+        ("h", "KeyH", "h"),
+        ("i", "KeyI", "i"),
+        ("Backspace", "Backspace", None),
+        ("o", "KeyO", "o"),
+        ("Space", "Space", " "),
+        ("w", "KeyW", None),
+    ]:
+        client.send({"type": "Key", "page_id": 1, "key": key, "code": code, "pressed": True, "modifiers": 0})
+        if paired_text is not None:
+            client.send({"type": "TextInput", "page_id": 1, "text": paired_text})
+        client.send({"type": "Key", "page_id": 1, "key": key, "code": code, "pressed": False, "modifiers": 0})
+    client.send({"type": "TextInput", "page_id": 1, "text": "!"})
+    client.send({"type": "EvalJs", "page_id": 1, "request_id": 1035, "script": "JSON.stringify({value: document.getElementById('q').value, idb: Boolean(window.indexedDB)})"})
+    js_input = client.wait_for(lambda m: m["type"] == "JsResult" and m["request_id"] == 1035)
+    assert js_input["ok"] is True, js_input
+    input_state = json.loads(json.loads(js_input["value"]))
+    assert input_state["value"] == "ho w!", f"Expected typed value 'ho w!', got {input_state}"
+    assert input_state["idb"] is True, f"Expected window.indexedDB to be accessible without crashing: {input_state}"
+    print(f"[PASS] Keyboard typing + dedup + IndexedDB + idle=0: {input_state} (idle_frames={idle_frames})")
+
+    # 8. Network proxy over IPC: Navigate -> FetchRequest -> FetchResponseHead/Chunk/Complete
+    client.send({"type": "Navigate", "page_id": 1, "url": "https://monel.test/proxied"})
+    fetch_req = client.wait_for(lambda m: m["type"] == "FetchRequest")
+    assert fetch_req["url"] == "https://monel.test/proxied"
+    assert fetch_req["method"] == "GET"
+    rid = fetch_req["request_id"]
+    proxied_html = b"<!doctype html><html><head><title>Proxied OK</title></head><body><h1>Fetched via IPC</h1></body></html>"
+    client.send({
+        "type": "FetchResponseHead",
+        "request_id": rid,
+        "status": 200,
+        "final_url": "https://monel.test/proxied",
+        "headers": [["content-type", "text/html; charset=utf-8"]],
+        "mime_type": "text/html",
+    })
+    client.send({"type": "FetchResponseChunk", "request_id": rid, "data": proxied_html})
+    client.send({"type": "FetchResponseComplete", "request_id": rid})
+    client.wait_for(lambda m: m["type"] == "NavigationFinished" and m["url"] == "https://monel.test/proxied")
+    client.send({"type": "EvalJs", "page_id": 1, "request_id": 104, "script": "document.title"})
+    js_proxied = client.wait_for(lambda m: m["type"] == "JsResult" and m["request_id"] == 104)
+    assert js_proxied["ok"] is True and json.loads(js_proxied["value"]) == "Proxied OK", js_proxied
+    print(f"[PASS] IPC Network Proxy Navigate -> FetchRequest(id={rid}) -> Title={js_proxied['value']}")
+
+    # 9. Compositor-accelerated CSS animation export (transform + delay + playbackRate)
+    anim_html = """<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <style>
+    @keyframes roll {
+      0% { transform: translateX(0px) translateZ(0px); }
+      100% { transform: translateX(-800px) translateZ(0px); }
+    }
+    #dm {
+      position: fixed;
+      left: 800px;
+      top: 24px;
+      width: 240px;
+      height: 36px;
+      background: #111;
+      color: #fff;
+      will-change: transform;
+      animation: 4s linear 1.5s forwards roll;
+    }
+  </style>
+</head>
+<body style="margin:0">
+  <div id="dm">Danmaku 弹幕 テスト 테스트</div>
+</body>
+</html>"""
+    client.send({
+        "type": "LoadHtml",
+        "page_id": 1,
+        "html": anim_html,
+        "base_url": "https://example.test/anim",
+    })
+    client.wait_for(lambda m: m["type"] == "NavigationFinished" and m["url"] == "https://example.test/anim")
+
+    def extract_layer_animations(msg):
+        if msg.get("type") != "CommitLayerTree":
+            return []
+        found = []
+        for mut in msg.get("mutations", []):
+            props = mut.get("properties")
+            if isinstance(props, dict) and props.get("animations"):
+                found.extend(props["animations"])
+        return found
+
+    anim_commit = client.wait_for(lambda m: len(extract_layer_animations(m)) > 0, timeout=10.0)
+    exported_anims = extract_layer_animations(anim_commit)
+    roll_anim = exported_anims[0]
+    assert abs(roll_anim["duration_s"] - 4.0) < 0.05, f"Expected duration_s ~= 4.0, got {roll_anim}"
+    # WebCore enters active phase after the 1.5s delay and passes timeOffset = currentTime - delay ~= 0.
+    # Verify MonelGraphicsLayer does not double-subtract delay into ~ -1.5s.
+    assert -0.1 <= roll_anim["elapsed_s"] <= 0.6, f"Expected elapsed_s near 0.0 after 1.5s delay (not -1.5), got {roll_anim}"
+    assert len(roll_anim["keyframes"]) == 2, roll_anim
+    assert abs(roll_anim["keyframes"][1]["value"]["tx"] - (-800.0)) < 1.0, roll_anim
+    print(f"[PASS] Compositor CSS animation exported (positive delay): duration_s={roll_anim['duration_s']:.2f} elapsed_s={roll_anim['elapsed_s']:.2f}")
+
+    # Verify positive playbackRate != 1.0 stays compositor-accelerated with scaled wall-clock duration.
+    client.send({
+        "type": "EvalJs",
+        "page_id": 1,
+        "request_id": 105,
+        "script": "const a = document.getElementById('dm').getAnimations()[0]; a.playbackRate = 2.0; a.playbackRate;",
+    })
+    js_rate = client.wait_for(lambda m: m["type"] == "JsResult" and m["request_id"] == 105)
+    assert js_rate["ok"] is True, js_rate
+    rate_commit = client.wait_for(
+        lambda m: any(abs(a["duration_s"] - 2.0) < 0.05 for a in extract_layer_animations(m)),
+        timeout=10.0,
+    )
+    rate_anim = next(a for a in extract_layer_animations(rate_commit) if abs(a["duration_s"] - 2.0) < 0.05)
+    print(f"[PASS] Compositor playbackRate=2.0 exported: duration_s={rate_anim['duration_s']:.2f} elapsed_s={rate_anim['elapsed_s']:.2f}")
+
+    # Verify negative delay (-1.5s) exports elapsed_s near +1.5s (not double-added to +3.0s).
+    neg_delay_html = anim_html.replace("animation: 4s linear 1.5s forwards roll;", "animation: 6s linear -1.5s forwards roll;")
+    client.send({
+        "type": "LoadHtml",
+        "page_id": 1,
+        "html": neg_delay_html,
+        "base_url": "https://example.test/anim-neg-delay",
+    })
+    client.wait_for(lambda m: m["type"] == "NavigationFinished" and m["url"] == "https://example.test/anim-neg-delay")
+    neg_commit = client.wait_for(
+        lambda m: any(abs(a["duration_s"] - 6.0) < 0.05 for a in extract_layer_animations(m)),
+        timeout=10.0,
+    )
+    neg_anim = next(a for a in extract_layer_animations(neg_commit) if abs(a["duration_s"] - 6.0) < 0.05)
+    assert 1.3 <= neg_anim["elapsed_s"] <= 2.3, f"Expected elapsed_s near 1.5s for -1.5s delay (not 3.0s), got {neg_anim}"
+    print(f"[PASS] Compositor CSS animation exported (negative delay): duration_s={neg_anim['duration_s']:.2f} elapsed_s={neg_anim['elapsed_s']:.2f}")
+
+    # 10. ClosePage + Shutdown
+    client.send({"type": "ClosePage", "page_id": 1})
+    client.send({"type": "Shutdown"})
+    rc, stderr_text = client.close()
+    assert rc == 0, f"Expected exit code 0, got {rc}. stderr:\n{stderr_text}"
+    print("[PASS] Clean ClosePage + Shutdown (exit=0)")
+    print("MONEL_WEBCORE_SMOKE_OK")
+
+
+if __name__ == "__main__":
+    main()

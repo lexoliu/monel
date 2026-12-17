@@ -1,0 +1,7 @@
+if (APPLE)
+    include(PlatformCocoa.cmake)
+elseif (WIN32)
+    include(PlatformWin.cmake)
+else ()
+    include(PlatformJSCOnly.cmake)
+endif ()

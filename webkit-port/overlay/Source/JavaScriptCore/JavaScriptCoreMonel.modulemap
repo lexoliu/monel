@@ -1,0 +1,5 @@
+framework module JavaScriptCore {
+  umbrella header "JavaScriptCore.h"
+  textual header "JSBase.h"
+  export *
+}

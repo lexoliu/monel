@@ -73,26 +73,26 @@ cmake --build build
 
 ## Building the Engine
 
-The product build is the WebKit port, configured from the `WebKit`
-subproject. WebKit's own tooling locates a build by configuration name, so
-the binary directory must be `WebKit/WebKitBuild/Release` (`Release` is the
-default for `cargo run` on macOS, while Linux builds and symbolizable
-acceptance profiles use `RelWithDebInfo`):
+The `WebKit` submodule tracks a pinned commit of official upstream
+`WebKit/WebKit`. Monel's engine host (`webkit-port/monel-webcore/`), additive
+port overlay (`webkit-port/overlay/`), and minimal upstream `Source/` patches
+(`webkit-port/patches/`) live in this repository.
+
+Apply the overlay and patches onto the pinned upstream `WebKit` checkout, then
+configure and build `MonelWebCore` into `WebKit/WebKitBuild/Release`:
 
 ```text
+tools/prepare-webkit.sh
 cmake -S WebKit -B WebKit/WebKitBuild/Release -G Ninja -DPORT=Monel -DCMAKE_BUILD_TYPE=Release
-ninja -C WebKit/WebKitBuild/Release
+ninja -C WebKit/WebKitBuild/Release MonelWebCore
 ```
 
-This produces `MiniBrowser.app`, `WebKitTestRunner`, `jsc`, and the
-WebContent, Networking, and GPU auxiliary processes.
-
-Run the browser. Launching the binary directly loads the system WebKit
-into the auxiliary processes and fails a version check, so use the script,
-which exports the `__XPC_DYLD_FRAMEWORK_PATH` the XPC services need:
+Verify patches apply cleanly without modifying `WebKit/`, or reset `WebKit/`
+back to a clean upstream checkout (preserving `WebKitBuild/`):
 
 ```text
-WebKit/Tools/Scripts/run-minibrowser --release <url>
+tools/prepare-webkit.sh --check
+tools/prepare-webkit.sh --reset
 ```
 
 ## Engine Test Gates

@@ -1,0 +1,5 @@
+set(MONEL_WEBCORE_SOURCE_DIR "${CMAKE_SOURCE_DIR}/../webkit-port/monel-webcore" CACHE PATH "Path to MonelWebCore host sources")
+if (NOT EXISTS "${MONEL_WEBCORE_SOURCE_DIR}/CMakeLists.txt")
+    message(FATAL_ERROR "MonelWebCore sources not found at ${MONEL_WEBCORE_SOURCE_DIR}")
+endif ()
+add_subdirectory("${MONEL_WEBCORE_SOURCE_DIR}" "${CMAKE_BINARY_DIR}/Tools/MonelWebCore")

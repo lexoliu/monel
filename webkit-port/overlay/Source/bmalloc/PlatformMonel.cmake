@@ -1,0 +1,5 @@
+if (APPLE)
+    include(PlatformCocoa.cmake)
+else ()
+    include(PlatformJSCOnly.cmake)
+endif ()

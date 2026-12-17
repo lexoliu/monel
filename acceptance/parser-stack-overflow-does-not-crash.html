@@ -1,0 +1,45 @@
+<!DOCTYPE html>
+<html>
+<body>
+<p id="result">FAIL: worker parser did not report a result.</p>
+<script>
+document.title = "PENDING: worker parser stack overflow";
+
+if (window.testRunner) {
+    testRunner.dumpAsText();
+    testRunner.waitUntilDone();
+}
+
+const minimumStressSourceLength = 16 * 1024;
+let nestedConditionalExpression = "";
+while (nestedConditionalExpression.length < minimumStressSourceLength)
+    nestedConditionalExpression += "a?";
+
+const workerSource = "const array = new Int32Array(new SharedArrayBuffer(4)); Atomics.add(array, " + nestedConditionalExpression + " 0, 1);";
+const workerURL = URL.createObjectURL(new Blob([workerSource], { type: "text/javascript" }));
+const worker = new Worker(workerURL);
+const workerResultDeadlineMilliseconds = 5000;
+const workerResultDeadline = setTimeout(
+    () => finish("FAIL: worker parser did not report an error before the deadline."),
+    workerResultDeadlineMilliseconds
+);
+
+worker.onmessage = () => finish("FAIL: worker unexpectedly executed the deeply nested source.");
+worker.onerror = (event) => {
+    event.preventDefault();
+    finish("PASS: worker parser rejected excessive recursion without crashing the WebContent process.");
+};
+
+function finish(message)
+{
+    clearTimeout(workerResultDeadline);
+    document.title = message;
+    document.getElementById("result").textContent = message;
+    worker.terminate();
+    URL.revokeObjectURL(workerURL);
+    if (window.testRunner)
+        testRunner.notifyDone();
+}
+</script>
+</body>
+</html>

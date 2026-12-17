@@ -36,20 +36,33 @@ jobs:
       - name: Check out the HSTS preload list
         run: git submodule update --init --depth 1 third_party/hstspreload
 
-      # monel-acceptance embeds 9 LayoutTests fixtures from the pinned WebKit
-      # submodule. Sparse-checkout only those fixtures at the exact gitlink SHA
-      # so PR CI avoids fetching hundreds of thousands of unrelated WebKit blobs.
-      - name: Check out the WebKit submodule (acceptance fixtures only)
+      # monel-acceptance embeds 8 EXIF orientation fixtures from the pinned
+      # upstream WebKit/WebKit submodule, and tools/prepare-webkit.sh --check
+      # verifies all Monel Source/ patches apply cleanly against that exact SHA.
+      # Sparse-checkout only those files so PR CI avoids fetching hundreds of
+      # thousands of unrelated WebKit blobs.
+      - name: Check out the upstream WebKit submodule (fixtures and patch targets)
         run: |
           webkit_sha=$(git rev-parse HEAD:WebKit)
           webkit_url=$(git config -f .gitmodules submodule.WebKit.url)
           git init -q WebKit
           git -C WebKit remote add origin "$webkit_url"
-          git -C WebKit sparse-checkout set --no-cone \
-            /LayoutTests/http/tests/workers/parser-stack-overflow-does-not-crash.html \
-            '/LayoutTests/fast/images/resources/exif-orientation-*.jpg'
+          patch_paths=$(python3 -c '
+          import glob, re
+          paths = {"/LayoutTests/fast/images/resources/exif-orientation-*.jpg"}
+          for p in sorted(glob.glob("webkit-port/patches/*.patch")):
+              for line in open(p):
+                  m = re.match(r"^(?:--- a/|rename from )(.+)$", line.strip())
+                  if m and m.group(1) != "/dev/null":
+                      paths.add("/" + m.group(1))
+          print("\n".join(sorted(paths)))
+          ')
+          printf '%s\n' "$patch_paths" | git -C WebKit sparse-checkout set --no-cone --stdin
           git -C WebKit fetch --depth=1 --filter=blob:none origin "$webkit_sha"
           git -C WebKit checkout -q FETCH_HEAD
+
+      - name: Verify upstream WebKit patches apply cleanly
+        run: tools/prepare-webkit.sh --check
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
@@ -145,14 +158,13 @@ jobs:
       - name: Check out the HSTS preload list
         run: git submodule update --init --depth 1 third_party/hstspreload
 
-      - name: Check out the WebKit submodule (acceptance fixtures only)
+      - name: Check out the upstream WebKit submodule (acceptance fixtures only)
         run: |
           webkit_sha=$(git rev-parse HEAD:WebKit)
           webkit_url=$(git config -f .gitmodules submodule.WebKit.url)
           git init -q WebKit
           git -C WebKit remote add origin "$webkit_url"
           git -C WebKit sparse-checkout set --no-cone \
-            /LayoutTests/http/tests/workers/parser-stack-overflow-does-not-crash.html \
             '/LayoutTests/fast/images/resources/exif-orientation-*.jpg'
           git -C WebKit fetch --depth=1 --filter=blob:none origin "$webkit_sha"
           git -C WebKit checkout -q FETCH_HEAD

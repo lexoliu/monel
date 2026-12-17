@@ -1,0 +1,1392 @@
+diff --git a/Source/WebCore/CMakeLists.txt b/Source/WebCore/CMakeLists.txt
+index 65e07af2b7..c9a6eb15ae 100644
+--- a/Source/WebCore/CMakeLists.txt
++++ b/Source/WebCore/CMakeLists.txt
+@@ -2662,11 +2662,13 @@ set(MODERN_MEDIA_CONTROLS_STYLE_SHEETS
+     "${WEBCORE_DIR}/Modules/modern-media-controls/controls/adwaita-fullscreen-media-controls.css"
+     "${WEBCORE_DIR}/Modules/modern-media-controls/controls/media-controls.css"
+     "${WEBCORE_DIR}/Modules/modern-media-controls/controls/media-document.css"
++    "${WEBCORE_DIR}/Modules/modern-media-controls/controls/metadata-container.css"
+     "${WEBCORE_DIR}/Modules/modern-media-controls/controls/placard.css"
+     "${WEBCORE_DIR}/Modules/modern-media-controls/controls/slider-base.css"
+     "${WEBCORE_DIR}/Modules/modern-media-controls/controls/slider.css"
+     "${WEBCORE_DIR}/Modules/modern-media-controls/controls/status-label.css"
+     "${WEBCORE_DIR}/Modules/modern-media-controls/controls/text-tracks.css"
++    "${WEBCORE_DIR}/Modules/modern-media-controls/controls/time-control.css"
+     "${WEBCORE_DIR}/Modules/modern-media-controls/controls/time-label.css"
+     "${WEBCORE_DIR}/Modules/modern-media-controls/controls/watchos-activity-indicator.css"
+     "${WEBCORE_DIR}/Modules/modern-media-controls/controls/watchos-media-controls.css"
+@@ -3311,6 +3313,7 @@ if (APPLE)
+         "LINKER:-allowable_client,DumpRenderTree"
+         "LINKER:-allowable_client,InjectedBundleTestWebKitAPI"
+         "LINKER:-allowable_client,TestWebCore"
++        "LINKER:-allowable_client,MonelWebCore"
+         "LINKER:-allowable_client,TestWebKitAPI"
+         "LINKER:-allowable_client,TestWebKitLegacy"
+     )
+diff --git a/Source/WebCore/PlatformCocoa.cmake b/Source/WebCore/PlatformCocoa.cmake
+index cbdb8b10a1..009a616b93 100644
+--- a/Source/WebCore/PlatformCocoa.cmake
++++ b/Source/WebCore/PlatformCocoa.cmake
+@@ -1234,7 +1234,7 @@ list(APPEND WebCore_PRIVATE_FRAMEWORK_HEADERS
+     platform/ios/WebSQLiteDatabaseTrackerClient.h
+     platform/ios/WebVideoFullscreenControllerAVKit.h
+ 
+-    platform/ios/wak/FloatingPointEnvironment.h
++    platform/cocoa/FloatingPointEnvironment.h
+     platform/ios/wak/WAKAppKitStubs.h
+     platform/ios/wak/WAKClipView.h
+     platform/ios/wak/WAKResponder.h
+diff --git a/Source/WebCore/SourcesCocoa.txt b/Source/WebCore/SourcesCocoa.txt
+index 74bcb111b3..bbe82d37e6 100644
+--- a/Source/WebCore/SourcesCocoa.txt
++++ b/Source/WebCore/SourcesCocoa.txt
+@@ -614,7 +614,7 @@ platform/ios/WebItemProviderPasteboard.mm @nonARC @no-unify
+ platform/ios/WebSQLiteDatabaseTrackerClient.mm @nonARC
+ platform/ios/WebVideoFullscreenControllerAVKit.mm @nonARC @no-unify
+ platform/ios/WidgetIOS.mm @nonARC
+-platform/ios/wak/FloatingPointEnvironment.cpp
++platform/cocoa/FloatingPointEnvironment.cpp
+ platform/ios/wak/WAKScrollView.mm @nonARC
+ platform/ios/wak/WAKView.mm @nonARC @no-unify
+ platform/ios/wak/WAKWindow.mm @nonARC
+diff --git a/Source/WebCore/accessibility/AXCoreObject.h b/Source/WebCore/accessibility/AXCoreObject.h
+index f11dab0deb..c3f3ffa860 100644
+--- a/Source/WebCore/accessibility/AXCoreObject.h
++++ b/Source/WebCore/accessibility/AXCoreObject.h
+@@ -81,7 +81,7 @@ class AccessibilityObjectAtspi;
+ 
+ typedef WebCore::AccessibilityObjectAtspi AccessibilityObjectWrapper;
+ 
+-#elif PLATFORM(PLAYSTATION) || PLATFORM(HAIKU)
++#elif PLATFORM(PLAYSTATION) || PLATFORM(HAIKU) || (PLATFORM(MONEL) && OS(LINUX))
+ class AccessibilityObjectWrapper : public RefCounted<AccessibilityObjectWrapper> { };
+ #else
+ class AccessibilityObjectWrapper;
+@@ -1516,7 +1516,7 @@ private:
+     RetainPtr<WebAccessibilityObjectWrapper> m_wrapper;
+ #elif PLATFORM(WIN)
+     COMPtr<AccessibilityObjectWrapper> m_wrapper;
+-#elif PLATFORM(PLAYSTATION) || PLATFORM(HAIKU)
++#elif PLATFORM(PLAYSTATION) || PLATFORM(HAIKU) || (PLATFORM(MONEL) && OS(LINUX))
+     RefPtr<AccessibilityObjectWrapper> m_wrapper;
+ #elif USE(ATSPI)
+     RefPtr<AccessibilityObjectAtspi> m_wrapper;
+diff --git a/Source/WebCore/bindings/js/JSDOMBindingFacade.cpp b/Source/WebCore/bindings/js/JSDOMBindingFacade.cpp
+index d626eb1d00..7358df4f03 100644
+--- a/Source/WebCore/bindings/js/JSDOMBindingFacade.cpp
++++ b/Source/WebCore/bindings/js/JSDOMBindingFacade.cpp
+@@ -36,6 +36,14 @@
+ 
+ namespace WebCore {
+ 
++#if COMPILER(CLANG)
++// Under ThinLTO + PGO, cold generated createPrototype functions can emit an
++// out-of-line reference to JSC::Structure::get(VM&, PropertyName), which is
++// declared non-exported in Structure.h and ALWAYS_INLINE in StructureInlinesLight.h.
++[[maybe_unused]] __attribute__((used)) static const auto keepStructureGetDefinition =
++    static_cast<JSC::PropertyOffset (JSC::Structure::*)(JSC::VM&, JSC::PropertyName)>(&JSC::Structure::get);
++#endif
++
+ bool putDirect(JSC::JSObject* object, JSC::VM& vm, JSC::PropertyName propertyName, JSC::JSValue value, unsigned attributes)
+ {
+     return object->putDirect(vm, propertyName, value, attributes);
+diff --git a/Source/WebCore/platform/ScrollbarsController.cpp b/Source/WebCore/platform/ScrollbarsController.cpp
+index a160424a2c..2d42c2b858 100644
+--- a/Source/WebCore/platform/ScrollbarsController.cpp
++++ b/Source/WebCore/platform/ScrollbarsController.cpp
+@@ -36,11 +36,13 @@ namespace WebCore {
+ 
+ WTF_MAKE_TZONE_ALLOCATED_IMPL(ScrollbarsController);
+ 
++#if !(PLATFORM(MONEL) && OS(LINUX))
+ std::unique_ptr<ScrollbarsController> ScrollbarsController::create(ScrollableArea& scrollableArea)
+ {
+     return makeUnique<ScrollbarsController>(scrollableArea);
+ }
+ #endif
++#endif
+ 
+ ScrollbarsController::ScrollbarsController(ScrollableArea& scrollableArea)
+     : m_scrollableArea(scrollableArea)
+diff --git a/Source/WebCore/platform/WebCorePersistentCoders.cpp b/Source/WebCore/platform/WebCorePersistentCoders.cpp
+index 25a63f5f34..0b15b92582 100644
+--- a/Source/WebCore/platform/WebCorePersistentCoders.cpp
++++ b/Source/WebCore/platform/WebCorePersistentCoders.cpp
+@@ -398,7 +398,7 @@ std::optional<WebCore::CertificateInfo> Coder<WebCore::CertificateInfo>::decodeF
+     return WebCore::CertificateInfo(WTF::move(*trust));
+ }
+ 
+-#elif USE(CURL)
++#elif USE(CURL) || (PLATFORM(MONEL) && !PLATFORM(COCOA) && !USE(SOUP))
+ 
+ void Coder<WebCore::CertificateInfo>::encodeForPersistence(Encoder& encoder, const WebCore::CertificateInfo& certificateInfo)
+ {
+diff --git a/Source/WebCore/platform/ios/wak/FloatingPointEnvironment.cpp b/Source/WebCore/platform/cocoa/FloatingPointEnvironment.cpp
+similarity index 100%
+rename from Source/WebCore/platform/ios/wak/FloatingPointEnvironment.cpp
+rename to Source/WebCore/platform/cocoa/FloatingPointEnvironment.cpp
+diff --git a/Source/WebCore/platform/ios/wak/FloatingPointEnvironment.h b/Source/WebCore/platform/cocoa/FloatingPointEnvironment.h
+similarity index 99%
+rename from Source/WebCore/platform/ios/wak/FloatingPointEnvironment.h
+rename to Source/WebCore/platform/cocoa/FloatingPointEnvironment.h
+index 2415aaf1be..38b5374012 100644
+--- a/Source/WebCore/platform/ios/wak/FloatingPointEnvironment.h
++++ b/Source/WebCore/platform/cocoa/FloatingPointEnvironment.h
+@@ -67,4 +67,3 @@ public:
+ using WebCore::FloatingPointEnvironment;
+ 
+ #endif // FloatingPointEnvironment_h
+-
+diff --git a/Source/WebCore/platform/cocoa/WebAVPlayerLayer.mm b/Source/WebCore/platform/cocoa/WebAVPlayerLayer.mm
+index a072b72452..01e2f11d0e 100644
+--- a/Source/WebCore/platform/cocoa/WebAVPlayerLayer.mm
++++ b/Source/WebCore/platform/cocoa/WebAVPlayerLayer.mm
+@@ -33,7 +33,9 @@
+ #import "LayoutRect.h"
+ #import "Logging.h"
+ #import "VideoPresentationModel.h"
++#if PLATFORM(IOS_FAMILY)
+ #import "WebAVPlayerController.h"
++#endif
+ #import <wtf/LoggerHelper.h>
+ #import <wtf/RunLoop.h>
+ #import <wtf/WeakObjCPtr.h>
+@@ -73,7 +75,7 @@ private:
+ 
+ @implementation WebAVPlayerLayer {
+     ThreadSafeWeakPtr<WebCore::VideoPresentationModel> _presentationModel;
+-    RetainPtr<WebAVPlayerController> _playerController;
++    RetainPtr<AVPlayerController> _playerController;
+     RetainPtr<CALayer> _videoSublayer;
+     RetainPtr<CALayer> _captionsLayer;
+     WebCore::FloatRect _targetVideoFrame;
+@@ -144,8 +146,10 @@ private:
+ 
+ - (void)setPlayerController:(AVPlayerController *)playerController
+ {
++#if PLATFORM(IOS_FAMILY)
+     ASSERT(!playerController || [playerController isKindOfClass:WebCore::webAVPlayerControllerClassSingleton()]);
+-    _playerController = (WebAVPlayerController *)playerController;
++#endif
++    _playerController = playerController;
+ }
+ 
+ - (void)setVideoSublayer:(nullable CALayer *)videoSublayer
+diff --git a/Source/WebCore/platform/graphics/DMABufBufferAttributes.h b/Source/WebCore/platform/graphics/DMABufBufferAttributes.h
+index c1755dc53f..a40c63908e 100644
+--- a/Source/WebCore/platform/graphics/DMABufBufferAttributes.h
++++ b/Source/WebCore/platform/graphics/DMABufBufferAttributes.h
+@@ -25,7 +25,7 @@
+ 
+ #pragma once
+ 
+-#if USE(COORDINATED_GRAPHICS)
++#if USE(COORDINATED_GRAPHICS) || (OS(LINUX) && USE(CHERENKOV))
+ #include "FourCC.h"
+ #include "IntSize.h"
+ #include <optional>
+@@ -59,4 +59,4 @@ public:
+ 
+ } // namespace WebCore
+ 
+-#endif // USE(COORDINATED_GRAPHICS)
++#endif // USE(COORDINATED_GRAPHICS) || (OS(LINUX) && USE(CHERENKOV))
+diff --git a/Source/WebCore/platform/graphics/Font.h b/Source/WebCore/platform/graphics/Font.h
+index d56ff867c7..725db4ca2e 100644
+--- a/Source/WebCore/platform/graphics/Font.h
++++ b/Source/WebCore/platform/graphics/Font.h
+@@ -183,7 +183,7 @@ public:
+ 
+     float widthForGlyph(Glyph, SyntheticBoldInclusion = SyntheticBoldInclusion::Incorporate) const;
+ 
+-    Path pathForGlyph(Glyph) const;
++    WEBCORE_EXPORT Path pathForGlyph(Glyph) const;
+ 
+     float NODELETE spaceWidth(SyntheticBoldInclusion SyntheticBoldInclusion = SyntheticBoldInclusion::Incorporate) const
+     {
+diff --git a/Source/WebCore/platform/graphics/FontCache.h b/Source/WebCore/platform/graphics/FontCache.h
+index 55268404e5..98c07028df 100644
+--- a/Source/WebCore/platform/graphics/FontCache.h
++++ b/Source/WebCore/platform/graphics/FontCache.h
+@@ -217,6 +217,8 @@ public:
+     static Vector<hb_feature_t> computeFeatures(const FontDescription&, const FontCreationContext&);
+     WEBCORE_EXPORT SkFontMgr& fontManager() const;
+     SkiaHarfBuzzFontCache& harfBuzzFontCache() LIFETIME_BOUND { return m_harfBuzzFontCache; }
++#elif USE(CHERENKOV) && USE(FREETYPE)
++    static Vector<hb_feature_t> computeFeatures(const FontDescription&, const FontCreationContext&);
+ #endif
+ 
+     void invalidate();
+diff --git a/Source/WebCore/platform/graphics/FontCascade.h b/Source/WebCore/platform/graphics/FontCascade.h
+index 3718ad14a8..e66723d61f 100644
+--- a/Source/WebCore/platform/graphics/FontCascade.h
++++ b/Source/WebCore/platform/graphics/FontCascade.h
+@@ -68,10 +68,10 @@ class ComputedStyle;
+ }
+ 
+ #if USE(CORE_TEXT)
+-AffineTransform computeBaseOverallTextMatrix(const std::optional<AffineTransform>& syntheticOblique);
+-AffineTransform computeOverallTextMatrix(const Font&);
+-AffineTransform computeBaseVerticalTextMatrix(const AffineTransform& previousTextMatrix);
+-AffineTransform computeVerticalTextMatrix(const Font&, const AffineTransform& previousTextMatrix);
++WEBCORE_EXPORT AffineTransform computeBaseOverallTextMatrix(const std::optional<AffineTransform>& syntheticOblique);
++WEBCORE_EXPORT AffineTransform computeOverallTextMatrix(const Font&);
++WEBCORE_EXPORT AffineTransform computeBaseVerticalTextMatrix(const AffineTransform& previousTextMatrix);
++WEBCORE_EXPORT AffineTransform computeVerticalTextMatrix(const Font&, const AffineTransform& previousTextMatrix);
+ #endif
+ 
+ class TextLayoutDeleter {
+diff --git a/Source/WebCore/platform/graphics/FontCascadeInlines.h b/Source/WebCore/platform/graphics/FontCascadeInlines.h
+index e4eb9c28b4..6588c81223 100644
+--- a/Source/WebCore/platform/graphics/FontCascadeInlines.h
++++ b/Source/WebCore/platform/graphics/FontCascadeInlines.h
+@@ -208,5 +208,21 @@ inline float FontCascade::widthOfSpaceString() const
+ 
+ #include <WebCore/FontCascadeWinInlines.h>
+ 
++#elif USE(CHERENKOV)
++
++namespace WebCore {
++
++inline constexpr bool FontCascade::canReturnFallbackFontsForComplexText()
++{
++    return false;
++}
++
++inline constexpr bool FontCascade::canExpandAroundIdeographsInComplexText()
++{
++    return false;
++}
++
++}
++
+ #endif
+ 
+diff --git a/Source/WebCore/platform/graphics/FontCustomPlatformData.h b/Source/WebCore/platform/graphics/FontCustomPlatformData.h
+index 29f6bc73ff..3e670f64a0 100644
+--- a/Source/WebCore/platform/graphics/FontCustomPlatformData.h
++++ b/Source/WebCore/platform/graphics/FontCustomPlatformData.h
+@@ -50,6 +50,8 @@ typedef const struct __CTFontDescriptor* CTFontDescriptorRef;
+ typedef struct FT_FaceRec_*  FT_Face;
+ #elif USE(SKIA)
+ #include <skia/core/SkTypeface.h>
++#elif USE(CHERENKOV) && USE(FREETYPE)
++#include <WebCore/FontPlatformDataMonel.h>
+ #endif
+ 
+ namespace WebCore {
+@@ -88,6 +90,8 @@ public:
+     FontCustomPlatformData(FT_Face, FontPlatformData::CreationData&&);
+ #elif USE(SKIA)
+     FontCustomPlatformData(sk_sp<SkTypeface>&&, FontPlatformData::CreationData&&);
++#elif USE(CHERENKOV) && USE(FREETYPE)
++    FontCustomPlatformData(Ref<MonelFontFace>&&, FontPlatformData::CreationData&&);
+ #endif
+     WEBCORE_EXPORT ~FontCustomPlatformData();
+ 
+@@ -107,6 +111,8 @@ public:
+     RefPtr<cairo_font_face_t> m_fontFace;
+ #elif USE(SKIA)
+     sk_sp<SkTypeface> m_typeface;
++#elif USE(CHERENKOV) && USE(FREETYPE)
++    Ref<MonelFontFace> m_monelFace;
+ #endif
+     FontPlatformData::CreationData creationData;
+ 
+diff --git a/Source/WebCore/platform/graphics/FontPlatformData.h b/Source/WebCore/platform/graphics/FontPlatformData.h
+index 6d7a74b15a..506d2de4b0 100644
+--- a/Source/WebCore/platform/graphics/FontPlatformData.h
++++ b/Source/WebCore/platform/graphics/FontPlatformData.h
+@@ -46,6 +46,9 @@
+ WTF_IGNORE_WARNINGS_IN_THIRD_PARTY_CODE_BEGIN
+ #include <skia/core/SkFont.h>
+ WTF_IGNORE_WARNINGS_IN_THIRD_PARTY_CODE_END
++#elif USE(CHERENKOV) && USE(FREETYPE)
++#include <WebCore/FontPlatformDataMonel.h>
++#include <hb.h>
+ #endif
+ 
+ #if ENABLE(MATHML) && USE(HARFBUZZ)
+@@ -86,6 +89,8 @@ struct FontCustomPlatformData;
+ struct FontSizeAdjust;
+ #if USE(SKIA)
+ class SkiaHarfBuzzFont;
++#elif USE(CHERENKOV) && USE(FREETYPE)
++class MonelFontFace;
+ #endif
+ #if USE(CORE_TEXT)
+ struct FontPlatformSerializedAttributes;
+@@ -135,6 +140,20 @@ struct FontPlatformDataAttributes {
+         , m_style(style)
+         , m_features(WTF::move(features))
+         { }
++#elif USE(CHERENKOV) && USE(FREETYPE)
++    FontPlatformDataAttributes(const FontMetadata& metadata, String familyName, String fontFilePath, uint32_t faceIndex)
++        : m_metadata(metadata)
++        , m_familyName(WTF::move(familyName))
++        , m_fontFilePath(WTF::move(fontFilePath))
++        , m_faceIndex(faceIndex)
++        { }
++    FontPlatformDataAttributes(const FontMetadata& metadata, String familyName, String fontFilePath, uint32_t faceIndex, Vector<hb_feature_t>&& features)
++        : m_metadata(metadata)
++        , m_familyName(WTF::move(familyName))
++        , m_fontFilePath(WTF::move(fontFilePath))
++        , m_faceIndex(faceIndex)
++        , m_features(WTF::move(features))
++        { }
+ #endif
+ 
+     FontMetadata m_metadata;
+@@ -150,6 +169,11 @@ struct FontPlatformDataAttributes {
+     SkString m_familyName;
+     SkFontStyle m_style;
+     Vector<hb_feature_t> m_features;
++#elif USE(CHERENKOV) && USE(FREETYPE)
++    String m_familyName;
++    String m_fontFilePath;
++    uint32_t m_faceIndex { 0 };
++    Vector<hb_feature_t> m_features;
+ #endif
+ };
+ 
+@@ -272,6 +296,17 @@ struct FontPlatformSerializedData {
+     LOGFONT logFont;
+ #endif
+ };
++#elif USE(CHERENKOV) && USE(FREETYPE)
++struct CustomFontCreationData {
++    Vector<uint8_t> fontFaceData;
++    String itemInCollection;
++};
++
++struct FontPlatformSerializedData {
++    String fontFilePath;
++    uint32_t faceIndex { 0 };
++    Vector<uint8_t> fontData;
++};
+ #endif
+ 
+ // This class is conceptually immutable. Once created, no instances should ever change (in an observable way).
+@@ -324,6 +359,9 @@ public:
+ #elif USE(SKIA)
+     WEBCORE_EXPORT FontPlatformData(sk_sp<SkTypeface>&&, float size, bool syntheticBold, bool syntheticOblique, FontOrientation, FontWidthVariant, TextRenderingMode, Vector<hb_feature_t>&&, const FontCustomPlatformData* = nullptr);
+     WEBCORE_EXPORT FontPlatformData(sk_sp<SkTypeface>&&, const FontMetadata&, Vector<hb_feature_t>&&, const FontCustomPlatformData* = nullptr);
++#elif USE(CHERENKOV) && USE(FREETYPE)
++    WEBCORE_EXPORT FontPlatformData(RefPtr<MonelFontFace>&&, RefPtr<FcPattern>&&, float size, bool fixedWidth, bool syntheticBold, bool syntheticOblique, FontOrientation, FontWidthVariant = FontWidthVariant::RegularWidth, TextRenderingMode = TextRenderingMode::Auto, Vector<hb_feature_t>&& = { }, const FontCustomPlatformData* = nullptr);
++    WEBCORE_EXPORT FontPlatformData(RefPtr<MonelFontFace>&&, RefPtr<FcPattern>&&, const FontMetadata&, bool fixedWidth, Vector<hb_feature_t>&& = { }, const FontCustomPlatformData* = nullptr);
+ #endif
+ 
+     using Attributes = FontPlatformDataAttributes;
+@@ -348,6 +386,8 @@ public:
+     WEBCORE_EXPORT FontPlatformData(const FontMetadata&, RetainPtr<CTFontRef>&&, RefPtr<FontCustomPlatformData>&&);
+ #elif USE(SKIA)
+     WEBCORE_EXPORT FontPlatformData(const FontMetadata&, RefPtr<FontCustomPlatformData>&&);
++#elif USE(CHERENKOV) && USE(FREETYPE)
++    WEBCORE_EXPORT FontPlatformData(const FontMetadata&, RefPtr<FontCustomPlatformData>&&);
+ #endif
+ 
+ #if !USE(CORE_TEXT)
+@@ -390,6 +430,10 @@ public:
+     hb_font_t* hbFont() const;
+     const Vector<hb_feature_t>& features() const LIFETIME_BOUND { return m_features; }
+     static bool skiaTypefaceHasAnySupportedColorTable(const SkTypeface&);
++#elif USE(CHERENKOV) && USE(FREETYPE)
++    MonelFontFace* monelFontFace() const { return m_monelFace.get(); }
++    WEBCORE_EXPORT hb_font_t* hbFont() const;
++    const Vector<hb_feature_t>& features() const LIFETIME_BOUND { return m_features; }
+ #endif
+ 
+ #if ENABLE(MATHML) && USE(HARFBUZZ)
+@@ -472,6 +516,9 @@ private:
+     SkFont m_font;
+     RefPtr<SkiaHarfBuzzFont> m_hbFont;
+     Vector<hb_feature_t> m_features;
++#elif USE(CHERENKOV) && USE(FREETYPE)
++    RefPtr<MonelFontFace> m_monelFace;
++    Vector<hb_feature_t> m_features;
+ #endif
+ 
+ #if USE(FREETYPE)
+diff --git a/Source/WebCore/platform/graphics/GraphicsContext.cpp b/Source/WebCore/platform/graphics/GraphicsContext.cpp
+index 3fc76939a1..00f11860b6 100644
+--- a/Source/WebCore/platform/graphics/GraphicsContext.cpp
++++ b/Source/WebCore/platform/graphics/GraphicsContext.cpp
+@@ -596,14 +596,13 @@ FloatRect GraphicsContext::computeUnderlineBoundsForText(const FloatRect& rect,
+     return computeLineBoundsAndAntialiasingModeForText(rect, printing, dummyColor);
+ }
+ 
+-FloatRect GraphicsContext::computeLineBoundsAndAntialiasingModeForText(const FloatRect& rect, bool printing, Color& color)
++static FloatRect computeLineBoundsAndAntialiasingModeForText(const FloatRect& rect, bool printing, Color& color, const AffineTransform& transform)
+ {
+     FloatPoint origin = rect.location();
+     float thickness = std::max(rect.height(), 0.5f);
+     if (printing)
+         return FloatRect(origin, FloatSize(rect.width(), thickness));
+ 
+-    AffineTransform transform = getCTM(GraphicsContext::DefinitelyIncludeDeviceScale);
+     // Just compute scale in x dimension, assuming x and y scales are equal.
+     float scale = transform.b() ? std::hypot(transform.a(), transform.b()) : transform.a();
+     if (scale < 1.0) {
+@@ -625,19 +624,22 @@ FloatRect GraphicsContext::computeLineBoundsAndAntialiasingModeForText(const Flo
+     return { origin, FloatSize { rect.width(), thickness } };
+ }
+ 
+-float GraphicsContext::dashedLineCornerWidthForStrokeWidth(float strokeWidth) const
++FloatRect GraphicsContext::computeLineBoundsAndAntialiasingModeForText(const FloatRect& rect, bool printing, Color& color)
++{
++    return WebCore::computeLineBoundsAndAntialiasingModeForText(rect, printing, color, getCTM(GraphicsContext::DefinitelyIncludeDeviceScale));
++}
++
++float dashedLineCornerWidthForStrokeWidth(float strokeWidth, StrokeStyle strokeStyle, float strokeThickness)
+ {
+-    float thickness = strokeThickness();
+-    return strokeStyle() == StrokeStyle::DottedStroke ? thickness : std::min(2.0f * thickness, std::max(thickness, strokeWidth / 3.0f));
++    return strokeStyle == StrokeStyle::DottedStroke ? strokeThickness : std::min(2.0f * strokeThickness, std::max(strokeThickness, strokeWidth / 3.0f));
+ }
+ 
+-float GraphicsContext::dashedLinePatternWidthForStrokeWidth(float strokeWidth) const
++float dashedLinePatternWidthForStrokeWidth(float strokeWidth, StrokeStyle strokeStyle, float strokeThickness)
+ {
+-    float thickness = strokeThickness();
+-    return strokeStyle() == StrokeStyle::DottedStroke ? thickness : std::min(3.0f * thickness, std::max(thickness, strokeWidth / 3.0f));
++    return strokeStyle == StrokeStyle::DottedStroke ? strokeThickness : std::min(3.0f * strokeThickness, std::max(strokeThickness, strokeWidth / 3.0f));
+ }
+ 
+-float GraphicsContext::dashedLinePatternOffsetForPatternAndStrokeWidth(float patternWidth, float strokeWidth) const
++float dashedLinePatternOffsetForPatternAndStrokeWidth(float patternWidth, float strokeWidth)
+ {
+     // Pattern starts with full fill and ends with the empty fill.
+     // 1. Let's start with the empty phase after the corner.
+@@ -660,7 +662,7 @@ float GraphicsContext::dashedLinePatternOffsetForPatternAndStrokeWidth(float pat
+     return patternOffset;
+ }
+ 
+-Vector<FloatPoint> GraphicsContext::centerLineAndCutOffCorners(bool isVerticalLine, float cornerWidth, FloatPoint point1, FloatPoint point2) const
++Vector<FloatPoint> centerLineAndCutOffCorners(bool isVerticalLine, float cornerWidth, FloatPoint point1, FloatPoint point2)
+ {
+     // Center line and cut off corners for pattern painting.
+     if (isVerticalLine) {
+@@ -676,25 +678,19 @@ Vector<FloatPoint> GraphicsContext::centerLineAndCutOffCorners(bool isVerticalLi
+     return { point1, point2 };
+ }
+ 
+-auto GraphicsContext::computeRectsAndStrokeColorForLinesForText(const FloatPoint& point, float thickness, std::span<const FloatSegment> lineSegments, bool isPrinting, bool doubleLines, StrokeStyle strokeStyle) -> RectsAndStrokeColor
++LinesForTextGeometry computeLinesForTextGeometry(const FloatPoint& point, float thickness, std::span<const FloatSegment> lineSegments, bool isPrinting, bool doubleLines, StrokeStyle strokeStyle, const Color& initialStrokeColor, const AffineTransform& transform)
+ {
+-#if USE(CG)
+-    auto makeRect = [](float x, float y, float width, float height) -> CGRect {
+-        return { { x, y }, { width, height } };
+-    };
+-#else
+     auto makeRect = [](float x, float y, float width, float height) -> FloatRect {
+         return { x, y, width, height };
+     };
+-#endif
+ 
+-    RectsAndStrokeColor result;
++    LinesForTextGeometry result;
+     auto& rects = result.rects;
+     auto& strokeColor = result.strokeColor;
+     if (lineSegments.empty())
+         return result;
+-    strokeColor = this->strokeColor();
+-    FloatRect bounds = computeLineBoundsAndAntialiasingModeForText(FloatRect { point, FloatSize { lineSegments.back().end, thickness } }, isPrinting, strokeColor);
++    strokeColor = initialStrokeColor;
++    FloatRect bounds = computeLineBoundsAndAntialiasingModeForText(FloatRect { point, FloatSize { lineSegments.back().end, thickness } }, isPrinting, strokeColor, transform);
+     if (bounds.isEmpty())
+         return result;
+ 
+@@ -755,4 +751,9 @@ auto GraphicsContext::computeRectsAndStrokeColorForLinesForText(const FloatPoint
+     return result;
+ }
+ 
++auto GraphicsContext::computeRectsAndStrokeColorForLinesForText(const FloatPoint& point, float thickness, std::span<const FloatSegment> lineSegments, bool isPrinting, bool doubleLines, StrokeStyle strokeStyle) -> LinesForTextGeometry
++{
++    return computeLinesForTextGeometry(point, thickness, lineSegments, isPrinting, doubleLines, strokeStyle, strokeColor(), getCTM(GraphicsContext::DefinitelyIncludeDeviceScale));
++}
++
+ } // namespace WebCore
+diff --git a/Source/WebCore/platform/graphics/GraphicsContext.h b/Source/WebCore/platform/graphics/GraphicsContext.h
+index 840ee4b9d7..97d80bc3eb 100644
+--- a/Source/WebCore/platform/graphics/GraphicsContext.h
++++ b/Source/WebCore/platform/graphics/GraphicsContext.h
+@@ -63,6 +63,17 @@ namespace DisplayList {
+ class DisplayList;
+ }
+ 
++struct LinesForTextGeometry {
++    Vector<FloatRect, 4> rects;
++    Color strokeColor;
++};
++
++WEBCORE_EXPORT LinesForTextGeometry computeLinesForTextGeometry(const FloatPoint& origin, float thickness, std::span<const FloatSegment>, bool isPrinting, bool doubleLines, StrokeStyle, const Color& strokeColor, const AffineTransform&);
++WEBCORE_EXPORT float dashedLineCornerWidthForStrokeWidth(float strokeWidth, StrokeStyle, float strokeThickness);
++WEBCORE_EXPORT float dashedLinePatternWidthForStrokeWidth(float strokeWidth, StrokeStyle, float strokeThickness);
++WEBCORE_EXPORT float dashedLinePatternOffsetForPatternAndStrokeWidth(float patternWidth, float strokeWidth);
++WEBCORE_EXPORT Vector<FloatPoint> centerLineAndCutOffCorners(bool isVerticalLine, float cornerWidth, FloatPoint point1, FloatPoint point2);
++
+ class GraphicsContext {
+     WTF_MAKE_TZONE_ALLOCATED_EXPORT(GraphicsContext, WEBCORE_EXPORT);
+     WTF_MAKE_NONCOPYABLE(GraphicsContext);
+@@ -383,20 +394,7 @@ protected:
+ 
+     FloatRect computeLineBoundsAndAntialiasingModeForText(const FloatRect&, bool printing, Color&);
+ 
+-    float dashedLineCornerWidthForStrokeWidth(float) const;
+-    float dashedLinePatternWidthForStrokeWidth(float) const;
+-    float NODELETE dashedLinePatternOffsetForPatternAndStrokeWidth(float patternWidth, float strokeWidth) const;
+-    Vector<FloatPoint> centerLineAndCutOffCorners(bool isVerticalLine, float cornerWidth, FloatPoint point1, FloatPoint point2) const;
+-
+-    struct RectsAndStrokeColor {
+-#if USE(CG)
+-        Vector<CGRect, 4> rects;
+-#else
+-        Vector<FloatRect, 4> rects;
+-#endif
+-        Color strokeColor;
+-    };
+-    RectsAndStrokeColor computeRectsAndStrokeColorForLinesForText(const FloatPoint& origin, float thickness, std::span<const FloatSegment>, bool isPrinting, bool doubleLines, StrokeStyle);
++    LinesForTextGeometry computeRectsAndStrokeColorForLinesForText(const FloatPoint& origin, float thickness, std::span<const FloatSegment>, bool isPrinting, bool doubleLines, StrokeStyle);
+ 
+     GraphicsContextState m_state;
+ private:
+diff --git a/Source/WebCore/platform/graphics/ImageBufferBackend.h b/Source/WebCore/platform/graphics/ImageBufferBackend.h
+index 47993ff49a..4ce400262a 100644
+--- a/Source/WebCore/platform/graphics/ImageBufferBackend.h
++++ b/Source/WebCore/platform/graphics/ImageBufferBackend.h
+@@ -130,7 +130,7 @@ public:
+     virtual RefPtr<NativeImage> createNativeImageReference() = 0;
+     WEBCORE_EXPORT virtual RefPtr<NativeImage> sinkIntoNativeImage();
+ 
+-    WEBCORE_EXPORT void convertToLuminanceMask();
++    WEBCORE_EXPORT virtual void convertToLuminanceMask();
+     virtual void transformToColorSpace(const DestinationColorSpace&) { }
+ 
+     virtual void getPixelBuffer(const IntRect& srcRect, PixelBuffer& destination) = 0;
+diff --git a/Source/WebCore/platform/graphics/ImageBufferDisplayListBackend.cpp b/Source/WebCore/platform/graphics/ImageBufferDisplayListBackend.cpp
+index 7576fe6cbb..64fa0da30d 100644
+--- a/Source/WebCore/platform/graphics/ImageBufferDisplayListBackend.cpp
++++ b/Source/WebCore/platform/graphics/ImageBufferDisplayListBackend.cpp
+@@ -27,6 +27,13 @@
+ #include "ImageBufferDisplayListBackend.h"
+ 
+ #include "ImageBuffer.h"
++#if USE(CHERENKOV)
++#include "Chrome.h"
++#include "ChromeClient.h"
++#include "LocalFrameInlines.h"
++#include "LocalFrameView.h"
++#include "Page.h"
++#endif
+ #include <wtf/text/TextStream.h>
+ 
+ namespace WebCore {
+@@ -57,7 +64,23 @@ GraphicsContext& ImageBufferDisplayListBackend::context()
+ 
+ RefPtr<NativeImage> ImageBufferDisplayListBackend::copyNativeImage()
+ {
++#if USE(CHERENKOV)
++    // On Cherenkov, ImageBufferPlatformBitmapBackend aliases ImageBufferDisplayListBackend, so
++    // calling ImageBuffer::create without a GraphicsClient would recurse infinitely. Route
++    // through an active non-SVG Page HostWindow so rasterization executes on GPUProcess Cherenkov.
++    HostWindow* hostWindow = nullptr;
++    Page::forEachPage([&](Page& page) {
++        if (hostWindow || page.chrome().client().isSVGImageChromeClient())
++            return;
++        hostWindow = &page.chrome();
++    });
++    if (!hostWindow)
++        return nullptr;
++
++    RefPtr buffer = ImageBuffer::create(size(), RenderingMode::Accelerated, RenderingPurpose::DOM, 1, DestinationColorSpace::SRGB(), PixelFormat::BGRA8, hostWindow);
++#else
+     RefPtr buffer = ImageBuffer::create(size(), RenderingMode::Unaccelerated, RenderingPurpose::Snapshot, 1, DestinationColorSpace::SRGB(), PixelFormat::BGRA8);
++#endif
+     if (!buffer)
+         return nullptr;
+ 
+diff --git a/Source/WebCore/platform/graphics/ImageBufferPlatformBackend.h b/Source/WebCore/platform/graphics/ImageBufferPlatformBackend.h
+index 273ae0526c..f5bd7e243a 100644
+--- a/Source/WebCore/platform/graphics/ImageBufferPlatformBackend.h
++++ b/Source/WebCore/platform/graphics/ImageBufferPlatformBackend.h
+@@ -31,6 +31,8 @@
+ #include "ImageBufferCairoImageSurfaceBackend.h"
+ #elif USE(SKIA)
+ #include "ImageBufferSkiaUnacceleratedBackend.h"
++#elif USE(CHERENKOV)
++#include "ImageBufferDisplayListBackend.h"
+ #endif
+ 
+ namespace WebCore {
+@@ -44,6 +46,9 @@ using ImageBufferPlatformBitmapBackend = ImageBufferCairoImageSurfaceBackend;
+ #elif USE(SKIA)
+ using ImageBufferPlatformBackend = ImageBufferSkiaBackend;
+ using ImageBufferPlatformBitmapBackend = ImageBufferSkiaUnacceleratedBackend;
++#elif USE(CHERENKOV)
++using ImageBufferPlatformBackend = ImageBufferDisplayListBackend;
++using ImageBufferPlatformBitmapBackend = ImageBufferDisplayListBackend;
+ #endif
+ 
+ } // namespace WebCore
+diff --git a/Source/WebCore/platform/graphics/MediaPlayer.cpp b/Source/WebCore/platform/graphics/MediaPlayer.cpp
+index c8a0744b2c..e9673e2d16 100644
+--- a/Source/WebCore/platform/graphics/MediaPlayer.cpp
++++ b/Source/WebCore/platform/graphics/MediaPlayer.cpp
+@@ -117,6 +117,10 @@
+ #include "MediaPlayerPrivateWirelessPlayback.h"
+ #endif
+ 
++#if PLATFORM(MONEL) && OS(LINUX)
++#include "MediaPlayerPrivateMonel.h"
++#endif
++
+ namespace WebCore {
+ 
+ WTF_MAKE_TZONE_ALLOCATED_IMPL(MediaPlayer);
+@@ -360,6 +364,13 @@ static void buildMediaEnginesVector() WTF_REQUIRES_LOCK(mediaEngineVectorLock)
+     MediaPlayerPrivateWirelessPlayback::registerMediaEngine(addMediaEngine);
+ #endif
+ 
++#if PLATFORM(MONEL) && OS(LINUX)
++    MediaPlayerPrivateMonel::registerMediaEngine(addMediaEngine);
++#if ENABLE(MEDIA_SOURCE)
++    MediaPlayerPrivateMonel::registerMediaSourceEngine(addMediaEngine);
++#endif
++#endif
++
+     haveMediaEnginesVector() = true;
+ }
+ 
+diff --git a/Source/WebCore/platform/graphics/MediaPlayer.h b/Source/WebCore/platform/graphics/MediaPlayer.h
+index 76397593c8..e7cc9890f3 100644
+--- a/Source/WebCore/platform/graphics/MediaPlayer.h
++++ b/Source/WebCore/platform/graphics/MediaPlayer.h
+@@ -162,6 +162,7 @@ enum class MediaPlatformType {
+     Mock,
+     AVFObjC,
+     GStreamer,
++    Monel,
+     Remote
+ };
+ 
+@@ -178,6 +179,8 @@ enum class MediaPlayerType {
+     GStreamerMSE,
+     HolePunch,
+     WirelessPlayback,
++    Monel,
++    MonelMSE,
+     Remote
+ };
+ 
+diff --git a/Source/WebCore/platform/graphics/MediaPlayerEnums.h b/Source/WebCore/platform/graphics/MediaPlayerEnums.h
+index 581158cda1..5c489830fb 100644
+--- a/Source/WebCore/platform/graphics/MediaPlayerEnums.h
++++ b/Source/WebCore/platform/graphics/MediaPlayerEnums.h
+@@ -95,6 +95,8 @@ enum class MediaPlayerMediaEngineIdentifier : uint8_t {
+     MockMSE,
+     CocoaWebM,
+     WirelessPlayback,
++    Monel,
++    MonelMSE,
+ };
+ 
+ enum class MediaPlayerWirelessPlaybackTargetType : uint8_t {
+diff --git a/Source/WebCore/platform/graphics/Path.h b/Source/WebCore/platform/graphics/Path.h
+index a1fbc0087a..8db2fbba9c 100644
+--- a/Source/WebCore/platform/graphics/Path.h
++++ b/Source/WebCore/platform/graphics/Path.h
+@@ -76,7 +76,7 @@ public:
+     void clear();
+ 
+     void translate(const FloatSize& delta);
+-    void transform(const AffineTransform&);
++    WEBCORE_EXPORT void transform(const AffineTransform&);
+ 
+     static constexpr float circleControlPoint() { return PathImpl::circleControlPoint(); }
+ 
+diff --git a/Source/WebCore/platform/graphics/Pattern.h b/Source/WebCore/platform/graphics/Pattern.h
+index b885cbbef4..825afd6a01 100644
+--- a/Source/WebCore/platform/graphics/Pattern.h
++++ b/Source/WebCore/platform/graphics/Pattern.h
+@@ -46,6 +46,8 @@ WTF_IGNORE_WARNINGS_IN_THIRD_PARTY_CODE_BEGIN
+ #include <skia/gpu/ganesh/GrContextThreadSafeProxy.h>
+ WTF_IGNORE_WARNINGS_IN_THIRD_PARTY_CODE_END
+ typedef sk_sp<SkShader> PlatformPatternPtr;
++#elif USE(CHERENKOV)
++typedef void* PlatformPatternPtr;
+ #endif
+ 
+ namespace WebCore {
+diff --git a/Source/WebCore/platform/graphics/PlatformColorSpace.h b/Source/WebCore/platform/graphics/PlatformColorSpace.h
+index 5772da3665..10b262ae2d 100644
+--- a/Source/WebCore/platform/graphics/PlatformColorSpace.h
++++ b/Source/WebCore/platform/graphics/PlatformColorSpace.h
+@@ -58,7 +58,16 @@ public:
+         LinearSRGB,
+ #if ENABLE(DESTINATION_COLOR_SPACE_DISPLAY_P3)
+         DisplayP3,
++        ExtendedDisplayP3,
+         LinearDisplayP3,
++        ExtendedLinearDisplayP3,
++#endif
++#if ENABLE(DESTINATION_COLOR_SPACE_EXTENDED_SRGB)
++        ExtendedSRGB,
++        ExtendedLinearSRGB,
++#endif
++#if ENABLE(DESTINATION_COLOR_SPACE_EXTENDED_REC_2020)
++        ExtendedRec2020,
+ #endif
+     };
+ 
+diff --git a/Source/WebCore/platform/graphics/PlatformImage.h b/Source/WebCore/platform/graphics/PlatformImage.h
+index bfec7161aa..aa20420993 100644
+--- a/Source/WebCore/platform/graphics/PlatformImage.h
++++ b/Source/WebCore/platform/graphics/PlatformImage.h
+@@ -36,6 +36,8 @@ typedef struct CGImage* CGImageRef;
+ WTF_IGNORE_WARNINGS_IN_THIRD_PARTY_CODE_BEGIN
+ #include <skia/core/SkImage.h>
+ WTF_IGNORE_WARNINGS_IN_THIRD_PARTY_CODE_END
++#elif USE(CHERENKOV)
++#include <WebCore/PlatformImageMonel.h>
+ #endif
+ 
+ namespace WebCore {
+@@ -46,6 +48,8 @@ using PlatformImagePtr = RetainPtr<CGImageRef>;
+ using PlatformImagePtr = RefPtr<cairo_surface_t>;
+ #elif USE(SKIA)
+ using PlatformImagePtr = sk_sp<SkImage>;
++#elif USE(CHERENKOV)
++using PlatformImagePtr = RefPtr<MonelPlatformImage>;
+ #endif
+ 
+ }
+diff --git a/Source/WebCore/platform/graphics/PlatformPath.h b/Source/WebCore/platform/graphics/PlatformPath.h
+index 72094e4386..663da9f386 100644
+--- a/Source/WebCore/platform/graphics/PlatformPath.h
++++ b/Source/WebCore/platform/graphics/PlatformPath.h
+@@ -39,6 +39,11 @@ typedef cairo_t* PlatformPathPtr;
+ #elif USE(SKIA)
+ class SkPath;
+ typedef SkPath* PlatformPathPtr;
++#elif USE(CHERENKOV)
++namespace WebCore {
++class PathMonel;
++}
++typedef WebCore::PathMonel* PlatformPathPtr;
+ #endif
+ 
+ namespace WebCore {
+@@ -52,6 +57,9 @@ using PlatformPathImpl = PathCairo;
+ #elif USE(SKIA)
+ class PathSkia;
+ using PlatformPathImpl = PathSkia;
++#elif USE(CHERENKOV)
++class PathMonel;
++using PlatformPathImpl = PathMonel;
+ #endif
+ 
+ } // namespace WebCore
+diff --git a/Source/WebCore/platform/graphics/PlatformPathImpl.h b/Source/WebCore/platform/graphics/PlatformPathImpl.h
+index 1b1e327400..c336a1ddbf 100644
+--- a/Source/WebCore/platform/graphics/PlatformPathImpl.h
++++ b/Source/WebCore/platform/graphics/PlatformPathImpl.h
+@@ -31,4 +31,6 @@
+ #include <WebCore/PathCairo.h>
+ #elif USE(SKIA)
+ #include <WebCore/PathSkia.h>
++#elif USE(CHERENKOV)
++#include <WebCore/PathMonel.h>
+ #endif
+diff --git a/Source/WebCore/platform/graphics/SampledGradientBuilder.h b/Source/WebCore/platform/graphics/SampledGradientBuilder.h
+index 6acce637aa..77358344f4 100644
+--- a/Source/WebCore/platform/graphics/SampledGradientBuilder.h
++++ b/Source/WebCore/platform/graphics/SampledGradientBuilder.h
+@@ -68,7 +68,7 @@ struct SamplingData {
+     ColorComponents<float, 4> toColorTypeResolvingNone(size_t index, size_t neighborIndex) const;
+ };
+ 
+-void SamplingData::coarseSampleStops(EvaluateCallback evaluateIS)
++inline void SamplingData::coarseSampleStops(EvaluateCallback evaluateIS)
+ {
+     // Coarse sampling density: equivalent of every 19 pixels of a 2048-wide LUT.
+     static constexpr float sampleStep = 19.0f / 2048.0f;
+diff --git a/Source/WebCore/platform/graphics/ShareableBitmap.cpp b/Source/WebCore/platform/graphics/ShareableBitmap.cpp
+index df63ed497b..0b7fa5abbf 100644
+--- a/Source/WebCore/platform/graphics/ShareableBitmap.cpp
++++ b/Source/WebCore/platform/graphics/ShareableBitmap.cpp
+@@ -136,12 +136,63 @@ RefPtr<ShareableBitmap> ShareableBitmap::createFromImageDraw(const NativeImage&
+     if (!bitmap)
+         return nullptr;
+ 
++#if USE(CHERENKOV) && !USE(CG) && !USE(SKIA)
++    auto platformImage = image.platformImage();
++    if (!platformImage || destinationSize.isEmpty() || sourceSize.isEmpty() || platformImage->size().isEmpty())
++        return bitmap;
++
++    auto srcBytes = platformImage->bytes();
++    auto dstBytes = bitmap->mutableSpan();
++    const unsigned srcStride = platformImage->bytesPerRow();
++    const unsigned dstStride = bitmap->bytesPerRow();
++    const int srcW = std::min(sourceSize.width(), platformImage->width());
++    const int srcH = std::min(sourceSize.height(), platformImage->height());
++    const int dstW = destinationSize.width();
++    const int dstH = destinationSize.height();
++    const bool srcIsBGRA = platformImage->pixelFormat() == PixelFormat::BGRA8 || platformImage->pixelFormat() == PixelFormat::BGRX8;
++    const bool dstIsBGRA = bitmap->pixelFormat() == PixelFormat::BGRA8 || bitmap->pixelFormat() == PixelFormat::BGRX8;
++    const bool swapRB = srcIsBGRA != dstIsBGRA;
++
++    if (srcW <= 0 || srcH <= 0 || srcBytes.size() < static_cast<size_t>(srcH - 1) * srcStride + static_cast<size_t>(srcW) * 4)
++        return bitmap;
++
++    if (!swapRB && srcW == dstW && srcH == dstH) {
++        const size_t copyRowBytes = static_cast<size_t>(dstW) * 4;
++        for (int y = 0; y < dstH; ++y)
++            memcpy(dstBytes.data() + static_cast<size_t>(y) * dstStride, srcBytes.data() + static_cast<size_t>(y) * srcStride, copyRowBytes);
++        return bitmap;
++    }
++
++    for (int y = 0; y < dstH; ++y) {
++        const int sy = std::min(srcH - 1, static_cast<int>((static_cast<int64_t>(y) * srcH) / dstH));
++        const uint8_t* srcRow = srcBytes.data() + static_cast<size_t>(sy) * srcStride;
++        uint8_t* dstRow = dstBytes.data() + static_cast<size_t>(y) * dstStride;
++        for (int x = 0; x < dstW; ++x) {
++            const int sx = std::min(srcW - 1, static_cast<int>((static_cast<int64_t>(x) * srcW) / dstW));
++            const uint8_t* sp = srcRow + static_cast<size_t>(sx) * 4;
++            uint8_t* dp = dstRow + static_cast<size_t>(x) * 4;
++            if (swapRB) {
++                dp[0] = sp[2];
++                dp[1] = sp[1];
++                dp[2] = sp[0];
++                dp[3] = sp[3];
++            } else {
++                dp[0] = sp[0];
++                dp[1] = sp[1];
++                dp[2] = sp[2];
++                dp[3] = sp[3];
++            }
++        }
++    }
++    return bitmap;
++#else
+     auto context = bitmap->createGraphicsContext();
+     if (!context)
+         return nullptr;
+ 
+     context->drawNativeImage(image, FloatRect({ }, destinationSize), FloatRect({ }, sourceSize), { CompositeOperator::Copy });
+     return bitmap;
++#endif
+ }
+ 
+ RefPtr<ShareableBitmap> ShareableBitmap::create(Handle&& handle, SharedMemory::Protection protection, SharedMemory::CopyOnWrite copyOnWrite)
+diff --git a/Source/WebCore/platform/graphics/SourceBufferPrivate.cpp b/Source/WebCore/platform/graphics/SourceBufferPrivate.cpp
+index b2ea722904..d5c5038986 100644
+--- a/Source/WebCore/platform/graphics/SourceBufferPrivate.cpp
++++ b/Source/WebCore/platform/graphics/SourceBufferPrivate.cpp
+@@ -578,6 +578,7 @@ void SourceBufferPrivate::removeCodedFramesInternal(const MediaTime& start, cons
+     }
+     ASSERT(contentSize() == totalTrackBufferSizeInBytes());
+ 
++    platformDidRemoveCodedFrames(start, end);
+     flushTracksThatNeedReenqueueing();
+     reenqueueMediaIfNeeded(currentTime);
+ 
+diff --git a/Source/WebCore/platform/graphics/SourceBufferPrivate.h b/Source/WebCore/platform/graphics/SourceBufferPrivate.h
+index 03bddbbc92..7109ebbada 100644
+--- a/Source/WebCore/platform/graphics/SourceBufferPrivate.h
++++ b/Source/WebCore/platform/graphics/SourceBufferPrivate.h
+@@ -196,6 +196,7 @@ protected:
+ 
+     virtual Ref<MediaPromise> appendInternal(Ref<SharedBuffer>&&) = 0;
+     virtual void resetParserStateInternal() = 0;
++    virtual void platformDidRemoveCodedFrames(const MediaTime&, const MediaTime&) { }
+     virtual void flush(TrackID) { }
+     virtual void enqueueSample(Ref<MediaSample>&&, TrackID) { }
+     virtual void allSamplesInTrackEnqueued(TrackID) { }
+diff --git a/Source/WebCore/platform/graphics/cairo/CairoOperations.cpp b/Source/WebCore/platform/graphics/cairo/CairoOperations.cpp
+index dad278364f..b3e010901a 100644
+--- a/Source/WebCore/platform/graphics/cairo/CairoOperations.cpp
++++ b/Source/WebCore/platform/graphics/cairo/CairoOperations.cpp
+@@ -387,63 +387,6 @@ FloatRect computeLineBoundsAndAntialiasingModeForText(GraphicsContextCairo& plat
+     return FloatRect(origin, FloatSize(width, thickness));
+ };
+ 
+-// FIXME: Replace once GraphicsContext::dashedLineCornerWidthForStrokeWidth()
+-// is refactored as a static public function.
+-static float dashedLineCornerWidthForStrokeWidth(float strokeWidth, StrokeStyle strokeStyle, float strokeThickness)
+-{
+-    return strokeStyle == StrokeStyle::DottedStroke ? strokeThickness : std::min(2.0f * strokeThickness, std::max(strokeThickness, strokeWidth / 3.0f));
+-}
+-
+-// FIXME: Replace once GraphicsContext::dashedLinePatternWidthForStrokeWidth()
+-// is refactored as a static public function.
+-static float dashedLinePatternWidthForStrokeWidth(float strokeWidth, StrokeStyle strokeStyle, float strokeThickness)
+-{
+-    return strokeStyle == StrokeStyle::DottedStroke ? strokeThickness : std::min(3.0f * strokeThickness, std::max(strokeThickness, strokeWidth / 3.0f));
+-}
+-
+-// FIXME: Replace once GraphicsContext::dashedLinePatternOffsetForPatternAndStrokeWidth()
+-// is refactored as a static public function.
+-static float dashedLinePatternOffsetForPatternAndStrokeWidth(float patternWidth, float strokeWidth)
+-{
+-    // Pattern starts with full fill and ends with the empty fill.
+-    // 1. Let's start with the empty phase after the corner.
+-    // 2. Check if we've got odd or even number of patterns and whether they fully cover the line.
+-    // 3. In case of even number of patterns and/or remainder, move the pattern start position
+-    // so that the pattern is balanced between the corners.
+-    float patternOffset = patternWidth;
+-    int numberOfSegments = std::floor(strokeWidth / patternWidth);
+-    bool oddNumberOfSegments = numberOfSegments % 2;
+-    float remainder = strokeWidth - (numberOfSegments * patternWidth);
+-    if (oddNumberOfSegments && remainder)
+-        patternOffset -= remainder / 2.0f;
+-    else if (!oddNumberOfSegments) {
+-        if (remainder)
+-            patternOffset += patternOffset - (patternWidth + remainder) / 2.0f;
+-        else
+-            patternOffset += patternWidth / 2.0f;
+-    }
+-
+-    return patternOffset;
+-}
+-
+-// FIXME: Replace once GraphicsContext::centerLineAndCutOffCorners()
+-// is refactored as a static public function.
+-static Vector<FloatPoint> centerLineAndCutOffCorners(bool isVerticalLine, float cornerWidth, FloatPoint point1, FloatPoint point2)
+-{
+-    // Center line and cut off corners for pattern painting.
+-    if (isVerticalLine) {
+-        float centerOffset = (point2.x() - point1.x()) / 2.0f;
+-        point1.move(centerOffset, cornerWidth);
+-        point2.move(-centerOffset, -cornerWidth);
+-    } else {
+-        float centerOffset = (point2.y() - point1.y()) / 2.0f;
+-        point1.move(cornerWidth, centerOffset);
+-        point2.move(-cornerWidth, -centerOffset);
+-    }
+-
+-    return { point1, point2 };
+-}
+-
+ namespace State {
+ 
+ void setStrokeThickness(GraphicsContextCairo& platformContext, float strokeThickness)
+diff --git a/Source/WebCore/platform/graphics/cg/GraphicsContextCG.cpp b/Source/WebCore/platform/graphics/cg/GraphicsContextCG.cpp
+index 3498bf65a7..887cec1bbb 100644
+--- a/Source/WebCore/platform/graphics/cg/GraphicsContextCG.cpp
++++ b/Source/WebCore/platform/graphics/cg/GraphicsContextCG.cpp
+@@ -592,7 +592,7 @@ void GraphicsContextCG::drawLine(const FloatPoint& point1, const FloatPoint& poi
+     CGContextStateSaver stateSaver(context, drawsDashedLine);
+     if (drawsDashedLine) {
+         // Figure out end points to ensure we always paint corners.
+-        cornerWidth = dashedLineCornerWidthForStrokeWidth(strokeWidth);
++        cornerWidth = dashedLineCornerWidthForStrokeWidth(strokeWidth, strokeStyle, thickness);
+         setCGFillColor(context, strokeColor(), colorSpace());
+         if (isVerticalLine) {
+             CGContextFillRect(context, FloatRect(point1.x(), point1.y(), thickness, cornerWidth));
+@@ -602,7 +602,7 @@ void GraphicsContextCG::drawLine(const FloatPoint& point1, const FloatPoint& poi
+             CGContextFillRect(context, FloatRect(point2.x() - cornerWidth, point1.y(), cornerWidth, thickness));
+         }
+         strokeWidth -= 2 * cornerWidth;
+-        float patternWidth = dashedLinePatternWidthForStrokeWidth(strokeWidth);
++        float patternWidth = dashedLinePatternWidthForStrokeWidth(strokeWidth, strokeStyle, thickness);
+         // Check if corner drawing sufficiently covers the line.
+         if (strokeWidth <= patternWidth + 1)
+             return;
+@@ -1471,7 +1471,8 @@ void GraphicsContextCG::drawLinesForText(const FloatPoint& origin, float thickne
+     bool changeFillColor = fillColor() != color;
+     if (changeFillColor)
+         setCGFillColor(platformContext(), color, colorSpace());
+-    CGContextFillRects(platformContext(), rects.span().data(), rects.size());
++    for (auto& rect : rects)
++        CGContextFillRect(platformContext(), rect);
+     if (changeFillColor)
+         setCGFillColor(platformContext(), fillColor(), colorSpace());
+ }
+diff --git a/Source/WebCore/platform/graphics/cg/IOSurfacePool.cpp b/Source/WebCore/platform/graphics/cg/IOSurfacePool.cpp
+index f4c17d0908..3e6e5f87ab 100644
+--- a/Source/WebCore/platform/graphics/cg/IOSurfacePool.cpp
++++ b/Source/WebCore/platform/graphics/cg/IOSurfacePool.cpp
+@@ -125,32 +125,28 @@ std::unique_ptr<IOSurface> IOSurfacePool::takeSurface(IntSize size, const Destin
+ {
+     Locker locker { m_lock };
+     CachedSurfaceMap::iterator mapIter = m_cachedSurfaces.find(size);
++    if (mapIter != m_cachedSurfaces.end()) {
++        for (auto surfaceIter = mapIter->value.begin(); surfaceIter != mapIter->value.end(); ++surfaceIter) {
++            if (!surfaceMatchesParameters(*surfaceIter->get(), size, colorSpace, format, useLosslessCompression))
++                continue;
+ 
+-    if (mapIter == m_cachedSurfaces.end()) {
+-        DUMP_POOL_STATISTICS(stream << "IOSurfacePool::takeSurface [" << m_poolIdentifier << "] - failed to find surface matching size " << size << " color space " << colorSpace << " format " << format << "\n" << poolStatistics());
+-        return nullptr;
+-    }
+-
+-    for (auto surfaceIter = mapIter->value.begin(); surfaceIter != mapIter->value.end(); ++surfaceIter) {
+-        if (!surfaceMatchesParameters(*surfaceIter->get(), size, colorSpace, format, useLosslessCompression))
+-            continue;
++            auto surface = WTF::move(*surfaceIter);
++            mapIter->value.remove(surfaceIter);
+ 
+-        auto surface = WTF::move(*surfaceIter);
+-        mapIter->value.remove(surfaceIter);
++            didUseSurfaceOfSize(size);
+ 
+-        didUseSurfaceOfSize(size);
++            if (mapIter->value.isEmpty()) {
++                m_cachedSurfaces.remove(mapIter);
++                m_sizesInPruneOrder.removeLast();
++            }
+ 
+-        if (mapIter->value.isEmpty()) {
+-            m_cachedSurfaces.remove(mapIter);
+-            m_sizesInPruneOrder.removeLast();
+-        }
++            didRemoveSurface(*surface, false);
+ 
+-        didRemoveSurface(*surface, false);
++            surface->setVolatile(false);
+ 
+-        surface->setVolatile(false);
+-
+-        DUMP_POOL_STATISTICS(stream << "IOSurfacePool::takeSurface [" << m_poolIdentifier << "] - taking surface " << surface.get() << " with size " << size << " color space " << colorSpace << " format " << format << "\n" << poolStatistics());
+-        return surface;
++            DUMP_POOL_STATISTICS(stream << "IOSurfacePool::takeSurface [" << m_poolIdentifier << "] - taking surface " << surface.get() << " with size " << size << " color space " << colorSpace << " format " << format << "\n" << poolStatistics());
++            return surface;
++        }
+     }
+ 
+     // Some of the in-use surfaces may no longer actually be in-use, but we haven't moved them over yet.
+diff --git a/Source/WebCore/platform/graphics/cg/ImageBufferIOSurfaceBackend.h b/Source/WebCore/platform/graphics/cg/ImageBufferIOSurfaceBackend.h
+index 19e73e9b61..42cd349758 100644
+--- a/Source/WebCore/platform/graphics/cg/ImageBufferIOSurfaceBackend.h
++++ b/Source/WebCore/platform/graphics/cg/ImageBufferIOSurfaceBackend.h
+@@ -71,8 +71,8 @@ protected:
+     bool isInUse() const override;
+     void releaseGraphicsContext() override;
+ 
+-    bool setVolatile() final;
+-    SetNonVolatileResult setNonVolatile() final;
++    bool setVolatile() override;
++    SetNonVolatileResult setNonVolatile() override;
+     VolatilityState volatilityState() const final;
+     void setVolatilityState(VolatilityState) final;
+ 
+diff --git a/Source/WebCore/platform/graphics/cocoa/IOSurface.mm b/Source/WebCore/platform/graphics/cocoa/IOSurface.mm
+index 6e66d0615d..b34123d9e7 100644
+--- a/Source/WebCore/platform/graphics/cocoa/IOSurface.mm
++++ b/Source/WebCore/platform/graphics/cocoa/IOSurface.mm
+@@ -140,6 +140,7 @@ std::unique_ptr<IOSurface> IOSurface::createFromImage(IOSurfacePool* pool, CGIma
+     if (!surface)
+         return nullptr;
+     auto context = surface->createPlatformContext();
++    CGContextSetBlendMode(context.get(), kCGBlendModeCopy);
+     CGContextDrawImage(context.get(), CGRectMake(0, 0, width, height), image);
+     return surface;
+ }
+diff --git a/Source/WebCore/platform/graphics/displaylists/DisplayListItems.h b/Source/WebCore/platform/graphics/displaylists/DisplayListItems.h
+index 8a005aa4ba..0d91a8becf 100644
+--- a/Source/WebCore/platform/graphics/displaylists/DisplayListItems.h
++++ b/Source/WebCore/platform/graphics/displaylists/DisplayListItems.h
+@@ -604,7 +604,7 @@ public:
+     DrawPlaceholder(Function<void(GraphicsContext&)>&&);
+     ~DrawPlaceholder();
+ 
+-    void apply(GraphicsContext&) const;
++    WEBCORE_EXPORT void apply(GraphicsContext&) const;
+     void NODELETE dump(TextStream&, OptionSet<AsTextFlag>) const;
+ 
+ private:
+diff --git a/Source/WebCore/platform/graphics/displaylists/DisplayListRecorderImpl.cpp b/Source/WebCore/platform/graphics/displaylists/DisplayListRecorderImpl.cpp
+index ba6133a414..64f7549d87 100644
+--- a/Source/WebCore/platform/graphics/displaylists/DisplayListRecorderImpl.cpp
++++ b/Source/WebCore/platform/graphics/displaylists/DisplayListRecorderImpl.cpp
+@@ -35,6 +35,14 @@
+ #include "Logging.h"
+ #include "MediaPlayer.h"
+ #include "NotImplemented.h"
++#if USE(CHERENKOV)
++#include "RenderTheme.h"
++#if PLATFORM(MAC)
++#include "RenderThemeMac.h"
++#elif USE(THEME_ADWAITA)
++#include "RenderThemeAdwaita.h"
++#endif
++#endif
+ #include "SourceImage.h"
+ #include <wtf/MathExtras.h>
+ #include <wtf/TZoneMallocInlines.h>
+@@ -357,12 +365,24 @@ void RecorderImpl::drawPath(const Path& path)
+ void RecorderImpl::drawFocusRing(const Path& path, float outlineWidth, const Color& color, float zoomFactor)
+ {
+     appendStateChangeItemIfNecessary();
++#if USE(CHERENKOV)
++    RELEASE_ASSERT_WITH_MESSAGE(std::isfinite(outlineWidth) && outlineWidth >= 0, "Monel Cherenkov received an invalid focus-ring outline width");
++    RELEASE_ASSERT_WITH_MESSAGE(std::isfinite(zoomFactor) && zoomFactor > 0, "Monel Cherenkov received an invalid focus-ring zoom factor");
++    if (!outlineWidth)
++        outlineWidth = RenderTheme::singleton().platformFocusRingWidth() * zoomFactor;
++#endif
+     m_items.append(DrawFocusRingPath(path, outlineWidth, color, zoomFactor));
+ }
+ 
+ void RecorderImpl::drawFocusRing(const Vector<FloatRect>& rects, float outlineWidth, const Color& color, float zoomFactor)
+ {
+     appendStateChangeItemIfNecessary();
++#if USE(CHERENKOV)
++    RELEASE_ASSERT_WITH_MESSAGE(std::isfinite(outlineWidth) && outlineWidth >= 0, "Monel Cherenkov received an invalid focus-ring outline width");
++    RELEASE_ASSERT_WITH_MESSAGE(std::isfinite(zoomFactor) && zoomFactor > 0, "Monel Cherenkov received an invalid focus-ring zoom factor");
++    if (!outlineWidth)
++        outlineWidth = RenderTheme::singleton().platformFocusRingWidth() * zoomFactor;
++#endif
+     m_items.append(DrawFocusRingRects(rects, outlineWidth, color, zoomFactor));
+ }
+ 
+diff --git a/Source/WebCore/platform/graphics/filters/FilterEffect.cpp b/Source/WebCore/platform/graphics/filters/FilterEffect.cpp
+index b0d7ff121f..6c307b61ed 100644
+--- a/Source/WebCore/platform/graphics/filters/FilterEffect.cpp
++++ b/Source/WebCore/platform/graphics/filters/FilterEffect.cpp
+@@ -122,6 +122,19 @@ FloatRect FilterEffect::calculateImageRect(const Filter& filter, std::span<const
+     return filter.clipToMaxEffectRect(imageRect, primitiveSubregion);
+ }
+ 
++FilterEffectGeometryResult FilterEffect::resolveGeometry(const Filter& filter, std::span<const FloatRect> inputPrimitiveSubregions, std::span<const FloatRect> inputImageRects, const std::optional<FilterEffectGeometry>& geometry) const
++{
++    RELEASE_ASSERT(inputPrimitiveSubregions.size() == numberOfImageInputs());
++    RELEASE_ASSERT(inputImageRects.size() == numberOfImageInputs());
++    auto primitiveSubregion = calculatePrimitiveSubregion(filter, inputPrimitiveSubregions, geometry);
++    auto imageRect = calculateImageRect(filter, inputImageRects, primitiveSubregion);
++    return {
++        primitiveSubregion,
++        imageRect,
++        enclosingIntRect(filter.scaledByFilterScale(imageRect))
++    };
++}
++
+ std::unique_ptr<FilterEffectApplier> FilterEffect::createApplier(const Filter& filter) const
+ {
+     if (filter.filterRenderingModes().contains(FilterRenderingMode::Accelerated))
+diff --git a/Source/WebCore/platform/graphics/filters/FilterEffect.h b/Source/WebCore/platform/graphics/filters/FilterEffect.h
+index bfdf966a98..7a35449b7a 100644
+--- a/Source/WebCore/platform/graphics/filters/FilterEffect.h
++++ b/Source/WebCore/platform/graphics/filters/FilterEffect.h
+@@ -26,6 +26,8 @@
+ #include <WebCore/FilterEffectApplier.h>
+ #include <WebCore/FilterFunction.h>
+ #include <WebCore/FilterImageVector.h>
++#include <WebCore/FloatRect.h>
++#include <WebCore/IntRect.h>
+ #include <wtf/CheckedPtr.h>
+ 
+ namespace WTF {
+@@ -38,6 +40,12 @@ class Filter;
+ class FilterEffectGeometry;
+ class FilterResults;
+ 
++struct FilterEffectGeometryResult {
++    FloatRect primitiveSubregion;
++    FloatRect imageRect;
++    IntRect absoluteImageRect;
++};
++
+ class FilterEffect : public FilterFunction, public CanMakeThreadSafeCheckedPtr<FilterEffect> {
+     WTF_DEPRECATED_MAKE_FAST_ALLOCATED(FilterEffect);
+     WTF_OVERRIDE_DELETE_FOR_CHECKED_PTR(FilterEffect);
+@@ -55,6 +63,8 @@ public:
+     unsigned numberOfImageInputs() const { return filterType() == FilterEffect::Type::SourceGraphic ? 1 : numberOfEffectInputs(); }
+     FilterImageVector takeImageInputs(FilterImageVector& stack) const;
+ 
++    WEBCORE_EXPORT FilterEffectGeometryResult resolveGeometry(const Filter&, std::span<const FloatRect> inputPrimitiveSubregions, std::span<const FloatRect> inputImageRects, const std::optional<FilterEffectGeometry>& = std::nullopt) const;
++
+     RefPtr<FilterImage> apply(const Filter&, std::span<const Ref<FilterImage>> inputs, FilterResults&, const std::optional<FilterEffectGeometry>& = std::nullopt);
+     FilterStyle createFilterStyle(GraphicsContext&, const Filter&, const FilterStyle& input, const std::optional<FilterEffectGeometry>& = std::nullopt) const;
+ 
+diff --git a/Source/WebCore/platform/graphics/skia/GraphicsContextSkia.cpp b/Source/WebCore/platform/graphics/skia/GraphicsContextSkia.cpp
+index e4ba236631..c25f101ebd 100644
+--- a/Source/WebCore/platform/graphics/skia/GraphicsContextSkia.cpp
++++ b/Source/WebCore/platform/graphics/skia/GraphicsContextSkia.cpp
+@@ -321,7 +321,7 @@ void GraphicsContextSkia::drawLine(const FloatPoint& point1, const FloatPoint& p
+ 
+     if (strokeStyle() == StrokeStyle::DottedStroke || strokeStyle() == StrokeStyle::DashedStroke) {
+         // Figure out end points to ensure we always paint corners.
+-        cornerWidth = dashedLineCornerWidthForStrokeWidth(strokeWidth);
++        cornerWidth = dashedLineCornerWidthForStrokeWidth(strokeWidth, strokeStyle(), strokeThickness());
+         if (isVertical) {
+             fillRect(FloatRect(point1.x(), point1.y(), strokeThickness(), cornerWidth), strokeColor());
+             fillRect(FloatRect(point1.x(), point2.y() - cornerWidth, strokeThickness(), cornerWidth), strokeColor());
+@@ -330,7 +330,7 @@ void GraphicsContextSkia::drawLine(const FloatPoint& point1, const FloatPoint& p
+             fillRect(FloatRect(point2.x() - cornerWidth, point1.y(), cornerWidth, strokeThickness()), strokeColor());
+         }
+         strokeWidth -= 2 * cornerWidth;
+-        const float patternWidth = dashedLinePatternWidthForStrokeWidth(strokeWidth);
++        const float patternWidth = dashedLinePatternWidthForStrokeWidth(strokeWidth, strokeStyle(), strokeThickness());
+         // Check if corner drawing sufficiently covers the line.
+         if (strokeWidth <= patternWidth + 1)
+             return;
+diff --git a/Source/WebCore/platform/mac/UserAgentMac.mm b/Source/WebCore/platform/mac/UserAgentMac.mm
+index d08e15cf6e..a0380ec66d 100644
+--- a/Source/WebCore/platform/mac/UserAgentMac.mm
++++ b/Source/WebCore/platform/mac/UserAgentMac.mm
+@@ -34,6 +34,10 @@ namespace WebCore {
+ 
+ String standardUserAgentWithApplicationName(const String& applicationName, const String&, UserAgentType)
+ {
++#if PLATFORM(MONEL)
++    if (applicationName.isEmpty())
++        return "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.5 Safari/605.1.15"_s;
++#endif
+     String appNameSuffix = applicationName.isEmpty() ? emptyString() : makeString(' ', applicationName);
+ 
+     return makeString("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko)"_s, appNameSuffix);
+diff --git a/Source/WebCore/platform/mediastream/libwebrtc/LibWebRTCProvider.cpp b/Source/WebCore/platform/mediastream/libwebrtc/LibWebRTCProvider.cpp
+index 1670cbdabc..2868dda868 100644
+--- a/Source/WebCore/platform/mediastream/libwebrtc/LibWebRTCProvider.cpp
++++ b/Source/WebCore/platform/mediastream/libwebrtc/LibWebRTCProvider.cpp
+@@ -239,6 +239,12 @@ void LibWebRTCProvider::callOnWebRTCSignalingThread(Function<void()>&& callback)
+     threads.signalingThread->PostTask(WTF::move(callback));
+ }
+ 
++webrtc::Thread& LibWebRTCProvider::networkThread()
++{
++    PeerConnectionFactoryAndThreads& threads = staticFactoryAndThreads();
++    return *threads.networkThread;
++}
++
+ webrtc::Thread& LibWebRTCProvider::signalingThread()
+ {
+     PeerConnectionFactoryAndThreads& threads = staticFactoryAndThreads();
+diff --git a/Source/WebCore/platform/mediastream/libwebrtc/LibWebRTCProvider.h b/Source/WebCore/platform/mediastream/libwebrtc/LibWebRTCProvider.h
+index 24fac167b6..726468eab6 100644
+--- a/Source/WebCore/platform/mediastream/libwebrtc/LibWebRTCProvider.h
++++ b/Source/WebCore/platform/mediastream/libwebrtc/LibWebRTCProvider.h
+@@ -96,6 +96,7 @@ public:
+     static void callOnWebRTCNetworkThread(Function<void()>&&);
+     static void callOnWebRTCSignalingThread(Function<void()>&&);
+     static bool hasWebRTCThreads();
++    static webrtc::Thread& networkThread();
+     static webrtc::Thread& signalingThread();
+ 
+     // Used for mock testing
+diff --git a/Source/WebCore/platform/network/FormData.h b/Source/WebCore/platform/network/FormData.h
+index 8e66b2d38b..858ace1809 100644
+--- a/Source/WebCore/platform/network/FormData.h
++++ b/Source/WebCore/platform/network/FormData.h
+@@ -107,7 +107,7 @@ class FormData;
+ struct FormDataForUpload {
+ public:
+     FormDataForUpload(FormDataForUpload&&) = default;
+-    ~FormDataForUpload();
++    WEBCORE_EXPORT ~FormDataForUpload();
+ 
+     FormData& data() { return m_data.get(); }
+ private:
+@@ -216,4 +216,3 @@ inline bool operator==(const FormData& a, const FormData& b)
+ }
+ 
+ } // namespace WebCore
+-
+diff --git a/Source/WebCore/platform/network/PendingStreamState.h b/Source/WebCore/platform/network/PendingStreamState.h
+index 01f0b1e27e..7ba4283030 100644
+--- a/Source/WebCore/platform/network/PendingStreamState.h
++++ b/Source/WebCore/platform/network/PendingStreamState.h
+@@ -64,7 +64,7 @@ public:
+     WEBCORE_EXPORT void setDataAvailableHandler(Function<void()>&&);
+     WEBCORE_EXPORT void clearDataAvailableHandler();
+     using ReadResult = Expected<std::pair<size_t, bool>, int>;
+-    ReadResult readInto(std::span<uint8_t>);
++    WEBCORE_EXPORT ReadResult readInto(std::span<uint8_t>);
+     using TakeResult = Expected<std::pair<Deque<Ref<SharedBuffer>>, bool>, int>;
+     WEBCORE_EXPORT TakeResult takeAvailableChunks();
+     bool hasReadyData();
+diff --git a/Source/WebCore/platform/network/ResourceHandle.cpp b/Source/WebCore/platform/network/ResourceHandle.cpp
+index ebbc2e4ab7..e23b3b0242 100644
+--- a/Source/WebCore/platform/network/ResourceHandle.cpp
++++ b/Source/WebCore/platform/network/ResourceHandle.cpp
+@@ -309,7 +309,7 @@ void ResourceHandle::setDefersLoading(bool defers)
+     platformSetDefersLoading(defers);
+ }
+ 
+-#if USE(SOUP) || USE(CURL)
++#if USE(SOUP) || USE(CURL) || (PLATFORM(MONEL) && !PLATFORM(COCOA))
+ ResourceHandleInternal::~ResourceHandleInternal() = default;
+ 
+ ResourceHandle::~ResourceHandle()
+diff --git a/Source/WebCore/platform/network/SynchronousLoaderClient.cpp b/Source/WebCore/platform/network/SynchronousLoaderClient.cpp
+index aa3952aea1..0caa86f705 100644
+--- a/Source/WebCore/platform/network/SynchronousLoaderClient.cpp
++++ b/Source/WebCore/platform/network/SynchronousLoaderClient.cpp
+@@ -103,7 +103,7 @@ void SynchronousLoaderClient::didFail(ResourceHandle* handle, const ResourceErro
+ #endif
+ }
+ 
+-#if USE(SOUP) || USE(CURL)
++#if USE(SOUP) || USE(CURL) || (PLATFORM(MONEL) && !PLATFORM(COCOA))
+ void SynchronousLoaderClient::didReceiveAuthenticationChallenge(ResourceHandle*, const AuthenticationChallenge&)
+ {
+     ASSERT_NOT_REACHED();
+diff --git a/Source/WebCore/rendering/RenderElement.cpp b/Source/WebCore/rendering/RenderElement.cpp
+index 3d787e22a9..709bc6fffc 100644
+--- a/Source/WebCore/rendering/RenderElement.cpp
++++ b/Source/WebCore/rendering/RenderElement.cpp
+@@ -2882,4 +2882,18 @@ void RenderElement::layoutIfNeeded()
+         Style::AnchorPositionEvaluator::captureScrollSnapshots(downcast<RenderBox>(*this));
+ }
+ 
++bool RenderElement::createsGroupForStyle(const Style::ComputedStyle& style)
++{
++    return !style.opacity().isOpaque()
++        || Style::hasImageInAnyLayer(style.maskLayers())
++        || !style.maskBorderSource().isNone()
++        || !style.clipPath().isNone()
++        || !style.filter().isNone()
++        || !style.backdropFilter().isNone()
++#if HAVE(CORE_MATERIAL)
++        || style.appleVisualEffect() != AppleVisualEffect::None
++#endif
++        || style.blendMode() != BlendMode::Normal;
++}
++
+ }
+diff --git a/Source/WebCore/rendering/RenderElementStyleInlines.h b/Source/WebCore/rendering/RenderElementStyleInlines.h
+index ee3db4140f..d478bb740c 100644
+--- a/Source/WebCore/rendering/RenderElementStyleInlines.h
++++ b/Source/WebCore/rendering/RenderElementStyleInlines.h
+@@ -93,20 +93,6 @@ inline bool RenderElement::canContainFixedPositionObjects(const Style::ComputedS
+         || (isRenderBlock() && style.willChange().createsContainingBlockForOutOfFlowPositioned(isDocumentElementRenderer()));
+ }
+ 
+-inline bool RenderElement::createsGroupForStyle(const Style::ComputedStyle& style)
+-{
+-    return !style.opacity().isOpaque()
+-        || Style::hasImageInAnyLayer(style.maskLayers())
+-        || !style.maskBorderSource().isNone()
+-        || !style.clipPath().isNone()
+-        || !style.filter().isNone()
+-        || !style.backdropFilter().isNone()
+-#if HAVE(CORE_MATERIAL)
+-        || style.appleVisualEffect() != AppleVisualEffect::None
+-#endif
+-        || style.blendMode() != BlendMode::Normal;
+-}
+-
+ inline bool RenderElement::shouldApplyAnyContainment() const
+ {
+     RefPtr element = this->element();
+diff --git a/Source/WebCore/svg/graphics/SVGImage.cpp b/Source/WebCore/svg/graphics/SVGImage.cpp
+index ee59643d23..c5fef01dd2 100644
+--- a/Source/WebCore/svg/graphics/SVGImage.cpp
++++ b/Source/WebCore/svg/graphics/SVGImage.cpp
+@@ -275,6 +275,15 @@ RefPtr<NativeImage> SVGImage::nativeImage(const FloatSize& size, const Destinati
+     HostWindow* hostWindow = nullptr;
+     if (CheckedPtr svgRoot = embeddedSVGRoot())
+         hostWindow = svgRoot->hostWindow();
++#if USE(CHERENKOV)
++    if (!hostWindow) {
++        Page::forEachPage([&](Page& page) {
++            if (hostWindow || page.chrome().client().isSVGImageChromeClient())
++                return;
++            hostWindow = &page.chrome();
++        });
++    }
++#endif
+ 
+     RefPtr imageBuffer = ImageBuffer::create(size, renderingMode, RenderingPurpose::DOM, 1, colorSpace, PixelFormat::BGRA8, hostWindow);
+     if (!imageBuffer)

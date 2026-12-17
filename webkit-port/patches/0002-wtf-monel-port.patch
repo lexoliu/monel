@@ -1,0 +1,53 @@
+diff --git a/Source/WTF/wtf/Platform.h b/Source/WTF/wtf/Platform.h
+index 0c3ba74482..0c3b1d3d59 100644
+--- a/Source/WTF/wtf/Platform.h
++++ b/Source/WTF/wtf/Platform.h
+@@ -163,7 +163,7 @@
+ #endif
+ 
+ /* FIXME: This is used to "turn on a specific feature of WebKit", so should be converted to an ENABLE macro. */
+-#if PLATFORM(COCOA) || PLATFORM(GTK) || PLATFORM(WPE)
++#if PLATFORM(COCOA) || PLATFORM(MONEL) || PLATFORM(GTK) || PLATFORM(WPE)
+ #define USE_ACCESSIBILITY_CONTEXT_MENUS 1
+ #endif
+ 
+diff --git a/Source/WTF/wtf/PlatformLegacy.h b/Source/WTF/wtf/PlatformLegacy.h
+index 14f416e7aa..7f2b167cb8 100644
+--- a/Source/WTF/wtf/PlatformLegacy.h
++++ b/Source/WTF/wtf/PlatformLegacy.h
+@@ -46,6 +46,10 @@
+ /* PLATFORM(IOS_SIMULATOR) */
+ /* PLATFORM(IOS_FAMILY_SIMULATOR) */
+ /* PLATFORM(WIN) */
++#if defined(BUILDING_MONEL__)
++#define WTF_PLATFORM_MONEL 1
++#endif
++
+ #if defined(BUILDING_GTK__)
+ #define WTF_PLATFORM_GTK 1
+ #elif defined(BUILDING_HAIKU__)
+diff --git a/Source/WTF/wtf/URL.cpp b/Source/WTF/wtf/URL.cpp
+index 73ed675dbd..17063859e0 100644
+--- a/Source/WTF/wtf/URL.cpp
++++ b/Source/WTF/wtf/URL.cpp
+@@ -1252,7 +1252,7 @@ bool URL::isIPv6Address(StringView string)
+     return (count == 8 && skipState == None) || skipState == Skipped || skipState == Final;
+ }
+ 
+-#if !PLATFORM(COCOA) && !USE(SOUP)
++#if !PLATFORM(COCOA) && !USE(SOUP) && !USE(GLIB)
+ 
+ bool URL::hostIsIPAddress(StringView host)
+ {
+diff --git a/Source/WTF/wtf/glib/SocketConnection.cpp b/Source/WTF/wtf/glib/SocketConnection.cpp
+index dc3e7091b8..19cc26e4bc 100644
+--- a/Source/WTF/wtf/glib/SocketConnection.cpp
++++ b/Source/WTF/wtf/glib/SocketConnection.cpp
+@@ -64,6 +64,7 @@ SocketConnection::~SocketConnection() = default;
+ 
+ bool SocketConnection::didReceiveInvalidMessage(const CString& message)
+ {
++    UNUSED_PARAM(message);
+     RELEASE_LOG_FAULT_WITH_PAYLOAD(Process, "Received invalid message (%s), closing SocketConnection", message);
+     close();
+     m_readBuffer.shrink(0);

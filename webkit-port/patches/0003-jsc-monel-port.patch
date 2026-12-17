@@ -1,0 +1,67 @@
+diff --git a/Source/JavaScriptCore/CMakeLists.txt b/Source/JavaScriptCore/CMakeLists.txt
+index 1085aea55c..24c474fb17 100644
+--- a/Source/JavaScriptCore/CMakeLists.txt
++++ b/Source/JavaScriptCore/CMakeLists.txt
+@@ -1864,7 +1864,7 @@ endif ()
+ 
+ WEBKIT_ADD_PREFIX_HEADER(JavaScriptCore JavaScriptCorePrefix.h PREFIX_LANGUAGES CXX)
+ 
+-if (NOT "${PORT}" STREQUAL "Cocoa")
++if (NOT USE_FRAMEWORK_BUNDLES)
+     if (${JavaScriptCore_LIBRARY_TYPE} STREQUAL "SHARED")
+         WEBKIT_POPULATE_LIBRARY_VERSION(JAVASCRIPTCORE)
+         set_target_properties(JavaScriptCore PROPERTIES VERSION ${JAVASCRIPTCORE_VERSION} SOVERSION ${JAVASCRIPTCORE_VERSION_MAJOR})
+diff --git a/Source/JavaScriptCore/PlatformCocoa.cmake b/Source/JavaScriptCore/PlatformCocoa.cmake
+index f661228f37..5563b0c2c5 100644
+--- a/Source/JavaScriptCore/PlatformCocoa.cmake
++++ b/Source/JavaScriptCore/PlatformCocoa.cmake
+@@ -275,7 +275,11 @@ if (WEBKIT_SDK_IS_IOS_FAMILY)
+ 
+     make_directory("${CMAKE_LIBRARY_OUTPUT_DIRECTORY}/JavaScriptCore.framework")
+     configure_file(${JAVASCRIPTCORE_DIR}/framework.sb ${CMAKE_LIBRARY_OUTPUT_DIRECTORY}/JavaScriptCore.framework/framework.sb COPYONLY)
+-    configure_file(${JAVASCRIPTCORE_DIR}/JavaScriptCore.modulemap ${CMAKE_BINARY_DIR}/JavaScriptCore/Modules/module.modulemap COPYONLY)
++    if (JavaScriptCore_COCOA_PUBLIC_MODULEMAP)
++        configure_file(${JavaScriptCore_COCOA_PUBLIC_MODULEMAP} ${CMAKE_BINARY_DIR}/JavaScriptCore/Modules/module.modulemap COPYONLY)
++    else ()
++        configure_file(${JAVASCRIPTCORE_DIR}/JavaScriptCore.modulemap ${CMAKE_BINARY_DIR}/JavaScriptCore/Modules/module.modulemap COPYONLY)
++    endif ()
+     configure_file("${JAVASCRIPTCORE_DIR}/JavaScriptCore_Private.modulemap" ${CMAKE_BINARY_DIR}/JavaScriptCore/Modules/module.private.modulemap COPYONLY)
+ endif ()
+ 
+@@ -335,12 +339,17 @@ list(APPEND JavaScriptCore_PRIVATE_FRAMEWORK_HEADERS
+ # finds JavaScriptCore / JavaScriptCore_Private as modules via -F. Otherwise
+ # <JavaScriptCore/*.h> is parsed textually and collides with other importers.
+ set(_jsc_modules_dir "${CMAKE_LIBRARY_OUTPUT_DIRECTORY}/JavaScriptCore.framework/${WEBKIT_FRAMEWORK_VERSION_PATH}Modules")
++if (JavaScriptCore_COCOA_PUBLIC_MODULEMAP)
++    set(_jsc_public_modulemap "${JavaScriptCore_COCOA_PUBLIC_MODULEMAP}")
++else ()
++    set(_jsc_public_modulemap "${JAVASCRIPTCORE_DIR}/JavaScriptCore.modulemap")
++endif ()
+ add_custom_command(
+     OUTPUT "${_jsc_modules_dir}/module.modulemap"
+     COMMAND ${CMAKE_COMMAND} -E make_directory "${_jsc_modules_dir}"
+     COMMAND ${CMAKE_COMMAND} -E copy_if_different
+-        "${JAVASCRIPTCORE_DIR}/JavaScriptCore.modulemap" "${_jsc_modules_dir}/module.modulemap"
+-    MAIN_DEPENDENCY "${JAVASCRIPTCORE_DIR}/JavaScriptCore.modulemap"
++        "${_jsc_public_modulemap}" "${_jsc_modules_dir}/module.modulemap"
++    MAIN_DEPENDENCY "${_jsc_public_modulemap}"
+     VERBATIM)
+ add_custom_command(
+     OUTPUT "${_jsc_modules_dir}/module.private.modulemap"
+diff --git a/Source/JavaScriptCore/runtime/Options.cpp b/Source/JavaScriptCore/runtime/Options.cpp
+index 120c0a6d42..d7170c25ce 100644
+--- a/Source/JavaScriptCore/runtime/Options.cpp
++++ b/Source/JavaScriptCore/runtime/Options.cpp
+@@ -660,9 +660,9 @@ static void overrideDefaults()
+     Options::useMachForExceptions() = false;
+ #endif
+ 
+-#if ASAN_ENABLED
+-    // This is a heuristic because ASAN builds are memory hogs in terms of stack frame usage.
+-    // So, we need a much larger ReservedZoneSize to allow stack overflow handlers to execute.
++#if ASAN_ENABLED || ASSERT_ENABLED
++    // This is a heuristic because ASan and assertion builds use substantially larger stack frames.
++    // Keep a larger reserved zone so parser scope destruction and stack overflow handlers can execute.
+     Options::reservedZoneSize() = 3 * Options::reservedZoneSize();
+ #endif
+ 
