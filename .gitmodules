@@ -1,6 +1,6 @@
 [submodule "WebKit"]
 	path = WebKit
-	url = https://github.com/lexoliu/WebKit.git
+	url = https://github.com/WebKit/WebKit.git
 [submodule "third_party/hstspreload"]
 	path = third_party/hstspreload
 	url = https://github.com/sethmlarson/hstspreload.git

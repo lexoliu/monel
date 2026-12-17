@@ -40,9 +40,8 @@ const PARTIAL_REPAINT_HTML: &str = include_str!("../partial-repaint.html");
 const TILED_BACKGROUND_HTML: &str = include_str!("../tiled-background.html");
 const OVERLAY_REPAINT_HTML: &str = include_str!("../overlay-repaint.html");
 const OVERLAY_REPAINT_JS: &str = include_str!("../overlay-repaint.js");
-const PARSER_STACK_OVERFLOW_HTML: &str = include_str!(
-    "../../WebKit/LayoutTests/http/tests/workers/parser-stack-overflow-does-not-crash.html"
-);
+const PARSER_STACK_OVERFLOW_HTML: &str =
+    include_str!("../parser-stack-overflow-does-not-crash.html");
 const ORIENTATION_IMAGES: [&[u8]; 8] = [
     include_bytes!("../../WebKit/LayoutTests/fast/images/resources/exif-orientation-1-ul.jpg"),
     include_bytes!("../../WebKit/LayoutTests/fast/images/resources/exif-orientation-2-ur.jpg"),
