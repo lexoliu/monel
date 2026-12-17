@@ -293,7 +293,8 @@ enum RenderCommand {
         image_id: u64,
         width: u32,
         height: u32,
-        rgba_bytes: Vec<u8>,
+        pixel_bytes: Vec<u8>,
+        texture_format: wgpu::TextureFormat,
         color_space: ImageColorSpace,
         premultiplied: bool,
         replace: bool,
@@ -308,6 +309,11 @@ enum RenderCommand {
     SetCachedImageLimitsForTest {
         max_entries: usize,
         max_bytes: usize,
+    },
+    #[cfg(test)]
+    GetCachedImageBackingForTest {
+        image_id: u64,
+        reply: mpsc::Sender<Option<(bool, Option<wgpu::TextureFormat>)>>,
     },
     UnregisterExternalTarget {
         raw_handle: usize,
@@ -920,21 +926,33 @@ impl RenderRuntime {
                 bytes.len()
             )));
         }
-        let effective_premultiplied = match format {
-            PixelFormat::Rgba8 => premultiplied,
-            PixelFormat::Rgba8Unpremultiplied => false,
+        let is_video_slot = (image_id & VIDEO_IMAGE_ID_MASK) != 0;
+        let direct_gpu_video = replace
+            && is_video_slot
+            && premultiplied
+            && matches!(color_space, ColorSpace::Srgb)
+            && matches!(format, PixelFormat::Rgba8 | PixelFormat::Bgra8);
+        let (effective_premultiplied, texture_format) = match format {
+            PixelFormat::Rgba8 => (premultiplied, wgpu::TextureFormat::Rgba8Unorm),
+            PixelFormat::Rgba8Unpremultiplied => (false, wgpu::TextureFormat::Rgba8Unorm),
             PixelFormat::Bgra8 => {
-                for px in bytes.as_chunks_mut::<4>().0 {
-                    px.swap(0, 2);
+                if direct_gpu_video {
+                    // Keep native BGRA8 layout for streaming video slots and upload straight
+                    // to a Bgra8Unorm GPU texture to avoid per-frame CPU pixel swizzling.
+                    (true, wgpu::TextureFormat::Bgra8Unorm)
+                } else {
+                    for px in bytes.as_chunks_mut::<4>().0 {
+                        px.swap(0, 2);
+                    }
+                    (premultiplied, wgpu::TextureFormat::Rgba8Unorm)
                 }
-                premultiplied
             }
             PixelFormat::Bgrx8 => {
                 for px in bytes.as_chunks_mut::<4>().0 {
                     px.swap(0, 2);
                     px[3] = 255;
                 }
-                true
+                (true, wgpu::TextureFormat::Rgba8Unorm)
             }
             PixelFormat::Rgb10 | PixelFormat::Rgb10A8 | PixelFormat::Rgba16F => return Ok(false),
         };
@@ -945,7 +963,8 @@ impl RenderRuntime {
             image_id,
             width,
             height,
-            rgba_bytes: bytes,
+            pixel_bytes: bytes,
+            texture_format,
             color_space: image_color_space,
             premultiplied: effective_premultiplied,
             replace,
@@ -967,6 +986,20 @@ impl RenderRuntime {
             max_entries,
             max_bytes,
         });
+    }
+
+    #[cfg(test)]
+    fn cached_image_backing_for_test(
+        &self,
+        image_id: u64,
+    ) -> Option<(bool, Option<wgpu::TextureFormat>)> {
+        let (reply_tx, reply_rx) = mpsc::channel();
+        self.send_command(RenderCommand::GetCachedImageBackingForTest {
+            image_id,
+            reply: reply_tx,
+        })
+        .ok()?;
+        reply_rx.recv().ok()?
     }
 
     /// Allocates a persistent GPU `PageTexture` for Remote 2D Canvas `canvas_id`
@@ -2432,87 +2465,9 @@ impl CachedImageCache {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn insert(
-        &mut self,
-        engine: &Engine<Gpu>,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        blitter: &ExternalImageBlitter,
-        image_id: u64,
-        width: u32,
-        height: u32,
-        rgba_bytes: Vec<u8>,
-        color_space: ImageColorSpace,
-        premultiplied: bool,
-        replace: bool,
-    ) -> Result<bool, RenderRuntimeError> {
-        if !replace && self.entries.contains_key(&image_id) {
-            self.touch(image_id);
-            return Ok(true);
-        }
-        let limits = engine.image_limits();
-        if width == 0 || height == 0 {
-            if replace {
-                self.remove(image_id);
-            }
-            return Ok(false);
-        }
-        let byte_len = rgba_bytes.len();
-        if width > limits.max_dimension
-            || height > limits.max_dimension
-            || byte_len > CACHED_IMAGE_MAX_SINGLE_BYTES
-        {
-            if replace {
-                self.remove(image_id);
-            }
-            self.record_evicted(image_id);
-            return Ok(false);
-        }
-        let eligible_for_blit = premultiplied
-            && matches!(color_space, ImageColorSpace::Srgb)
-            && byte_len == (width as usize) * (height as usize) * 4;
-        if replace
-            && let Some(existing) = self.entries.get_mut(&image_id)
-            && existing
-                .blit
-                .as_ref()
-                .is_some_and(|b| eligible_for_blit && b.width == width && b.height == height)
-        {
-            if let Some(blit) = &existing.blit {
-                blit.update_pixels(queue, &rgba_bytes);
-            }
-            let mut data = ImageData::<CherenkovRgba8>::new(width, height, rgba_bytes)?;
-            data.color_space = color_space;
-            data.premultiplied = premultiplied;
-            let Ok(image) = engine.image(data) else {
-                self.remove(image_id);
-                return Ok(false);
-            };
-            existing.backing = CachedImageBacking::CpuImage(image);
-            self.clear_evicted(image_id);
-            self.touch(image_id);
-            return Ok(true);
-        }
-        if replace {
-            self.remove(image_id);
-        }
-        let blit = if eligible_for_blit {
-            Some(blitter.create_cached_blit_resource(device, queue, width, height, &rgba_bytes))
-        } else {
-            None
-        };
-        let mut data = ImageData::<CherenkovRgba8>::new(width, height, rgba_bytes)?;
-        data.color_space = color_space;
-        data.premultiplied = premultiplied;
-        let Ok(image) = engine.image(data) else {
-            if let Ok(mut guard) = self.shared_ids.lock() {
-                guard.remove(&image_id);
-            }
-            return Ok(false);
-        };
+    fn evict_for_budget(&mut self, incoming_bytes: usize) {
         while self.entries.len() >= self.max_entries
-            || (self.total_bytes + byte_len > self.max_bytes && !self.order.is_empty())
+            || (self.total_bytes + incoming_bytes > self.max_bytes && !self.order.is_empty())
         {
             if let Some(evicted_id) = self.pop_lru_eviction_candidate()
                 && let Some(evicted) = self.entries.remove(&evicted_id)
@@ -2526,6 +2481,208 @@ impl CachedImageCache {
                 break;
             }
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn insert_video_gpu_texture(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        blitter: &ExternalImageBlitter,
+        image_id: u64,
+        width: u32,
+        height: u32,
+        pixel_bytes: &[u8],
+        texture_format: wgpu::TextureFormat,
+    ) {
+        if let Some(existing) = self.entries.get_mut(&image_id)
+            && existing.blit.as_ref().is_some_and(|b| {
+                b.width == width && b.height == height && b.texture.format() == texture_format
+            })
+        {
+            let (texture, source_kind) = {
+                let blit = existing.blit.as_ref().expect("checked blit present");
+                blit.update_pixels(queue, pixel_bytes);
+                (blit.texture.clone(), blit.source_kind)
+            };
+            existing.backing = CachedImageBacking::GpuTexture {
+                texture,
+                source_kind,
+            };
+            self.clear_evicted(image_id);
+            self.touch(image_id);
+            return;
+        }
+        self.remove(image_id);
+        let byte_len = pixel_bytes.len();
+        let blit = blitter.create_cached_blit_resource(
+            device,
+            queue,
+            width,
+            height,
+            texture_format,
+            pixel_bytes,
+        );
+        let backing = CachedImageBacking::GpuTexture {
+            texture: blit.texture.clone(),
+            source_kind: blit.source_kind,
+        };
+        self.evict_for_budget(byte_len);
+        self.clear_evicted(image_id);
+        self.entries.insert(
+            image_id,
+            CachedImageEntry {
+                backing,
+                bytes: byte_len,
+                blit: Some(blit),
+                pinned: false,
+            },
+        );
+        self.order.push_back(image_id);
+        self.total_bytes += byte_len;
+        if let Ok(mut guard) = self.shared_ids.lock() {
+            guard.insert(image_id);
+        }
+    }
+
+    fn has_matching_blit(
+        &self,
+        image_id: u64,
+        width: u32,
+        height: u32,
+        texture_format: wgpu::TextureFormat,
+    ) -> bool {
+        self.entries.get(&image_id).is_some_and(|existing| {
+            existing.blit.as_ref().is_some_and(|b| {
+                b.width == width && b.height == height && b.texture.format() == texture_format
+            })
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn try_replace_cpu_in_place(
+        &mut self,
+        engine: &Engine<Gpu>,
+        queue: &wgpu::Queue,
+        image_id: u64,
+        width: u32,
+        height: u32,
+        pixel_bytes: Vec<u8>,
+        color_space: ImageColorSpace,
+        premultiplied: bool,
+    ) -> Result<bool, RenderRuntimeError> {
+        let existing = self.entries.get_mut(&image_id).expect("checked entry");
+        existing
+            .blit
+            .as_ref()
+            .expect("checked blit")
+            .update_pixels(queue, &pixel_bytes);
+        let mut data = ImageData::<CherenkovRgba8>::new(width, height, pixel_bytes)?;
+        data.color_space = color_space;
+        data.premultiplied = premultiplied;
+        let Ok(image) = engine.image(data) else {
+            self.remove(image_id);
+            return Ok(false);
+        };
+        existing.backing = CachedImageBacking::CpuImage(image);
+        self.clear_evicted(image_id);
+        self.touch(image_id);
+        Ok(true)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn insert(
+        &mut self,
+        engine: &Engine<Gpu>,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        blitter: &ExternalImageBlitter,
+        image_id: u64,
+        width: u32,
+        height: u32,
+        pixel_bytes: Vec<u8>,
+        texture_format: wgpu::TextureFormat,
+        color_space: ImageColorSpace,
+        premultiplied: bool,
+        replace: bool,
+    ) -> Result<bool, RenderRuntimeError> {
+        if !replace && self.entries.contains_key(&image_id) {
+            self.touch(image_id);
+            return Ok(true);
+        }
+        let limits = engine.image_limits();
+        let byte_len = pixel_bytes.len();
+        if width == 0 || height == 0 {
+            if replace {
+                self.remove(image_id);
+            }
+            return Ok(false);
+        }
+        if width > limits.max_dimension
+            || height > limits.max_dimension
+            || byte_len > CACHED_IMAGE_MAX_SINGLE_BYTES
+        {
+            if replace {
+                self.remove(image_id);
+            }
+            self.record_evicted(image_id);
+            return Ok(false);
+        }
+        let eligible_for_blit = premultiplied
+            && matches!(color_space, ImageColorSpace::Srgb)
+            && byte_len == (width as usize) * (height as usize) * 4;
+        if replace && eligible_for_blit {
+            if (image_id & VIDEO_IMAGE_ID_MASK) != 0 {
+                self.insert_video_gpu_texture(
+                    device,
+                    queue,
+                    blitter,
+                    image_id,
+                    width,
+                    height,
+                    &pixel_bytes,
+                    texture_format,
+                );
+                return Ok(true);
+            }
+            if self.has_matching_blit(image_id, width, height, texture_format) {
+                return self.try_replace_cpu_in_place(
+                    engine,
+                    queue,
+                    image_id,
+                    width,
+                    height,
+                    pixel_bytes,
+                    color_space,
+                    premultiplied,
+                );
+            }
+        }
+        if replace {
+            self.remove(image_id);
+        }
+        let blit = if eligible_for_blit {
+            Some(blitter.create_cached_blit_resource(
+                device,
+                queue,
+                width,
+                height,
+                texture_format,
+                &pixel_bytes,
+            ))
+        } else {
+            None
+        };
+        let mut data = ImageData::<CherenkovRgba8>::new(width, height, pixel_bytes)?;
+        data.color_space = color_space;
+        data.premultiplied = premultiplied;
+        let Ok(image) = engine.image(data) else {
+            if let Ok(mut guard) = self.shared_ids.lock() {
+                guard.remove(&image_id);
+            }
+            return Ok(false);
+        };
+        self.evict_for_budget(byte_len);
         self.clear_evicted(image_id);
         self.entries.insert(
             image_id,
@@ -3267,7 +3424,8 @@ impl RenderWorker {
                     image_id,
                     width,
                     height,
-                    rgba_bytes,
+                    pixel_bytes,
+                    texture_format,
                     color_space,
                     premultiplied,
                     replace,
@@ -3280,7 +3438,8 @@ impl RenderWorker {
                         image_id,
                         width,
                         height,
-                        rgba_bytes,
+                        pixel_bytes,
+                        texture_format,
                         color_space,
                         premultiplied,
                         replace,
@@ -3304,6 +3463,15 @@ impl RenderWorker {
                     max_bytes,
                 } => {
                     self.cached_images.set_limits(max_entries, max_bytes);
+                }
+                #[cfg(test)]
+                RenderCommand::GetCachedImageBackingForTest { image_id, reply } => {
+                    let info = self.cached_images.entries.get(&image_id).map(|entry| {
+                        let is_gpu = matches!(entry.backing, CachedImageBacking::GpuTexture { .. });
+                        let fmt = entry.blit.as_ref().map(|b| b.texture.format());
+                        (is_gpu, fmt)
+                    });
+                    let _ = reply.send(info);
                 }
                 RenderCommand::UnregisterExternalTarget { raw_handle } => {
                     self.external_blitter.evict_raw_handle(raw_handle);
@@ -16378,7 +16546,8 @@ impl ExternalImageBlitter {
         queue: &wgpu::Queue,
         width: u32,
         height: u32,
-        rgba_bytes: &[u8],
+        format: wgpu::TextureFormat,
+        pixel_bytes: &[u8],
     ) -> CachedImageBlit {
         let texture = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("Monel cached image blit texture"),
@@ -16390,13 +16559,13 @@ impl ExternalImageBlitter {
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba8Unorm,
+            format,
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
             texture_binding_view_dimension: None,
         });
         let blit = self.create_blit_resource_for_texture(device, texture, SOURCE_KIND_PREMUL_SRGB);
-        blit.update_pixels(queue, rgba_bytes);
+        blit.update_pixels(queue, pixel_bytes);
         blit
     }
 
@@ -24297,6 +24466,137 @@ mod tests {
             "expected blue after resize replace, got {:?}",
             &px3[0..4]
         );
+    }
+
+    fn mixed_16x16_cached_image_scene(image_id: u64) -> crate::scene::SceneSubmission {
+        use crate::scene::{CachedImageDraw, Transform2d};
+
+        let mut scene = CherenkovScene::new(PageExtent::new(16.0, 16.0).expect("extent"));
+        scene.set_fill_color(Rgba8 {
+            red: 16,
+            green: 16,
+            blue: 16,
+            alpha: 255,
+        });
+        scene.fill_rect(Rect::new(0.0, 0.0, 16.0, 16.0));
+        scene.draw_cached_image(CachedImageDraw {
+            image_id,
+            destination: Rect::new(0.0, 0.0, 16.0, 16.0),
+            image_transform: Transform2d::IDENTITY,
+            interpolation_quality: 1,
+            composite_operator: 2,
+            blend_mode: 1,
+            is_opaque: true,
+        });
+        scene.finish_submission()
+    }
+
+    #[test]
+    fn video_slot_bgra_uses_direct_gpu_texture_while_static_image_keeps_cpu_backing() {
+        use std::sync::Arc;
+
+        use super::{
+            RetainedLayerCommit, RetainedLayerContent, RetainedLayerOp, RetainedLayerProps,
+            VIDEO_IMAGE_ID_MASK,
+        };
+        use crate::scene::InterpolationQuality;
+
+        let runtime = RenderRuntime::new().expect("create real Cherenkov RenderRuntime");
+        let video_id = VIDEO_IMAGE_ID_MASK | 0x2A;
+        let static_id = 0x2A_u64;
+        let upload = |id: u64, dim: u32, bgra: [u8; 4]| {
+            assert!(
+                runtime
+                    .replace_cached_image_owned(
+                        id,
+                        dim,
+                        dim,
+                        bgra.repeat((dim * dim) as usize),
+                        PixelFormat::Bgra8,
+                        ColorSpace::Srgb,
+                        true,
+                    )
+                    .expect("upload BGRA8 cached image")
+            );
+        };
+
+        upload(video_id, 16, [0, 0, 255, 255]); // BGRA red
+        assert_eq!(
+            runtime.cached_image_backing_for_test(video_id),
+            Some((true, Some(wgpu::TextureFormat::Bgra8Unorm))),
+        );
+        upload(static_id, 8, [0, 255, 0, 255]);
+        assert_eq!(
+            runtime.cached_image_backing_for_test(static_id),
+            Some((false, Some(wgpu::TextureFormat::Rgba8Unorm))),
+        );
+
+        let size = RenderSize {
+            width: NonZeroU32::new(16).expect("nonzero width"),
+            height: NonZeroU32::new(16).expect("nonzero height"),
+        };
+        let target = PageTexture::new(runtime.device(), size, Some("video_bgra_retained_test"));
+        let commit = RetainedLayerCommit {
+            viewport_width: 16,
+            viewport_height: 16,
+            scale: 1.0,
+            root_layers: vec![1],
+            mutations: vec![
+                RetainedLayerOp::Create {
+                    layer_id: 1,
+                    parent_id: None,
+                    properties: RetainedLayerProps {
+                        bounds: Rect::new(0.0, 0.0, 16.0, 16.0),
+                        ..RetainedLayerProps::default()
+                    },
+                },
+                RetainedLayerOp::UpdateContent {
+                    layer_id: 1,
+                    content: RetainedLayerContent::ExternalSlot {
+                        image_id: video_id,
+                        src_size: [16, 16],
+                        sampling: InterpolationQuality::Linear,
+                    },
+                },
+            ],
+        };
+        runtime
+            .apply_retained_layer_commit(&commit)
+            .expect("apply retained video commit");
+
+        upload(video_id, 16, [255, 0, 0, 255]); // in-place BGRA blue
+        assert_eq!(
+            runtime.cached_image_backing_for_test(video_id),
+            Some((true, Some(wgpu::TextureFormat::Bgra8Unorm))),
+        );
+        runtime
+            .render_retained_layers(&target, PixelFormat::Rgba8, ColorSpace::Srgb, 1.0)
+            .expect("render direct retained BGRA8 video");
+        let direct_px = readback_rgba8(runtime.device(), runtime.queue(), &target);
+        assert!(direct_px[2] > 230 && direct_px[0] < 20 && direct_px[1] < 20);
+
+        runtime.set_force_cherenkov_retained_for_test(true);
+        let mixed_commit = RetainedLayerCommit {
+            viewport_width: 16,
+            viewport_height: 16,
+            scale: 1.0,
+            root_layers: vec![1],
+            mutations: vec![RetainedLayerOp::UpdateContent {
+                layer_id: 1,
+                content: RetainedLayerContent::Picture {
+                    submission: Arc::new(mixed_16x16_cached_image_scene(video_id)),
+                    content_size: [16, 16],
+                },
+            }],
+        };
+        runtime
+            .apply_retained_layer_commit(&mixed_commit)
+            .expect("apply mixed retained commit");
+        runtime
+            .render_retained_layers(&target, PixelFormat::Rgba8, ColorSpace::Srgb, 1.0)
+            .expect("render forced-Cherenkov BGRA8 video");
+        let fallback_px = readback_rgba8(runtime.device(), runtime.queue(), &target);
+        assert!(fallback_px[2] > 230 && fallback_px[0] < 20 && fallback_px[1] < 20);
     }
 
     fn build_split_cached_image_scene(
