@@ -17,8 +17,40 @@ env:
   CMAKE_CXX_COMPILER: clang++
 
 jobs:
+  # Which crates this change can reach, from the shared affected-crates
+  # tool's report. Pull requests diff against their base branch and pushes
+  # against their `before` sha; an empty base selects the whole workspace.
+  # A path no rule in .github/affected-rules.toml names selects the whole
+  # workspace; prose selects nothing. Compile narrowing happens through
+  # `-p` package args because the tests run under `cargo test`, not
+  # nextest; `groups` carries each rules-file lane's verdict.
+  scope:
+    name: Affected scope
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      packages: ${{ steps.scope.outputs.packages }}
+      package-args: ${{ steps.scope.outputs.package-args }}
+      groups: ${{ steps.scope.outputs.groups }}
+    steps:
+      # The tool diffs from the merge-base with the base revision, which
+      # needs the history rather than a shallow clone.
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+      - id: scope
+        uses: lexoliu/affected-crates@v0.0.2
+        with:
+          base: ${{ github.event_name == 'pull_request' && format('origin/{0}', github.base_ref) || (github.event_name == 'push' && github.event.before != '0000000000000000000000000000000000000000') && github.event.before || '' }}
+          rules: .github/affected-rules.toml
+          locked: "true"
+
   rust:
     name: Rust workspace (${{ matrix.os }})
+    needs: scope
+    # No job-level gate: the check names are required, so each matrix leg
+    # must report; the steps gate on a non-empty scope instead.
     strategy:
       fail-fast: false
       matrix:
@@ -34,6 +66,7 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Check out the HSTS preload list
+        if: needs.scope.outputs.packages != ''
         run: git submodule update --init --depth 1 third_party/hstspreload
 
       # monel-acceptance embeds 8 EXIF orientation fixtures from the pinned
@@ -42,6 +75,7 @@ jobs:
       # Sparse-checkout only those files so PR CI avoids fetching hundreds of
       # thousands of unrelated WebKit blobs.
       - name: Check out the upstream WebKit submodule (fixtures and patch targets)
+        if: needs.scope.outputs.packages != ''
         run: |
           webkit_sha=$(git rev-parse HEAD:WebKit)
           webkit_url=$(git config -f .gitmodules submodule.WebKit.url)
@@ -62,27 +96,30 @@ jobs:
           git -C WebKit checkout -q FETCH_HEAD
 
       - name: Verify upstream WebKit patches apply cleanly
+        if: needs.scope.outputs.packages != ''
         run: tools/prepare-webkit.sh --check
 
       - name: Install Rust
+        if: needs.scope.outputs.packages != ''
         uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy, rustfmt
 
       - name: Set up stow
+        if: needs.scope.outputs.packages != ''
         uses: water-rs/stow@main
         with:
           workspaces: .
 
       - name: Install macOS contract-check tools
-        if: matrix.platform == 'macos'
+        if: matrix.platform == 'macos' && needs.scope.outputs.packages != ''
         run: |
           if ! command -v jq >/dev/null 2>&1 || ! command -v rg >/dev/null 2>&1; then
             brew install jq ripgrep
           fi
 
       - name: Install Linux contract-check and system dependencies
-        if: matrix.platform == 'linux'
+        if: matrix.platform == 'linux' && needs.scope.outputs.packages != ''
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
@@ -112,35 +149,44 @@ jobs:
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
 
       - name: Check formatting
+        if: needs.scope.outputs.packages != ''
         run: tools/format.sh --check
 
       - name: Verify the architecture contract and embedder binary audit
+        if: needs.scope.outputs.packages != ''
         run: tools/verify-architecture.sh
 
+      # The whole workspace on a workspace scope, the affected `-p` list
+      # otherwise.
       - name: Test (macOS full workspace)
-        if: matrix.platform == 'macos'
-        run: cargo test --workspace --all-targets
-
-      - name: Test (Linux non-GPU crates)
-        if: matrix.platform == 'linux'
+        if: matrix.platform == 'macos' && needs.scope.outputs.packages != ''
+        env:
+          PACKAGES: ${{ needs.scope.outputs.packages }}
+          PACKAGE_ARGS: ${{ needs.scope.outputs.package-args }}
         run: |
-          cargo test \
-            -p monel \
-            -p monel-browser \
-            -p monel-browser-app \
-            -p monel-ipc \
-            -p monel-sandbox \
-            -p monel-waterui \
-            -p monel-network \
-            -p monel-platform \
-            -p monel-process \
-            -p monel-frame \
-            -p monel-ui-process \
-            -p monel-linux \
-            -p monel-acceptance
+          if [ "$PACKAGES" = "workspace" ]; then
+            cargo test --workspace --all-targets
+          else
+            # shellcheck disable=SC2086 # the args are a list of -p flags.
+            cargo test $PACKAGE_ARGS --all-targets
+          fi
+
+      # The linux-tests lane's own `-p` list: on a workspace scope it is
+      # the same thirteen packages as the hand-written list it replaces.
+      - name: Test (Linux non-GPU crates)
+        if: >-
+          matrix.platform == 'linux' && needs.scope.outputs.packages != ''
+          && fromJSON(needs.scope.outputs.groups)['linux-tests'].hit
+        env:
+          LINUX_ARGS: ${{ fromJSON(needs.scope.outputs.groups)['linux-tests'].package_args }}
+        run: |
+          # shellcheck disable=SC2086 # the args are a list of -p flags.
+          cargo test $LINUX_ARGS
 
   lint:
     name: Rust lint (${{ matrix.os }})
+    needs: scope
+    if: needs.scope.outputs.packages != ''
     strategy:
       fail-fast: false
       matrix:
@@ -203,4 +249,13 @@ jobs:
             libva-dev
 
       - name: Lint
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        env:
+          PACKAGES: ${{ needs.scope.outputs.packages }}
+          PACKAGE_ARGS: ${{ needs.scope.outputs.package-args }}
+        run: |
+          if [ "$PACKAGES" = "workspace" ]; then
+            cargo clippy --workspace --all-targets -- -D warnings
+          else
+            # shellcheck disable=SC2086 # the args are a list of -p flags.
+            cargo clippy $PACKAGE_ARGS --all-targets -- -D warnings
+          fi

@@ -1,0 +1,66 @@
+# Determinator rules for the CI scope job (ci.yml `scope`), read by the
+# shared lexoliu/affected-crates tool.
+#
+# A changed file under a package's directory already belongs to that
+# package (the determinator's ancestor matching), so these rules only map
+# what lies outside every package. The root `monel` package's directory
+# is the repository root, so a top-level path no rule names resolves only
+# to it by directory and the tool reports it as unmatched, which selects
+# the whole workspace: an unlisted path widens the run rather than
+# narrowing it.
+
+# The lockfile, workspace manifest, toolchain, cargo configuration and the
+# submodule pins can change every build a job runs, as can this file and
+# the workflow that reads it. They would all widen anyway; the explicit
+# list documents why.
+[[path-rule]]
+globs = [
+    "Cargo.lock",
+    "Cargo.toml",
+    "rust-toolchain.toml",
+    ".cargo/**",
+    ".gitmodules",
+    ".github/workflows/ci.yml",
+    ".github/affected-rules.toml",
+]
+mark-changed = "all"
+
+# Prose, repository metadata and the other workflows do not alter Rust
+# compilation, so they select nothing. The `*.md` glob is deliberately
+# not `**/`: a markdown file inside a package is owned by that package,
+# because `include_str!` and `#![doc]` may compile it into a crate.
+[[path-rule]]
+globs = [
+    "*.md",
+    "docs/**",
+    "LICENSE*",
+    ".gitignore",
+    ".github/workflows/dep-check.yml",
+    ".github/workflows/nightly-standards.yml",
+    ".github/workflows/release.yml",
+]
+mark-changed = []
+
+# `[[group]]` lanes read by ci.yml's consumers: each downstream step reads
+# its own lane's `hit`.
+
+# The Linux leg cannot run the GPU and platform-specific crates, so its
+# test step covers exactly these packages; a change anywhere else still
+# runs fmt, lint and the contract checks, but no Linux tests.
+[[group]]
+name = "linux-tests"
+packages = [
+    "monel",
+    "monel-browser",
+    "monel-browser-app",
+    "monel-ipc",
+    "monel-sandbox",
+    "monel-waterui",
+    "monel-network",
+    "monel-platform",
+    "monel-process",
+    "monel-frame",
+    "monel-ui-process",
+    "monel-linux",
+    "monel-acceptance",
+]
