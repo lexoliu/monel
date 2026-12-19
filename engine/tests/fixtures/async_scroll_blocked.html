@@ -1,0 +1,46 @@
+<!doctype html>
+<html>
+<head><meta charset="utf-8"><style>
+  html, body { margin: 0; padding: 0; background: #ffffff; }
+  /* Nested scroller: wheel input over it must scroll this box, never the root. */
+  #nested { width: 100%; height: 200px; overflow: auto; background: #fbbf24; }
+  #nested .inner { height: 2000px; background: repeating-linear-gradient(#fde68a 0px, #fde68a 40px, #fbbf24 40px, #fbbf24 80px); }
+  /* Non-passive wheel listener that cancels the event: nothing may scroll. */
+  #block { width: 100%; height: 200px; background: #a855f7; color: #ffffff; font: 20px sans-serif; padding: 12px; box-sizing: border-box; }
+  .band { width: 100%; height: 250px; font: 20px sans-serif; color: #ffffff; padding: 12px; box-sizing: border-box; }
+  .b0 { background: #ef4444; }
+  .b1 { background: #3b82f6; }
+  .b2 { background: #22c55e; }
+</style></head>
+<body>
+  <div id="nested"><div class="inner">nested inner content</div></div>
+  <div id="block">preventDefault zone</div>
+  <script>
+    // Non-passive wheel listener: records that the event was dispatched and
+    // cancelable, then cancels it so nothing may scroll.
+    window.__wheelsSeen = 0;
+    window.__wheelCancelable = false;
+    document.getElementById('block').addEventListener('wheel', function (event) {
+      window.__wheelsSeen += 1;
+      window.__wheelCancelable = event.cancelable;
+      event.preventDefault();
+    });
+  </script>
+  <div class="band b0">band 0 red</div>
+  <div class="band b1">band 1 blue</div>
+  <div class="band b2">band 2 green</div>
+  <div class="band b0">band 3 red</div>
+  <div class="band b1">band 4 blue</div>
+  <div class="band b2">band 5 green</div>
+  <div class="band b0">band 6 red</div>
+  <div class="band b1">band 7 blue</div>
+  <div class="band b2">band 8 green</div>
+  <div class="band b0">band 9 red</div>
+  <div class="band b1">band 10 blue</div>
+  <div class="band b2">band 11 green</div>
+  <div class="band b0">band 12 red</div>
+  <div class="band b1">band 13 blue</div>
+  <div class="band b2">band 14 green</div>
+  <div class="band b0">band 15 red</div>
+</body>
+</html>

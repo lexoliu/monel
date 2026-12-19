@@ -10,7 +10,7 @@ use monel_ipc::{
     LayerAnimationKeyframe, LayerAnimationValue, LayerContentKind, LayerMutation, LayerProperties,
     LayerTimingFunction, MAX_ANIMATIONS_PER_LAYER, MAX_CANVAS_2D_DIM, MAX_CANVASES_PER_PAGE,
     MAX_KEYFRAMES_PER_ANIMATION, MAX_LAYER_BLUR_SIGMA, MAX_LAYERS_PER_PAGE, PROTOCOL_VERSION,
-    ProtocolSession, RectF64, SessionError, Transform2d, VIDEO_IMAGE_ID_BASE, Validate,
+    ProtocolSession, RectF64, ScrollRoot, SessionError, Transform2d, VIDEO_IMAGE_ID_BASE, Validate,
     ValidationError, canvas_2d_image_id, encode_packed_draw_ops, read_frame,
     validate_layer_tree_acyclic, validate_packed_draw_ops, write_frame,
 };
@@ -216,6 +216,9 @@ fn retained_layer_tree_message_roundtrip_all_mutations_and_content_kinds() {
         viewport_width: 1280,
         viewport_height: 720,
         scale: 2.0,
+        wheel_ack: 0,
+        processed_seq: 0,
+        scroll_root: None,
         root_layers: vec![1],
         mutations: vec![
             LayerMutation::Create {
@@ -694,6 +697,9 @@ fn protocol_session_enforces_retained_layer_tree_atomicity_and_references() {
             viewport_width: 1280,
             viewport_height: 720,
             scale: 2.0,
+            wheel_ack: 0,
+            processed_seq: 0,
+            scroll_root: None,
             root_layers: vec![1],
             mutations: vec![
                 LayerMutation::Create {
@@ -735,6 +741,9 @@ fn protocol_session_enforces_retained_layer_tree_atomicity_and_references() {
             viewport_width: 1280,
             viewport_height: 720,
             scale: 2.0,
+            wheel_ack: 0,
+            processed_seq: 0,
+            scroll_root: None,
             root_layers: vec![1],
             mutations: vec![
                 LayerMutation::Create {
@@ -766,6 +775,9 @@ fn protocol_session_rejects_unknown_layer_and_unregistered_external_slot() {
             viewport_width: 1280,
             viewport_height: 720,
             scale: 2.0,
+            wheel_ack: 0,
+            processed_seq: 0,
+            scroll_root: None,
             root_layers: vec![1],
             mutations: vec![
                 LayerMutation::Create {
@@ -790,6 +802,9 @@ fn protocol_session_rejects_unknown_layer_and_unregistered_external_slot() {
             viewport_width: 1280,
             viewport_height: 720,
             scale: 2.0,
+            wheel_ack: 0,
+            processed_seq: 0,
+            scroll_root: None,
             root_layers: vec![1],
             mutations: vec![LayerMutation::UpdateProperties {
                 layer_id: 404,
@@ -810,6 +825,9 @@ fn protocol_session_rejects_unknown_layer_and_unregistered_external_slot() {
             viewport_width: 1280,
             viewport_height: 720,
             scale: 2.0,
+            wheel_ack: 0,
+            processed_seq: 0,
+            scroll_root: None,
             root_layers: vec![1],
             mutations: vec![LayerMutation::UpdateContent {
                 layer_id: 2,
@@ -850,6 +868,9 @@ fn protocol_session_enforces_max_layers_per_page_and_crash_cleanup() {
             viewport_width: 1280,
             viewport_height: 720,
             scale: 2.0,
+            wheel_ack: 0,
+            processed_seq: 0,
+            scroll_root: None,
             root_layers: vec![1],
             mutations: vec![LayerMutation::Create {
                 layer_id: 1,
@@ -880,6 +901,9 @@ fn protocol_session_enforces_max_layers_per_page_and_crash_cleanup() {
                 viewport_width: 1280,
                 viewport_height: 720,
                 scale: 2.0,
+                wheel_ack: 0,
+                processed_seq: 0,
+                scroll_root: None,
                 root_layers: vec![1],
                 mutations,
             })
@@ -895,6 +919,9 @@ fn protocol_session_enforces_max_layers_per_page_and_crash_cleanup() {
             viewport_width: 1280,
             viewport_height: 720,
             scale: 2.0,
+            wheel_ack: 0,
+            processed_seq: 0,
+            scroll_root: None,
             root_layers: vec![1],
             mutations: vec![LayerMutation::Create {
                 layer_id: next_id,
@@ -957,6 +984,9 @@ fn commit_layer_tree_create_and_update(
             viewport_width: 1280,
             viewport_height: 720,
             scale: 2.0,
+            wheel_ack: 0,
+            processed_seq: 0,
+            scroll_root: None,
             root_layers: vec![layer_id],
             mutations,
         })
@@ -1099,6 +1129,9 @@ fn layer_animation_roundtrip_and_negative_validation() {
             viewport_width: 1280,
             viewport_height: 720,
             scale: 2.0,
+            wheel_ack: 0,
+            processed_seq: 0,
+            scroll_root: None,
             root_layers: vec![1],
             mutations: vec![LayerMutation::Create {
                 layer_id: 1,
@@ -1255,4 +1288,354 @@ fn vsync_ipc_roundtrip_and_negative_validation() {
         .validate()
         .is_err()
     );
+}
+
+fn commit_layer_tree(
+    generation: u64,
+    wheel_ack: u64,
+    scroll_root: Option<ScrollRoot>,
+    mutations: Vec<LayerMutation>,
+) -> EngineToHost {
+    commit_layer_tree_full(generation, wheel_ack, wheel_ack, scroll_root, mutations)
+}
+
+fn commit_layer_tree_full(
+    generation: u64,
+    wheel_ack: u64,
+    processed_seq: u64,
+    scroll_root: Option<ScrollRoot>,
+    mutations: Vec<LayerMutation>,
+) -> EngineToHost {
+    EngineToHost::CommitLayerTree {
+        page_id: 1,
+        generation,
+        viewport_width: 1280,
+        viewport_height: 720,
+        scale: 1.0,
+        wheel_ack,
+        processed_seq,
+        scroll_root,
+        root_layers: vec![1],
+        mutations,
+    }
+}
+
+fn wheel_envelope(seq: u64) -> IpcEnvelope<HostToEngine> {
+    IpcEnvelope::new(
+        seq,
+        HostToEngine::Wheel {
+            page_id: 1,
+            x: 10.0,
+            y: 10.0,
+            delta_x: 0.0,
+            delta_y: 100.0,
+            precise: true,
+            phase: 0,
+            momentum_phase: 0,
+        },
+    )
+}
+
+fn sample_scroll_root() -> ScrollRoot {
+    ScrollRoot {
+        layer_id: 1,
+        offset: [0.0, 12.0],
+        extent: [0.0, 900.0],
+    }
+}
+
+fn seed_scrollable_tree(session: &mut ProtocolSession) {
+    session
+        .on_engine_message(&commit_layer_tree(
+            1,
+            0,
+            Some(sample_scroll_root()),
+            vec![LayerMutation::Create {
+                layer_id: 1,
+                parent_id: None,
+                properties: sample_layer_properties(),
+            }],
+        ))
+        .expect("seed scrollable tree");
+}
+
+#[test]
+fn commit_layer_tree_wheel_ack_tracks_host_wheel_seq() {
+    let mut session = active_session_with_page_one();
+    seed_scrollable_tree(&mut session);
+    assert_eq!(session.page(1).expect("page 1").last_wheel_ack, 0);
+
+    // An ack ahead of every delivered wheel sequence must be rejected and
+    // leave state unchanged.
+    let err = session
+        .on_engine_message(&commit_layer_tree(
+            2,
+            7,
+            Some(sample_scroll_root()),
+            Vec::new(),
+        ))
+        .expect_err("future wheel_ack rejected");
+    assert!(matches!(err, SessionError::Validation(_)));
+    assert_eq!(session.page(1).expect("page 1").last_wheel_ack, 0);
+    assert_eq!(session.page(1).expect("page 1").last_frame_generation, 1);
+
+    // Deliver wheels with envelope seqs 1..=3; ack up to 3 is then legal.
+    for seq in 1..=3u64 {
+        session
+            .on_host_envelope(&wheel_envelope(seq))
+            .expect("host wheel envelope");
+    }
+    assert_eq!(session.page(1).expect("page 1").last_wheel_seq, 3);
+    session
+        .on_engine_message(&commit_layer_tree(
+            2,
+            3,
+            Some(sample_scroll_root()),
+            Vec::new(),
+        ))
+        .expect("wheel_ack at last_wheel_seq accepted");
+    assert_eq!(session.page(1).expect("page 1").last_wheel_ack, 3);
+    assert_eq!(session.page(1).expect("page 1").last_frame_generation, 2);
+
+    // A regressing ack is rejected even though it is below last_wheel_seq.
+    let err = session
+        .on_engine_message(&commit_layer_tree(
+            3,
+            2,
+            Some(sample_scroll_root()),
+            Vec::new(),
+        ))
+        .expect_err("regressing wheel_ack rejected");
+    assert!(matches!(err, SessionError::Validation(_)));
+    assert_eq!(session.page(1).expect("page 1").last_wheel_ack, 3);
+
+    // And an ack beyond the latest delivered wheel seq stays rejected.
+    let err = session
+        .on_engine_message(&commit_layer_tree(
+            3,
+            4,
+            Some(sample_scroll_root()),
+            Vec::new(),
+        ))
+        .expect_err("ack beyond last_wheel_seq rejected");
+    assert!(matches!(err, SessionError::Validation(_)));
+    assert_eq!(session.page(1).expect("page 1").last_frame_generation, 2);
+}
+
+#[test]
+fn commit_layer_tree_processed_seq_watermark() {
+    let mut session = active_session_with_page_one();
+    seed_scrollable_tree(&mut session);
+    assert_eq!(session.page(1).expect("page 1").last_processed_seq, 0);
+
+    // Deliver host envelopes 1..=5 so a processed watermark of 5 is legal.
+    for seq in 1..=5u64 {
+        session
+            .on_host_envelope(&wheel_envelope(seq))
+            .expect("host wheel envelope");
+    }
+    session
+        .on_engine_message(&commit_layer_tree_full(
+            2,
+            5,
+            5,
+            Some(sample_scroll_root()),
+            Vec::new(),
+        ))
+        .expect("processed_seq at last host seq accepted");
+    assert_eq!(session.page(1).expect("page 1").last_processed_seq, 5);
+
+    // An ack ahead of the processed watermark is impossible: the engine can
+    // only ack envelopes it already dispatched.
+    let err = session
+        .on_engine_message(&commit_layer_tree_full(
+            3,
+            5,
+            3,
+            Some(sample_scroll_root()),
+            Vec::new(),
+        ))
+        .expect_err("ack beyond processed_seq rejected");
+    assert!(matches!(err, SessionError::Validation(_)));
+
+    // The watermark itself must not regress.
+    let err = session
+        .on_engine_message(&commit_layer_tree_full(
+            3,
+            0,
+            4,
+            Some(sample_scroll_root()),
+            Vec::new(),
+        ))
+        .expect_err("regressing processed_seq rejected");
+    assert!(matches!(err, SessionError::Validation(_)));
+
+    // And it can never claim envelopes the host never sent.
+    let err = session
+        .on_engine_message(&commit_layer_tree_full(
+            3,
+            0,
+            6,
+            Some(sample_scroll_root()),
+            Vec::new(),
+        ))
+        .expect_err("processed_seq beyond last host seq rejected");
+    assert!(matches!(err, SessionError::Validation(_)));
+    assert_eq!(session.page(1).expect("page 1").last_processed_seq, 5);
+    assert_eq!(session.page(1).expect("page 1").last_frame_generation, 2);
+}
+
+#[test]
+fn commit_layer_tree_processed_seq_must_not_exceed_host_seq() {
+    let mut session = active_session_with_page_one();
+    seed_scrollable_tree(&mut session);
+
+    // No host envelope was ever delivered: any non-zero processed_seq is a lie.
+    let mut msg = commit_layer_tree(2, 0, None, Vec::new());
+    if let EngineToHost::CommitLayerTree { processed_seq, .. } = &mut msg {
+        *processed_seq = 3;
+    }
+    let err = session
+        .on_engine_message(&msg)
+        .expect_err("processed_seq ahead of every host envelope rejected");
+    assert!(matches!(err, SessionError::Validation(_)));
+    assert_eq!(session.page(1).expect("page 1").last_frame_generation, 1);
+
+    // After three delivered envelopes, processed_seq=3 is legitimate.
+    for seq in 1..=3u64 {
+        session
+            .on_host_envelope(&wheel_envelope(seq))
+            .expect("host wheel envelope");
+    }
+    session
+        .on_engine_message(&msg)
+        .expect("processed_seq within host seq accepted");
+    assert_eq!(session.page(1).expect("page 1").last_frame_generation, 2);
+
+    // Still bounded: one ahead of the last delivered envelope is rejected.
+    let mut msg = commit_layer_tree(3, 0, None, Vec::new());
+    if let EngineToHost::CommitLayerTree { processed_seq, .. } = &mut msg {
+        *processed_seq = 4;
+    }
+    assert!(
+        session.on_engine_message(&msg).is_err(),
+        "processed_seq beyond last host envelope accepted"
+    );
+    assert_eq!(session.page(1).expect("page 1").last_frame_generation, 2);
+}
+
+#[test]
+fn commit_layer_tree_scroll_root_geometry_validation() {
+    let mut session = active_session_with_page_one();
+    seed_scrollable_tree(&mut session);
+
+    for bad in [
+        ScrollRoot {
+            layer_id: 0,
+            offset: [0.0, 0.0],
+            extent: [0.0, 10.0],
+        },
+        ScrollRoot {
+            layer_id: 1,
+            offset: [-1.0, 0.0],
+            extent: [0.0, 10.0],
+        },
+        ScrollRoot {
+            layer_id: 1,
+            offset: [0.0, 12.0],
+            extent: [0.0, 10.0],
+        },
+        ScrollRoot {
+            layer_id: 1,
+            offset: [0.0, f64::NAN],
+            extent: [0.0, 10.0],
+        },
+        ScrollRoot {
+            layer_id: 1,
+            offset: [0.0, 0.0],
+            extent: [f64::INFINITY, 10.0],
+        },
+        ScrollRoot {
+            layer_id: 1,
+            offset: [0.0, 0.0],
+            extent: [0.0, -5.0],
+        },
+    ] {
+        assert!(
+            session
+                .on_engine_message(&commit_layer_tree(2, 0, Some(bad), Vec::new()))
+                .is_err(),
+            "invalid scroll_root geometry accepted: {bad:?}"
+        );
+    }
+    assert_eq!(session.page(1).expect("page 1").last_frame_generation, 1);
+}
+
+#[test]
+fn commit_layer_tree_scroll_root_must_be_reachable() {
+    let mut session = active_session_with_page_one();
+    seed_scrollable_tree(&mut session);
+
+    // Unknown layer id.
+    let bad = ScrollRoot {
+        layer_id: 99,
+        offset: [0.0, 0.0],
+        extent: [0.0, 10.0],
+    };
+    assert!(
+        session
+            .on_engine_message(&commit_layer_tree(2, 0, Some(bad), Vec::new()))
+            .is_err(),
+        "scroll_root on unknown layer accepted"
+    );
+
+    // A layer created but never attached to root_layers is unreachable.
+    let unreachable = ScrollRoot {
+        layer_id: 2,
+        offset: [0.0, 0.0],
+        extent: [0.0, 10.0],
+    };
+    assert!(
+        session
+            .on_engine_message(&commit_layer_tree(
+                2,
+                0,
+                Some(unreachable),
+                vec![LayerMutation::Create {
+                    layer_id: 2,
+                    parent_id: None,
+                    properties: sample_layer_properties(),
+                }],
+            ))
+            .is_err(),
+        "scroll_root on unreachable staged layer accepted"
+    );
+
+    // The same layer created AND attached via SetChildren in the same commit
+    // is valid: scroll_root is validated against the staged tree.
+    let mut props = sample_layer_properties();
+    props.scroll_offset = [0.0, 0.0];
+    session
+        .on_engine_message(&commit_layer_tree(
+            2,
+            0,
+            Some(ScrollRoot {
+                layer_id: 2,
+                offset: [0.0, 0.0],
+                extent: [0.0, 10.0],
+            }),
+            vec![
+                LayerMutation::Create {
+                    layer_id: 2,
+                    parent_id: Some(1),
+                    properties: props,
+                },
+                LayerMutation::SetChildren {
+                    parent_id: 1,
+                    children: vec![2],
+                },
+            ],
+        ))
+        .expect("scroll_root on staged reachable layer accepted");
+    assert_eq!(session.page(1).expect("page 1").last_frame_generation, 2);
 }

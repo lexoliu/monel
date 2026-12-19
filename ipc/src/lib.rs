@@ -3,7 +3,7 @@
 //!
 //! # Wire Format
 //! - Transport framing: 4-byte little-endian `u32` byte length prefix followed by
-//!   a `MessagePack` named-map payload (`{"version": 1, "seq": u64, "payload": ...}`).
+//!   a `MessagePack` named-map payload (`{"version": 2, "seq": u64, "payload": ...}`).
 //! - Byte buffers (`sfnt_bytes`, `pixels`, `data`, `body`, `rgba`) are encoded as
 //!   compact `MessagePack` `bin` payloads and decoded from either `bin` or integer arrays.
 //! - Hard size limits are enforced before allocating payload buffers or deserializing.
@@ -22,7 +22,7 @@ pub mod session;
 pub(crate) mod wire_bytes;
 
 /// Current wire protocol version enforced on every [`IpcEnvelope`], `Hello`, and `Ready`.
-pub const PROTOCOL_VERSION: u32 = 1;
+pub const PROTOCOL_VERSION: u32 = 2;
 
 /// Hard maximum `MessagePack` frame payload size (8 MiB). Larger blobs use shared-memory leases.
 pub const MAX_MESSAGE_BYTES: usize = 8 * 1024 * 1024;
@@ -179,7 +179,7 @@ pub use framing::{
 pub use layers::{
     LayerAnimation, LayerAnimationDirection, LayerAnimationFillMode, LayerAnimationKeyframe,
     LayerAnimationValue, LayerContentKind, LayerMutation, LayerProperties, LayerTimingFunction,
-    validate_layer_tree_acyclic,
+    ScrollRoot, validate_layer_tree_acyclic,
 };
 pub use lease::{LeaseKind, LeaseMetadata, LeaseTable, LeaseToken};
 pub use messages::{

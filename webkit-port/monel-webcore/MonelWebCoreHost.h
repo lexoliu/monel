@@ -27,6 +27,7 @@
 #include <WebCore/Page.h>
 #include <atomic>
 #include <memory>
+#include <optional>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -236,7 +237,7 @@ public:
     void resize(uint32_t width, uint32_t height, float scale);
     void pointerMove(double x, double y);
     void pointerButton(double x, double y, Ipc::PointerButtonKind button, bool pressed, uint8_t clickCount);
-    void wheel(double x, double y, float deltaX, float deltaY, bool precise = true, uint8_t phase = 0, uint8_t momentumPhase = 0);
+    void wheel(double x, double y, float deltaX, float deltaY, bool precise = true, uint8_t phase = 0, uint8_t momentumPhase = 0, uint64_t wheelSeq = 0);
     void keyEvent(const std::string& key, const std::string& code, bool pressed, uint8_t modifiers);
     void textInput(const std::string& text);
     void compositionUpdate(const std::string& text);
@@ -245,6 +246,9 @@ public:
     void findInPage(const std::string& query, bool forward, bool caseSensitive);
     void setZoom(float zoom);
     void handleVsyncTick(uint32_t nominalFps);
+    /// Records the host envelope sequence fully processed for this page so
+    /// commits can watermark `processed_seq`.
+    void noteHostEnvelopeProcessed(uint64_t seq) { m_lastProcessedSeq = seq; }
     void setVsyncActive(bool active);
     void setVsyncTickHandler(std::function<void(uint32_t)> handler) { m_vsyncTickHandler = std::move(handler); }
     const std::shared_ptr<MonelWebCorePage*>& aliveHandle() const { return m_aliveHandle; }
@@ -258,6 +262,7 @@ public:
     void paintNow();
     void reportImeCaret();
     void stepSmoothScroll();
+    void setDisplayRefreshDemand(bool active);
     void dispatchWheelImmediate(double x, double y, float deltaX, float deltaY, bool precise, uint8_t phase, uint8_t momentumPhase);
     void attachRootGraphicsLayer(WebCore::GraphicsLayer*);
     void attachViewOverlayGraphicsLayer(WebCore::GraphicsLayer*);
@@ -273,6 +278,9 @@ public:
     MonelWebRTCProvider* webRTCProvider() const { return m_webRTCProvider; }
 
 private:
+    void updateVsyncDemand();
+    std::optional<Ipc::ScrollRoot> computeScrollRoot() const;
+
     MonelWebCoreHost& m_host;
     uint64_t m_pageId { 0 };
     uint64_t m_openerHostPageId { 0 };
@@ -285,9 +293,8 @@ private:
     bool m_paintScheduled { false };
     bool m_inPaint { false };
     bool m_suppressPaintScheduling { false };
-    WTF::RunLoop::Timer m_paintTimer;
-    MonotonicTime m_lastPaintTime;
-    WTF::RunLoop::Timer m_smoothScrollTimer;
+    uint32_t m_tickNominalFps { 60 };
+
     MonotonicTime m_smoothScrollLastTick;
     double m_smoothScrollX { 0.0 };
     double m_smoothScrollY { 0.0 };
@@ -316,6 +323,9 @@ private:
     uint64_t m_lastRootWindowHash { 0 };
     size_t m_lastRootWindowBytes { 0 };
     bool m_vsyncActive { false };
+    bool m_displayRefreshDemand { false };
+    uint64_t m_lastWheelSeq { 0 };
+    uint64_t m_lastProcessedSeq { 0 };
     std::function<void(uint32_t)> m_vsyncTickHandler;
     std::shared_ptr<MonelWebCorePage*> m_aliveHandle { std::make_shared<MonelWebCorePage*>(this) };
     std::unordered_set<uint64_t> m_liveLayerIds;
@@ -336,6 +346,7 @@ public:
 
     Ipc::IpcWriter& writer() { return m_writer; }
     uint64_t nextPhase2RequestId() { return m_nextPhase2RequestId.fetch_add(1, std::memory_order_relaxed); }
+    WebCore::PlatformDisplayID nextDisplayID() { return ++m_nextDisplayID; }
     FontRegistrationCache& fontCache() { return m_fontCache; }
     ImageRegistrationCache& imageCache() { return m_imageCache; }
     MonelStorageBundle& storageBundle() { return *m_storageBundle; }
@@ -356,6 +367,7 @@ private:
     Ipc::IpcWriter m_writer;
     std::atomic<uint64_t> m_nextPhase2RequestId { 1 };
     uint64_t m_nextPopupSeq { 1 };
+    WebCore::PlatformDisplayID m_nextDisplayID { 0 };
     Ref<MonelCookieJar> m_cookieJar;
     std::unique_ptr<MonelPlatformStrategies> m_strategies;
     std::unique_ptr<MonelStorageBundle> m_storageBundle;

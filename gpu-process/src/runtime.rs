@@ -397,6 +397,9 @@ enum RenderCommand {
         reply: mpsc::Sender<Result<(), RenderRuntimeError>>,
     },
     ClearRetainedLayers,
+    SetRetainedScroll {
+        grant: Option<(u64, [f64; 2])>,
+    },
     #[cfg(test)]
     GetRetainedRasterizeCountForTest {
         reply: mpsc::Sender<u64>,
@@ -1256,6 +1259,24 @@ impl RenderRuntime {
     pub fn clear_retained_layers(&self) {
         self.has_active_animations.store(false, Ordering::Release);
         let _ = self.send_command(RenderCommand::ClearRetainedLayers);
+    }
+
+    /// Enqueues a transient asynchronous scroll offset for a single retained
+    /// layer (`Some((layer_id, delta))`) or clears it (`None`). The delta is the
+    /// host-staged scroll distance beyond the committed position, applied to
+    /// the layer subtree's compositing transform without re-rasterizing or
+    /// re-recording any content. Queueing is FIFO with retained commits, so a
+    /// grant issued after a commit applies on top of it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RenderRuntimeError::RenderThreadStopped`] if the render thread
+    /// has stopped.
+    pub fn set_retained_scroll(
+        &self,
+        grant: Option<(u64, [f64; 2])>,
+    ) -> Result<(), RenderRuntimeError> {
+        self.send_command(RenderCommand::SetRetainedScroll { grant })
     }
 
     /// Returns `true` while at least one retained layer has a running
@@ -2885,6 +2906,10 @@ struct RetainedLayerNode {
     cached_format: Option<wgpu::TextureFormat>,
     cached_bytes: usize,
     last_used_frame: u64,
+    /// Transient host-staged scroll delta applied on top of the committed
+    /// geometry for an asynchronously scrollable root layer. Updated only via
+    /// [`RetainedLayerTree::set_async_scroll`]; never re-rasterizes content.
+    async_scroll_delta: [f64; 2],
 }
 
 struct RetainedLayerTree {
@@ -2896,6 +2921,8 @@ struct RetainedLayerTree {
     frame_counter: u64,
     cached_bytes: usize,
     max_cache_bytes: usize,
+    /// Retained layer currently carrying `async_scroll_delta`, if any.
+    async_scroll_layer: Option<u64>,
 }
 
 impl Default for RetainedLayerTree {
@@ -2909,6 +2936,7 @@ impl Default for RetainedLayerTree {
             frame_counter: 0,
             cached_bytes: 0,
             max_cache_bytes: RETAINED_LAYER_CACHE_MAX_BYTES,
+            async_scroll_layer: None,
         }
     }
 }
@@ -2928,6 +2956,31 @@ impl RetainedLayerTree {
         self.root_layers.clear();
         self.nodes.clear();
         self.cached_bytes = 0;
+        self.async_scroll_layer = None;
+    }
+
+    /// Applies a transient host-staged scroll delta to a single retained layer,
+    /// resetting any delta carried by a previous layer. Returns `true` when a
+    /// live node's effective offset changed.
+    fn set_async_scroll(&mut self, grant: Option<(u64, [f64; 2])>) -> bool {
+        let mut changed = false;
+        if let Some(previous_id) = self.async_scroll_layer
+            && grant.map(|(id, _)| id) != Some(previous_id)
+            && let Some(node) = self.nodes.get_mut(&previous_id)
+            && node.async_scroll_delta != [0.0, 0.0]
+        {
+            node.async_scroll_delta = [0.0, 0.0];
+            changed = true;
+        }
+        self.async_scroll_layer = grant.map(|(id, _)| id);
+        if let Some((layer_id, delta)) = grant
+            && let Some(node) = self.nodes.get_mut(&layer_id)
+            && node.async_scroll_delta.map(f64::to_bits) != delta.map(f64::to_bits)
+        {
+            node.async_scroll_delta = delta;
+            changed = true;
+        }
+        changed
     }
 
     fn clear_node_cached_texture(&mut self, layer_id: u64) {
@@ -3015,6 +3068,7 @@ impl RetainedLayerTree {
         any_running
     }
 
+    #[allow(clippy::too_many_lines)]
     fn apply_commit(&mut self, commit: RetainedLayerCommit) -> bool {
         let now = std::time::Instant::now();
         self.viewport_width = commit.viewport_width;
@@ -3048,6 +3102,7 @@ impl RetainedLayerTree {
                             cached_format: None,
                             cached_bytes: 0,
                             last_used_frame: 0,
+                            async_scroll_delta: [0.0, 0.0],
                         },
                     ) {
                         self.cached_bytes = self.cached_bytes.saturating_sub(previous.cached_bytes);
@@ -3108,12 +3163,21 @@ impl RetainedLayerTree {
                     if let Some(removed) = self.nodes.remove(&layer_id) {
                         self.cached_bytes = self.cached_bytes.saturating_sub(removed.cached_bytes);
                     }
+                    if self.async_scroll_layer == Some(layer_id) {
+                        self.async_scroll_layer = None;
+                    }
                     self.root_layers.retain(|id| *id != layer_id);
                     for node in self.nodes.values_mut() {
                         node.children.retain(|id| *id != layer_id);
                     }
                 }
             }
+        }
+        // A recreated or destroyed scroll layer can no longer carry its delta.
+        if let Some(layer_id) = self.async_scroll_layer
+            && !self.nodes.contains_key(&layer_id)
+        {
+            self.async_scroll_layer = None;
         }
         self.advance_animations(now)
     }
@@ -3750,6 +3814,9 @@ impl RenderWorker {
                 RenderCommand::ClearRetainedLayers => {
                     self.retained_layers.clear();
                     self.has_active_animations.store(false, Ordering::Release);
+                }
+                RenderCommand::SetRetainedScroll { grant } => {
+                    self.retained_layers.set_async_scroll(grant);
                 }
                 #[cfg(test)]
                 RenderCommand::GetRetainedRasterizeCountForTest { reply } => {
@@ -11069,8 +11136,10 @@ fn retained_layer_local_affine(node: &RetainedLayerNode) -> Affine {
     let ay = props.anchor_point[1] * h;
     let t = node.effective_transform;
     let local = Affine::new([t.a, t.b, t.c, t.d, t.e, t.f]);
-    Affine::translate((props.bounds.x0 + ax, props.bounds.y0 + ay))
-        * local
+    Affine::translate((
+        props.bounds.x0 + ax - node.async_scroll_delta[0],
+        props.bounds.y0 + ay - node.async_scroll_delta[1],
+    )) * local
         * Affine::translate((-ax, -ay))
 }
 
@@ -12241,7 +12310,6 @@ fn emit_retained_layer_node(
     let child_to_device =
         layer_to_device * Affine::translate((-props.scroll_offset[0], -props.scroll_offset[1]));
     let local_bounds = Rect::new(0.0, 0.0, props.bounds.width(), props.bounds.height());
-
     let transformed_rect_bbox = |r: Rect| {
         let p00 = layer_to_device * Point::new(r.x0, r.y0);
         let p10 = layer_to_device * Point::new(r.x1, r.y0);
@@ -26616,6 +26684,123 @@ mod tests {
             "blur halo must spread outside box: {:?}",
             px(146, 45)
         );
+
+        runtime.clear_retained_layers();
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn retained_layers_async_scroll_shifts_without_rerasterize() {
+        use super::{RetainedLayerCommit, RetainedLayerOp, RetainedLayerProps};
+
+        let runtime = RenderRuntime::new().expect("create real Cherenkov RenderRuntime");
+        let target = PageTexture::new(
+            runtime.device(),
+            RenderSize {
+                width: NonZeroU32::new(128).expect("nonzero"),
+                height: NonZeroU32::new(128).expect("nonzero"),
+            },
+            Some("retained_async_scroll_test"),
+        );
+
+        // Root scrolled layer 1 carries two green child bands at local
+        // y 0..50 and 200..250; a +100 staged scroll delta must move the
+        // whole subtree up by 100 without re-rasterizing any content.
+        let green = Rgba8 {
+            red: 0,
+            green: 255,
+            blue: 0,
+            alpha: 255,
+        };
+        let mut mutations = vec![RetainedLayerOp::Create {
+            layer_id: 1,
+            parent_id: None,
+            properties: RetainedLayerProps {
+                bounds: Rect::new(0.0, 0.0, 128.0, 256.0),
+                scroll_offset: [0.0, 0.0],
+                ..RetainedLayerProps::default()
+            },
+        }];
+        mutations.extend(make_solid_picture_ops(
+            2,
+            Some(1),
+            RetainedLayerProps {
+                bounds: Rect::new(0.0, 0.0, 128.0, 50.0),
+                ..RetainedLayerProps::default()
+            },
+            [128, 50],
+            green,
+        ));
+        mutations.extend(make_solid_picture_ops(
+            3,
+            Some(1),
+            RetainedLayerProps {
+                bounds: Rect::new(0.0, 200.0, 128.0, 250.0),
+                ..RetainedLayerProps::default()
+            },
+            [128, 50],
+            green,
+        ));
+
+        runtime
+            .apply_retained_layer_commit(&RetainedLayerCommit {
+                viewport_width: 128,
+                viewport_height: 128,
+                scale: 1.0,
+                root_layers: vec![1],
+                mutations,
+            })
+            .expect("apply initial commit");
+        runtime
+            .render_retained_layers(&target, PixelFormat::Rgba8, ColorSpace::Srgb, 1.0)
+            .expect("render baseline");
+        let rasters = runtime.retained_layer_rasterize_count_for_test();
+
+        let px_at = |buf: &[u8], x: usize, y: usize| -> [u8; 4] {
+            let i = (y * 128 + x) * 4;
+            [buf[i], buf[i + 1], buf[i + 2], buf[i + 3]]
+        };
+        let px0 = readback_rgba8(runtime.device(), runtime.queue(), &target);
+        assert_eq!(px_at(&px0, 64, 10), [0, 255, 0, 255], "first band visible");
+        assert_ne!(
+            px_at(&px0, 64, 120),
+            [0, 255, 0, 255],
+            "second band below fold"
+        );
+
+        runtime
+            .set_retained_scroll(Some((1, [0.0, 100.0])))
+            .expect("stage async scroll delta");
+        runtime
+            .render_retained_layers(&target, PixelFormat::Rgba8, ColorSpace::Srgb, 1.0)
+            .expect("render shifted");
+        assert_eq!(
+            runtime.retained_layer_rasterize_count_for_test(),
+            rasters,
+            "async scroll shift must not re-rasterize layer content"
+        );
+        let px1 = readback_rgba8(runtime.device(), runtime.queue(), &target);
+        assert_ne!(
+            px_at(&px1, 64, 10),
+            [0, 255, 0, 255],
+            "first band must scroll out after +100"
+        );
+        assert_eq!(
+            px_at(&px1, 64, 120),
+            [0, 255, 0, 255],
+            "second band must scroll into view after +100"
+        );
+
+        // Clearing the grant restores the committed position exactly.
+        runtime
+            .set_retained_scroll(None)
+            .expect("clear async scroll grant");
+        runtime
+            .render_retained_layers(&target, PixelFormat::Rgba8, ColorSpace::Srgb, 1.0)
+            .expect("render restored");
+        let px2 = readback_rgba8(runtime.device(), runtime.queue(), &target);
+        assert_eq!(px_at(&px2, 64, 10), [0, 255, 0, 255]);
+        assert_ne!(px_at(&px2, 64, 120), [0, 255, 0, 255]);
 
         runtime.clear_retained_layers();
     }

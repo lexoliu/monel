@@ -21,10 +21,13 @@
 #include "IpcProtocol.h"
 
 #include <WebCore/Color.h>
+#include <WebCore/FloatRect.h>
 #include <WebCore/GraphicsLayer.h>
 #include <WebCore/GraphicsLayerFactory.h>
+#include <WebCore/IntRect.h>
 #include <cstdint>
 #include <functional>
+#include <optional>
 #include <unordered_set>
 #include <vector>
 #include <wtf/MonotonicTime.h>
@@ -61,6 +64,28 @@ public:
     void clearCommittedChildIds() { m_committedChildIds.clear(); }
     void clearDirtyCallback() { m_onDirty = { }; }
 
+    // A resident raster tile under a PageTiledBacking layer: the tile id is a
+    // synthetic retained layer id and rect is in the page layer's document
+    // coordinates. Stable rects keep their id across commits.
+    struct PageTile {
+        uint64_t id { 0 };
+        WebCore::IntRect rect;
+        bool hadCommittedContent { false };
+    };
+
+    bool isPageTiledBacking() const { return type() == Type::PageTiledBacking; }
+    const std::vector<PageTile>& pageTiles() const { return m_pageTiles; }
+    // Recomputes the resident tile grid (viewport plus one tile of overscan
+    // per side) for the current document-space viewport. `scale` is the page
+    // contents scale used to cap tile edges under the packed picture
+    // dimension limit.
+    void updatePageTiles(const WebCore::IntRect& viewport, double scale);
+    void markPageTileCommitted(uint64_t tileId, bool hasContent);
+    // Union of rects invalidated since the last commit; non-empty whenever
+    // content is dirty.
+    const WebCore::FloatRect& contentDirtyRect() const { return m_contentDirtyRect; }
+    void clearContentDirtyRect() { m_contentDirtyRect = WebCore::FloatRect(); }
+
     Ipc::LayerProperties extractProperties() const;
     Ipc::LayerContentKind paintContent(
         uint64_t pageId,
@@ -68,7 +93,8 @@ public:
         Ipc::IpcWriter& writer,
         FontRegistrationCache& fontCache,
         ImageRegistrationCache& imageCache,
-        std::vector<uint8_t>& scratchPackedOps) const;
+        std::vector<uint8_t>& scratchPackedOps,
+        std::optional<WebCore::IntRect> tileRect = std::nullopt) const;
 
     // WebCore::GraphicsLayer overrides
     bool setChildren(Vector<Ref<WebCore::GraphicsLayer>>&&) final;
@@ -139,6 +165,7 @@ private:
     void markPropertiesDirty();
     void markChildrenDirty();
     void markContentDirty();
+    void markContentDirtyInRect(const WebCore::FloatRect&);
     void notifyDirty();
     bool isUnchangedCommittedVideoLayer() const;
 
@@ -159,6 +186,8 @@ private:
     MonotonicTime m_suspendedAt;
     std::vector<ActiveAnimation> m_animations;
     std::vector<uint64_t> m_committedChildIds;
+    std::vector<PageTile> m_pageTiles;
+    WebCore::FloatRect m_contentDirtyRect;
 };
 
 class MonelGraphicsLayerFactory final : public WebCore::GraphicsLayerFactory {
@@ -177,11 +206,16 @@ uint64_t allocateSyntheticLayerId();
 // Collects incremental CommitLayerTree mutations in strict Process-1 ProtocolSession
 // order (Destroy -> Create -> SetChildren -> UpdateProperties -> UpdateContent).
 // Returns false if the tree exceeds protocol bounds so the caller can fall back cleanly.
+// `documentViewport` is the main frame's visible document rect (scroll position +
+// logical viewport size) used to lay out PageTiledBacking resident tiles, and
+// `contentsScale` caps tile edges against the packed picture dimension limit.
 bool collectRetainedLayerTreeCommit(
     const std::vector<WebCore::GraphicsLayer*>& rootLayers,
     uint64_t rootWindowLayerId,
+    const WebCore::IntRect& documentViewport,
     uint32_t viewportWidth,
     uint32_t viewportHeight,
+    double contentsScale,
     bool rootWindowPropertiesDirty,
     std::optional<Ipc::LayerContentKind>&& rootWindowContent,
     bool& rootWindowHadContent,

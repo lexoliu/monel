@@ -17,8 +17,8 @@ use monel_ipc::{
     AsyncFrameReader, CrashRevocationReport, CursorKind, EngineToHost, HostToEngine,
     ImagePixelFormat, IpcEnvelope, IpcError, LayerContentKind, LayerMutation, MAX_MESSAGE_BYTES,
     MAX_SCALE, MAX_VIEWPORT_DIM, MODIFIER_ALT, MODIFIER_CONTROL, MODIFIER_META, MODIFIER_REPEAT,
-    MODIFIER_SHIFT, PROTOCOL_VERSION, PointerButtonKind, ProtocolSession, canvas_2d_image_id,
-    write_frame_async_with_limit,
+    MODIFIER_SHIFT, PROTOCOL_VERSION, PointerButtonKind, ProtocolSession, ScrollRoot,
+    canvas_2d_image_id, write_frame_async_with_limit,
 };
 use monel_sandbox::{
     EngineSupervisor, SandboxMode as HeelSandboxMode, TabId, TokioEngineStdin, TokioEngineStdout,
@@ -27,10 +27,10 @@ use monel_sandbox::{
 use monel_waterui::{
     BackendEngineStatus, BackendEvent, JsEvalReply, MonelConfig, MonelEngineBackend,
     MonelEngineSink, MonelError, MonelGesturePhase, MonelInputEvent, MonelKeyModifiers,
-    MonelPointerButton, MonelScrollPhase, MonelScrollUnit, SandboxMode as UiSandboxMode,
-    clamp_zoom,
+    MonelPointerButton, MonelScrollPhase, MonelScrollUnit, RetainedScrollRoot,
+    SandboxMode as UiSandboxMode, clamp_zoom,
 };
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 use tracing::{debug, error, info, trace, warn};
 use url::Url;
 
@@ -289,7 +289,6 @@ enum HostCommand {
     Input(MonelInputEvent),
     UnregisterFont(u64),
     UnregisterImage(u64),
-    VsyncTick(u32),
     Restart,
     Shutdown,
 }
@@ -473,6 +472,7 @@ impl Drop for SandboxedWebCoreBackend {
 }
 
 impl MonelEngineBackend for SandboxedWebCoreBackend {
+    #[allow(clippy::too_many_lines)]
     fn start(&self, config: &MonelConfig, sink: MonelEngineSink) -> Result<(), MonelError> {
         let parsed_url = validate_navigation_url(&config.initial_url)?;
         let sandbox_mode = map_sandbox_mode(config.sandbox_mode);
@@ -495,11 +495,22 @@ impl MonelEngineBackend for SandboxedWebCoreBackend {
             .map_err(|err| MonelError::Backend(format!("network broker init failed: {err}")))?;
 
         let (command_tx, command_rx) = mpsc::unbounded_channel();
-        let vsync_tx = command_tx.clone();
-        sink.scene_sink()
-            .set_vsync_callback(Arc::new(move |nominal_fps| {
-                let _ = vsync_tx.send(HostCommand::VsyncTick(nominal_fps));
-            }));
+        // Presentation cadence flows through a watch channel, not the command
+        // queue: the render thread replaces the latest fps each frame and the
+        // actor consumes only the freshest tick, so frames can never flood it.
+        let (presentation_tx, presentation_rx) = watch::channel(None::<u32>);
+        {
+            let tick_tx = presentation_tx.clone();
+            sink.scene_sink()
+                .set_vsync_callback(Arc::new(move |nominal_fps| {
+                    tick_tx.send_replace(Some(nominal_fps));
+                }));
+        }
+        sink.scene_sink().set_detach_callback(Arc::new(move || {
+            // Detaching the presentation surface clears the fps; no tick is
+            // forwarded while headless.
+            presentation_tx.send_replace(None);
+        }));
         let zoom = clamp_zoom(config.initial_zoom);
 
         {
@@ -558,6 +569,7 @@ impl MonelEngineBackend for SandboxedWebCoreBackend {
             sink,
             shared: Arc::clone(&self.shared),
             command_rx,
+            presentation_rx,
             current_url: parsed_url.as_str().to_owned(),
             current_html: None,
             current_title: String::new(),
@@ -569,6 +581,7 @@ impl MonelEngineBackend for SandboxedWebCoreBackend {
             pending_js: BTreeMap::new(),
             resources: SceneResourceTable::new(),
             active_frame_lease: None,
+            vsync_pages: BTreeSet::new(),
         };
 
         handle.spawn(actor.run());
@@ -700,6 +713,10 @@ struct ActiveSession {
     deferred_envelope: Option<Result<IpcEnvelope<EngineToHost>, monel_ipc::IpcError>>,
     reader_task: tokio::task::JoinHandle<()>,
     next_host_seq: u64,
+    /// Host envelope sequence of the most recent scroll-invalidating command
+    /// (navigation, resize, zoom). Commits whose `processed_seq` predates it
+    /// must not arm the async scroll grant.
+    scroll_barrier_seq: u64,
     max_message_bytes: usize,
     active_fetch_ids: BTreeSet<u64>,
     fetch_reply_tx: mpsc::UnboundedSender<HostToEngine>,
@@ -745,6 +762,7 @@ impl ActiveSession {
             deferred_envelope: None,
             reader_task,
             next_host_seq: 1,
+            scroll_barrier_seq: 0,
             max_message_bytes: MAX_MESSAGE_BYTES,
             active_fetch_ids: BTreeSet::new(),
             fetch_reply_tx,
@@ -822,6 +840,9 @@ struct HostActor {
     sink: MonelEngineSink,
     shared: Arc<Mutex<SharedState>>,
     command_rx: mpsc::UnboundedReceiver<HostCommand>,
+    /// Latest presentation fps from the attached `WaterUI` surface (`None` while
+    /// headless or detached); coalesced so the actor sees only the freshest.
+    presentation_rx: watch::Receiver<Option<u32>>,
     current_url: String,
     current_html: Option<(String, String)>,
     current_title: String,
@@ -833,6 +854,9 @@ struct HostActor {
     pending_js: BTreeMap<u64, JsEvalReply>,
     resources: SceneResourceTable,
     active_frame_lease: Option<u64>,
+    /// Pages with an active `SetVsyncActive` demand; drives the explicit
+    /// headless clock while no `WaterUI` presentation surface is attached.
+    vsync_pages: BTreeSet<u64>,
 }
 
 enum LoopAction {
@@ -934,6 +958,10 @@ impl HostActor {
             state.engine_pid = pid;
             state.active_lease_count = 0;
         }
+        // Scroll grants are owned by the live engine process identity.
+        self.sink
+            .scene_sink()
+            .set_scroll_process_id(u64::from(pid.unwrap_or(0)));
 
         let channels = self
             .supervisor
@@ -1076,7 +1104,32 @@ impl HostActor {
         Ok(())
     }
 
+    /// Dispatches one `VsyncTick` at `nominal_fps` to every page demanding
+    /// display ticks. Shared by the window presentation clock and the
+    /// headless interval clock; a send failure ends the session.
+    async fn send_vsync_ticks(
+        &self,
+        live: &mut ActiveSession,
+        nominal_fps: u32,
+    ) -> Result<(), String> {
+        for &page_id in &self.vsync_pages {
+            live.send(HostToEngine::VsyncTick {
+                page_id,
+                nominal_fps,
+            })
+            .await?;
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_lines)]
     async fn run_active_session(&mut self, live: &mut ActiveSession) -> LoopAction {
+        // Explicit headless clock: while any page demands display ticks and no
+        // WaterUI presentation surface is attached, pace `VsyncTick` on a
+        // `MissedTickBehavior::Skip` interval so stalled intervals never burst.
+        let mut headless_vsync: Option<tokio::time::Interval> = None;
+        // While attached, presentation frames drive ticks instead - never both.
+        let mut presentation_open = true;
         loop {
             if let Some(frame) = live.deferred_envelope.take() {
                 if let Some(action) = self.process_engine_rx_item(live, Some(frame)).await {
@@ -1084,8 +1137,57 @@ impl HostActor {
                 }
                 continue;
             }
+            let headless_pacing =
+                !self.vsync_pages.is_empty() && !self.sink.scene_sink().has_redraw_handle();
+            match (headless_pacing, headless_vsync.is_some()) {
+                (true, false) => {
+                    let mut interval = tokio::time::interval(Duration::from_secs_f64(1.0 / 60.0));
+                    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                    headless_vsync = Some(interval);
+                }
+                (false, true) => headless_vsync = None,
+                _ => {}
+            }
             tokio::select! {
                 biased;
+                // Window presentation ticks: only while a redraw handle is
+                // attached, consume the freshest fps (coalesced by the watch
+                // channel). A closed channel is sticky - never spin on it.
+                changed = self.presentation_rx.changed(), if presentation_open => {
+                    if changed.is_err() {
+                        presentation_open = false;
+                        continue;
+                    }
+                    let latest = *self.presentation_rx.borrow_and_update();
+                    if let Some(nominal_fps) = latest
+                        && !self.vsync_pages.is_empty()
+                        && self.sink.scene_sink().has_redraw_handle()
+                        && let Err(reason) = self.send_vsync_ticks(live, nominal_fps).await
+                    {
+                        return LoopAction::Failed {
+                            reason,
+                            kill_child: true,
+                        };
+                    }
+                }
+                _ = async {
+                    match headless_vsync.as_mut() {
+                        Some(interval) => interval.tick().await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    // A redraw handle may have attached while this tick was
+                    // in flight; a stale headless tick must not fire beside
+                    // the presentation clock.
+                    if !self.sink.scene_sink().has_redraw_handle()
+                        && let Err(reason) = self.send_vsync_ticks(live, 60).await
+                    {
+                        return LoopAction::Failed {
+                            reason,
+                            kill_child: true,
+                        };
+                    }
+                }
                 cmd = self.command_rx.recv() => {
                     match cmd {
                         None | Some(HostCommand::Shutdown) => return LoopAction::Shutdown,
@@ -1180,6 +1282,15 @@ impl HostActor {
         }
     }
 
+    /// Revokes the host-side async scroll grant and records the envelope
+    /// sequence of the invalidating command; commits the engine produced
+    /// before processing it (`processed_seq < barrier`) must not re-arm the
+    /// grant.
+    fn invalidate_scroll_grant(&self, live: &mut ActiveSession) {
+        self.sink.scene_sink().clear_scroll_grant();
+        live.scroll_barrier_seq = live.next_host_seq;
+    }
+
     async fn dispatch_host_command(
         &mut self,
         live: &mut ActiveSession,
@@ -1190,6 +1301,7 @@ impl HostActor {
                 self.current_url.clone_from(&url);
                 self.current_html = None;
                 self.bind_page_origin_from_url(PRIMARY_PAGE_ID, &url);
+                self.invalidate_scroll_grant(live);
                 live.send(HostToEngine::Navigate {
                     page_id: PRIMARY_PAGE_ID,
                     url,
@@ -1200,6 +1312,7 @@ impl HostActor {
                 self.current_url.clone_from(&base_url);
                 self.current_html = Some((html.clone(), base_url.clone()));
                 self.bind_page_origin_from_url(PRIMARY_PAGE_ID, &base_url);
+                self.invalidate_scroll_grant(live);
                 live.send(HostToEngine::LoadHtml {
                     page_id: PRIMARY_PAGE_ID,
                     html,
@@ -1208,24 +1321,28 @@ impl HostActor {
                 .await?;
             }
             HostCommand::GoBack => {
+                self.invalidate_scroll_grant(live);
                 live.send(HostToEngine::GoBack {
                     page_id: PRIMARY_PAGE_ID,
                 })
                 .await?;
             }
             HostCommand::GoForward => {
+                self.invalidate_scroll_grant(live);
                 live.send(HostToEngine::GoForward {
                     page_id: PRIMARY_PAGE_ID,
                 })
                 .await?;
             }
             HostCommand::Reload => {
+                self.invalidate_scroll_grant(live);
                 live.send(HostToEngine::Reload {
                     page_id: PRIMARY_PAGE_ID,
                 })
                 .await?;
             }
             HostCommand::Stop => {
+                self.invalidate_scroll_grant(live);
                 live.send(HostToEngine::Stop {
                     page_id: PRIMARY_PAGE_ID,
                 })
@@ -1235,6 +1352,7 @@ impl HostActor {
             HostCommand::SetZoom(zoom) => {
                 self.zoom = zoom;
                 self.sink.set_zoom(zoom);
+                self.invalidate_scroll_grant(live);
                 live.send(HostToEngine::SetZoom {
                     page_id: PRIMARY_PAGE_ID,
                     zoom,
@@ -1265,13 +1383,6 @@ impl HostActor {
                 self.resources.unregister_image(image_id);
                 self.sink.scene_sink().unregister_cached_image(image_id);
                 self.sync_resource_counts();
-            }
-            HostCommand::VsyncTick(nominal_fps) => {
-                live.send(HostToEngine::VsyncTick {
-                    page_id: PRIMARY_PAGE_ID,
-                    nominal_fps: nominal_fps.clamp(1, 240),
-                })
-                .await?;
             }
             HostCommand::Restart | HostCommand::Shutdown => {}
         }
@@ -1308,6 +1419,7 @@ impl HostActor {
         live: &mut ActiveSession,
         event: MonelInputEvent,
     ) -> Result<(), String> {
+        let is_resize = matches!(event, MonelInputEvent::Resize { .. });
         let message = match event {
             MonelInputEvent::Resize {
                 width,
@@ -1324,6 +1436,25 @@ impl HostActor {
             other => translate_non_resize_input(other),
         };
         if let Some(msg) = message {
+            if is_resize {
+                // A viewport change invalidates the async scroll grant until a
+                // fresh commit re-exports scroll_root with new geometry.
+                self.invalidate_scroll_grant(live);
+            }
+            if let HostToEngine::Wheel {
+                delta_x,
+                delta_y,
+                precise: true,
+                ..
+            } = &msg
+            {
+                // Stage the precise-pixel delta onto the retained scroll layer
+                // before the engine consumes the original wheel event.
+                self.sink.scene_sink().stage_scroll(
+                    live.next_host_seq,
+                    [f64::from(*delta_x), f64::from(*delta_y)],
+                );
+            }
             live.send(msg).await?;
         }
         Ok(())
@@ -1384,8 +1515,15 @@ impl HostActor {
                 self.handle_engine_ui_event(envelope.payload);
                 Ok(())
             }
-            EngineToHost::SetVsyncActive { active, .. } => {
-                self.sink.scene_sink().set_vsync_active(active);
+            EngineToHost::SetVsyncActive { page_id, active } => {
+                if active {
+                    self.vsync_pages.insert(page_id);
+                } else {
+                    self.vsync_pages.remove(&page_id);
+                }
+                self.sink
+                    .scene_sink()
+                    .set_vsync_active(!self.vsync_pages.is_empty());
                 Ok(())
             }
             EngineToHost::FetchRequest {
@@ -1650,6 +1788,7 @@ impl HostActor {
         }
     }
 
+    #[allow(clippy::too_many_lines)]
     async fn handle_engine_render_event(
         &mut self,
         live: &mut ActiveSession,
@@ -1732,6 +1871,9 @@ impl HostActor {
                 viewport_width,
                 viewport_height,
                 scale,
+                wheel_ack,
+                processed_seq,
+                scroll_root,
                 root_layers,
                 mutations,
                 ..
@@ -1742,6 +1884,9 @@ impl HostActor {
                     viewport_width,
                     viewport_height,
                     scale,
+                    wheel_ack,
+                    processed_seq,
+                    scroll_root,
                     root_layers,
                     mutations,
                 )
@@ -2237,6 +2382,9 @@ impl HostActor {
         viewport_width: u32,
         viewport_height: u32,
         scale: f32,
+        wheel_ack: u64,
+        processed_seq: u64,
+        scroll_root: Option<ScrollRoot>,
         root_layers: Vec<u64>,
         mutations: Vec<LayerMutation>,
     ) -> Result<(), String> {
@@ -2254,16 +2402,32 @@ impl HostActor {
             mutation_count = translated_mutations.len(),
             "submitting retained layer tree commit to MonelEngineSink"
         );
-        self.sink.scene_sink().submit_retained_layer_commit(
-            generation,
-            RetainedLayerCommit {
-                viewport_width,
-                viewport_height,
-                scale,
-                root_layers,
-                mutations: translated_mutations,
-            },
-        );
+        // A commit the engine produced before it processed the latest
+        // lifecycle barrier carries a stale scroll_root; the grant stays
+        // revoked until a post-barrier commit re-exports it.
+        let scroll_root = if processed_seq >= live.scroll_barrier_seq {
+            scroll_root.map(|root| RetainedScrollRoot {
+                layer_id: root.layer_id,
+                offset: root.offset,
+                extent: root.extent,
+            })
+        } else {
+            None
+        };
+        self.sink
+            .scene_sink()
+            .submit_retained_layer_commit_with_scroll(
+                generation,
+                RetainedLayerCommit {
+                    viewport_width,
+                    viewport_height,
+                    scale,
+                    root_layers,
+                    mutations: translated_mutations,
+                },
+                wheel_ack,
+                scroll_root,
+            );
         self.flush_deferred_video_unregisters(Some(&mut live.session));
 
         // Release any prior flat-frame lease when transitioning to retained layers.
@@ -2630,6 +2794,7 @@ impl HostActor {
         for image_id in self.resources.image_ids() {
             self.sink.scene_sink().unregister_cached_image(image_id);
         }
+        self.vsync_pages.clear();
         self.sink.scene_sink().set_vsync_active(false);
         self.sink.scene_sink().clear_retained_layers();
         self.resources.clear();

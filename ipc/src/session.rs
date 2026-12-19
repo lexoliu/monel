@@ -8,7 +8,8 @@ use crate::draw::{ColorSpace, SceneReplay, SceneReplaySummary};
 use crate::error::{SessionError, ValidationError};
 use crate::framing::IpcEnvelope;
 use crate::layers::{
-    LayerContentKind, LayerMutation, validate_layer_content_header, validate_layer_tree_acyclic,
+    LayerContentKind, LayerMutation, ScrollRoot, validate_layer_content_header,
+    validate_layer_tree_acyclic,
 };
 use crate::lease::{LeaseKind, LeaseMetadata, LeaseTable};
 use crate::messages::{EngineToHost, HostToEngine, ImagePixelFormat};
@@ -76,6 +77,14 @@ pub struct PageSessionState {
     pub zoom: f32,
     /// Highest committed frame generation (`0` before first frame).
     pub last_frame_generation: u64,
+    /// Highest host->engine envelope sequence carrying a `Wheel` to this page
+    /// (`0` before the first wheel event).
+    pub last_wheel_seq: u64,
+    /// Highest `wheel_ack` value committed via `CommitLayerTree` (`0` when none).
+    pub last_wheel_ack: u64,
+    /// Highest `processed_seq` watermark committed via `CommitLayerTree` (`0`
+    /// when none).
+    pub last_processed_seq: u64,
 }
 
 /// Tracked per-canvas state for a Remote 2D Canvas inside [`ProtocolSession`].
@@ -279,6 +288,11 @@ impl ProtocolSession {
             });
         }
         self.on_host_message(&envelope.payload)?;
+        if let HostToEngine::Wheel { page_id, .. } = &envelope.payload
+            && let Some(page) = self.pages.get_mut(page_id)
+        {
+            page.last_wheel_seq = envelope.seq;
+        }
         self.last_host_seq = Some(envelope.seq);
         Ok(())
     }
@@ -501,6 +515,9 @@ impl ProtocolSession {
                 scale,
                 zoom: 1.0,
                 last_frame_generation: 0,
+                last_wheel_seq: 0,
+                last_wheel_ack: 0,
+                last_processed_seq: 0,
             },
         );
         Ok(())
@@ -1063,6 +1080,9 @@ impl ProtocolSession {
                 viewport_width,
                 viewport_height,
                 scale,
+                wheel_ack,
+                processed_seq,
+                scroll_root,
                 root_layers,
                 mutations,
             } => {
@@ -1073,6 +1093,11 @@ impl ProtocolSession {
                     *viewport_height,
                     *scale,
                 )?;
+                // The fast path bypasses `msg.validate()`, so the scroll root
+                // geometry must be validated here before applying.
+                if let Some(root) = scroll_root {
+                    root.validate()?;
+                }
                 self.require_active(msg.variant_name())?;
                 self.apply_commit_layer_tree(
                     *page_id,
@@ -1080,6 +1105,9 @@ impl ProtocolSession {
                     *viewport_width,
                     *viewport_height,
                     *scale,
+                    *wheel_ack,
+                    *processed_seq,
+                    *scroll_root,
                     root_layers,
                     mutations,
                 )?;
@@ -1254,16 +1282,50 @@ impl ProtocolSession {
         viewport_width: u32,
         viewport_height: u32,
         scale: f32,
+        wheel_ack: u64,
+        processed_seq: u64,
+        scroll_root: Option<ScrollRoot>,
         root_layers: &[u64],
         mutations: &[LayerMutation],
     ) -> Result<(), SessionError> {
-        let last_gen = self.require_page(page_id)?.last_frame_generation;
+        let page_state = self.require_page(page_id)?;
+        let last_gen = page_state.last_frame_generation;
         if generation <= last_gen {
             return Err(SessionError::StaleFrameGeneration {
                 page_id,
                 last: last_gen,
                 actual: generation,
             });
+        }
+        if wheel_ack > page_state.last_wheel_seq {
+            return Err(SessionError::Validation(ValidationError::InvalidValue {
+                field: "commit_layer_tree.wheel_ack",
+                reason: "ack exceeds the last wheel sequence sent to this page",
+            }));
+        }
+        if wheel_ack < page_state.last_wheel_ack {
+            return Err(SessionError::Validation(ValidationError::InvalidValue {
+                field: "commit_layer_tree.wheel_ack",
+                reason: "ack regressed below the previously committed ack",
+            }));
+        }
+        if processed_seq < page_state.last_processed_seq {
+            return Err(SessionError::Validation(ValidationError::InvalidValue {
+                field: "commit_layer_tree.processed_seq",
+                reason: "processed sequence regressed below the previous watermark",
+            }));
+        }
+        if wheel_ack > processed_seq {
+            return Err(SessionError::Validation(ValidationError::InvalidValue {
+                field: "commit_layer_tree.wheel_ack",
+                reason: "ack exceeds the processed envelope watermark",
+            }));
+        }
+        if processed_seq > self.last_host_seq.unwrap_or(0) {
+            return Err(SessionError::Validation(ValidationError::InvalidValue {
+                field: "commit_layer_tree.processed_seq",
+                reason: "processed sequence exceeds the last host envelope sequence",
+            }));
         }
         if mutations.len() > MAX_LAYER_MUTATIONS_PER_COMMIT {
             return Err(SessionError::Validation(ValidationError::LengthExceeded {
@@ -1280,6 +1342,9 @@ impl ProtocolSession {
         }
         validate_layer_tree_acyclic(root_layers, &staged.children_by_layer)?;
         staged.root_layers = root_layers.to_vec();
+        if let Some(scroll_root) = &scroll_root {
+            validate_scroll_root_reachable(page_id, &staged, scroll_root)?;
+        }
 
         self.layer_trees.insert(page_id, staged);
         let page = self.require_page_mut(page_id)?;
@@ -1287,6 +1352,8 @@ impl ProtocolSession {
         page.height = viewport_height;
         page.scale = scale;
         page.last_frame_generation = generation;
+        page.last_wheel_ack = wheel_ack;
+        page.last_processed_seq = processed_seq;
         Ok(())
     }
 
@@ -1539,6 +1606,36 @@ fn apply_staged_set_children(
         .children_by_layer
         .insert(parent_id, children.to_vec());
     Ok(())
+}
+
+/// Verifies that a [`ScrollRoot`]'s layer exists in the staged tree and is
+/// reachable from `root_layers` by walking its parent chain (the tree is
+/// already proven acyclic and single-parented).
+fn validate_scroll_root_reachable(
+    page_id: u64,
+    staged: &PageLayerTreeState,
+    scroll_root: &ScrollRoot,
+) -> Result<(), SessionError> {
+    if !staged.children_by_layer.contains_key(&scroll_root.layer_id) {
+        return Err(SessionError::UnknownLayer {
+            page_id,
+            layer_id: scroll_root.layer_id,
+        });
+    }
+    // The scroll root is reachable exactly when its parent chain terminates at
+    // a committed root layer (the tree is already proven acyclic, so the walk
+    // cannot loop).
+    let mut current = scroll_root.layer_id;
+    while let Some(parent) = staged.parent_by_layer.get(&current).copied().flatten() {
+        current = parent;
+    }
+    if staged.root_layers.contains(&current) {
+        return Ok(());
+    }
+    Err(SessionError::Validation(ValidationError::InvalidValue {
+        field: "commit_layer_tree.scroll_root",
+        reason: "scroll root layer is not reachable from root layers",
+    }))
 }
 
 fn apply_staged_destroy_layer(

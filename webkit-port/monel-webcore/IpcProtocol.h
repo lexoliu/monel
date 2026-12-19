@@ -34,7 +34,7 @@
 
 namespace Monel::Ipc {
 
-inline constexpr uint32_t kProtocolVersion = 1u;
+inline constexpr uint32_t kProtocolVersion = 2u;
 inline constexpr uint32_t kMaxMessageBytes = MsgPack::kMaxMessageBytes;
 inline constexpr uint32_t kMaxUrlBytes = 256u * 1024u;
 inline constexpr uint32_t kMaxHeaders = 1024u;
@@ -524,6 +524,16 @@ using LayerMutation = std::variant<
     LayerMutationUpdateContent,
     LayerMutationDestroy>;
 
+// Independently movable root scroll layer matching `ipc::layers::ScrollRoot`,
+// exported on every `EngineToHost::CommitLayerTree` (`nil` payload when absent).
+// `offset` is the authoritative scroll position normalized to the minimum scroll
+// position; `extent` is the scrollable range (`maximum - minimum`) per axis.
+struct ScrollRoot {
+    uint64_t layerId { 0 };
+    double offset[2] { 0.0, 0.0 };
+    double extent[2] { 0.0, 0.0 };
+};
+
 // HostToEngine incoming messages.
 struct MsgHello { uint32_t protocolVersion { 0 }; uint32_t maxMessageBytes { 0 }; };
 struct MsgCreatePage { uint64_t pageId { 0 }; uint32_t width { 0 }; uint32_t height { 0 }; float scale { 1.0f }; };
@@ -940,6 +950,9 @@ public:
         uint32_t viewportWidth,
         uint32_t viewportHeight,
         float scale,
+        uint64_t wheelAck,
+        uint64_t processedSeq,
+        const std::optional<ScrollRoot>& scrollRoot,
         const std::vector<uint64_t>& rootLayers,
         const std::vector<LayerMutation>& mutations);
     bool sendWsConnect(
