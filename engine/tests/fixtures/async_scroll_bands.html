@@ -1,0 +1,48 @@
+<!doctype html>
+<html>
+<head><meta charset="utf-8">
+<script>
+  /* Busy-loop handshake for the async scroll test: emits a synchronous
+     NavigationCommitted update via history.replaceState, then parks the main
+     thread 2.5s so wheel staging is provably host-side. Returns the marker. */
+  function holdForScroll(marker) {
+    history.replaceState(null, '', marker);
+    const start = performance.now();
+    while (performance.now() - start < 2500) {}
+    return marker;
+  }
+</script>
+<style>
+  html, body { margin: 0; padding: 0; background: #ffffff; }
+  /* 250px-tall bands cycling red / blue / green so scroll offsets map to exact colors. */
+  .band { width: 100%; height: 250px; font: 20px sans-serif; color: #ffffff; padding: 12px; box-sizing: border-box; }
+  .b0 { background: #ef4444; }
+  .b1 { background: #3b82f6; }
+  .b2 { background: #22c55e; }
+  /* Extra-tall purple band pushes the document past 16384px so a single
+     packed picture cannot cover it; resident page tiles must. */
+  .tall { background: #7c3aed; height: 13000px; }
+  /* Unique magenta sentinel deep in the document for crossing tile sets. */
+  .sentinel { background: #ff00ff; height: 250px; }
+</style></head>
+<body>
+  <div class="band b0">band 0 red</div>
+  <div class="band b1">band 1 blue</div>
+  <div class="band b2">band 2 green</div>
+  <div class="band b0">band 3 red</div>
+  <div class="band b1">band 4 blue</div>
+  <div class="band b2">band 5 green</div>
+  <div class="band b0">band 6 red</div>
+  <div class="band b1">band 7 blue</div>
+  <div class="band b2">band 8 green</div>
+  <div class="band b0">band 9 red</div>
+  <div class="band b1">band 10 blue</div>
+  <div class="band b2">band 11 green</div>
+  <div class="band b0">band 12 red</div>
+  <div class="band b1">band 13 blue</div>
+  <div class="band b2">band 14 green</div>
+  <div class="band b0">band 15 red</div>
+  <div class="band tall">tall band purple</div>
+  <div class="band sentinel">sentinel magenta</div>
+</body>
+</html>

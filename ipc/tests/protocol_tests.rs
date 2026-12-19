@@ -737,16 +737,16 @@ fn negative_framing_rejects_oversized_zero_truncated_malformed_and_wrong_version
     ));
 
     let bad_env = IpcEnvelope {
-        version: 2,
+        version: PROTOCOL_VERSION + 1,
         seq: 1,
         payload: HostToEngine::Shutdown,
     };
     assert!(matches!(
         encode_envelope_with_limit(&bad_env, MAX_MESSAGE_BYTES),
         Err(IpcError::UnsupportedVersion {
-            expected: 1,
-            actual: 2
-        })
+            expected: PROTOCOL_VERSION,
+            actual
+        }) if actual == PROTOCOL_VERSION + 1
     ));
 }
 

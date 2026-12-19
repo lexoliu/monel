@@ -36,6 +36,7 @@
 #include <memory>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 #include <wtf/MainThread.h>
 #include <wtf/RefCounted.h>
@@ -235,6 +236,11 @@ int main(int argc, char** argv)
         std::vector<uint8_t> frame;
         std::string err;
         bool eof = false;
+        // Per-page pending gate shared with at most one dispatched VsyncTick
+        // closure: 0 means idle; while nonzero a newer tick only replaces the
+        // stored nominal rate, so a main thread backlog queues at most one
+        // closure per page and it delivers the freshest rate.
+        std::unordered_map<uint64_t, std::shared_ptr<std::atomic<uint32_t>>> vsyncTokens;
 
         while (!readerStop.load(std::memory_order_relaxed)) {
             if (!Monel::MsgPack::readFramedMessage(ipcInFd, frame, err, eof)) {
@@ -266,6 +272,42 @@ int main(int argc, char** argv)
 
             if (hostPtr->tryHandleSyncFetch(decoded.envelope->message))
                 continue;
+
+            // Tokens exist only for pages this host actually created: an
+            // unknown page id can never grow the map unboundedly.
+            if (const auto* create = std::get_if<Monel::Ipc::MsgCreatePage>(&decoded.envelope->message)) {
+                vsyncTokens[create->pageId] = std::make_shared<std::atomic<uint32_t>>(0);
+            } else if (const auto* close = std::get_if<Monel::Ipc::MsgClosePage>(&decoded.envelope->message)) {
+                vsyncTokens.erase(close->pageId);
+            }
+
+            if (const auto* tick = std::get_if<Monel::Ipc::MsgVsyncTick>(&decoded.envelope->message)) {
+                const auto tokenIt = vsyncTokens.find(tick->pageId);
+                if (tokenIt == vsyncTokens.end()) {
+                    // No token (unknown page): deliver on the plain queue so a
+                    // missing coalescing token never drops the only tick.
+                    auto envelopePtr = std::make_shared<Monel::Ipc::DecodedEnvelope>(std::move(*decoded.envelope));
+                    WTF::RunLoop::mainSingleton().dispatch([hostPtr, envelopePtr = std::move(envelopePtr)]() {
+                        hostPtr->handleEnvelope(std::move(*envelopePtr));
+                    });
+                    continue;
+                }
+                const auto& pending = tokenIt->second;
+                if (pending->exchange(tick->nominalFps, std::memory_order_relaxed) != 0) {
+                    // A tick closure is already queued for this page; it picks
+                    // up this tick's rate when it runs, so nothing new to queue.
+                    continue;
+                }
+                auto envelopePtr = std::make_shared<Monel::Ipc::DecodedEnvelope>(std::move(*decoded.envelope));
+                WTF::RunLoop::mainSingleton().dispatch([hostPtr, envelopePtr = std::move(envelopePtr), pending]() {
+                    // Deliver the freshest queued rate on the first queued
+                    // envelope; intervening wheels keep their ordering.
+                    std::get<Monel::Ipc::MsgVsyncTick>(envelopePtr->message).nominalFps =
+                        pending->exchange(0, std::memory_order_relaxed);
+                    hostPtr->handleEnvelope(std::move(*envelopePtr));
+                });
+                continue;
+            }
 
             bool isShutdown = std::holds_alternative<Monel::Ipc::MsgShutdown>(decoded.envelope->message);
             if (isShutdown)

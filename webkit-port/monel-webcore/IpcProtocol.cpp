@@ -2425,6 +2425,9 @@ bool IpcWriter::sendCommitLayerTree(
     uint32_t viewportWidth,
     uint32_t viewportHeight,
     float scale,
+    uint64_t wheelAck,
+    uint64_t processedSeq,
+    const std::optional<ScrollRoot>& scrollRoot,
     const std::vector<uint64_t>& rootLayers,
     const std::vector<LayerMutation>& mutations)
 {
@@ -2434,6 +2437,16 @@ bool IpcWriter::sendCommitLayerTree(
         || rootLayers.size() > kMaxLayerChildren
         || mutations.size() > kMaxLayerMutationsPerCommit) {
         return false;
+    }
+    if (scrollRoot) {
+        const bool geometryOk = scrollRoot->layerId != 0
+            && std::isfinite(scrollRoot->offset[0]) && std::isfinite(scrollRoot->offset[1])
+            && std::isfinite(scrollRoot->extent[0]) && std::isfinite(scrollRoot->extent[1])
+            && scrollRoot->offset[0] >= 0.0 && scrollRoot->offset[1] >= 0.0
+            && scrollRoot->extent[0] >= scrollRoot->offset[0]
+            && scrollRoot->extent[1] >= scrollRoot->offset[1];
+        if (!geometryOk)
+            return false;
     }
 
     size_t reserveHint = 256u + rootLayers.size() * 10u + mutations.size() * 192u;
@@ -2448,13 +2461,30 @@ bool IpcWriter::sendCommitLayerTree(
     // IMPORTANT: isCommitFrame MUST be false so incremental layer Create/Destroy
     // mutations are never coalesced/dropped in the writer queue.
     return writeEnvelope([&](MsgPack::Encoder& enc) {
-        enc.writeMapHeader(8);
+        enc.writeMapHeader(11);
         enc.writeFieldString("type", "CommitLayerTree");
         enc.writeFieldUint("page_id", pageId);
         enc.writeFieldUint("generation", generation);
         enc.writeFieldUint("viewport_width", viewportWidth);
         enc.writeFieldUint("viewport_height", viewportHeight);
         enc.writeFieldFloat32("scale", scale);
+        enc.writeFieldUint("wheel_ack", wheelAck);
+        enc.writeFieldUint("processed_seq", processedSeq);
+        if (scrollRoot) {
+            enc.writeKey("scroll_root");
+            enc.writeMapHeader(3);
+            enc.writeFieldUint("layer_id", scrollRoot->layerId);
+            enc.writeKey("offset");
+            enc.writeArrayHeader(2);
+            enc.writeFloat64(scrollRoot->offset[0]);
+            enc.writeFloat64(scrollRoot->offset[1]);
+            enc.writeKey("extent");
+            enc.writeArrayHeader(2);
+            enc.writeFloat64(scrollRoot->extent[0]);
+            enc.writeFloat64(scrollRoot->extent[1]);
+        } else {
+            enc.writeFieldNil("scroll_root");
+        }
         enc.writeKey("root_layers");
         enc.writeArrayHeader(rootLayers.size());
         for (uint64_t rootId : rootLayers)

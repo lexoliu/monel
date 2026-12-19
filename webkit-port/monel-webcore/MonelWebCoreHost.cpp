@@ -77,10 +77,11 @@
 #include <WebCore/FrameLoader.h>
 #include <WebCore/FrameNetworkingContext.h>
 #include <WebCore/FrameSelection.h>
+#include <WebCore/FrameTree.h>
+#include <WebCore/FrameTreeSyncData.h>
 #include <WebCore/GraphicsLayer.h>
 #include <WebCore/GraphicsLayerFactory.h>
 #include <WebCore/PaintInfo.h>
-#include <WebCore/FrameTreeSyncData.h>
 #include <WebCore/HTMLFrameOwnerElement.h>
 #include <WebCore/HTMLMediaElementEnums.h>
 #include <WebCore/HandleUserInputEventResult.h>
@@ -94,6 +95,7 @@
 #include <WebCore/LocalFrame.h>
 #include <WebCore/LocalFrameInlines.h>
 #include <WebCore/LocalFrameLoaderClient.h>
+#include <WebCore/HostWindow.h>
 #include <WebCore/LocalFrameView.h>
 #include <WebCore/MIMETypeRegistry.h>
 #include <WebCore/NavigationAction.h>
@@ -121,6 +123,7 @@
 #include <WebCore/ResourceRequest.h>
 #include <WebCore/ResourceResponse.h>
 #include <WebCore/ScriptController.h>
+#include <WebCore/ScrollableArea.h>
 #include <WebCore/ScrollingCoordinatorTypes.h>
 #include <WebCore/SearchPopupMenu.h>
 #include <WebCore/SecurityOrigin.h>
@@ -567,6 +570,14 @@ public:
     void setNeedsOneShotDrawingSynchronization() final { m_owner.markDirtyAndSchedulePaint(); }
     void triggerRenderingUpdate() final { m_owner.scheduleRenderingUpdate(); }
     bool allowsAcceleratedCompositing() const final { return !m_owner.isPopup() && m_owner.retainedLayersEnabled(); }
+    // Route the main frame's flow content into a real page backing so the
+    // scrolled content rasterizes into an independently movable retained
+    // layer. TiledBacking itself stays null; the resident-grid subdivision is
+    // serialized by MonelGraphicsLayer, not platform CA tiles.
+    bool shouldUseTiledBackingForFrameView(const WebCore::LocalFrameView& view) const final
+    {
+        return allowsAcceleratedCompositing() && view.frame().isMainFrame();
+    }
     CompositingTriggerFlags allowedCompositingTriggers() const final
     {
         return (!m_owner.isPopup() && m_owner.retainedLayersEnabled())
@@ -583,7 +594,12 @@ public:
     WebCore::IntDegrees deviceOrientation() const final { return 0; }
 #endif
 
-    void wheelEventHandlersChanged(bool) final { }
+    void wheelEventHandlersChanged(bool) final
+    {
+        // Wheel handler presence gates async root-scroll eligibility; force a
+        // commit so the next CommitLayerTree re-exports scroll_root accurately.
+        m_owner.markDirtyAndSchedulePaint();
+    }
     void didAssociateFormControls(const Vector<Ref<WebCore::Element>>&, WebCore::LocalFrame&) final { }
     bool shouldNotifyOnFormChanges() final { return false; }
     RefPtr<WebCore::Icon> createIconForFiles(const Vector<String>&) final { return nullptr; }
@@ -618,9 +634,10 @@ private:
 
         ~MonelDisplayRefreshMonitor() final
         {
-            stopTimer();
-            if (auto* owner = liveOwner())
+            if (auto* owner = liveOwner()) {
                 owner->setVsyncTickHandler(nullptr);
+                owner->setDisplayRefreshDemand(false);
+            }
         }
 
         std::optional<WebCore::FramesPerSecond> displayNominalFramesPerSecond() final { return m_nominalFps; }
@@ -634,25 +651,34 @@ private:
             return true;
         }
 
+        // Display demand only: ticks arrive from the host's real presentation
+        // pipeline (VsyncTick); no fixed CF/run-loop timer runs inside the
+        // sandboxed engine.
         bool startNotificationMechanism() final
         {
             m_active = true;
-            startTimer();
+            if (auto* owner = liveOwner())
+                owner->setDisplayRefreshDemand(true);
             return true;
         }
 
         void stopNotificationMechanism() final
         {
             m_active = false;
-            stopTimer();
+            if (auto* owner = liveOwner())
+                owner->setDisplayRefreshDemand(false);
         }
 
         void onHostVsyncTick(uint32_t nominalFps)
         {
-            if (nominalFps >= 30 && nominalFps <= 240 && nominalFps != m_nominalFps) {
+            if (!m_active)
+                return;
+            if (nominalFps >= 1 && nominalFps <= 240 && nominalFps != m_nominalFps) {
                 m_nominalFps = nominalFps;
                 m_update = WebCore::DisplayUpdate { 0, m_nominalFps };
             }
+            m_update = m_update.nextUpdate();
+            displayLinkFired(m_update);
         }
 
     private:
@@ -661,90 +687,13 @@ private:
             return m_ownerHandle ? *m_ownerHandle : nullptr;
         }
 
-        void fireTick()
-        {
-            if (!m_active)
-                return;
-            m_update = m_update.nextUpdate();
-            displayLinkFired(m_update);
-        }
-
-#if PLATFORM(COCOA)
-        static void cfTimerCallback(CFRunLoopTimerRef, void* info)
-        {
-            auto* self = static_cast<MonelDisplayRefreshMonitor*>(info);
-            if (self)
-                self->fireTick();
-        }
-#endif
-
-        void startTimer()
-        {
-#if PLATFORM(COCOA)
-            if (m_cfTimer)
-                return;
-            // Native zero-tolerance CFRunLoopTimer directly attached to CFRunLoopGetMain().
-            // Unlike dispatch_get_main_queue(), a CFRunLoopTimer always wakes WTF::RunLoop::run()
-            // (CFRunLoopRun) directly, and setting tolerance = 0.0 eliminates macOS's default
-            // ~0.26 ms timer coalescing drift while staying phase-locked to a fixed 60.000 Hz grid.
-            constexpr double kPeriodSec = 1.0 / 60.0;
-            const CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
-            const double nextStep = std::floor(now / kPeriodSec) + 1.0;
-            CFAbsoluteTime firstFire = nextStep * kPeriodSec;
-            if (firstFire - now < 0.001)
-                firstFire += kPeriodSec;
-            CFRunLoopTimerContext ctx { 0, this, nullptr, nullptr, nullptr };
-            CFRunLoopTimerRef timer = CFRunLoopTimerCreate(
-                kCFAllocatorDefault,
-                firstFire,
-                kPeriodSec,
-                0,
-                0,
-                &MonelDisplayRefreshMonitor::cfTimerCallback,
-                &ctx);
-            if (timer) {
-                CFRunLoopTimerSetTolerance(timer, 0.0);
-                CFRunLoopAddTimer(CFRunLoopGetMain(), timer, kCFRunLoopCommonModes);
-                m_cfTimer = timer;
-                return;
-            }
-#endif
-            if (!m_fallbackTimer.isActive()) {
-                const double periodMs = 1000.0 / static_cast<double>(std::max<uint32_t>(m_nominalFps, 30u));
-                const double nowMs = MonotonicTime::now().secondsSinceEpoch().milliseconds();
-                const double remMs = periodMs - std::fmod(nowMs, periodMs);
-                m_fallbackTimer.startOneShot(Seconds::fromMilliseconds(std::clamp(remMs, 1.0, periodMs)));
-            }
-        }
-
-        void stopTimer()
-        {
-#if PLATFORM(COCOA)
-            if (m_cfTimer) {
-                CFRunLoopTimerInvalidate(m_cfTimer);
-                CFRelease(m_cfTimer);
-                m_cfTimer = nullptr;
-            }
-#endif
-            m_fallbackTimer.stop();
-        }
-
         MonelDisplayRefreshMonitor(WebCore::PlatformDisplayID displayID, MonelWebCorePage& owner)
             : WebCore::DisplayRefreshMonitor(displayID)
             , m_ownerHandle(owner.aliveHandle())
-            , m_fallbackTimer(WTF::RunLoop::mainSingleton(), "MonelDisplayRefreshMonitorFallback"_s, [this] {
-                if (!m_active)
-                    return;
-                const double periodMs = 1000.0 / static_cast<double>(std::max<uint32_t>(m_nominalFps, 30u));
-                const double nowMs = MonotonicTime::now().secondsSinceEpoch().milliseconds();
-                const double remMs = periodMs - std::fmod(nowMs, periodMs);
-                m_fallbackTimer.startOneShot(Seconds::fromMilliseconds(std::clamp(remMs, 1.0, periodMs)));
-                fireTick();
-            })
         {
             Locker locker { lock() };
-            // Keep the 60 Hz display clock warm for ~250 ms across short JS bursts (e.g.
-            // consecutive Speedometer subtests) so rAF stays continuously phase-locked.
+            // Keep the display clock warm across short JS bursts (e.g. consecutive
+            // Speedometer subtests) so rAF stays continuously phase-locked.
             setMaxUnscheduledFireCount(15);
             owner.setVsyncTickHandler([this](uint32_t fps) {
                 onHostVsyncTick(fps);
@@ -754,10 +703,6 @@ private:
         std::shared_ptr<MonelWebCorePage*> m_ownerHandle;
         bool m_active { false };
         uint32_t m_nominalFps { 60 };
-#if PLATFORM(COCOA)
-        CFRunLoopTimerRef m_cfTimer { nullptr };
-#endif
-        WTF::RunLoop::Timer m_fallbackTimer;
         WebCore::DisplayUpdate m_update { 0, 60 };
     };
 
@@ -1734,8 +1679,6 @@ MonelWebCorePage::MonelWebCorePage(MonelWebCoreHost& host, uint64_t pageId, uint
     , m_width(width)
     , m_height(height)
     , m_scale(scale)
-    , m_paintTimer(WTF::RunLoop::mainSingleton(), "MonelWebCorePage::PaintTimer"_s, [this] { paintNow(); })
-    , m_smoothScrollTimer(WTF::RunLoop::mainSingleton(), "MonelWebCorePage::SmoothScrollTimer"_s, [this] { stepSmoothScroll(); })
     , m_backForwardClient(MonelBackForwardClient::create())
 {
     static constexpr uint64_t kGpu3dImageIdBase = 0x4000000000000000ULL;
@@ -1933,7 +1876,6 @@ MonelWebCorePage::MonelWebCorePage(MonelWebCoreHost& host, uint64_t pageId, uint
     m_page->setGroupName("MonelDefaultGroup"_s);
     if (isPopup())
         m_page->setOpenedByDOM();
-
     auto& settings = m_page->settings();
     static bool memoryCacheConfigured = false;
     if (!memoryCacheConfigured) {
@@ -1985,6 +1927,9 @@ MonelWebCorePage::MonelWebCorePage(MonelWebCoreHost& host, uint64_t pageId, uint
     settings.setVP9DecoderEnabled(true);
 #endif
     settings.setAcceleratedCompositingEnabled(!isPopup() && retainedLayersEnabled());
+    // Ordinary simple documents must still produce a real composited scroll
+    // layer so the host can scroll it asynchronously between commits.
+    settings.setForceCompositingMode(!isPopup() && retainedLayersEnabled());
 #if ENABLE(THREADED_ANIMATIONS)
     // Monel exports CSS transform/opacity animations to its GPU compositor via
     // GraphicsLayer::addAnimation() rather than WebCore's AcceleratedEffectStack.
@@ -2025,6 +1970,15 @@ MonelWebCorePage::MonelWebCorePage(MonelWebCoreHost& host, uint64_t pageId, uint
         frame->init();
         if (!frame->view())
             frame->createView(viewportSize(), WebCore::Color::white, WebCore::IntSize(), false);
+        // DisplayRefreshMonitorManager dedups monitors per display id; each
+        // page needs its own so rAF demand and host ticks stay per-page
+        // instead of firing on another page's shared monitor. Dispatch
+        // through ScrollView so this stays a virtual call: the concrete
+        // FrameView::hostWindow is not exported from WebCore.
+        if (auto* view = frame->view()) {
+            if (auto* hostWindow = static_cast<WebCore::ScrollView*>(view)->hostWindow())
+                hostWindow->windowScreenDidChange(m_host.nextDisplayID(), std::nullopt);
+        }
         m_page->focusController().setFocusedFrame(frame);
     }
 
@@ -2040,9 +1994,8 @@ MonelWebCorePage::MonelWebCorePage(MonelWebCoreHost& host, uint64_t pageId, uint
 
 MonelWebCorePage::~MonelWebCorePage()
 {
-    m_paintTimer.stop();
-    m_smoothScrollTimer.stop();
     m_vsyncTickHandler = nullptr;
+    m_displayRefreshDemand = false;
     setVsyncActive(false);
     if (m_aliveHandle)
         *m_aliveHandle = nullptr;
@@ -2284,21 +2237,16 @@ void MonelWebCorePage::dispatchWheelImmediate(double x, double y, float deltaX, 
     auto* frame = mainFrame();
     if (!frame)
         return;
-    auto* view = frame->view();
     // IPC Wheel uses W3C WheelEvent sign (positive deltaY scrolls down).
     // WebCore PlatformWheelEvent uses the inverted sign (negative deltaY scrolls down).
     const float wkDeltaX = -deltaX;
     const float wkDeltaY = -deltaY;
-    const auto prevScroll = view ? view->scrollPosition() : WebCore::IntPoint();
     WebCore::IntPoint pt(static_cast<int>(std::lround(x)), static_cast<int>(std::lround(y)));
     MonelPlatformWheelEvent event(pt, wkDeltaX, wkDeltaY, precise, phase, momentumPhase);
-    auto [result, _] = frame->eventHandler().handleWheelEvent(event, { WebCore::WheelEventProcessingSteps::SynchronousScrolling, WebCore::WheelEventProcessingSteps::NonBlockingDOMEventDispatch });
-    if (view && !result.wasHandled() && view->scrollPosition() == prevScroll) {
-        int dx = static_cast<int>(std::lround(deltaX));
-        int dy = static_cast<int>(std::lround(deltaY));
-        if (dx != 0 || dy != 0)
-            view->scrollBy(WebCore::IntSize(dx, dy));
-    }
+    // Blocking DOM dispatch is authoritative for every wheel event: WebCore
+    // decides cancellation, nested scroll targets and axis restrictions; no
+    // blind view->scrollBy shortcut may bypass them.
+    frame->eventHandler().handleWheelEvent(event, { WebCore::WheelEventProcessingSteps::SynchronousScrolling, WebCore::WheelEventProcessingSteps::BlockingDOMEventDispatch });
     schedulePaint();
 }
 
@@ -2329,32 +2277,37 @@ void MonelWebCorePage::stepSmoothScroll()
     if (std::abs(m_smoothScrollRemX) < 0.25f && std::abs(m_smoothScrollRemY) < 0.25f) {
         m_smoothScrollRemX = 0.0f;
         m_smoothScrollRemY = 0.0f;
-        m_smoothScrollTimer.stop();
     }
+    updateVsyncDemand();
 }
 
-void MonelWebCorePage::wheel(double x, double y, float deltaX, float deltaY, bool precise, uint8_t phase, uint8_t momentumPhase)
+void MonelWebCorePage::wheel(double x, double y, float deltaX, float deltaY, bool precise, uint8_t phase, uint8_t momentumPhase, uint64_t wheelSeq)
 {
     if (precise || phase != 0 || momentumPhase != 0) {
         // Trackpad pixel-precise contact & native platform momentum inertia:
-        // cancel any leftover discrete wheel ease and track 1:1 at 120Hz.
-        m_smoothScrollTimer.stop();
+        // cancel any leftover discrete wheel ease and track 1:1.
         m_smoothScrollRemX = 0.0f;
         m_smoothScrollRemY = 0.0f;
         dispatchWheelImmediate(x, y, deltaX, deltaY, true, phase, momentumPhase);
+        // Acknowledge the wheel sequence after dispatch but before any async
+        // paint so the next CommitLayerTree reports the true consumption point.
+        m_lastWheelSeq = wheelSeq;
         return;
     }
 
-    // Discrete mouse wheel notch: smoothly glide at 120Hz.
+    // Discrete mouse wheel notch: ease across display ticks, not a fixed 8ms grid.
     m_smoothScrollX = x;
     m_smoothScrollY = y;
+    const bool wasIdle = std::abs(m_smoothScrollRemX) < 0.25f && std::abs(m_smoothScrollRemY) < 0.25f;
     m_smoothScrollRemX += deltaX;
     m_smoothScrollRemY += deltaY;
-    if (!m_smoothScrollTimer.isActive()) {
-        m_smoothScrollLastTick = MonotonicTime::now() - Seconds::fromMilliseconds(8);
+    m_lastWheelSeq = wheelSeq;
+    if (wasIdle) {
+        // First step sizes to one nominal presentation interval, not a fixed
+        // 60Hz guess.
+        m_smoothScrollLastTick = MonotonicTime::now()
+            - Seconds(1.0 / static_cast<double>(m_tickNominalFps));
         stepSmoothScroll();
-        if (std::abs(m_smoothScrollRemX) >= 0.25f || std::abs(m_smoothScrollRemY) >= 0.25f)
-            m_smoothScrollTimer.startRepeating(Seconds::fromMilliseconds(8));
     }
 }
 
@@ -2632,10 +2585,46 @@ void MonelWebCorePage::setVsyncActive(bool active)
         m_host.writer().sendSetVsyncActive(m_pageId, active);
 }
 
+void MonelWebCorePage::setDisplayRefreshDemand(bool active)
+{
+    if (isPopup() || m_displayRefreshDemand == active)
+        return;
+    m_displayRefreshDemand = active;
+    updateVsyncDemand();
+}
+
+// Presentation demand aggregation: an active display-refresh monitor (rAF),
+// a pending paint, or an in-flight discrete wheel ease each require the host's
+// presentation ticks. The host stops ticking once every demand source idles.
+void MonelWebCorePage::updateVsyncDemand()
+{
+    if (isPopup() || m_suppressPaintScheduling)
+        return;
+    const bool demanded = m_displayRefreshDemand
+        || m_paintScheduled
+        || m_hasDirtyPaint
+        || std::abs(m_smoothScrollRemX) >= 0.25f
+        || std::abs(m_smoothScrollRemY) >= 0.25f;
+    setVsyncActive(demanded);
+}
+
 void MonelWebCorePage::handleVsyncTick(uint32_t nominalFps)
 {
+    // One host presentation tick: drive rAF, step the discrete wheel ease,
+    // then flush any pending paint as a single CommitLayerTree.
+    if (nominalFps >= 1 && nominalFps <= 240)
+        m_tickNominalFps = nominalFps;
     if (m_vsyncTickHandler)
         m_vsyncTickHandler(nominalFps);
+    if (std::abs(m_smoothScrollRemX) >= 0.25f || std::abs(m_smoothScrollRemY) >= 0.25f)
+        stepSmoothScroll();
+    // A paint dirtied during a suppressed collect leaves m_paintScheduled
+    // unset, so flush on either marker; the tick consumes the paint.
+    if (m_paintScheduled || m_hasDirtyPaint) {
+        m_paintScheduled = false;
+        paintNow();
+    }
+    updateVsyncDemand();
 }
 
 void MonelWebCorePage::markDirty()
@@ -2666,13 +2655,12 @@ void MonelWebCorePage::scheduleRenderingUpdate()
 {
     if (isPopup() || m_suppressPaintScheduling)
         return;
-    if (m_inPaint) {
-        if (!m_paintTimer.isActive())
-            m_paintTimer.startOneShot(Seconds(0));
-        return;
-    }
+    // Rendering updates ride the host presentation tick; a zero-delay timer
+    // would repaint off cadence and, when updateRendering reschedules mid-paint,
+    // loop fast enough to starve the runloop.
     m_paintScheduled = true;
-    m_paintTimer.startOneShot(Seconds(0));
+    if (!m_inPaint)
+        updateVsyncDemand();
 }
 
 void MonelWebCorePage::schedulePaint()
@@ -2685,12 +2673,9 @@ void MonelWebCorePage::schedulePaint()
     if (m_paintScheduled)
         return;
     m_paintScheduled = true;
-    const auto elapsed = MonotonicTime::now() - m_lastPaintTime;
-    const auto frameBudget = Seconds::fromMilliseconds(8.0);
-    if (elapsed >= frameBudget)
-        m_paintTimer.startOneShot(Seconds(0));
-    else
-        m_paintTimer.startOneShot(frameBudget - elapsed);
+    // Paints ride the host presentation tick (VsyncTick), never a fixed timer
+    // grid; raising display demand requests the next tick when idle.
+    updateVsyncDemand();
 }
 
 void MonelWebCorePage::scheduleImeCaretUpdate()
@@ -2727,6 +2712,148 @@ void MonelWebCorePage::attachViewOverlayGraphicsLayer(WebCore::GraphicsLayer* la
     markDirtyAndSchedulePaint();
 }
 
+// Async root-scroll grant: the host may translate the scrolled-contents layer
+// ahead of the next commit only when WebCore can prove the root scroller owns
+// all wheel input and all motion on that layer is linear with page offset.
+// Each gate below rejects a case where native dispatch could deliver a wheel
+// elsewhere, constrain the offset to snap points, or move another element.
+std::optional<Ipc::ScrollRoot> MonelWebCorePage::computeScrollRoot() const
+{
+    if (!retainedLayersEnabled() || isPopup())
+        return std::nullopt;
+    auto* frame = mainFrame();
+    if (!frame)
+        return std::nullopt;
+    auto* view = frame->view();
+    auto* document = frame->document();
+    if (!view || !document)
+        return std::nullopt;
+
+    // Wheel listeners may preventDefault or consume the event before the root
+    // scroller sees it; only a clean document can scroll asynchronously.
+    if (document->hasWheelEventHandlers())
+        return std::nullopt;
+    // Child frames and nested scrollable areas take wheel input independently.
+    if (frame->tree().firstChild())
+        return std::nullopt;
+    if (const auto* areas = view->scrollableAreas(); areas && !areas->isEmptyIgnoringNullReferences())
+        return std::nullopt;
+    // Fixed/sticky elements and slow-repaint objects move relative to the
+    // viewport: translating the scrolled layer alone would desync them.
+    if (view->hasViewportConstrainedObjects())
+        return std::nullopt;
+    if (const auto* slow = view->slowRepaintObjects(); slow && !slow->isEmptyIgnoringNullReferences())
+        return std::nullopt;
+    // Root scroll snapping constrains motion to snap points, not free offsets.
+    if (view->snapOffsetsInfo())
+        return std::nullopt;
+    // A non-zero scroll origin (RTL / sideways writing modes) breaks the
+    // positive-delta -> positive-offset convention the host relies on.
+    if (!view->scrollOrigin().isZero())
+        return std::nullopt;
+
+    const auto position = view->scrollPosition();
+    const auto minimum = view->minimumScrollPosition();
+    const auto maximum = view->maximumScrollPosition();
+
+    auto* monelLayer = MonelGraphicsLayer::from(view->graphicsLayerForScrolledContents());
+    if (!monelLayer)
+        return std::nullopt;
+    const uint64_t layerId = monelLayer->layerId();
+    if (!layerId || !m_liveLayerIds.contains(layerId))
+        return std::nullopt;
+    // The scrolled-contents layer must actually track the negated scroll
+    // position: if WebCore keeps it elsewhere the host-side translation
+    // model is wrong.
+    const auto layerPos = monelLayer->position();
+    if (layerPos.x() != -static_cast<float>(position.x())
+        || layerPos.y() != -static_cast<float>(position.y()))
+        return std::nullopt;
+
+    // The staged offset is only safe while the viewport stays inside the
+    // rasterized tile coverage; find the page backing under the scroll layer
+    // and take the union of its resident tiles as covered document rect.
+    WebCore::IntRect coverage;
+    {
+        std::vector<WebCore::GraphicsLayer*> stack { monelLayer };
+        while (!stack.empty()) {
+            auto* node = MonelGraphicsLayer::from(stack.back());
+            stack.pop_back();
+            if (!node)
+                continue;
+            if (node->isPageTiledBacking()) {
+                for (const auto& tile : node->pageTiles()) {
+                    if (coverage.isEmpty())
+                        coverage = tile.rect;
+                    else
+                        coverage.unite(tile.rect);
+                }
+                break;
+            }
+            for (const auto& child : node->children())
+                stack.push_back(child.ptr());
+        }
+    }
+    if (coverage.isEmpty())
+        return std::nullopt;
+
+    // Per axis the host may stage deltas only inside the covered interval:
+    // lo = max(minimum, coverageStart), hi = min(maximum, coverageEnd -
+    // visibleLength); the exported offset/extent normalize position against
+    // that interval so clamping cannot reveal unrasterized document space.
+    const auto visible = view->visibleContentRect();
+    auto axisInterval = [](int pos, int mn, int mx, int covStart, int covEnd, int visibleLen,
+                            double& outOffset, double& outExtent) -> bool {
+        const int lo = std::max(mn, covStart);
+        const int hi = std::min(mx, covEnd - visibleLen);
+        if (hi <= lo) {
+            outOffset = 0.0;
+            outExtent = 0.0;
+            return true;
+        }
+        if (pos < lo || pos > hi)
+            return false;
+        outOffset = static_cast<double>(pos - lo);
+        outExtent = static_cast<double>(hi - lo);
+        return true;
+    };
+    double offsetX = 0.0, offsetY = 0.0, extentX = 0.0, extentY = 0.0;
+    if (!axisInterval(position.x(), minimum.x(), maximum.x(),
+            coverage.x(), coverage.maxX(),
+            static_cast<int>(visible.width()), offsetX, extentX))
+        return std::nullopt;
+    if (!axisInterval(position.y(), minimum.y(), maximum.y(),
+            coverage.y(), coverage.maxY(),
+            static_cast<int>(visible.height()), offsetY, extentY))
+        return std::nullopt;
+
+    // Axes whose scrollbar mode forbids user scrolling cannot move; report
+    // zero extent so the host clamps those deltas away, and reject a blocked
+    // axis already holding a non-zero offset (non-normal geometry).
+    const bool xBlocked = view->horizontalScrollbarMode() == WebCore::ScrollbarMode::AlwaysOff;
+    const bool yBlocked = view->verticalScrollbarMode() == WebCore::ScrollbarMode::AlwaysOff;
+    if (xBlocked) {
+        if (offsetX != 0.0)
+            return std::nullopt;
+        extentX = 0.0;
+    }
+    if (yBlocked) {
+        if (offsetY != 0.0)
+            return std::nullopt;
+        extentY = 0.0;
+    }
+    if (extentX <= 0.0 && extentY <= 0.0)
+        return std::nullopt;
+
+    Ipc::ScrollRoot root;
+    root.layerId = layerId;
+    root.offset[0] = offsetX;
+    root.offset[1] = offsetY;
+    root.extent[0] = extentX;
+    root.extent[1] = extentY;
+    return root;
+}
+
 void MonelWebCorePage::paintNow()
 {
     m_paintScheduled = false;
@@ -2757,12 +2884,12 @@ void MonelWebCorePage::paintNow()
 
     if (!m_hasDirtyPaint) {
         m_inPaint = false;
+        updateVsyncDemand();
         return;
     }
 
     const MonotonicTime tUpdate = perfLog ? MonotonicTime::now() : MonotonicTime {};
     m_hasDirtyPaint = false;
-    m_lastPaintTime = perfLog ? tUpdate : MonotonicTime::now();
 
     const uint64_t nextGeneration = m_frameGeneration + 1;
     MonelRemoteCanvasRegistry::flushAllForPage(m_pageId);
@@ -2832,11 +2959,16 @@ void MonelWebCorePage::paintNow()
         std::vector<uint64_t> rootIds;
         std::vector<Ipc::LayerMutation> mutations;
         m_suppressPaintScheduling = true;
+        const WebCore::IntRect documentViewport(
+            view->scrollOffset(),
+            WebCore::IntSize(static_cast<int>(m_width), static_cast<int>(m_height)));
         const bool collected = collectRetainedLayerTreeCommit(
             roots,
             m_rootWindowLayerId,
+            documentViewport,
             m_width,
             m_height,
+            m_scale,
             m_rootWindowPropertiesDirty,
             std::move(rootWindowContent),
             m_rootWindowHadContent,
@@ -2856,12 +2988,16 @@ void MonelWebCorePage::paintNow()
             m_rootWindowPropertiesDirty = false;
             const MonotonicTime tPaint = perfLog ? MonotonicTime::now() : MonotonicTime {};
             m_frameGeneration = nextGeneration;
+            const std::optional<Ipc::ScrollRoot> scrollRoot = computeScrollRoot();
             m_host.writer().sendCommitLayerTree(
                 m_pageId,
                 m_frameGeneration,
                 m_width,
                 m_height,
                 m_scale,
+                m_lastWheelSeq,
+                m_lastProcessedSeq,
+                scrollRoot,
                 rootIds,
                 mutations);
             m_host.imageCache().sweepStaleCanvasSlots(m_pageId, m_frameGeneration);
@@ -2879,6 +3015,7 @@ void MonelWebCorePage::paintNow()
                     m_liveLayerIds.size());
             }
             m_inPaint = false;
+            updateVsyncDemand();
             return;
         }
     }
@@ -2941,6 +3078,7 @@ void MonelWebCorePage::paintNow()
             packedOps.size());
     }
     m_inPaint = false;
+    updateVsyncDemand();
 }
 
 MonelWebCoreHost::MonelWebCoreHost(int outFd)
@@ -3243,7 +3381,7 @@ void MonelWebCoreHost::handleEnvelope(Ipc::DecodedEnvelope&& envelope)
                 page->pointerButton(msg.x, msg.y, msg.button, msg.pressed, msg.clickCount);
         } else if constexpr (std::is_same_v<T, Ipc::MsgWheel>) {
             if (auto* page = findPage(msg.pageId))
-                page->wheel(msg.x, msg.y, msg.deltaX, msg.deltaY, msg.precise, msg.phase, msg.momentumPhase);
+                page->wheel(msg.x, msg.y, msg.deltaX, msg.deltaY, msg.precise, msg.phase, msg.momentumPhase, envelope.seq);
         } else if constexpr (std::is_same_v<T, Ipc::MsgKey>) {
             if (auto* page = findPage(msg.pageId))
                 page->keyEvent(msg.key, msg.code, msg.pressed, msg.modifiers);
@@ -3298,6 +3436,14 @@ void MonelWebCoreHost::handleEnvelope(Ipc::DecodedEnvelope&& envelope)
             MonelWebSocketRegistry::handleClosed(msg);
         } else if constexpr (std::is_same_v<T, Ipc::MsgReleaseLease>) {
             (void)msg;
+        }
+
+        // Watermark the page with the host envelope just processed; commits
+        // report it so the host can tell a grant produced before a lifecycle
+        // barrier (navigation, resize, zoom) from one produced after.
+        if constexpr (requires { msg.pageId; }) {
+            if (auto* page = findPage(msg.pageId))
+                page->noteHostEnvelopeProcessed(envelope.seq);
         }
     }, std::move(envelope.message));
 }

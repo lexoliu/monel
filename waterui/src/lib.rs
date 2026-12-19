@@ -12,7 +12,9 @@ pub use backend::{
     MonelEngineBackend, MonelEngineSink,
 };
 pub use proxy::MonelProxy;
-pub use surface::{MonelGpuSurface, SceneReplaySink, step_smooth_scroll};
+pub use surface::{
+    DrainedFrame, MonelGpuSurface, RetainedScrollRoot, SceneReplaySink, step_smooth_scroll,
+};
 pub use types::{
     DEFAULT_ZOOM, EngineStatus, MAX_ZOOM, MIN_ZOOM, MonelConfig, MonelError, MonelEvent,
     MonelGesturePhase, MonelInputEvent, MonelKeyModifiers, MonelPointerButton, MonelScrollPhase,

@@ -370,6 +370,56 @@ impl LayerContentKind {
     }
 }
 
+/// Independently movable root scroll layer exported on
+/// [`crate::EngineToHost::CommitLayerTree`].
+///
+/// Identifies the retained layer the host may translate asynchronously in
+/// response to wheel input ahead of the next engine commit, together with the
+/// engine-authoritative scroll position. The scrollable interval is normalized
+/// to the rasterized page coverage the engine actually committed, intersected
+/// with the document scroll bounds: per axis the covered position interval is
+/// `[lo, hi]` where `lo = max(minimum, coverageStart)` and
+/// `hi = min(maximum, coverageEnd - visibleLength)`, `offset = position - lo`
+/// is the current covered position and `extent = hi - lo` is how far staging
+/// may still travel before new tiles must arrive. A later commit rebases the
+/// interval and naturally extends the predicted travel.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ScrollRoot {
+    /// Retained layer identifier of the root scroll layer (non-zero, must exist).
+    pub layer_id: u64,
+    /// Authoritative scroll offset `[x, y]` relative to the covered interval start.
+    pub offset: [f64; 2],
+    /// Remaining travel `[x, y]` covered by committed raster tiles (`hi - lo` per axis).
+    pub extent: [f64; 2],
+}
+
+impl ScrollRoot {
+    /// Validates the layer identifier and scroll geometry invariants:
+    /// non-zero `layer_id`, finite non-negative integer-valued `offset` and
+    /// `extent` bounded by the source coordinate range, and `offset <= extent`
+    /// per axis.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ValidationError`] when any identifier or geometry invariant fails.
+    pub fn validate(&self) -> Result<(), ValidationError> {
+        check_non_zero_layer_id(self.layer_id, "scroll_root.layer_id")?;
+        validate_scroll_root_axis(
+            self.offset[0],
+            self.extent[0],
+            "scroll_root.offset[0]",
+            "scroll_root.extent[0]",
+        )?;
+        validate_scroll_root_axis(
+            self.offset[1],
+            self.extent[1],
+            "scroll_root.offset[1]",
+            "scroll_root.extent[1]",
+        )?;
+        Ok(())
+    }
+}
+
 /// Atomic mutation applied to a page's retained compositing layer tree inside
 /// [`crate::EngineToHost::CommitLayerTree`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -658,6 +708,29 @@ fn validate_layer_id_list(
 fn check_non_zero_layer_id(id: u64, field: &'static str) -> Result<(), ValidationError> {
     if id == 0 {
         return Err(ValidationError::ZeroIdentifier { field });
+    }
+    Ok(())
+}
+
+/// Validates one [`ScrollRoot`] axis: finite, non-negative, integer-valued
+/// source coordinates bounded by `i32::MAX`, with `offset <= extent`.
+fn validate_scroll_root_axis(
+    offset: f64,
+    extent: f64,
+    offset_field: &'static str,
+    extent_field: &'static str,
+) -> Result<(), ValidationError> {
+    for (value, field) in [(offset, offset_field), (extent, extent_field)] {
+        if !value.is_finite() || value < 0.0 || value > f64::from(i32::MAX) || value.fract() != 0.0
+        {
+            return Err(ValidationError::InvalidFloat { field, value });
+        }
+    }
+    if offset > extent {
+        return Err(ValidationError::InvalidValue {
+            field: offset_field,
+            reason: "scroll offset exceeds scroll extent",
+        });
     }
     Ok(())
 }

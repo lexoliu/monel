@@ -7,16 +7,117 @@ use std::sync::{Arc, Mutex};
 
 use bytemuck::{Pod, Zeroable};
 use cherenkov_gpu::interop::SharedDevice;
+use kurbo::{Size, Vec2};
+use monel_gpu_process::compositor::WebContentProcessId;
 use monel_gpu_process::renderer::{PageTexture, RenderSize};
 use monel_gpu_process::runtime::RenderRuntime;
 use monel_gpu_process::scene::{
     ColorSpace, PixelFormat, RetainedLayerCommit, RetainedLayerOp, SceneSubmission,
+};
+use monel_gpu_process::scrolling::{
+    RootViewportNode, ScrollNodeDescriptor, ScrollNodeId, ScrollNodeKind, ScrollingTree,
 };
 use tracing::{error, trace, warn};
 use waterui::graphics::gpu::{Context, Frame, GpuContent, RedrawHandle};
 
 const SCROLL_DAMPING_RATE: f32 = 22.0;
 const SCROLL_SNAP_EPSILON_PX: f32 = 0.25;
+/// Bound on unacknowledged staged wheel deltas before speculative scrolling
+/// pauses until the engine's `wheel_ack` catches up.
+const MAX_STAGED_SCROLL_DELTAS: usize = 64;
+/// Nominal display rate assumed before a valid timestamp pair is measured;
+/// matches the headless clock's fixed pacing.
+const DEFAULT_PRESENTATION_FPS: u32 = 60;
+/// A timestamp pair spaced wider than this is an idle gap, not a display
+/// cadence: nothing a presentation-driven compositor draws continuously is
+/// slower than this bound.
+const MAX_PRESENTATION_GAP: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// Nominal display rate for the current frame, or `None` when it provides no
+/// trustworthy cadence: callers then keep their last valid rate. Consecutive
+/// presentation timestamps win; the frame delta covers frames without a
+/// timestamp pair (first frame after setup, platforms reporting none).
+fn presentation_fps(
+    previous: Option<std::time::Instant>,
+    current: Option<std::time::Instant>,
+    delta: std::time::Duration,
+) -> Option<u32> {
+    let cadence = match (previous, current) {
+        (Some(prev), Some(now)) => now.checked_duration_since(prev)?,
+        _ => delta,
+    };
+    if cadence.is_zero() || cadence > MAX_PRESENTATION_GAP {
+        return None;
+    }
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let fps = (1.0 / cadence.as_secs_f64()).round().clamp(1.0, 240.0) as u32;
+    Some(fps)
+}
+
+/// Scroll-root metadata exported atomically on a retained layer commit
+/// (mirrors `monel_ipc::layers::ScrollRoot` without an IPC dependency).
+/// The interval is normalized to the committed raster coverage intersected
+/// with the document scroll bounds: `offset` is the scroll position relative
+/// to the covered interval start and `extent` is the remaining covered travel
+/// per axis, so clamping `offset + staged <= extent` can never reveal
+/// unrasterized document space.
+#[derive(Clone, Copy, Debug)]
+pub struct RetainedScrollRoot {
+    /// Retained layer id of the independently movable scrolled-contents layer.
+    pub layer_id: u64,
+    /// Authoritative scroll offset `[x, y]` in page coordinates.
+    pub offset: [f64; 2],
+    /// Scrollable range `[x, y]` in page coordinates.
+    pub extent: [f64; 2],
+}
+
+/// One queued asynchronous-scroll update for the GPU runtime: `Set` applies a
+/// staged delta to one retained layer, `Clear` revokes the staged delta.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum RetainedScrollSet {
+    Clear,
+    Set(u64, [f64; 2]),
+}
+
+/// Host-staged asynchronous scroll state for a single eligible root scroll
+/// layer: a `ScrollingTree` with one [`RootViewportNode`] tracking the
+/// authoritative committed offset plus every wheel delta the engine has not
+/// yet acknowledged.
+struct RetainedScrollGrant {
+    /// Retained layer id of the scrolled-contents layer.
+    layer_id: u64,
+    /// Single-node scrolling tree used for bounds clamping.
+    tree: ScrollingTree,
+    /// The scroll node (`ScrollNodeId::from_u64(layer_id)`).
+    node_id: ScrollNodeId,
+    /// Authoritative offset from the latest commit's scroll-root metadata.
+    base_offset: [f64; 2],
+    /// Unacknowledged wheel deltas `(host envelope seq, delta)` in arrival order.
+    pending: VecDeque<(u64, [f64; 2])>,
+    /// Host envelope seq of the newest wheel skipped for FIFO saturation.
+    /// Staging stays paused until `wheel_ack` covers that seq, so staged
+    /// deltas never jump over skipped wheel events; a partial ack cannot
+    /// resume it early.
+    paused_through: Option<u64>,
+    /// Real monotonic epoch for scroll operation timestamps.
+    created_at: std::time::Instant,
+}
+
+impl RetainedScrollGrant {
+    fn ts(&self) -> std::time::Duration {
+        self.created_at.elapsed()
+    }
+
+    /// Current staged offset relative to `base_offset`, bounds-clamped.
+    /// `None` when the grant's scroll node is gone from the tree.
+    fn staged_delta(&self) -> Option<[f64; 2]> {
+        let current = self.tree.scroll_offset(self.node_id).ok()?;
+        Some([
+            current.x - self.base_offset[0],
+            current.y - self.base_offset[1],
+        ])
+    }
+}
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
@@ -114,10 +215,13 @@ pub enum DrainedFrame {
 
 type VsyncCallback = Arc<dyn Fn(u32) + Send + Sync>;
 
+type DetachCallback = Arc<dyn Fn() + Send + Sync>;
+
 #[derive(Default)]
 struct VsyncState {
     active: bool,
     callback: Option<VsyncCallback>,
+    detach_callback: Option<DetachCallback>,
 }
 
 struct MailboxInner {
@@ -134,6 +238,14 @@ struct MailboxInner {
     external_resources_dirty: bool,
     scroll_current: [f32; 2],
     scroll_target: [f32; 2],
+    /// Async scroll grant for the current retained root scroll layer, if eligible.
+    scroll_grant: Option<RetainedScrollGrant>,
+    /// Live identity of the web-content process the grant's scroll nodes are
+    /// owned by (`0` until the backend reports the spawned engine pid).
+    scroll_process_id: u64,
+    /// Latest transient scroll op to apply after the queued retained commits on
+    /// the next drain.
+    pending_scroll_set: Option<RetainedScrollSet>,
     viewport_px: (u32, u32),
     redraw: Option<RedrawHandle>,
     runtime: Option<Arc<RenderRuntime>>,
@@ -156,10 +268,182 @@ impl Default for MailboxInner {
             external_resources_dirty: false,
             scroll_current: [0.0, 0.0],
             scroll_target: [0.0, 0.0],
+            scroll_grant: None,
+            scroll_process_id: 0,
+            pending_scroll_set: None,
             viewport_px: (0, 0),
             redraw: None,
             runtime: None,
             vsync: VsyncState::default(),
+        }
+    }
+}
+
+impl MailboxInner {
+    /// Drops the async scroll grant, queuing a clear for the GPU drain.
+    fn drop_scroll_grant(&mut self) {
+        if self.scroll_grant.take().is_some() {
+            self.pending_scroll_set = Some(RetainedScrollSet::Clear);
+        }
+    }
+
+    /// Rebuilds or rebases the async scroll grant from a commit's scroll-root
+    /// metadata, dropping `wheel_ack`-acknowledged deltas and replaying the
+    /// rest in FIFO order against the new authoritative offset.
+    fn rebase_scroll_grant(
+        &mut self,
+        commit: &RetainedLayerCommit,
+        wheel_ack: u64,
+        scroll_root: Option<RetainedScrollRoot>,
+    ) {
+        let Some(desc) = scroll_root else {
+            self.drop_scroll_grant();
+            return;
+        };
+        let Some(node_id) = ScrollNodeId::from_u64(desc.layer_id) else {
+            warn!(
+                layer_id = desc.layer_id,
+                "scroll_root carries a zero layer id; dropping scroll grant"
+            );
+            self.drop_scroll_grant();
+            return;
+        };
+        let Some(owner) = WebContentProcessId::from_u64(self.scroll_process_id) else {
+            warn!(
+                process_id = self.scroll_process_id,
+                "no live web-content process identity for scroll grant; dropping"
+            );
+            self.drop_scroll_grant();
+            return;
+        };
+
+        // A replaced scroll layer rebuilds the grant and drops its pending
+        // deltas; they staged against a dead layer and the engine re-acks
+        // against the fresh one.
+        let Some(mut grant) = self.grant_for_root(commit, desc, node_id, owner) else {
+            self.pending_scroll_set = Some(RetainedScrollSet::Clear);
+            return;
+        };
+
+        grant.base_offset = desc.offset;
+        if let Err(err) = grant
+            .tree
+            .set_scroll_offset(node_id, Vec2::new(desc.offset[0], desc.offset[1]))
+        {
+            warn!(
+                layer_id = desc.layer_id,
+                error = %err,
+                "failed to set authoritative scroll offset; dropping grant"
+            );
+            self.pending_scroll_set = Some(RetainedScrollSet::Clear);
+            return;
+        }
+        while grant
+            .pending
+            .front()
+            .is_some_and(|(seq, _)| *seq <= wheel_ack)
+        {
+            grant.pending.pop_front();
+        }
+        // Staging resumes once the ack horizon covers the last skipped wheel.
+        if let Some(through) = grant.paused_through
+            && wheel_ack >= through
+        {
+            grant.paused_through = None;
+        }
+        let RetainedScrollGrant {
+            tree,
+            pending,
+            created_at,
+            ..
+        } = &mut grant;
+        for &(_, delta) in pending.iter() {
+            let ts = created_at.elapsed();
+            if let Err(err) = tree.apply_scroll_delta(node_id, Vec2::new(delta[0], delta[1]), ts) {
+                warn!(
+                    layer_id = desc.layer_id,
+                    error = %err,
+                    "failed to replay unacked wheel delta; dropping grant"
+                );
+                self.pending_scroll_set = Some(RetainedScrollSet::Clear);
+                return;
+            }
+        }
+        let Some(staged) = grant.staged_delta() else {
+            error!(
+                layer_id = desc.layer_id,
+                "scroll grant tree lost its node; dropping grant"
+            );
+            self.pending_scroll_set = Some(RetainedScrollSet::Clear);
+            return;
+        };
+        self.scroll_grant = Some(grant);
+        self.pending_scroll_set = Some(RetainedScrollSet::Set(desc.layer_id, staged));
+    }
+
+    /// Returns the grant for `desc`: the live grant rebased onto the commit's
+    /// coverage when the same layer stays granted, or a freshly built grant
+    /// for a new scroll layer. `None` signals a tree failure already logged;
+    /// the caller queues the clear.
+    fn grant_for_root(
+        &mut self,
+        commit: &RetainedLayerCommit,
+        desc: RetainedScrollRoot,
+        node_id: ScrollNodeId,
+        owner: WebContentProcessId,
+    ) -> Option<RetainedScrollGrant> {
+        let make_node = || {
+            RootViewportNode::new(
+                Size::new(
+                    f64::from(commit.viewport_width),
+                    f64::from(commit.viewport_height),
+                ),
+                Size::new(
+                    f64::from(commit.viewport_width) + desc.extent[0],
+                    f64::from(commit.viewport_height) + desc.extent[1],
+                ),
+            )
+        };
+        match self.scroll_grant.take() {
+            Some(mut grant) if grant.layer_id == desc.layer_id => {
+                if let Err(err) = grant
+                    .tree
+                    .update_node_kind(node_id, ScrollNodeKind::RootViewport(make_node()))
+                {
+                    warn!(
+                        layer_id = desc.layer_id,
+                        error = %err,
+                        "failed to rebase scroll grant tree; dropping grant"
+                    );
+                    return None;
+                }
+                Some(grant)
+            }
+            _ => {
+                let mut tree = ScrollingTree::new();
+                if let Err(err) = tree.add_node(ScrollNodeDescriptor {
+                    id: node_id,
+                    owner_process: owner,
+                    parent: None,
+                    kind: ScrollNodeKind::RootViewport(make_node()),
+                }) {
+                    warn!(
+                        layer_id = desc.layer_id,
+                        error = %err,
+                        "failed to add scroll root node; dropping grant"
+                    );
+                    return None;
+                }
+                Some(RetainedScrollGrant {
+                    layer_id: desc.layer_id,
+                    tree,
+                    node_id,
+                    base_offset: [0.0, 0.0],
+                    pending: VecDeque::new(),
+                    paused_through: None,
+                    created_at: std::time::Instant::now(),
+                })
+            }
         }
     }
 }
@@ -218,15 +502,28 @@ impl SceneReplaySink {
         }
     }
 
-    /// Detaches `runtime` if it is currently installed on this sink.
+    /// Detaches `runtime` if it is currently installed on this sink. The
+    /// compare-and-take holds one mailbox lock and clears the redraw handle
+    /// (its owner is gone), so a stale surface cannot clear a newer surface's
+    /// redraw; the registered detach callback runs outside the lock.
     pub fn detach_runtime(&self, runtime: &Arc<RenderRuntime>) {
-        if let Ok(mut inner) = self.inner.lock()
-            && inner
+        let detach = {
+            let Ok(mut inner) = self.inner.lock() else {
+                return;
+            };
+            if !inner
                 .runtime
                 .as_ref()
                 .is_some_and(|installed| Arc::ptr_eq(installed, runtime))
-        {
+            {
+                return;
+            }
             inner.runtime = None;
+            inner.redraw = None;
+            inner.vsync.detach_callback.clone()
+        };
+        if let Some(cb) = detach {
+            cb();
         }
     }
 
@@ -247,6 +544,24 @@ impl SceneReplaySink {
     pub fn set_vsync_callback(&self, callback: Arc<dyn Fn(u32) + Send + Sync>) {
         if let Ok(mut inner) = self.inner.lock() {
             inner.vsync.callback = Some(callback);
+        }
+    }
+
+    /// Registers the callback invoked once when the presentation surface that
+    /// owned the attached runtime is dropped, so the host can switch back to
+    /// its explicit headless clock.
+    pub fn set_detach_callback(&self, callback: Arc<dyn Fn() + Send + Sync>) {
+        if let Ok(mut inner) = self.inner.lock() {
+            inner.vsync.detach_callback = Some(callback);
+        }
+    }
+
+    /// Records the live identity of the web-content process that produces
+    /// retained commits; scroll grants are owned by this process id (`0`
+    /// disables grant arming until a real identity is known).
+    pub fn set_scroll_process_id(&self, raw: u64) {
+        if let Ok(mut inner) = self.inner.lock() {
+            inner.scroll_process_id = raw;
         }
     }
 
@@ -296,6 +611,7 @@ impl SceneReplaySink {
                 inner.clear_retained_pending = true;
                 inner.has_retained_state = false;
             }
+            inner.drop_scroll_grant();
             inner.active_mode = ActiveRenderMode::FlatScene;
             inner.submission_generation = inner.submission_generation.saturating_add(1);
             inner.redraw.clone()
@@ -470,7 +786,19 @@ impl SceneReplaySink {
     /// mutations for the same `layer_id` in earlier queued commits are coalesced
     /// up to any `Create`/`Destroy` barrier for that layer, keeping queued
     /// memory bounded at O(live layers) even under heavy backlogs.
-    pub fn submit_retained_layer_commit(&self, generation: u64, commit: RetainedLayerCommit) {
+    ///
+    /// `wheel_ack` is the highest host wheel envelope sequence the engine
+    /// consumed before emitting this commit; `scroll_root` grants (or revokes
+    /// with `None`) asynchronous scrolling on that commit's root scroll layer.
+    /// Under the same lock the mailbox rebases its staged wheel deltas onto the
+    /// commit's authoritative offset and replays only sequences > `wheel_ack`.
+    pub fn submit_retained_layer_commit_with_scroll(
+        &self,
+        generation: u64,
+        commit: RetainedLayerCommit,
+        wheel_ack: u64,
+        scroll_root: Option<RetainedScrollRoot>,
+    ) {
         let redraw = {
             let Ok(mut inner) = self.inner.lock() else {
                 error!("scene replay mailbox mutex poisoned during submit_retained_layer_commit");
@@ -481,11 +809,92 @@ impl SceneReplaySink {
             } else {
                 1.0
             };
+            inner.rebase_scroll_grant(&commit, wheel_ack, scroll_root);
             coalesce_retained_layer_commits(&mut inner.retained_commits, &commit);
             inner.retained_commits.push_back((generation, commit));
             inner.active_mode = ActiveRenderMode::RetainedLayers;
             inner.has_retained_state = true;
             inner.submission_generation = inner.submission_generation.saturating_add(1);
+            inner.redraw.clone()
+        };
+        if let Some(handle) = redraw {
+            handle.request_redraw();
+        }
+    }
+
+    /// Non-scrolling variant of [`Self::submit_retained_layer_commit_with_scroll`]
+    /// that revokes any async scroll grant.
+    pub fn submit_retained_layer_commit(&self, generation: u64, commit: RetainedLayerCommit) {
+        self.submit_retained_layer_commit_with_scroll(generation, commit, 0, None);
+    }
+
+    /// Stages an incoming precise-pixel wheel delta for asynchronous scrolling.
+    /// `wheel_seq` is the host envelope sequence stamped onto the corresponding
+    /// `HostToEngine::Wheel` message; the delta is rebased away once a commit's
+    /// `wheel_ack` covers it. No-ops while no eligible scroll root is granted
+    /// or while `MAX_STAGED_SCROLL_DELTAS` remain unacknowledged.
+    pub fn stage_scroll(&self, wheel_seq: u64, delta: [f64; 2]) {
+        let redraw = {
+            let Ok(mut inner) = self.inner.lock() else {
+                return;
+            };
+            let mut failed = false;
+            {
+                let Some(grant) = inner.scroll_grant.as_mut() else {
+                    return;
+                };
+                if !delta[0].is_finite()
+                    || !delta[1].is_finite()
+                    || (delta[0] == 0.0 && delta[1] == 0.0)
+                {
+                    return;
+                }
+                // Saturation or an outstanding pause: every skipped nonzero
+                // wheel extends the pause horizon to its own seq.
+                if grant.pending.len() >= MAX_STAGED_SCROLL_DELTAS || grant.paused_through.is_some()
+                {
+                    grant.paused_through = Some(wheel_seq);
+                    return;
+                }
+                let node_id = grant.node_id;
+                let ts = grant.ts();
+                grant.pending.push_back((wheel_seq, delta));
+                let staged = grant
+                    .tree
+                    .apply_scroll_delta(node_id, Vec2::new(delta[0], delta[1]), ts)
+                    .ok()
+                    .and_then(|_| grant.staged_delta());
+                if let Some(staged) = staged {
+                    inner.pending_scroll_set = Some(RetainedScrollSet::Set(grant.layer_id, staged));
+                } else {
+                    error!(
+                        layer_id = grant.layer_id,
+                        wheel_seq,
+                        "scrolling tree rejected staged wheel delta; revoking scroll grant"
+                    );
+                    failed = true;
+                }
+            }
+            if failed {
+                inner.drop_scroll_grant();
+            }
+            inner.redraw.clone()
+        };
+        if let Some(handle) = redraw {
+            handle.request_redraw();
+        }
+    }
+
+    /// Revokes the async scroll grant immediately, queuing a clear on the next
+    /// GPU drain. Used on navigation, resize, zoom, flat-scene mode, crash
+    /// containment, and teardown so no stale grant is re-armed before a fresh
+    /// commit re-grants it.
+    pub fn clear_scroll_grant(&self) {
+        let redraw = {
+            let Ok(mut inner) = self.inner.lock() else {
+                return;
+            };
+            inner.drop_scroll_grant();
             inner.redraw.clone()
         };
         if let Some(handle) = redraw {
@@ -506,6 +915,7 @@ impl SceneReplaySink {
             inner.clear_retained_pending = true;
             inner.has_retained_state = false;
             inner.active_mode = ActiveRenderMode::FlatScene;
+            inner.drop_scroll_grant();
             inner.redraw.clone()
         };
         if let Some(handle) = redraw {
@@ -824,6 +1234,7 @@ impl SceneReplaySink {
             inner.retained_commits.clear();
             inner.submission = None;
             inner.external_resources_dirty = false;
+            inner.drop_scroll_grant();
         }
     }
 
@@ -837,7 +1248,9 @@ impl SceneReplaySink {
                 || !inner.fonts.is_empty()
                 || !inner.canvas_2d.is_empty()
                 || !inner.retained_commits.is_empty()
-                || inner.has_retained_state;
+                || inner.pending_scroll_set.is_some()
+                || inner.has_retained_state
+                || inner.vsync.active;
             inner.redraw = Some(redraw.clone());
             pending
         };
@@ -859,6 +1272,7 @@ impl SceneReplaySink {
         let images: Vec<_> = inner.images.drain(..).collect();
         let canvas_2d: Vec<_> = inner.canvas_2d.drain(..).collect();
         let retained_commits: Vec<_> = inner.retained_commits.drain(..).collect();
+        let retained_scroll_set = inner.pending_scroll_set.take();
         let clear_retained = std::mem::take(&mut inner.clear_retained_pending);
         let external_dirty = std::mem::take(&mut inner.external_resources_dirty);
         let canvas_mutated = canvas_2d.iter().any(|cmd| {
@@ -871,7 +1285,10 @@ impl SceneReplaySink {
         });
         let resources_dirty =
             !fonts.is_empty() || !images.is_empty() || canvas_mutated || external_dirty;
-        let dirty = resources_dirty || clear_retained || !retained_commits.is_empty();
+        let dirty = resources_dirty
+            || clear_retained
+            || !retained_commits.is_empty()
+            || retained_scroll_set.is_some();
         let submission = if inner.active_mode == ActiveRenderMode::FlatScene
             && (inner.submission_generation > last_generation || resources_dirty)
         {
@@ -886,6 +1303,7 @@ impl SceneReplaySink {
             images,
             canvas_2d,
             retained_commits,
+            retained_scroll_set,
             clear_retained,
             active_mode: inner.active_mode,
             retained_scale: inner.retained_scale,
@@ -910,6 +1328,7 @@ struct PendingSurfaceWork {
     images: Vec<ImageCommand>,
     canvas_2d: Vec<Canvas2DCommand>,
     retained_commits: Vec<(u64, RetainedLayerCommit)>,
+    retained_scroll_set: Option<RetainedScrollSet>,
     clear_retained: bool,
     active_mode: ActiveRenderMode,
     retained_scale: f32,
@@ -928,6 +1347,7 @@ impl Default for PendingSurfaceWork {
             images: Vec::new(),
             canvas_2d: Vec::new(),
             retained_commits: Vec::new(),
+            retained_scroll_set: None,
             clear_retained: false,
             active_mode: ActiveRenderMode::FlatScene,
             retained_scale: 1.0,
@@ -1087,6 +1507,11 @@ pub struct MonelGpuSurface {
     last_rendered_generation: u64,
     last_size: Option<(u32, u32)>,
     setup_error: Option<String>,
+    last_presentation: Option<std::time::Instant>,
+    /// Last valid nominal display rate; kept across frames that provide no
+    /// trustworthy cadence (missing, non-increasing, or idle-gapped
+    /// timestamps, zero delta) and starts at [`DEFAULT_PRESENTATION_FPS`].
+    last_nominal_fps: u32,
 }
 
 impl Drop for MonelGpuSurface {
@@ -1123,6 +1548,8 @@ impl MonelGpuSurface {
             last_rendered_generation: 0,
             last_size: None,
             setup_error: None,
+            last_presentation: None,
+            last_nominal_fps: DEFAULT_PRESENTATION_FPS,
         }
     }
 
@@ -1330,6 +1757,20 @@ impl MonelGpuSurface {
                 );
             }
         }
+        // The transient scroll op always follows the drained commits so its
+        // delta applies on top of the latest committed layer state.
+        if let Some(set) = work.retained_scroll_set.take() {
+            let grant = match set {
+                RetainedScrollSet::Clear => None,
+                RetainedScrollSet::Set(layer_id, delta) => Some((layer_id, delta)),
+            };
+            if let Err(err) = runtime.set_retained_scroll(grant) {
+                warn!(
+                    error = %err,
+                    "failed to apply retained scroll offset in MonelGpuSurface"
+                );
+            }
+        }
     }
 }
 
@@ -1340,11 +1781,12 @@ impl GpuContent for MonelGpuSurface {
         if let Some(prev) = self.runtime.take() {
             self.sink.detach_runtime(&prev);
         }
-        self.sink.install_redraw(gpu.redraw());
         self.offscreen = None;
         self.blit_bind_group = None;
         self.last_size = None;
         self.setup_error = None;
+        self.last_presentation = None;
+        self.last_nominal_fps = DEFAULT_PRESENTATION_FPS;
 
         let shared = SharedDevice {
             instance: gpu.instance().clone(),
@@ -1355,6 +1797,7 @@ impl GpuContent for MonelGpuSurface {
         match RenderRuntime::with_shared_device(shared) {
             Ok(runtime) => {
                 let shared_rt = Arc::new(runtime);
+                self.sink.install_redraw(gpu.redraw());
                 self.sink.attach_runtime(Arc::clone(&shared_rt));
                 self.runtime = Some(shared_rt);
             }
@@ -1483,10 +1926,19 @@ impl GpuContent for MonelGpuSurface {
 
         let (vsync_active, vsync_cb) = self.sink.take_vsync_state();
         if let Some(cb) = vsync_cb {
-            // Detect 120Hz ProMotion vs 60Hz displays cleanly from consecutive display-link deltas.
-            let nominal_fps = if dt > 0.004 && dt < 0.011 { 120 } else { 60 };
-            cb(nominal_fps);
+            // Consecutive display presentation times give the true cadence;
+            // frames without a trustworthy one keep the last valid rate so a
+            // gap or missing timestamp never yields a bogus 240 or 1 fps.
+            if let Some(fps) = presentation_fps(
+                self.last_presentation,
+                frame.presentation_time(),
+                frame.delta(),
+            ) {
+                self.last_nominal_fps = fps;
+            }
+            cb(self.last_nominal_fps);
         }
+        self.last_presentation = frame.presentation_time();
         if animating || retained_animating || vsync_active {
             frame.request_redraw();
         }
@@ -2747,5 +3199,366 @@ mod tests {
         assert!(work.submission.is_none());
         assert_eq!(work.retained_commits.len(), 0);
         assert!(!work.has_retained_state);
+    }
+
+    fn scroll_test_commit(generation: u64) -> (u64, RetainedLayerCommit) {
+        use monel_gpu_process::scene::{RetainedLayerProps, Transform2d};
+        (
+            generation,
+            RetainedLayerCommit {
+                viewport_width: 320,
+                viewport_height: 200,
+                scale: 1.0,
+                root_layers: vec![1],
+                mutations: vec![RetainedLayerOp::Create {
+                    layer_id: 1,
+                    parent_id: None,
+                    properties: RetainedLayerProps {
+                        bounds: kurbo::Rect::new(0.0, 0.0, 320.0, 2000.0),
+                        anchor_point: [0.0, 0.0],
+                        transform: Transform2d::IDENTITY,
+                        scroll_offset: [0.0, 0.0],
+                        opacity: 1.0,
+                        blend_mode: 1,
+                        masks_to_bounds: false,
+                        rounded_clip: None,
+                        blur_sigma: None,
+                        backdrop_blur_sigma: None,
+                        z_order: 0,
+                        animations: Vec::new(),
+                    },
+                }],
+            },
+        )
+    }
+
+    fn scroll_root(layer_id: u64, offset_y: f64, extent_y: f64) -> RetainedScrollRoot {
+        RetainedScrollRoot {
+            layer_id,
+            offset: [0.0, offset_y],
+            extent: [0.0, extent_y],
+        }
+    }
+
+    #[test]
+    fn staged_scroll_replays_unacked_and_clamps_to_extent() {
+        let sink = SceneReplaySink::new();
+        sink.set_scroll_process_id(7);
+        let (generation, commit) = scroll_test_commit(1);
+        sink.submit_retained_layer_commit_with_scroll(
+            generation,
+            commit,
+            0,
+            Some(scroll_root(1, 0.0, 600.0)),
+        );
+        let work = sink.take_pending_updates(0, (320, 200));
+        // Grant establishment itself queues a scroll op with zero delta.
+        assert_eq!(
+            work.retained_scroll_set,
+            Some(RetainedScrollSet::Set(1, [0.0, 0.0]))
+        );
+
+        sink.stage_scroll(10, [0.0, 80.0]);
+        sink.stage_scroll(11, [0.0, 40.0]);
+        sink.stage_scroll(12, [0.0, 900.0]); // clamps to extent
+        let work = sink.take_pending_updates(0, (320, 200));
+        assert_eq!(
+            work.retained_scroll_set,
+            Some(RetainedScrollSet::Set(1, [0.0, 600.0]))
+        );
+
+        // Commit acks wheel seq 10 and moves authoritative offset to 120: the
+        // staged offset becomes 120 + clamped replay of 40+900 = 600 total.
+        let (generation2, commit2) = scroll_test_commit(2);
+        sink.submit_retained_layer_commit_with_scroll(
+            generation2,
+            commit2,
+            10,
+            Some(scroll_root(1, 120.0, 600.0)),
+        );
+        let work = sink.take_pending_updates(0, (320, 200));
+        assert_eq!(
+            work.retained_scroll_set,
+            Some(RetainedScrollSet::Set(1, [0.0, 480.0]))
+        );
+    }
+
+    #[test]
+    fn staged_scroll_without_grant_is_noop_and_clear_revokes() {
+        let sink = SceneReplaySink::new();
+        sink.set_scroll_process_id(7);
+        sink.stage_scroll(1, [0.0, 50.0]);
+        let work = sink.take_pending_updates(0, (320, 200));
+        assert!(work.retained_scroll_set.is_none());
+
+        let (generation, commit) = scroll_test_commit(1);
+        sink.submit_retained_layer_commit_with_scroll(
+            generation,
+            commit,
+            0,
+            Some(scroll_root(1, 0.0, 600.0)),
+        );
+        sink.stage_scroll(1, [0.0, 50.0]);
+        sink.clear_scroll_grant();
+        let work = sink.take_pending_updates(0, (320, 200));
+        assert_eq!(work.retained_scroll_set, Some(RetainedScrollSet::Clear));
+
+        // Once revoked, staging resumes no-ops until a fresh commit re-grants.
+        sink.stage_scroll(2, [0.0, 50.0]);
+        let work = sink.take_pending_updates(0, (320, 200));
+        assert!(work.retained_scroll_set.is_none());
+    }
+
+    #[test]
+    fn scroll_root_none_revokes_grant_on_commit() {
+        let sink = SceneReplaySink::new();
+        sink.set_scroll_process_id(7);
+        let (generation, commit) = scroll_test_commit(1);
+        sink.submit_retained_layer_commit_with_scroll(
+            generation,
+            commit,
+            0,
+            Some(scroll_root(1, 0.0, 600.0)),
+        );
+        sink.stage_scroll(7, [0.0, 50.0]);
+        let (generation2, commit2) = scroll_test_commit(2);
+        // An eligibility loss arrives as scroll_root: None on the commit.
+        sink.submit_retained_layer_commit_with_scroll(generation2, commit2, 0, None);
+        let work = sink.take_pending_updates(0, (320, 200));
+        assert_eq!(work.retained_scroll_set, Some(RetainedScrollSet::Clear));
+    }
+
+    #[test]
+    fn staged_scroll_pending_fifo_bounds_staging() {
+        let sink = SceneReplaySink::new();
+        sink.set_scroll_process_id(7);
+        let (generation, commit) = scroll_test_commit(1);
+        sink.submit_retained_layer_commit_with_scroll(
+            generation,
+            commit,
+            0,
+            Some(scroll_root(1, 0.0, 600.0)),
+        );
+        for seq in 1..=MAX_STAGED_SCROLL_DELTAS + 4 {
+            sink.stage_scroll(u64::try_from(seq).expect("seq fits"), [0.0, 1.0]);
+        }
+        {
+            let inner = sink.inner.lock().expect("lock mailbox");
+            let grant = inner.scroll_grant.as_ref().expect("grant armed");
+            assert_eq!(grant.pending.len(), MAX_STAGED_SCROLL_DELTAS);
+        }
+        let work = sink.take_pending_updates(0, (320, 200));
+        let staged_max = f64::from(u32::try_from(MAX_STAGED_SCROLL_DELTAS).expect("fits"));
+        assert_eq!(
+            work.retained_scroll_set,
+            Some(RetainedScrollSet::Set(1, [0.0, staged_max]))
+        );
+    }
+
+    #[test]
+    fn staged_scroll_pause_persists_through_skipped_seq() {
+        let sink = SceneReplaySink::new();
+        sink.set_scroll_process_id(7);
+        let (generation, commit) = scroll_test_commit(1);
+        sink.submit_retained_layer_commit_with_scroll(
+            generation,
+            commit,
+            0,
+            Some(scroll_root(1, 0.0, 600.0)),
+        );
+        for seq in 1..=u64::try_from(MAX_STAGED_SCROLL_DELTAS).expect("fits") {
+            sink.stage_scroll(seq, [0.0, 1.0]);
+        }
+        // Saturated: this wheel is skipped and staging pauses behind its seq.
+        sink.stage_scroll(1_000, [0.0, 5.0]);
+        {
+            let inner = sink.inner.lock().expect("lock mailbox");
+            let grant = inner.scroll_grant.as_ref().expect("grant armed");
+            assert_eq!(grant.paused_through, Some(1_000));
+            assert_eq!(grant.pending.len(), MAX_STAGED_SCROLL_DELTAS);
+        }
+
+        // A partial ack frees FIFO space but must NOT resume staging: the
+        // skipped wheel (and everything after it) is still unaccounted.
+        let (generation2, commit2) = scroll_test_commit(2);
+        sink.submit_retained_layer_commit_with_scroll(
+            generation2,
+            commit2,
+            4,
+            Some(scroll_root(1, 4.0, 600.0)),
+        );
+        // The paused window itself skips new wheels and extends the horizon.
+        sink.stage_scroll(1_001, [0.0, 5.0]);
+        {
+            let inner = sink.inner.lock().expect("lock mailbox");
+            let grant = inner.scroll_grant.as_ref().expect("grant armed");
+            assert_eq!(
+                grant.paused_through,
+                Some(1_001),
+                "partial ack must not resume staged scrolling"
+            );
+            assert_eq!(grant.pending.len(), MAX_STAGED_SCROLL_DELTAS - 4);
+        }
+
+        // Acknowledging only the originally staged seqs still cannot resume:
+        // the horizon sits at the last skipped wheel.
+        let last_staged = u64::try_from(MAX_STAGED_SCROLL_DELTAS).expect("fits");
+        let (generation3, commit3) = scroll_test_commit(3);
+        sink.submit_retained_layer_commit_with_scroll(
+            generation3,
+            commit3,
+            last_staged,
+            Some(scroll_root(1, 40.0, 600.0)),
+        );
+        sink.stage_scroll(1_002, [0.0, 5.0]);
+        {
+            let inner = sink.inner.lock().expect("lock mailbox");
+            let grant = inner.scroll_grant.as_ref().expect("grant armed");
+            assert_eq!(grant.paused_through, Some(1_002));
+            assert!(grant.pending.is_empty());
+        }
+
+        // Once the ack horizon covers the skipped-through seq, staging resumes.
+        let (generation4, commit4) = scroll_test_commit(4);
+        sink.submit_retained_layer_commit_with_scroll(
+            generation4,
+            commit4,
+            1_002,
+            Some(scroll_root(1, 40.0, 600.0)),
+        );
+        sink.stage_scroll(1_003, [0.0, 10.0]);
+        let work = sink.take_pending_updates(0, (320, 200));
+        assert_eq!(
+            work.retained_scroll_set,
+            Some(RetainedScrollSet::Set(1, [0.0, 10.0]))
+        );
+    }
+
+    #[test]
+    fn staged_scroll_reversal_and_stale_layer_reset() {
+        let sink = SceneReplaySink::new();
+        sink.set_scroll_process_id(7);
+        let (generation, commit) = scroll_test_commit(1);
+        sink.submit_retained_layer_commit_with_scroll(
+            generation,
+            commit,
+            0,
+            Some(scroll_root(1, 0.0, 600.0)),
+        );
+        // Down then back up: deltas compose, net 150px.
+        sink.stage_scroll(1, [0.0, 200.0]);
+        sink.stage_scroll(2, [0.0, -50.0]);
+        let work = sink.take_pending_updates(0, (320, 200));
+        assert_eq!(
+            work.retained_scroll_set,
+            Some(RetainedScrollSet::Set(1, [0.0, 150.0]))
+        );
+
+        // A commit naming a DIFFERENT scroll layer replaces the grant and drops
+        // pending deltas staged against the dead layer.
+        let (generation2, commit2) = scroll_test_commit(2);
+        sink.submit_retained_layer_commit_with_scroll(
+            generation2,
+            commit2,
+            0,
+            Some(scroll_root(9, 30.0, 500.0)),
+        );
+        let work = sink.take_pending_updates(0, (320, 200));
+        assert_eq!(
+            work.retained_scroll_set,
+            Some(RetainedScrollSet::Set(9, [0.0, 0.0]))
+        );
+        {
+            let inner = sink.inner.lock().expect("lock mailbox");
+            let grant = inner.scroll_grant.as_ref().expect("grant armed");
+            assert_eq!(grant.layer_id, 9);
+            assert!(grant.pending.is_empty());
+        }
+        // Staging now applies to the replacement layer only.
+        sink.stage_scroll(5, [0.0, 40.0]);
+        let work = sink.take_pending_updates(0, (320, 200));
+        assert_eq!(
+            work.retained_scroll_set,
+            Some(RetainedScrollSet::Set(9, [0.0, 40.0]))
+        );
+    }
+
+    #[test]
+    fn surface_drop_detaches_only_when_owning_runtime() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let sink = SceneReplaySink::new();
+        let detached = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&detached);
+        sink.set_detach_callback(Arc::new(move || {
+            flag.store(true, Ordering::Relaxed);
+        }));
+
+        // A surface that never owned the attached runtime must not detach or
+        // fire the presentation-detach callback.
+        drop(MonelGpuSurface::new(sink.clone()));
+        assert!(!detached.load(Ordering::Relaxed));
+
+        let Ok(runtime) = RenderRuntime::new() else {
+            return; // no GPU in this test environment
+        };
+        let runtime = Arc::new(runtime);
+        sink.attach_runtime(Arc::clone(&runtime));
+        let mut surface = MonelGpuSurface::new(sink.clone());
+        surface.runtime = Some(Arc::clone(&runtime));
+        drop(surface);
+        assert!(
+            detached.load(Ordering::Relaxed),
+            "owning surface drop must fire the detach callback"
+        );
+        assert!(
+            !sink.has_attached_runtime(),
+            "owning surface drop must detach the runtime"
+        );
+
+        // An explicit detach notifies the same way outside the lock.
+        sink.attach_runtime(Arc::clone(&runtime));
+        detached.store(false, Ordering::Relaxed);
+        sink.detach_runtime(&runtime);
+        assert!(
+            detached.load(Ordering::Relaxed),
+            "explicit detach_runtime must fire the detach callback"
+        );
+        assert!(!sink.has_attached_runtime());
+    }
+
+    #[test]
+    fn presentation_fps_measures_pairs_and_rejects_stale_cadence() {
+        use std::time::{Duration, Instant};
+
+        let t0 = Instant::now();
+        let d60 = Duration::from_secs_f64(1.0 / 60.0);
+        let d90 = Duration::from_secs_f64(1.0 / 90.0);
+        let d120 = Duration::from_secs_f64(1.0 / 120.0);
+
+        // Consecutive presentation pairs measure the true cadence.
+        assert_eq!(presentation_fps(Some(t0), Some(t0 + d60), d60), Some(60));
+        assert_eq!(presentation_fps(Some(t0), Some(t0 + d90), d90), Some(90));
+        assert_eq!(presentation_fps(Some(t0), Some(t0 + d120), d120), Some(120));
+
+        // Missing timestamps fall back to the frame delta.
+        assert_eq!(presentation_fps(None, Some(t0), d60), Some(60));
+        assert_eq!(presentation_fps(None, None, d120), Some(120));
+        assert_eq!(presentation_fps(Some(t0), None, d90), Some(90));
+
+        // Non-increasing or idle-gapped pairs are no cadence: `None` keeps the
+        // caller's last valid rate.
+        assert_eq!(presentation_fps(Some(t0), Some(t0), d60), None);
+        assert_eq!(presentation_fps(Some(t0 + d60), Some(t0), d60), None);
+        assert_eq!(
+            presentation_fps(Some(t0), Some(t0 + Duration::from_secs(5)), d60),
+            None
+        );
+
+        // A zero delta is not a 240Hz display, and a stale delta is not a
+        // 1fps display after a long idle.
+        assert_eq!(presentation_fps(None, None, Duration::ZERO), None);
+        assert_eq!(presentation_fps(None, Some(t0), Duration::ZERO), None);
+        assert_eq!(presentation_fps(None, None, Duration::from_secs(2)), None);
     }
 }

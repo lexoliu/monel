@@ -4,6 +4,7 @@
 import json
 import math
 import os
+from pathlib import Path
 import queue
 import struct
 import subprocess
@@ -191,6 +192,7 @@ class DaemonClient:
         )
         self.seq = 1
         self.events = []
+        self._write_lock = threading.Lock()
         self._frames = queue.Queue()
         self._reader_thread = threading.Thread(target=self._reader_loop, daemon=True)
         self._reader_thread.start()
@@ -217,12 +219,34 @@ class DaemonClient:
             self._frames.put((None, exc))
 
     def send(self, payload):
-        env = {"version": 1, "seq": self.seq, "payload": payload}
-        self.seq += 1
-        body = pack_msgpack(env)
-        frame = struct.pack("<I", len(body)) + body
-        self.proc.stdin.write(frame)
-        self.proc.stdin.flush()
+        # Sequence allocation, packing and the write must stay atomic: the
+        # vsync pacer thread sends concurrently and envelope seqs must stay
+        # strictly monotonic.
+        with self._write_lock:
+            env = {"version": 2, "seq": self.seq, "payload": payload}
+            self.seq += 1
+            body = pack_msgpack(env)
+            frame = struct.pack("<I", len(body)) + body
+            self.proc.stdin.write(frame)
+            self.proc.stdin.flush()
+
+    def start_vsync_pacer(self, page_id, fps=60):
+        """Send explicit VsyncTick at `fps` until stopped. Raw IPC clients must
+        drive the presentation clock: paints, the discrete-wheel ease and rAF
+        only advance on host ticks now that the engine owns no internal timer."""
+        stop = threading.Event()
+
+        def loop():
+            period = 1.0 / fps
+            while not stop.wait(period):
+                try:
+                    self.send({"type": "VsyncTick", "page_id": page_id, "nominal_fps": fps})
+                except (BrokenPipeError, OSError, ValueError):
+                    return
+
+        thread = threading.Thread(target=loop, daemon=True)
+        thread.start()
+        return stop, thread
 
     def recv(self, timeout=10.0):
         try:
@@ -232,7 +256,7 @@ class DaemonClient:
         if err is not None:
             raise err
         env = unpack_msgpack(body)
-        assert env["version"] == 1, f"bad version {env}"
+        assert env["version"] == 2, f"bad version {env}"
         self.events.append(env["payload"])
         return env["payload"]
 
@@ -395,11 +419,20 @@ def frame_op_types(msg):
         return [op["type"] for op in msg["ops"]]
     if msg["type"] == "CommitFramePacked":
         return decode_packed_op_types(msg["packed_ops"])
+    if msg["type"] == "CommitLayerTree":
+        ops = []
+        for mut in msg.get("mutations", []):
+            if mut.get("type") != "UpdateContent":
+                continue
+            content = mut.get("content") or {}
+            if content.get("type") == "PicturePacked":
+                ops.extend(decode_packed_op_types(content["packed_ops"]))
+        return ops
     return []
 
 
 def is_commit_frame(msg):
-    return msg["type"] in ("CommitFrame", "CommitFramePacked")
+    return msg["type"] in ("CommitFrame", "CommitFramePacked", "CommitLayerTree")
 
 
 def main():
@@ -407,9 +440,9 @@ def main():
     client = DaemonClient(binary)
 
     # 1. Handshake
-    client.send({"type": "Hello", "protocol_version": 1, "max_message_bytes": 8 * 1024 * 1024})
+    client.send({"type": "Hello", "protocol_version": 2, "max_message_bytes": 8 * 1024 * 1024})
     ready = client.wait_for(lambda m: m["type"] == "Ready")
-    assert ready["protocol_version"] == 1
+    assert ready["protocol_version"] == 2
     assert ready["engine_name"] == "monel-webcore"
     print(f"[PASS] Handshake: {ready}")
 
@@ -421,6 +454,9 @@ def main():
 
     # 3. CreatePage(800, 600)
     client.send({"type": "CreatePage", "page_id": 1, "width": 800, "height": 600, "scale": 1.0})
+    # This raw client owns the presentation clock: paints, rAF and the discrete
+    # wheel ease only advance on VsyncTick.
+    vsync_stop, vsync_pacer = client.start_vsync_pacer(page_id=1, fps=60)
 
     # 4. LoadHtml with CSS flexbox, rounded button, text, and inline <script>
     html = """<!doctype html>
@@ -499,9 +535,11 @@ def main():
     print(f"[PASS] RegisterFont emitted: count={len(fonts)}, first_sfnt_bytes={len(fonts[0]['sfnt_bytes'])}")
 
     frames = [m for m in client.events if is_commit_frame(m)]
-    assert len(frames) >= 1, "Expected at least one CommitFramePacked/CommitFrame event"
+    assert len(frames) >= 1, "Expected at least one CommitLayerTree/CommitFramePacked/CommitFrame event"
     latest_frame = frames[-1]
-    assert latest_frame["type"] == "CommitFramePacked", f"Expected CommitFramePacked, got {latest_frame['type']}"
+    assert latest_frame["type"] in ("CommitLayerTree", "CommitFramePacked"), (
+        f"Expected retained CommitLayerTree or CommitFramePacked, got {latest_frame['type']}"
+    )
     op_types = frame_op_types(latest_frame)
     counts = {}
     for t in op_types:
@@ -510,7 +548,15 @@ def main():
     assert counts.get("FillRoundedRect", 0) > 0 or counts.get("FillPath", 0) > 0, f"Expected rounded geometry ops, got {counts}"
     assert counts.get("DrawGlyphs", 0) > 0, f"Expected DrawGlyphs ops, got {counts}"
     assert counts.get("Save", 0) == counts.get("Restore", 0), f"Unbalanced Save/Restore: {counts}"
-    print(f"[PASS] {latest_frame['type']} gen={latest_frame['generation']} packed_bytes={len(latest_frame['packed_ops'])} total_ops={len(op_types)} breakdown={counts}")
+    if latest_frame["type"] == "CommitLayerTree":
+        pic_bytes = sum(
+            len(mut["content"]["packed_ops"])
+            for mut in latest_frame.get("mutations", [])
+            if mut.get("type") == "UpdateContent" and (mut.get("content") or {}).get("type") == "PicturePacked"
+        )
+    else:
+        pic_bytes = len(latest_frame["packed_ops"])
+    print(f"[PASS] {latest_frame['type']} gen={latest_frame['generation']} packed_bytes={pic_bytes} total_ops={len(op_types)} breakdown={counts}")
 
     # 5. EvalJs("document.title")
     client.send({"type": "EvalJs", "page_id": 1, "request_id": 101, "script": "document.title"})
@@ -719,7 +765,86 @@ def main():
     assert 1.3 <= neg_anim["elapsed_s"] <= 2.3, f"Expected elapsed_s near 1.5s for -1.5s delay (not 3.0s), got {neg_anim}"
     print(f"[PASS] Compositor CSS animation exported (negative delay): duration_s={neg_anim['duration_s']:.2f} elapsed_s={neg_anim['elapsed_s']:.2f}")
 
-    # 10. ClosePage + Shutdown
+    # 10. Controlled-tick vsync demand on page 2 (no pacer): rAF raises
+    # SetVsyncActive, each explicit VsyncTick advances exactly one frame, and
+    # an idle page releases the demand again.
+    client.send({"type": "CreatePage", "page_id": 2, "width": 320, "height": 200, "scale": 1.0})
+    raf_html = (Path(__file__).parent / "fixtures" / "raf.html").read_text(encoding="ascii")
+    client.send({"type": "LoadHtml", "page_id": 2, "html": raf_html, "base_url": "https://example.test/raf"})
+    # Load and rAF registration raise display demand before any tick is sent.
+    client.wait_for(
+        lambda m: m["type"] == "SetVsyncActive" and m["page_id"] == 2 and m["active"],
+        timeout=10.0,
+    )
+    print("[PASS] Page 2 display demand activates SetVsyncActive")
+    # The first animation frame callback runs inside the load's own rendering
+    # update; every further frame must wait for a host VsyncTick.
+    client.wait_for(
+        lambda m: m["type"] == "TitleChanged" and m["page_id"] == 2 and m["title"] == "raf-1",
+        timeout=10.0,
+    )
+    try:
+        client.wait_for(
+            lambda m: m["type"] == "TitleChanged" and m["page_id"] == 2 and m["title"] == "raf-2",
+            timeout=0.75,
+        )
+        raise AssertionError("second rAF frame advanced without a VsyncTick")
+    except TimeoutError:
+        print("[PASS] rAF does not advance without host VsyncTick")
+    # Controlled ticks drive the remaining animation frames; a callback may
+    # defer one rendering update when the frozen timestamp has not advanced,
+    # so each frame is allowed a bounded number of ticks.
+    def tick_until_raf_title(expected, max_ticks=8):
+        for _ in range(max_ticks):
+            client.send({"type": "VsyncTick", "page_id": 2, "nominal_fps": 60})
+            try:
+                client.wait_for(
+                    lambda m, e=expected: m["type"] == "TitleChanged" and m["page_id"] == 2 and m["title"] == f"raf-{e}",
+                    timeout=3.0,
+                )
+                return
+            except TimeoutError:
+                continue
+        raise AssertionError(f"rAF frame {expected} never fired after {max_ticks} VsyncTicks")
+    tick_until_raf_title(2)
+    tick_until_raf_title(3)
+    client.send({"type": "EvalJs", "page_id": 2, "request_id": 106, "script": "window.__frames"})
+    js_frames = client.wait_for(lambda m: m["type"] == "JsResult" and m["request_id"] == 106)
+    assert js_frames["ok"] is True and json.loads(js_frames["value"]) == 3, js_frames
+    print("[PASS] rAF advanced only on controlled VsyncTicks (window.__frames=3)")
+    # Once the chain stops, the display-refresh monitor unwinds its demand only
+    # after its unscheduled-fire budget (15 ticks); keep ticking, then read
+    # the newest page-2 demand state from history - earlier waits may have
+    # consumed intermediate transitions.
+    def last_vsync_active(page_id):
+        states = [
+            e["active"] for e in client.events
+            if e.get("type") == "SetVsyncActive" and e.get("page_id") == page_id
+        ]
+        return states[-1] if states else None
+    idle_seen = False
+    for _ in range(40):
+        client.send({"type": "VsyncTick", "page_id": 2, "nominal_fps": 60})
+        try:
+            client.wait_for(
+                lambda m: m["type"] == "SetVsyncActive" and m["page_id"] == 2 and not m["active"],
+                timeout=1.0,
+            )
+            idle_seen = True
+            break
+        except TimeoutError:
+            if last_vsync_active(2) is False:
+                idle_seen = True
+                break
+    assert idle_seen, "page 2 never released display demand after the rAF chain ended"
+    assert last_vsync_active(2) is False, "page 2 display demand must stay released"
+    print("[PASS] Idle page 2 releases display demand (SetVsyncActive=false)")
+    client.send({"type": "ClosePage", "page_id": 2})
+
+    # 11. ClosePage + Shutdown
+    # Stop the pacer before ClosePage so no tick races the page teardown.
+    vsync_stop.set()
+    vsync_pacer.join()
     client.send({"type": "ClosePage", "page_id": 1})
     client.send({"type": "Shutdown"})
     rc, stderr_text = client.close()

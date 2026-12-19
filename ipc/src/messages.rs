@@ -7,7 +7,7 @@ use crate::draw::{
     ColorSpace, DrawOp, check_finite_f32, check_finite_f64, check_unit_f32, validate_draw_ops,
 };
 use crate::error::ValidationError;
-use crate::layers::{LayerMutation, validate_commit_layer_tree_payload};
+use crate::layers::{LayerMutation, ScrollRoot, validate_commit_layer_tree_payload};
 use crate::{
     GPU_SLOT_NAMESPACE_MASK, MAX_CANVAS_2D_BYTES, MAX_CANVAS_2D_DIM, MAX_DRAW_OPS_PER_FRAME,
     MAX_ERROR_BYTES, MAX_HEADER_NAME_BYTES, MAX_HEADER_VALUE_BYTES, MAX_HEADERS, MAX_KEY_BYTES,
@@ -1281,6 +1281,21 @@ pub enum EngineToHost {
         viewport_height: u32,
         /// Device scale factor (`0.0 < scale <= MAX_SCALE`).
         scale: f32,
+        /// Highest host->engine `Wheel` envelope sequence the engine consumed
+        /// before emitting this commit (`0` when none). Must be non-decreasing
+        /// across commits, never exceed a wheel sequence the host sent, and
+        /// never exceed `processed_seq`.
+        wheel_ack: u64,
+        /// Highest host->engine envelope sequence the engine had fully
+        /// processed when it emitted this commit (`0` when none). Lets the
+        /// host ignore scroll grants committed before a lifecycle barrier
+        /// (navigation, resize, zoom). Must be non-decreasing across commits
+        /// and never exceed a host envelope sequence.
+        processed_seq: u64,
+        /// Independently movable root scroll layer, present when the engine
+        /// determines the current page state is eligible for host-side
+        /// asynchronous scrolling (`None` when ineligible).
+        scroll_root: Option<ScrollRoot>,
         /// Ordered root layer identifiers (`<= MAX_LAYER_CHILDREN`).
         root_layers: Vec<u64>,
         /// Atomic layer mutations applied in order (`<= MAX_LAYER_MUTATIONS_PER_COMMIT`).
@@ -1627,6 +1642,9 @@ impl EngineToHost {
                 viewport_width,
                 viewport_height,
                 scale,
+                wheel_ack: _,
+                processed_seq: _,
+                scroll_root,
                 root_layers,
                 mutations,
             } => {
@@ -1637,6 +1655,9 @@ impl EngineToHost {
                     *viewport_height,
                     *scale,
                 )?;
+                if let Some(scroll_root) = scroll_root {
+                    scroll_root.validate()?;
+                }
                 validate_commit_layer_tree_payload(root_layers, mutations)
             }
             _ => unreachable!(

@@ -18,9 +18,9 @@ use monel_gpu_process::runtime::RenderRuntime;
 use monel_gpu_process::scene::{ColorSpace, PixelFormat, SceneSubmission};
 use monel_sandbox::WebCoreSandboxConfig;
 use monel_waterui::{
-    BackendEngineStatus, BackendEvent, BackendUpdate, JsEvalReply, MonelConfig, MonelEngineBackend,
-    MonelEngineSink, MonelInputEvent, MonelKeyModifiers, MonelPointerButton, MonelScrollPhase,
-    MonelScrollUnit, SceneReplaySink,
+    BackendEngineStatus, BackendEvent, BackendUpdate, DrainedFrame, JsEvalReply, MonelConfig,
+    MonelEngineBackend, MonelEngineSink, MonelGesturePhase, MonelInputEvent, MonelKeyModifiers,
+    MonelPointerButton, MonelScrollPhase, MonelScrollUnit, SceneReplaySink,
 };
 
 fn main() {
@@ -52,6 +52,8 @@ fn main() {
     rt.block_on(async move {
         let gpu = RenderRuntime::new().expect("create real Cherenkov RenderRuntime");
         test_input_color_border_and_scroll(&exe, &gpu, &out_dir_run).await;
+        test_async_root_scroll(&exe, &gpu, &out_dir_run).await;
+        test_async_root_scroll_blocked(&exe, &gpu, &out_dir_run).await;
         test_redirect_referer_ime_and_new_tab(&exe, &gpu, &out_dir_run).await;
         if run_live {
             test_live_sites(&exe, &gpu, &out_dir_run).await;
@@ -124,35 +126,83 @@ fn assert_no_crash(updates: &[BackendUpdate], context: &str) {
     }
 }
 
-fn render_latest(
-    gpu: &RenderRuntime,
-    sink: &SceneReplaySink,
-    last_gen: &mut u64,
-    last_sub: &mut Option<SceneSubmission>,
-    width: u32,
-    height: u32,
-) -> Vec<u8> {
-    if let Some(sub) = sink.drain_into_runtime(gpu, last_gen, (width, height)) {
-        *last_sub = Some(sub);
+/// Render mode of the most recently drained frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FrameMode {
+    Flat,
+    RetainedLayers,
+}
+
+/// Drains pending mailbox work and re-renders the remembered frame state -
+/// the last flat submission or the retained tree at its last committed scale -
+/// so callers can render any point in time regardless of frame kind.
+struct LatestFrameRenderer {
+    mode: FrameMode,
+    flat_sub: Option<SceneSubmission>,
+    retained_scale: f32,
+}
+
+impl LatestFrameRenderer {
+    const fn new() -> Self {
+        Self {
+            mode: FrameMode::Flat,
+            flat_sub: None,
+            retained_scale: 1.0,
+        }
     }
-    let sub = last_sub
-        .as_ref()
-        .expect("expected at least one committed SceneSubmission");
-    let size = RenderSize {
-        width: NonZeroU32::new(width).expect("non-zero width"),
-        height: NonZeroU32::new(height).expect("non-zero height"),
-    };
-    let target = PageTexture::new(gpu.device(), size, Some("monel-visual-e2e-target"));
-    gpu.render_with_color_space(
-        sub,
-        &target,
-        PixelFormat::Rgba8,
-        ColorSpace::Srgb,
-        1.0,
-        false,
-    )
-    .expect("Cherenkov render_with_color_space");
-    readback_rgba8(gpu.device(), gpu.queue(), &target)
+
+    fn render(
+        &mut self,
+        gpu: &RenderRuntime,
+        sink: &SceneReplaySink,
+        last_gen: &mut u64,
+        width: u32,
+        height: u32,
+    ) -> Vec<u8> {
+        match sink.drain_frame_into_runtime(gpu, last_gen, (width, height)) {
+            Some(DrainedFrame::Flat(sub)) => {
+                self.mode = FrameMode::Flat;
+                self.flat_sub = Some(sub);
+            }
+            Some(DrainedFrame::RetainedLayers { scale }) => {
+                self.mode = FrameMode::RetainedLayers;
+                self.retained_scale = scale;
+            }
+            None => {}
+        }
+        let size = RenderSize {
+            width: NonZeroU32::new(width).expect("non-zero width"),
+            height: NonZeroU32::new(height).expect("non-zero height"),
+        };
+        let target = PageTexture::new(gpu.device(), size, Some("monel-visual-e2e-target"));
+        match self.mode {
+            FrameMode::Flat => {
+                let sub = self
+                    .flat_sub
+                    .as_ref()
+                    .expect("expected at least one committed SceneSubmission");
+                gpu.render_with_color_space(
+                    sub,
+                    &target,
+                    PixelFormat::Rgba8,
+                    ColorSpace::Srgb,
+                    1.0,
+                    false,
+                )
+                .expect("Cherenkov render_with_color_space");
+            }
+            FrameMode::RetainedLayers => {
+                gpu.render_retained_layers(
+                    &target,
+                    PixelFormat::Rgba8,
+                    ColorSpace::Srgb,
+                    self.retained_scale,
+                )
+                .expect("Cherenkov render_retained_layers");
+            }
+        }
+        readback_rgba8(gpu.device(), gpu.queue(), &target)
+    }
 }
 
 async fn eval_js_string(backend: &SandboxedWebCoreBackend, script: &str) -> String {
@@ -233,6 +283,16 @@ async fn test_input_color_border_and_scroll(exe: &Path, gpu: &RenderRuntime, out
     let u = drain_updates(&rx, Duration::from_millis(900)).await;
     assert_no_crash(&u, "load input+scroll fixture");
 
+    // Wait for the first committed frame so the click hit-tests a laid-out page.
+    let mut last_gen = 0_u64;
+    let mut renderer = LatestFrameRenderer::new();
+    let frame_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while scene_sink.submission_generation() == 0 && tokio::time::Instant::now() < frame_deadline {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let u = drain_updates(&rx, Duration::from_millis(200)).await;
+    assert_no_crash(&u, "first frame before input");
+
     // Click inside #q and type "bilibili"
     backend.dispatch_input(MonelInputEvent::PointerButton {
         pressed: true,
@@ -275,16 +335,7 @@ async fn test_input_color_border_and_scroll(exe: &Path, gpu: &RenderRuntime, out
     let val = eval_js_string(&backend, "document.getElementById('q').value").await;
     assert_eq!(val, "\"bilibili\"", "typed input value mismatch");
 
-    let mut last_gen = 0_u64;
-    let mut last_sub = None;
-    let rgba_before = render_latest(
-        gpu,
-        &scene_sink,
-        &mut last_gen,
-        &mut last_sub,
-        width,
-        height,
-    );
+    let rgba_before = renderer.render(gpu, &scene_sink, &mut last_gen, width, height);
     write_png(
         &out_dir.join("01_input_and_border.png"),
         width,
@@ -357,14 +408,7 @@ async fn test_input_color_border_and_scroll(exe: &Path, gpu: &RenderRuntime, out
         "expected wheel scrollY >= 400 after 3x200px down, got {scroll_y}"
     );
 
-    let rgba_after = render_latest(
-        gpu,
-        &scene_sink,
-        &mut last_gen,
-        &mut last_sub,
-        width,
-        height,
-    );
+    let rgba_after = renderer.render(gpu, &scene_sink, &mut last_gen, width, height);
     write_png(
         &out_dir.join("02_after_scroll.png"),
         width,
@@ -382,6 +426,557 @@ async fn test_input_color_border_and_scroll(exe: &Path, gpu: &RenderRuntime, out
 
     eprintln!(
         "[PASS] input_color_border_and_scroll: dark_text_px={dark_text_px}, black_border_px={black_border_px}, scrollY={scroll_y}, green_px={green_px}"
+    );
+    backend.shutdown();
+}
+
+/// Drains backend updates until `matched` accepts one or `timeout` expires.
+/// Returns all updates drained before the match for crash inspection.
+async fn wait_for_update(
+    rx: &async_channel::Receiver<BackendUpdate>,
+    timeout: Duration,
+    matched: impl Fn(&BackendUpdate) -> bool,
+) -> Vec<BackendUpdate> {
+    let deadline = tokio::time::Instant::now() + timeout;
+    let summarize =
+        |items: &[BackendUpdate]| items.iter().map(std::mem::discriminant).collect::<Vec<_>>();
+    let mut drained = Vec::new();
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        assert!(
+            !remaining.is_zero(),
+            "timed out waiting for backend update (drained {} updates: {:?})",
+            drained.len(),
+            summarize(&drained)
+        );
+        match tokio::time::timeout(remaining, rx.recv()).await {
+            Ok(Ok(update)) => {
+                let matched = matched(&update);
+                drained.push(update);
+                if matched {
+                    return drained;
+                }
+            }
+            Ok(Err(_)) => return drained,
+            Err(elapsed) => panic!(
+                "timed out waiting for backend update ({elapsed}; drained {} updates: {:?})",
+                drained.len(),
+                summarize(&drained)
+            ),
+        }
+    }
+}
+
+/// Async root scrolling on the retained-layer path: precise wheel deltas
+/// staged on the scroll layer must move rendered pixels *before* the engine's
+/// next commit (while `WebCore`'s main thread is provably busy), land on the
+/// authoritative `scrollY` exactly once the original wheels are consumed, and
+/// rebase without drift.
+#[allow(clippy::too_many_lines)]
+async fn test_async_root_scroll(exe: &Path, gpu: &RenderRuntime, out_dir: &Path) {
+    let width = 800_u32;
+    let height = 600_u32;
+    let backend = spawn_backend(exe, width, height, 1.0);
+    // Unbounded: the commit update flood must not drop the busy-handshake Title.
+    let (tx, rx) = async_channel::unbounded();
+    let scene_sink = SceneReplaySink::new();
+    let sink = MonelEngineSink::new(tx, scene_sink.clone());
+    backend
+        .start(&MonelConfig::new("about:blank"), sink)
+        .expect("start backend");
+
+    backend
+        .load_html(
+            include_str!("fixtures/async_scroll_bands.html"),
+            "https://async-scroll.local/",
+        )
+        .expect("load_html");
+
+    // Wait for the first retained-layer commit; its scroll_root metadata arms
+    // the host's async scroll grant.
+    let mut last_gen = 0_u64;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    let mut retained = false;
+    while tokio::time::Instant::now() < deadline {
+        if let Some(DrainedFrame::RetainedLayers { .. }) =
+            scene_sink.drain_frame_into_runtime(gpu, &mut last_gen, (width, height))
+        {
+            retained = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(
+        retained,
+        "expected retained-layer commits for a simple scrollable document"
+    );
+    let u = drain_updates(&rx, Duration::from_millis(300)).await;
+    assert_no_crash(&u, "initial retained commit");
+
+    // The wait loop already drained the first retained commit; seed the
+    // renderer's remembered mode so it replays the retained tree.
+    let mut renderer = LatestFrameRenderer::new();
+    renderer.mode = FrameMode::RetainedLayers;
+    let rgba0 = renderer.render(gpu, &scene_sink, &mut last_gen, width, height);
+    assert_eq!(
+        renderer.mode,
+        FrameMode::RetainedLayers,
+        "async scroll test must run on the retained path"
+    );
+    write_png(
+        &out_dir.join("10_async_scroll_before.png"),
+        width,
+        height,
+        &rgba0,
+    );
+    // Unscrolled: band 0 (red) covers viewport rows 60..140.
+    let red_at_top = count_pixels(&rgba0, width, 100, 60, 700, 140, |r, g, b| {
+        r > 200 && g < 110 && b < 110
+    });
+    assert!(
+        red_at_top >= 20000,
+        "expected red band 0 at top before scroll, got {red_at_top}"
+    );
+
+    // Deterministic handshake: the fixture's holdForScroll does a synchronous
+    // history.replaceState before its bounded busy loop, so the arriving
+    // Url update proves WebCore's main thread is parked and no new commit
+    // can interleave.
+    let busy_t0 = tokio::time::Instant::now();
+    let (busy_reply, busy_rx) = JsEvalReply::channel();
+    backend.eval_js("holdForScroll('busy-begin')", busy_reply);
+    let u = wait_for_update(
+        &rx,
+        Duration::from_secs(10),
+        |u| matches!(u, BackendUpdate::Url(url) if url.contains("busy-begin")),
+    )
+    .await;
+    assert_no_crash(&u, "busy handshake");
+
+    // Drain already-queued commits so gen_before is stable, then dispatch the
+    // original precise wheels while WebCore is provably busy: staging happens
+    // host-side on dispatch and must not wait for engine consumption.
+    let _ = drain_updates(&rx, Duration::from_millis(300)).await;
+    let _ = renderer.render(gpu, &scene_sink, &mut last_gen, width, height);
+    let gen_before = last_gen;
+    // Two contact deltas then platform momentum.
+    for phase in [
+        MonelScrollPhase::Contact(MonelGesturePhase::Started),
+        MonelScrollPhase::Contact(MonelGesturePhase::Moved),
+        MonelScrollPhase::Momentum(MonelGesturePhase::Moved),
+    ] {
+        backend.dispatch_input(MonelInputEvent::Scroll {
+            x: 400.0,
+            y: 300.0,
+            delta_x: 0.0,
+            delta_y: 200.0,
+            unit: MonelScrollUnit::Pixel,
+            phase,
+        });
+    }
+    backend.dispatch_input(MonelInputEvent::Scroll {
+        x: 400.0,
+        y: 300.0,
+        delta_x: 0.0,
+        delta_y: 0.0,
+        unit: MonelScrollUnit::Pixel,
+        phase: MonelScrollPhase::Contact(MonelGesturePhase::Ended),
+    });
+
+    // Poll for the staged shift while JS is still busy: band 2 (green, doc
+    // y 500..750) must reach viewport rows 60..140 without any new commit.
+    let mut rgba_mid = Vec::new();
+    let mut moved = false;
+    let stage_deadline = tokio::time::Instant::now() + Duration::from_millis(1800);
+    while tokio::time::Instant::now() < stage_deadline {
+        rgba_mid = renderer.render(gpu, &scene_sink, &mut last_gen, width, height);
+        let green_at_top = count_pixels(&rgba_mid, width, 100, 60, 700, 140, |r, g, b| {
+            g > 150 && r < 110 && b < 160
+        });
+        if green_at_top >= 20000 {
+            moved = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(80)).await;
+    }
+    assert!(
+        moved,
+        "staged wheel deltas did not move retained pixels while the engine was busy"
+    );
+    // The busy loop must still be running when the staged shift is observed -
+    // otherwise an already-dispatched commit could have produced it.
+    let early_busy_reply = busy_rx.try_recv();
+    assert!(
+        matches!(early_busy_reply, Err(async_channel::TryRecvError::Empty)),
+        "busy eval returned before the staged check ({early_busy_reply:?} at +{:.1?}): the shift is not provably pre-commit",
+        busy_t0.elapsed()
+    );
+    assert_eq!(
+        last_gen, gen_before,
+        "staged scroll must render before the next commit (generation must not advance)"
+    );
+    write_png(
+        &out_dir.join("11_async_scroll_staged.png"),
+        width,
+        height,
+        &rgba_mid,
+    );
+
+    // Busy loop ends: queued original wheels dispatch exactly once each, the
+    // engine paints, and wheel_ack rebases staged deltas onto the commit's
+    // authoritative offset.
+    let busy_result = tokio::time::timeout(Duration::from_secs(8), busy_rx.recv())
+        .await
+        .expect("busy eval timeout")
+        .expect("busy eval channel closed")
+        .expect("busy eval returned error");
+    assert_eq!(busy_result.trim_matches('"'), "busy-begin");
+
+    let u = drain_updates(&rx, Duration::from_millis(1500)).await;
+    assert_no_crash(&u, "post-busy wheel consumption");
+
+    let scroll_y_str = eval_js_string(&backend, "String(Math.round(window.scrollY))").await;
+    let scroll_y: i32 = scroll_y_str
+        .trim_matches('"')
+        .parse()
+        .expect("window.scrollY must parse as an integer");
+    assert_eq!(
+        scroll_y, 600,
+        "authoritative scrollY after 3 consumed 200px wheels"
+    );
+
+    let rgba_final = renderer.render(gpu, &scene_sink, &mut last_gen, width, height);
+    assert!(
+        last_gen > gen_before,
+        "commits must resume after the busy loop ends (gen {last_gen} <= {gen_before})"
+    );
+    write_png(
+        &out_dir.join("12_async_scroll_final.png"),
+        width,
+        height,
+        &rgba_final,
+    );
+    let green_final = count_pixels(&rgba_final, width, 100, 60, 700, 140, |r, g, b| {
+        g > 150 && r < 110 && b < 160
+    });
+    assert!(
+        green_final >= 20000,
+        "final render must match scrollY=600 (green band 2 at top), got {green_final} green pixels"
+    );
+
+    // The staged render and the settled commit must be pixel-identical in
+    // the band interior: column x=400 avoids the scrollbar and band edges.
+    let px_at = |buf: &[u8], x: usize, y: usize| -> [u8; 4] {
+        let i = (y * width as usize + x) * 4;
+        [buf[i], buf[i + 1], buf[i + 2], buf[i + 3]]
+    };
+    let mismatched_rows: Vec<usize> = (0..height as usize)
+        .filter(|&y| px_at(&rgba_mid, 400, y) != px_at(&rgba_final, 400, y))
+        .collect();
+    assert!(
+        mismatched_rows.is_empty(),
+        "staged render must equal settled commit at x=400 for all rows, mismatched rows: {mismatched_rows:?}"
+    );
+
+    // Deep-document phase: scrollTo lands the magenta sentinel (doc y
+    // 17000..17250) at viewport rows 350..600. Its document coordinates pass
+    // the 16384px packed-picture cap, so only resident page tiles can
+    // rasterize it - a regression to monolithic content renders nothing here.
+    eval_js_string(&backend, "window.scrollTo(0, 16650); 'ok'").await;
+    let u = drain_updates(&rx, Duration::from_millis(1200)).await;
+    assert_no_crash(&u, "scrollTo sentinel");
+    let deep_deadline = tokio::time::Instant::now() + Duration::from_millis(1500);
+    let mut magenta_deep = 0usize;
+    while tokio::time::Instant::now() < deep_deadline {
+        let rgba_deep = renderer.render(gpu, &scene_sink, &mut last_gen, width, height);
+        magenta_deep = count_pixels(&rgba_deep, width, 100, 350, 700, 600, |r, g, b| {
+            r > 200 && b > 200 && g < 80
+        });
+        if magenta_deep >= 20000 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(80)).await;
+    }
+    assert!(
+        magenta_deep >= 20000,
+        "sentinel at doc y 17000 must be rasterized by resident page tiles past 16k, got {magenta_deep}"
+    );
+    write_png(
+        &out_dir.join("13_async_scroll_deep.png"),
+        width,
+        height,
+        &renderer.render(gpu, &scene_sink, &mut last_gen, width, height),
+    );
+
+    // Second busy cycle at the deep position: wheels up and down must move
+    // pixels between distinct tile sets - upward into the purple tall band,
+    // back down to the sentinel - with no commits in between.
+    let (deep_reply, deep_rx) = JsEvalReply::channel();
+    backend.eval_js("holdForScroll('busy2-begin')", deep_reply);
+    let u = wait_for_update(
+        &rx,
+        Duration::from_secs(10),
+        |u| matches!(u, BackendUpdate::Url(url) if url.contains("busy2-begin")),
+    )
+    .await;
+    assert_no_crash(&u, "busy2 handshake");
+    let _ = drain_updates(&rx, Duration::from_millis(300)).await;
+    let _ = renderer.render(gpu, &scene_sink, &mut last_gen, width, height);
+    let gen_before2 = last_gen;
+
+    // Wheel up 1000px: staged position 15650 puts the purple tall band (doc
+    // y 4000..17000) across the viewport; the sentinel leaves the screen.
+    backend.dispatch_input(MonelInputEvent::Scroll {
+        x: 400.0,
+        y: 300.0,
+        delta_x: 0.0,
+        delta_y: -1000.0,
+        unit: MonelScrollUnit::Pixel,
+        phase: MonelScrollPhase::Contact(MonelGesturePhase::Moved),
+    });
+    let up_deadline = tokio::time::Instant::now() + Duration::from_millis(1500);
+    let mut crossed_up = false;
+    let mut rgba_up = Vec::new();
+    while tokio::time::Instant::now() < up_deadline {
+        rgba_up = renderer.render(gpu, &scene_sink, &mut last_gen, width, height);
+        let purple_top = count_pixels(&rgba_up, width, 100, 60, 700, 140, |r, g, b| {
+            r > 100 && b > 150 && g < 90
+        });
+        let magenta_gone = count_pixels(&rgba_up, width, 100, 350, 700, 600, |r, g, b| {
+            r > 200 && b > 200 && g < 80
+        });
+        if purple_top >= 20000 && magenta_gone < 2000 {
+            crossed_up = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(60)).await;
+    }
+    assert_eq!(
+        last_gen, gen_before2,
+        "staged deep scroll must not need a commit"
+    );
+    assert!(
+        crossed_up,
+        "staged wheel up must move the viewport across covered tile sets (delta clamps to coverage)"
+    );
+    write_png(
+        &out_dir.join("14_async_scroll_deep_up.png"),
+        width,
+        height,
+        &rgba_up,
+    );
+
+    // Wheel back down: the staged model returns to the sentinel tile set.
+    backend.dispatch_input(MonelInputEvent::Scroll {
+        x: 400.0,
+        y: 300.0,
+        delta_x: 0.0,
+        delta_y: 1000.0,
+        unit: MonelScrollUnit::Pixel,
+        phase: MonelScrollPhase::Contact(MonelGesturePhase::Moved),
+    });
+    let down_deadline = tokio::time::Instant::now() + Duration::from_millis(1500);
+    let mut crossed_down = false;
+    let mut rgba_down = Vec::new();
+    while tokio::time::Instant::now() < down_deadline {
+        rgba_down = renderer.render(gpu, &scene_sink, &mut last_gen, width, height);
+        let magenta_back = count_pixels(&rgba_down, width, 100, 350, 700, 600, |r, g, b| {
+            r > 200 && b > 200 && g < 80
+        });
+        if magenta_back >= 20000 {
+            crossed_down = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(60)).await;
+    }
+    assert_eq!(
+        last_gen, gen_before2,
+        "staged deep scroll must not need a commit"
+    );
+    assert!(
+        crossed_down,
+        "staged wheel down must return to the sentinel tile set (covered reversal)"
+    );
+    write_png(
+        &out_dir.join("15_async_scroll_deep_down.png"),
+        width,
+        height,
+        &rgba_down,
+    );
+
+    let deep_result = tokio::time::timeout(Duration::from_secs(8), deep_rx.recv())
+        .await
+        .expect("busy2 eval timeout")
+        .expect("busy2 eval channel closed")
+        .expect("busy2 eval returned error");
+    assert_eq!(deep_result.trim_matches('"'), "busy2-begin");
+    let u = drain_updates(&rx, Duration::from_millis(1500)).await;
+    assert_no_crash(&u, "post-busy deep wheel consumption");
+    let scroll_y_str = eval_js_string(&backend, "String(Math.round(window.scrollY))").await;
+    let scroll_y: i32 = scroll_y_str
+        .trim_matches('"')
+        .parse()
+        .expect("window.scrollY must parse as an integer");
+    assert_eq!(
+        scroll_y, 16650,
+        "authoritative scrollY after up/down wheels"
+    );
+    let rgba_back = renderer.render(gpu, &scene_sink, &mut last_gen, width, height);
+    assert!(last_gen > gen_before2, "commits must resume after busy2");
+    let magenta_final = count_pixels(&rgba_back, width, 100, 350, 700, 600, |r, g, b| {
+        r > 200 && b > 200 && g < 80
+    });
+    assert!(
+        magenta_final >= 20000,
+        "final render must match scrollY=16650 (sentinel visible), got {magenta_final}"
+    );
+
+    eprintln!("[PASS] async_root_scroll: scrollY={scroll_y}, green_final={green_final}");
+    backend.shutdown();
+}
+
+/// Wheels over a non-passive `preventDefault` listener or a nested scrollable
+/// must never touch the root scroller, and no async shift may fire while the
+/// document is ineligible for the scroll grant.
+#[allow(clippy::too_many_lines)]
+async fn test_async_root_scroll_blocked(exe: &Path, gpu: &RenderRuntime, out_dir: &Path) {
+    let width = 800_u32;
+    let height = 600_u32;
+    let backend = spawn_backend(exe, width, height, 1.0);
+    let (tx, rx) = async_channel::bounded(256);
+    let scene_sink = SceneReplaySink::new();
+    let sink = MonelEngineSink::new(tx, scene_sink.clone());
+    backend
+        .start(&MonelConfig::new("about:blank"), sink)
+        .expect("start backend");
+
+    backend
+        .load_html(
+            include_str!("fixtures/async_scroll_blocked.html"),
+            "https://async-scroll.local/blocked",
+        )
+        .expect("load_html");
+
+    let u = drain_updates(&rx, Duration::from_millis(1200)).await;
+    assert_no_crash(&u, "load blocked fixture");
+
+    let mut last_gen = 0_u64;
+    let mut renderer = LatestFrameRenderer::new();
+    let rgba0 = renderer.render(gpu, &scene_sink, &mut last_gen, width, height);
+    write_png(
+        &out_dir.join("20_blocked_before.png"),
+        width,
+        height,
+        &rgba0,
+    );
+
+    // Wheel over the nested scroller (#nested spans viewport rows 0..200):
+    // the inner box scrolls, window.scrollY must stay 0.
+    backend.dispatch_input(MonelInputEvent::Scroll {
+        x: 400.0,
+        y: 100.0,
+        delta_x: 0.0,
+        delta_y: 120.0,
+        unit: MonelScrollUnit::Pixel,
+        phase: MonelScrollPhase::Contact(MonelGesturePhase::Moved),
+    });
+    let u = drain_updates(&rx, Duration::from_millis(800)).await;
+    assert_no_crash(&u, "nested wheel");
+    let nested_top: i32 = eval_js_string(
+        &backend,
+        "String(Math.round(document.getElementById('nested').scrollTop))",
+    )
+    .await
+    .trim_matches('"')
+    .parse()
+    .expect("nested scrollTop must parse as an integer");
+    let scroll_y_nested: i32 = eval_js_string(&backend, "String(Math.round(window.scrollY))")
+        .await
+        .trim_matches('"')
+        .parse()
+        .expect("window.scrollY must parse as an integer");
+    assert!(
+        nested_top > 0,
+        "wheel over #nested must scroll it, got scrollTop={nested_top}"
+    );
+    assert_eq!(
+        scroll_y_nested, 0,
+        "nested wheel must not scroll the root, got scrollY={scroll_y_nested}"
+    );
+
+    // Wheel over the non-passive preventDefault zone (#block spans viewport
+    // rows 200..400) with a full gesture's separate phases: the wheel event
+    // must actually dispatch and be cancelable, and nothing may move.
+    for (phase, delta_y) in [
+        (MonelGesturePhase::Started, 100.0),
+        (MonelGesturePhase::Moved, 100.0),
+        (MonelGesturePhase::Ended, 0.0),
+    ] {
+        backend.dispatch_input(MonelInputEvent::Scroll {
+            x: 400.0,
+            y: 300.0,
+            delta_x: 0.0,
+            delta_y,
+            unit: MonelScrollUnit::Pixel,
+            phase: MonelScrollPhase::Contact(phase),
+        });
+    }
+    let u = drain_updates(&rx, Duration::from_millis(800)).await;
+    assert_no_crash(&u, "preventDefault wheel");
+    let wheels_seen: i32 = eval_js_string(&backend, "String(window.__wheelsSeen)")
+        .await
+        .trim_matches('"')
+        .parse()
+        .expect("window.__wheelsSeen must parse as an integer");
+    let wheel_cancelable = eval_js_string(&backend, "String(window.__wheelCancelable)").await;
+    assert!(
+        wheels_seen >= 2,
+        "the canceled wheel events must actually dispatch, got {wheels_seen}"
+    );
+    assert_eq!(
+        wheel_cancelable.trim_matches('"'),
+        "true",
+        "the canceled wheel event must be cancelable"
+    );
+    let scroll_y_blocked: i32 = eval_js_string(&backend, "String(Math.round(window.scrollY))")
+        .await
+        .trim_matches('"')
+        .parse()
+        .expect("window.scrollY must parse as an integer");
+    assert_eq!(
+        scroll_y_blocked, 0,
+        "preventDefault wheel must not scroll the root, got scrollY={scroll_y_blocked}"
+    );
+
+    // No async shift may fire on an ineligible document: the rendered page
+    // must be pixel-identical below the nested scroller (rows 400..600 were
+    // untouched by the nested scroll as well).
+    let rgba_after = renderer.render(gpu, &scene_sink, &mut last_gen, width, height);
+    write_png(
+        &out_dir.join("21_blocked_after.png"),
+        width,
+        height,
+        &rgba_after,
+    );
+    let mut diff_px = 0_usize;
+    for y in 400..600 {
+        for x in 0..width {
+            let idx = ((y * width + x) * 4) as usize;
+            if rgba0[idx] != rgba_after[idx]
+                || rgba0[idx + 1] != rgba_after[idx + 1]
+                || rgba0[idx + 2] != rgba_after[idx + 2]
+            {
+                diff_px += 1;
+            }
+        }
+    }
+    assert_eq!(
+        diff_px, 0,
+        "pixels must not move while the document is ineligible for async scrolling ({diff_px} differ)"
+    );
+
+    eprintln!(
+        "[PASS] async_root_scroll_blocked: nested_scrollTop={nested_top}, scrollY={scroll_y_blocked}"
     );
     backend.shutdown();
 }
@@ -413,15 +1008,8 @@ async fn test_live_sites(exe: &Path, gpu: &RenderRuntime, out_dir: &Path) {
         assert_no_crash(&updates, url);
 
         let mut last_gen = 0_u64;
-        let mut last_sub = None;
-        let rgba = render_latest(
-            gpu,
-            &scene_sink,
-            &mut last_gen,
-            &mut last_sub,
-            width,
-            height,
-        );
+        let mut renderer = LatestFrameRenderer::new();
+        let rgba = renderer.render(gpu, &scene_sink, &mut last_gen, width, height);
         write_png(&out_dir.join(filename), width, height, &rgba);
 
         if url == "https://www.google.com/" {
@@ -442,14 +1030,7 @@ async fn test_live_sites(exe: &Path, gpu: &RenderRuntime, out_dir: &Path) {
             });
             let u2 = drain_updates(&rx, Duration::from_millis(1200)).await;
             assert_no_crash(&u2, "google dropdown click");
-            let rgba_dd = render_latest(
-                gpu,
-                &scene_sink,
-                &mut last_gen,
-                &mut last_sub,
-                width,
-                height,
-            );
+            let rgba_dd = renderer.render(gpu, &scene_sink, &mut last_gen, width, height);
             write_png(
                 &out_dir.join("live_01_google_dropdown.png"),
                 width,
@@ -596,15 +1177,8 @@ async fn test_redirect_referer_ime_and_new_tab(exe: &Path, gpu: &RenderRuntime, 
 
     // 2. Verify hotlink-protected image received Referer: .../target and actually rendered GREEN pixels!
     let mut last_gen = 0_u64;
-    let mut last_sub = None;
-    let rgba = render_latest(
-        gpu,
-        &scene_sink,
-        &mut last_gen,
-        &mut last_sub,
-        width,
-        height,
-    );
+    let mut renderer = LatestFrameRenderer::new();
+    let rgba = renderer.render(gpu, &scene_sink, &mut last_gen, width, height);
     write_png(
         &out_dir.join("03_redirect_hotlink.png"),
         width,

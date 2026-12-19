@@ -302,6 +302,15 @@ void MonelGraphicsLayer::markChildrenDirty()
 void MonelGraphicsLayer::markContentDirty()
 {
     m_contentDirty = true;
+    const auto& sz = size();
+    m_contentDirtyRect.unite(WebCore::FloatRect(0.0f, 0.0f, sz.width(), sz.height()));
+    notifyDirty();
+}
+
+void MonelGraphicsLayer::markContentDirtyInRect(const WebCore::FloatRect& rect)
+{
+    m_contentDirty = true;
+    m_contentDirtyRect.unite(rect);
     notifyDirty();
 }
 
@@ -590,10 +599,18 @@ void MonelGraphicsLayer::setNeedsDisplay()
     markContentDirty();
 }
 
-void MonelGraphicsLayer::setNeedsDisplayInRect(const WebCore::FloatRect& rect, ShouldClipToLayer)
+void MonelGraphicsLayer::setNeedsDisplayInRect(const WebCore::FloatRect& rect, ShouldClipToLayer clip)
 {
-    if (!rect.isEmpty())
-        markContentDirty();
+    if (rect.isEmpty())
+        return;
+    if (clip == ShouldClipToLayer::Clip) {
+        const auto& sz = size();
+        WebCore::FloatRect clipped(0.0f, 0.0f, sz.width(), sz.height());
+        clipped.intersect(rect);
+        markContentDirtyInRect(clipped);
+    } else {
+        markContentDirtyInRect(rect);
+    }
 }
 
 void MonelGraphicsLayer::setContentsNeedsDisplay()
@@ -879,30 +896,102 @@ Ipc::LayerProperties MonelGraphicsLayer::extractProperties() const
     return props;
 }
 
+void MonelGraphicsLayer::updatePageTiles(const WebCore::IntRect& viewport, double scale)
+{
+    std::vector<PageTile> previous = std::move(m_pageTiles);
+    m_pageTiles.clear();
+    const auto& sz = size();
+    if (sz.isEmpty() || viewport.isEmpty())
+        return;
+    const WebCore::IntRect layerBounds(
+        0, 0,
+        static_cast<int>(std::ceil(sz.width())),
+        static_cast<int>(std::ceil(sz.height())));
+    if (layerBounds.isEmpty())
+        return;
+
+    // Tile edge in logical units, capped so the rasterized tile stays under
+    // the packed picture dimension limit at the current contents scale.
+    const int maxEdge = std::max(1, static_cast<int>(Ipc::kMaxViewportDim / std::max(1.0, scale)));
+    const int tileW = std::clamp(viewport.width(), 1, maxEdge);
+    const int tileH = std::clamp(viewport.height(), 1, maxEdge);
+
+    // Resident coverage: the viewport plus one tile of overscan per side,
+    // aligned to tile-size multiples and clipped to the layer extent.
+    WebCore::IntRect coverage = viewport;
+    coverage.inflateX(tileW);
+    coverage.inflateY(tileH);
+    coverage.intersect(layerBounds);
+    if (coverage.isEmpty())
+        return;
+    const int col0 = coverage.x() / tileW;
+    const int row0 = coverage.y() / tileH;
+    const int col1 = (coverage.maxX() - 1) / tileW;
+    const int row1 = (coverage.maxY() - 1) / tileH;
+
+    // Every cell of the intersected rectangle in stable row-major order; a
+    // stable rect keeps its id so pure grid shifts reuse the live tile layer.
+    m_pageTiles.reserve((row1 - row0 + 1) * (col1 - col0 + 1));
+    for (int row = row0; row <= row1; ++row) {
+        for (int col = col0; col <= col1; ++col) {
+            WebCore::IntRect rect(col * tileW, row * tileH, tileW, tileH);
+            rect.intersect(layerBounds);
+            if (rect.isEmpty())
+                continue;
+            PageTile tile;
+            tile.rect = rect;
+            for (const auto& old : previous) {
+                if (old.rect == rect) {
+                    tile.id = old.id;
+                    tile.hadCommittedContent = old.hadCommittedContent;
+                    break;
+                }
+            }
+            if (tile.id == 0)
+                tile.id = allocateSyntheticLayerId();
+            m_pageTiles.push_back(tile);
+        }
+    }
+}
+
+void MonelGraphicsLayer::markPageTileCommitted(uint64_t tileId, bool hasContent)
+{
+    for (auto& tile : m_pageTiles) {
+        if (tile.id == tileId) {
+            tile.hadCommittedContent = hasContent;
+            return;
+        }
+    }
+}
+
 Ipc::LayerContentKind MonelGraphicsLayer::paintContent(
     uint64_t pageId,
     uint64_t generation,
     Ipc::IpcWriter& writer,
     FontRegistrationCache& fontCache,
     ImageRegistrationCache& imageCache,
-    std::vector<uint8_t>& scratchPackedOps) const
+    std::vector<uint8_t>& scratchPackedOps,
+    std::optional<WebCore::IntRect> tileRect) const
 {
     if (!contentsAreVisible())
         return Ipc::LayerContentNone {};
 
-    const auto& sz = size();
+    const WebCore::FloatSize sz = tileRect
+        ? WebCore::FloatSize(static_cast<float>(tileRect->width()), static_cast<float>(tileRect->height()))
+        : size();
     if (!std::isfinite(sz.width()) || !std::isfinite(sz.height()) || sz.width() <= 0.0f || sz.height() <= 0.0f)
         return Ipc::LayerContentNone {};
 
-    const bool hasBg = backgroundColor().isVisible();
-    const bool hasSolid = m_solidColor.isVisible();
+    const bool hasBg = !tileRect && backgroundColor().isVisible();
+    const bool hasSolid = !tileRect && m_solidColor.isVisible();
     MonelVideoSlotInfo videoSlot;
-    const bool hasVideoSlot = m_videoToken != nullptr
+    const bool hasVideoSlot = !tileRect
+        && m_videoToken != nullptr
         && lookupMonelVideoSlot(m_videoToken, videoSlot)
         && videoSlot.imageId != 0
         && videoSlot.width > 0
         && videoSlot.height > 0;
-    if (!drawsContent() && !hasBg && !hasSolid && !hasVideoSlot)
+    if (!tileRect && !drawsContent() && !hasBg && !hasSolid && !hasVideoSlot)
         return Ipc::LayerContentNone {};
 
     const WebCore::FloatRect localBounds(0.0f, 0.0f, sz.width(), sz.height());
@@ -958,7 +1047,15 @@ Ipc::LayerContentKind MonelGraphicsLayer::paintContent(
         const auto videoRect = contentsRect().isEmpty() ? localBounds : contentsRect();
         context.drawExternalImage(videoSlot.imageId, videoSlot.width, videoSlot.height, videoRect);
     }
-    if (drawsContent()) {
+    if (tileRect) {
+        // Tile-local origin: content is painted in document coordinates, so
+        // shift the tile's document rect to the tile's [0, w/h] local space.
+        ActiveMonelIpcGraphicsContextScope activeScope(&context);
+        context.translate(
+            -static_cast<float>(tileRect->x()),
+            -static_cast<float>(tileRect->y()));
+        paintGraphicsLayerContents(context, WebCore::FloatRect(*tileRect));
+    } else if (drawsContent()) {
         ActiveMonelIpcGraphicsContextScope activeScope(&context);
         paintGraphicsLayerContents(context, localBounds);
     }
@@ -1021,8 +1118,10 @@ uint64_t allocateSyntheticLayerId()
 bool collectRetainedLayerTreeCommit(
     const std::vector<WebCore::GraphicsLayer*>& rootLayers,
     uint64_t rootWindowLayerId,
+    const WebCore::IntRect& documentViewport,
     uint32_t viewportWidth,
     uint32_t viewportHeight,
+    double contentsScale,
     bool rootWindowPropertiesDirty,
     std::optional<Ipc::LayerContentKind>&& rootWindowContent,
     bool& rootWindowHadContent,
@@ -1040,6 +1139,7 @@ bool collectRetainedLayerTreeCommit(
     outMutations.clear();
 
     std::vector<MonelGraphicsLayer*> reachableOrder;
+    std::vector<MonelGraphicsLayer*> pageTiledLayers;
     std::unordered_set<uint64_t> reachableIds;
     std::unordered_map<uint64_t, std::vector<uint64_t>> currentChildrenById;
 
@@ -1079,8 +1179,23 @@ bool collectRetainedLayerTreeCommit(
         reachableOrder.push_back(layer);
 
         std::vector<uint64_t> childIds;
+        if (layer->isPageTiledBacking()) {
+            layer->updatePageTiles(documentViewport, contentsScale);
+            pageTiledLayers.push_back(layer);
+            // Resident page tiles render below real children, inside the
+            // layer's proper scroll subtree.
+            const auto& tiles = layer->pageTiles();
+            childIds.reserve(tiles.size());
+            for (const auto& tile : tiles) {
+                if (!reachableIds.insert(tile.id).second)
+                    continue;
+                if (reachableIds.size() > Ipc::kMaxLayersPerPage || childIds.size() >= Ipc::kMaxLayerChildren)
+                    return false;
+                childIds.push_back(tile.id);
+            }
+        }
         const auto& children = layer->children();
-        childIds.reserve(children.size());
+        childIds.reserve(childIds.size() + children.size());
         for (const auto& childRef : children) {
             auto* child = MonelGraphicsLayer::from(childRef.ptr());
             if (!child)
@@ -1153,6 +1268,40 @@ bool collectRetainedLayerTreeCommit(
         newlyCreatedIds.insert(id);
     }
 
+    // Resident page tiles are synthetic retained layers: a tile sits at its
+    // document rect inside the PageTiledBacking layer, masks to its own
+    // bounds, and carries no parent link (Phase C attaches it).
+    auto makePageTileProps = [](const WebCore::IntRect& rect) -> Ipc::LayerProperties {
+        Ipc::LayerProperties props;
+        props.bounds = Ipc::RectF64 {
+            static_cast<double>(rect.x()),
+            static_cast<double>(rect.y()),
+            static_cast<double>(rect.width()),
+            static_cast<double>(rect.height())
+        };
+        props.anchorPoint[0] = 0.0;
+        props.anchorPoint[1] = 0.0;
+        props.opacity = 1.0f;
+        props.blendMode = Ipc::BlendMode::Normal;
+        props.masksToBounds = true;
+        props.zOrder = 0;
+        return props;
+    };
+    for (auto* layer : pageTiledLayers) {
+        for (const auto& tile : layer->pageTiles()) {
+            if (liveLayerIds.contains(tile.id))
+                continue;
+            if (outMutations.size() >= Ipc::kMaxLayerMutationsPerCommit)
+                return false;
+            outMutations.push_back(Ipc::LayerMutationCreate {
+                tile.id,
+                std::nullopt,
+                makePageTileProps(tile.rect)
+            });
+            newlyCreatedIds.insert(tile.id);
+        }
+    }
+
     // Phase C: SetChildren for any layer whose ordered child list changed.
     for (auto* layer : reachableOrder) {
         const uint64_t id = layer->layerId();
@@ -1193,65 +1342,76 @@ bool collectRetainedLayerTreeCommit(
     // Phase E: UpdateContent ONLY for layers with dirty content (respecting message budget).
     size_t accumulatedContentBytes = 0;
     constexpr size_t kMaxContentPayloadBytes = Ipc::kMaxMessageBytes - (256u * 1024u);
+
+    // Emits one UpdateContent under both budgets: a None content clears the
+    // layer only when a previous commit gave it content. `hadContent` must
+    // already account for whether the layer existed before this commit.
+    auto appendContent = [&](uint64_t id, bool hadContent, Ipc::LayerContentKind&& content) -> bool {
+        if (std::holds_alternative<Ipc::LayerContentNone>(content)) {
+            if (!hadContent)
+                return true;
+            if (outMutations.size() >= Ipc::kMaxLayerMutationsPerCommit)
+                return false;
+            outMutations.push_back(Ipc::LayerMutationUpdateContent { id, std::move(content) });
+            return true;
+        }
+        size_t contentBytes = 64u;
+        if (const auto* pic = std::get_if<Ipc::LayerContentPicturePacked>(&content))
+            contentBytes += pic->packedOps.size();
+        if (accumulatedContentBytes + contentBytes > kMaxContentPayloadBytes)
+            return false;
+        if (outMutations.size() >= Ipc::kMaxLayerMutationsPerCommit)
+            return false;
+        accumulatedContentBytes += contentBytes;
+        outMutations.push_back(Ipc::LayerMutationUpdateContent { id, std::move(content) });
+        return true;
+    };
+
     std::vector<std::pair<MonelGraphicsLayer*, bool>> paintedContentFlags;
     paintedContentFlags.reserve(reachableOrder.size());
 
     bool nextRootWindowHadContent = rootWindowHadContent;
     if (rootWindowLayerId != 0 && rootWindowContent.has_value()) {
-        const bool isNone = std::holds_alternative<Ipc::LayerContentNone>(*rootWindowContent);
-        if (isNone) {
-            if (!rootWindowIsNew && rootWindowHadContent) {
-                if (outMutations.size() >= Ipc::kMaxLayerMutationsPerCommit)
-                    return false;
-                outMutations.push_back(Ipc::LayerMutationUpdateContent {
-                    rootWindowLayerId,
-                    std::move(*rootWindowContent)
-                });
-            }
-            nextRootWindowHadContent = false;
-        } else {
-            size_t contentBytes = 64u;
-            if (const auto* pic = std::get_if<Ipc::LayerContentPicturePacked>(&*rootWindowContent))
-                contentBytes += pic->packedOps.size();
-            if (accumulatedContentBytes + contentBytes > kMaxContentPayloadBytes)
-                return false;
-            if (outMutations.size() >= Ipc::kMaxLayerMutationsPerCommit)
-                return false;
-            accumulatedContentBytes += contentBytes;
-            outMutations.push_back(Ipc::LayerMutationUpdateContent {
-                rootWindowLayerId,
-                std::move(*rootWindowContent)
-            });
-            nextRootWindowHadContent = true;
-        }
+        nextRootWindowHadContent = !std::holds_alternative<Ipc::LayerContentNone>(*rootWindowContent);
+        if (!appendContent(rootWindowLayerId, !rootWindowIsNew && rootWindowHadContent, std::move(*rootWindowContent)))
+            return false;
     }
 
     for (auto* layer : reachableOrder) {
         const uint64_t id = layer->layerId();
         const bool isNew = newlyCreatedIds.contains(id);
+        // A PageTiledBacking layer never emits monolithic content: its pixels
+        // live in the resident tile nodes below it.
+        if (layer->isPageTiledBacking())
+            continue;
         if (!isNew && !layer->isContentDirty())
             continue;
 
         auto content = layer->paintContent(pageId, generation, writer, fontCache, imageCache, scratchPackedOps);
-        const bool isNone = std::holds_alternative<Ipc::LayerContentNone>(content);
-        if (isNone) {
-            if (!isNew && layer->hadCommittedContent()) {
-                if (outMutations.size() >= Ipc::kMaxLayerMutationsPerCommit)
-                    return false;
-                outMutations.push_back(Ipc::LayerMutationUpdateContent { id, std::move(content) });
-            }
-            paintedContentFlags.emplace_back(layer, false);
-        } else {
-            size_t contentBytes = 64u;
-            if (const auto* pic = std::get_if<Ipc::LayerContentPicturePacked>(&content))
-                contentBytes += pic->packedOps.size();
-            if (accumulatedContentBytes + contentBytes > kMaxContentPayloadBytes)
+        const bool hasContent = !std::holds_alternative<Ipc::LayerContentNone>(content);
+        if (!appendContent(id, !isNew && layer->hadCommittedContent(), std::move(content)))
+            return false;
+        paintedContentFlags.emplace_back(layer, hasContent);
+    }
+
+    // Resident tiles re-record only when newly added or when the page layer's
+    // invalidated region touches them; pure scrolling leaves tiles untouched.
+    std::vector<std::tuple<MonelGraphicsLayer*, uint64_t, bool>> paintedTileFlags;
+    for (auto* layer : pageTiledLayers) {
+        const auto& dirtyRect = layer->contentDirtyRect();
+        for (const auto& tile : layer->pageTiles()) {
+            const bool isNew = newlyCreatedIds.contains(tile.id);
+            const bool invalidated = layer->isContentDirty()
+                && (dirtyRect.isEmpty() || dirtyRect.intersects(WebCore::FloatRect(tile.rect)));
+            if (!isNew && !invalidated)
+                continue;
+            auto content = layer->paintContent(
+                pageId, generation, writer, fontCache, imageCache,
+                scratchPackedOps, tile.rect);
+            const bool hasContent = !std::holds_alternative<Ipc::LayerContentNone>(content);
+            if (!appendContent(tile.id, tile.hadCommittedContent, std::move(content)))
                 return false;
-            if (outMutations.size() >= Ipc::kMaxLayerMutationsPerCommit)
-                return false;
-            accumulatedContentBytes += contentBytes;
-            outMutations.push_back(Ipc::LayerMutationUpdateContent { id, std::move(content) });
-            paintedContentFlags.emplace_back(layer, true);
+            paintedTileFlags.emplace_back(layer, tile.id, hasContent);
         }
     }
 
@@ -1270,6 +1430,12 @@ bool collectRetainedLayerTreeCommit(
         layer->clearContentDirty();
         layer->setHadCommittedContent(hasContent);
     }
+    for (auto* layer : pageTiledLayers) {
+        layer->clearContentDirty();
+        layer->clearContentDirtyRect();
+    }
+    for (const auto& [layer, tileId, hasContent] : paintedTileFlags)
+        layer->markPageTileCommitted(tileId, hasContent);
     rootWindowHadContent = nextRootWindowHadContent;
 
     return true;
