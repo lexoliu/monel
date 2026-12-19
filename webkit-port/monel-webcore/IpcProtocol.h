@@ -846,7 +846,7 @@ public:
 
     bool sendReady(std::string_view engineName);
     bool sendNavigationStarted(uint64_t pageId, std::string_view url);
-    bool sendNavigationCommitted(uint64_t pageId, std::string_view url, bool canGoBack, bool canGoForward);
+    bool sendNavigationCommitted(uint64_t pageId, std::string_view url, bool canGoBack, bool canGoForward, bool sameDocument);
     bool sendLoadProgress(uint64_t pageId, float progress);
     bool sendSetVsyncActive(uint64_t pageId, bool active);
     bool sendTitleChanged(uint64_t pageId, std::string_view title);

@@ -486,11 +486,15 @@ impl MonelProxy {
             }
             BackendUpdate::Event(event) => {
                 // A new document (including a same-URL reload) or an engine
-                // crash invalidates the previous document's icon.
+                // crash invalidates the previous document's icon; an SPA
+                // same-document URL update keeps it.
                 if matches!(
                     event,
                     BackendEvent::WillNavigate { .. }
-                        | BackendEvent::Committed { .. }
+                        | BackendEvent::Committed {
+                            same_document: false,
+                            ..
+                        }
                         | BackendEvent::EngineCrashed(_)
                 ) {
                     self.favicon.set(None);

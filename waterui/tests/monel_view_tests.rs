@@ -117,9 +117,19 @@ fn favicon_updates_track_navigation_crash_and_recovery() {
     let (_surface, other_proxy) = other.build_parts();
     assert!(other_proxy.favicon().snapshot().is_none());
 
-    // A same-URL committed navigation clears the icon until republished.
+    // An SPA history update keeps the current document and its icon.
     sink.emit_event(BackendEvent::Committed {
-        url: "https://example.com/".to_owned(),
+        url: "https://example.com/#article".to_owned(),
+        same_document: true,
+    });
+    proxy.pump_updates();
+    assert!(proxy.favicon().snapshot().is_some());
+
+    // A committed new document, even at the same URL, clears the icon
+    // until republished.
+    sink.emit_event(BackendEvent::Committed {
+        url: "https://example.com/#article".to_owned(),
+        same_document: false,
     });
     proxy.pump_updates();
     assert!(proxy.favicon().snapshot().is_none());

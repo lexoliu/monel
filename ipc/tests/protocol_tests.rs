@@ -373,6 +373,7 @@ fn sample_engine_navigation_and_ui_messages() -> Vec<EngineToHost> {
             url: "https://example.com/".to_owned(),
             can_go_back: false,
             can_go_forward: false,
+            same_document: false,
         },
         EngineToHost::LoadProgress {
             page_id: 1,

@@ -66,6 +66,8 @@ pub enum BackendEvent {
     Committed {
         /// Final committed URL.
         url: String,
+        /// Whether this URL change keeps the current document alive.
+        same_document: bool,
     },
     /// The page requested opening a URL in a new tab/window.
     NewTabRequested {
@@ -94,7 +96,7 @@ impl From<BackendEvent> for MonelEvent {
             BackendEvent::Error(err) => Self::Error(err.into()),
             BackendEvent::EngineCrashed(reason) => Self::EngineCrashed(reason.into()),
             BackendEvent::EngineRestarted => Self::EngineRestarted,
-            BackendEvent::Committed { url } => Self::Committed { url: url.into() },
+            BackendEvent::Committed { url, .. } => Self::Committed { url: url.into() },
             BackendEvent::NewTabRequested { url } => Self::NewTabRequested { url: url.into() },
             BackendEvent::DownloadRequested {
                 url,

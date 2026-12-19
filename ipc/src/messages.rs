@@ -1027,6 +1027,8 @@ pub enum EngineToHost {
         can_go_back: bool,
         /// Whether forward history navigation is available.
         can_go_forward: bool,
+        /// Whether this URL change keeps the current document alive.
+        same_document: bool,
     },
     /// Normalized page load progress update in `0.0..=1.0`.
     LoadProgress {

@@ -1981,16 +1981,17 @@ bool IpcWriter::sendNavigationStarted(uint64_t pageId, std::string_view url)
     }, false, 0, safeUrl.size() + 96u);
 }
 
-bool IpcWriter::sendNavigationCommitted(uint64_t pageId, std::string_view url, bool canGoBack, bool canGoForward)
+bool IpcWriter::sendNavigationCommitted(uint64_t pageId, std::string_view url, bool canGoBack, bool canGoForward, bool sameDocument)
 {
     const auto safeUrl = truncateUtf8(url, kMaxUrlBytes);
     return writeEnvelope([&](MsgPack::Encoder& enc) {
-        enc.writeMapHeader(5);
+        enc.writeMapHeader(6);
         enc.writeFieldString("type", "NavigationCommitted");
         enc.writeFieldUint("page_id", pageId);
         enc.writeFieldString("url", safeUrl);
         enc.writeFieldBool("can_go_back", canGoBack);
         enc.writeFieldBool("can_go_forward", canGoForward);
+        enc.writeFieldBool("same_document", sameDocument);
     }, false, 0, safeUrl.size() + 128u);
 }
 

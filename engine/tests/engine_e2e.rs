@@ -369,6 +369,36 @@ fn read_probe_fetch_response<R: std::io::Read, W: std::io::Write>(
     }
 }
 
+fn register_probe_resources<W: std::io::Write>(
+    state: &mut ProbeState,
+    writer: &mut FrameWriter<W>,
+) {
+    if state.resources_registered {
+        return;
+    }
+    writer
+        .send(EngineToHost::RegisterFont {
+            font_id: 1,
+            content_hash: 0xABCD_1234,
+            face_index: 0,
+            sfnt_bytes: b"OTTO_MOCK_SFNT_DATA".to_vec(),
+            shm_lease: None,
+        })
+        .expect("send RegisterFont");
+    writer
+        .send(EngineToHost::RegisterImage {
+            image_id: 2,
+            width: 2,
+            height: 2,
+            format: ImagePixelFormat::Rgba8,
+            premultiplied: true,
+            pixels: vec![255_u8; 2 * 2 * 4],
+            shm_lease: None,
+        })
+        .expect("send RegisterImage");
+    state.resources_registered = true;
+}
+
 fn emit_probe_committed_frame<W: std::io::Write>(
     state: &mut ProbeState,
     writer: &mut FrameWriter<W>,
@@ -380,6 +410,7 @@ fn emit_probe_committed_frame<W: std::io::Write>(
             url: final_url.clone(),
             can_go_back: false,
             can_go_forward: false,
+            same_document: false,
         })
         .expect("send NavigationCommitted");
     writer
@@ -395,29 +426,7 @@ fn emit_probe_committed_frame<W: std::io::Write>(
         })
         .expect("send LoadProgress");
 
-    if !state.resources_registered {
-        writer
-            .send(EngineToHost::RegisterFont {
-                font_id: 1,
-                content_hash: 0xABCD_1234,
-                face_index: 0,
-                sfnt_bytes: b"OTTO_MOCK_SFNT_DATA".to_vec(),
-                shm_lease: None,
-            })
-            .expect("send RegisterFont");
-        writer
-            .send(EngineToHost::RegisterImage {
-                image_id: 2,
-                width: 2,
-                height: 2,
-                format: ImagePixelFormat::Rgba8,
-                premultiplied: true,
-                pixels: vec![255_u8; 2 * 2 * 4],
-                shm_lease: None,
-            })
-            .expect("send RegisterImage");
-        state.resources_registered = true;
-    }
+    register_probe_resources(state, writer);
 
     let lease_id = state.lease_counter;
     state.lease_counter += 1;
@@ -867,6 +876,16 @@ async fn test_real_webcore_favicon_png_raster_path() {
         .start(&MonelConfig::new(&url), sink)
         .expect("start real MonelWebCore for favicon raster path");
 
+    wait_for_update(&rx, Duration::from_secs(20), |u| {
+        matches!(
+            u,
+            BackendUpdate::Event(BackendEvent::Committed {
+                url: committed,
+                same_document: false
+            }) if committed == &url
+        )
+    })
+    .await;
     wait_for_update(&rx, Duration::from_secs(20), |u| match u {
         BackendUpdate::Favicon { side, rgba } => {
             assert_eq!(*side, monel_ipc::FAVICON_SIDE);
@@ -881,6 +900,24 @@ async fn test_real_webcore_favicon_png_raster_path() {
             panic!("real MonelWebCore crashed unexpectedly: {reason}");
         }
         _ => false,
+    })
+    .await;
+
+    // An SPA pushState commits a same-document URL update: the icon stays.
+    eval_js_async(
+        &backend,
+        "history.pushState({}, '', '#article'); location.href",
+    )
+    .await
+    .expect("pushState succeeds");
+    wait_for_update(&rx, Duration::from_secs(10), |u| {
+        matches!(
+            u,
+            BackendUpdate::Event(BackendEvent::Committed {
+                url,
+                same_document: true
+            }) if url.ends_with("#article")
+        )
     })
     .await;
 

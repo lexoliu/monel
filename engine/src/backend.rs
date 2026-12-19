@@ -1763,13 +1763,15 @@ impl HostActor {
                 url,
                 can_go_back,
                 can_go_forward,
+                same_document,
             } => {
                 self.current_url.clone_from(&url);
                 self.bind_page_origin_from_url(page_id, &url);
                 self.sink.set_url(url.clone());
                 self.sink.set_secure(url.starts_with("https://"));
                 self.sink.set_navigation_state(can_go_back, can_go_forward);
-                self.sink.emit_event(BackendEvent::Committed { url });
+                self.sink
+                    .emit_event(BackendEvent::Committed { url, same_document });
             }
             EngineToHost::LoadProgress { progress, .. } => self.sink.set_progress(progress),
             EngineToHost::TitleChanged { title, .. } => {

@@ -902,7 +902,8 @@ public:
                 m_owner.pageId(),
                 url,
                 m_owner.canGoBack(),
-                m_owner.canGoForward());
+                m_owner.canGoForward(),
+                /* sameDocument */ true);
         }
     }
 
@@ -1030,7 +1031,8 @@ public:
             m_owner.pageId(),
             url,
             m_owner.canGoBack(),
-            m_owner.canGoForward());
+            m_owner.canGoForward(),
+            /* sameDocument */ false);
     }
 
     void dispatchDidFailProvisionalLoad(const WebCore::ResourceError& error, WebCore::WillContinueLoading, WebCore::WillInternallyHandleFailure) final
