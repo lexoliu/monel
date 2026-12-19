@@ -136,6 +136,13 @@ pub enum BackendUpdate {
     FindMatches(u32, u32),
     /// Active text-editing IME caret rect in logical viewport points (`None` when not editing).
     ImeCaret(Option<(f32, f32, f32, f32)>),
+    /// Site favicon rasterized by the engine for the active document.
+    Favicon {
+        /// Square edge of `rgba` in pixels.
+        side: u32,
+        /// Straight-alpha RGBA8 pixels, `side * side * 4` bytes.
+        rgba: Vec<u8>,
+    },
     /// High-level lifecycle event for `.on_event` listeners.
     Event(BackendEvent),
 }
@@ -262,6 +269,12 @@ impl MonelEngineSink {
     /// or `None` when no text field / editable element is focused.
     pub fn set_ime_caret(&self, caret: Option<(f32, f32, f32, f32)>) {
         self.send_update(BackendUpdate::ImeCaret(caret));
+    }
+
+    /// Publishes the site favicon rasterized for the active document as
+    /// straight-alpha `RGBA8` pixels on a square `side` edge.
+    pub fn set_favicon(&self, side: u32, rgba: Vec<u8>) {
+        self.send_update(BackendUpdate::Favicon { side, rgba });
     }
 
     /// Emits a lifecycle [`BackendEvent`] to `.on_event` listeners.

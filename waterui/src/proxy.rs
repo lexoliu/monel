@@ -6,10 +6,13 @@ use std::sync::Arc;
 
 use async_channel::{Receiver, Sender};
 use tracing::warn;
+use waterui::graphics::canvas::{ImageSource, PixelBuffer, PixelFormat};
 use waterui::prelude::*;
 use waterui::{Binding, Computed, Str, binding};
 
-use crate::backend::{BackendUpdate, JsEvalReply, MonelEngineBackend, MonelEngineSink};
+use crate::backend::{
+    BackendEvent, BackendUpdate, JsEvalReply, MonelEngineBackend, MonelEngineSink,
+};
 use crate::surface::SceneReplaySink;
 use crate::types::{
     DEFAULT_ZOOM, EngineStatus, MonelConfig, MonelError, MonelEvent, MonelInputEvent, clamp_zoom,
@@ -32,6 +35,7 @@ pub struct MonelProxy {
     updates_tx: Sender<BackendUpdate>,
     url: Binding<Str>,
     title: Binding<Str>,
+    favicon: Binding<Option<ImageSource>>,
     progress: Binding<f32>,
     can_go_back: Binding<bool>,
     can_go_forward: Binding<bool>,
@@ -77,6 +81,7 @@ impl MonelProxy {
             updates_tx,
             url: binding(Str::from(config.initial_url.clone())),
             title: binding(Str::from_static("New Tab")),
+            favicon: binding(None::<ImageSource>),
             progress: Binding::f32(0.0),
             can_go_back: Binding::bool(false),
             can_go_forward: Binding::bool(false),
@@ -116,6 +121,7 @@ impl MonelProxy {
             updates_tx,
             url: binding(Str::from(config.initial_url.clone())),
             title: binding(Str::from_static("New Tab")),
+            favicon: binding(None::<ImageSource>),
             progress: Binding::f32(0.0),
             can_go_back: Binding::bool(false),
             can_go_forward: Binding::bool(false),
@@ -172,6 +178,13 @@ impl MonelProxy {
     #[must_use]
     pub fn title(&self) -> Computed<Str> {
         self.title.clone().computed()
+    }
+
+    /// Reactive favicon of the active document, `None` until the engine
+    /// publishes one (or after navigation clears it).
+    #[must_use]
+    pub fn favicon(&self) -> Computed<Option<ImageSource>> {
+        self.favicon.clone().computed()
     }
 
     /// Reactive page load progress in `0.0..=1.0`.
@@ -382,6 +395,7 @@ impl MonelProxy {
 
     /// Shuts down the backend session cleanly.
     pub fn shutdown(&self) {
+        self.favicon.set(None);
         self.backend.shutdown();
     }
 
@@ -467,9 +481,45 @@ impl MonelProxy {
             BackendUpdate::ImeCaret(caret) => {
                 self.ime_caret.set(caret);
             }
+            BackendUpdate::Favicon { side, rgba } => {
+                self.set_favicon_image(side, rgba);
+            }
             BackendUpdate::Event(event) => {
+                // A new document (including a same-URL reload) or an engine
+                // crash invalidates the previous document's icon.
+                if matches!(
+                    event,
+                    BackendEvent::WillNavigate { .. }
+                        | BackendEvent::Committed { .. }
+                        | BackendEvent::EngineCrashed(_)
+                ) {
+                    self.favicon.set(None);
+                }
                 self.dispatch_event(&event.into());
             }
+        }
+    }
+
+    fn set_favicon_image(&self, side: u32, rgba: Vec<u8>) {
+        let Some(expected) = (side as usize)
+            .checked_mul(side as usize)
+            .and_then(|px| px.checked_mul(4))
+        else {
+            warn!(side, "dropped favicon with overflowing pixel dimensions");
+            return;
+        };
+        if rgba.len() != expected {
+            warn!(
+                side,
+                expected,
+                actual = rgba.len(),
+                "dropped favicon with malformed pixel data"
+            );
+            return;
+        }
+        match ImageSource::new(PixelBuffer::new(side, side, PixelFormat::Rgba8, rgba)) {
+            Ok(image) => self.favicon.set(Some(image)),
+            Err(err) => warn!(%err, "dropped favicon the image pipeline rejected"),
         }
     }
 

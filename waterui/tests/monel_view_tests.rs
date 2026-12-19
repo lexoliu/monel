@@ -8,9 +8,10 @@ use std::sync::Arc;
 use kurbo::{Point, Rect, Size};
 use monel_gpu_process::scene::{CherenkovScene, PageExtent, Rgba8};
 use monel_waterui::{
-    EngineStatus, LocalSceneBackend, MonelConfig, MonelError, MonelEvent, MonelGesturePhase,
-    MonelInputEvent, MonelKeyModifiers, MonelPointerButton, MonelScrollPhase, MonelScrollUnit,
-    MonelView, SandboxMode, SceneReplaySink, step_smooth_scroll, translate_surface_input,
+    BackendEngineStatus, BackendEvent, EngineStatus, LocalSceneBackend, MonelConfig, MonelError,
+    MonelEvent, MonelGesturePhase, MonelInputEvent, MonelKeyModifiers, MonelPointerButton,
+    MonelScrollPhase, MonelScrollUnit, MonelView, SandboxMode, SceneReplaySink, step_smooth_scroll,
+    translate_surface_input,
 };
 use waterui::Signal;
 use waterui::graphics::input::{
@@ -97,6 +98,55 @@ fn monel_view_reactive_signal_wiring_and_history() {
             .iter()
             .any(|e| matches!(e, MonelEvent::Loaded { .. }))
     );
+}
+
+#[test]
+fn favicon_updates_track_navigation_crash_and_recovery() {
+    let view = MonelView::with_config(MonelConfig::new("https://example.com"));
+    let (_surface, proxy) = view.build_parts();
+    let sink = proxy.engine_sink();
+    let rgba = vec![0xABu8; 32 * 32 * 4];
+
+    assert!(proxy.favicon().snapshot().is_none());
+    sink.set_favicon(32, rgba.clone());
+    proxy.pump_updates();
+    assert!(proxy.favicon().snapshot().is_some());
+
+    // A second proxy is unaffected: icon state is per-surface.
+    let other = MonelView::with_config(MonelConfig::new("https://example.com"));
+    let (_surface, other_proxy) = other.build_parts();
+    assert!(other_proxy.favicon().snapshot().is_none());
+
+    // A same-URL committed navigation clears the icon until republished.
+    sink.emit_event(BackendEvent::Committed {
+        url: "https://example.com/".to_owned(),
+    });
+    proxy.pump_updates();
+    assert!(proxy.favicon().snapshot().is_none());
+
+    // Republish, then an engine crash clears it again.
+    sink.set_favicon(32, rgba.clone());
+    proxy.pump_updates();
+    assert!(proxy.favicon().snapshot().is_some());
+    sink.set_engine_status(BackendEngineStatus::Crashed(
+        "render process gone".to_owned(),
+    ));
+    proxy.pump_updates();
+    assert!(proxy.favicon().snapshot().is_none());
+
+    // Recovery republishes the icon for the new document.
+    sink.set_engine_status(BackendEngineStatus::Running);
+    sink.set_favicon(32, rgba.clone());
+    proxy.pump_updates();
+    assert!(proxy.favicon().snapshot().is_some());
+
+    // Malformed pixel data is diagnosed and dropped, leaving the last icon.
+    sink.set_favicon(32, vec![0u8; 10]);
+    proxy.pump_updates();
+    assert!(proxy.favicon().snapshot().is_some());
+
+    proxy.shutdown();
+    assert!(proxy.favicon().snapshot().is_none());
 }
 
 #[test]
