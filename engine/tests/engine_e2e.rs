@@ -79,6 +79,9 @@ fn main() {
             "real_webcore_daemon_inside_heel_sandbox_renders_proxied_http_page",
             |rt| rt.block_on(test_real_webcore_daemon_inside_heel_sandbox()),
         ),
+        ("real_webcore_favicon_png_raster_path", |rt| {
+            rt.block_on(test_real_webcore_favicon_png_raster_path());
+        }),
     ];
 
     let mut passed = 0_usize;
@@ -488,6 +491,20 @@ fn extract_title(html: &str) -> Option<String> {
 // Test Helpers
 // ============================================================================
 
+/// Encodes a solid-color `RGBA8` square PNG for the raster icon path.
+fn solid_rgba_png(side: u32, rgba: [u8; 4]) -> Vec<u8> {
+    let mut png_bytes = Vec::new();
+    {
+        let mut encoder = png::Encoder::new(&mut png_bytes, side, side);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        let mut writer = encoder.write_header().expect("png header");
+        let data = rgba.repeat((side * side) as usize);
+        writer.write_image_data(&data).expect("png encode");
+    }
+    png_bytes
+}
+
 async fn spawn_http_server(html: String) -> (SocketAddr, Arc<AtomicUsize>) {
     let listener = TcpListener::bind("127.0.0.1:0")
         .await
@@ -495,20 +512,29 @@ async fn spawn_http_server(html: String) -> (SocketAddr, Arc<AtomicUsize>) {
     let addr = listener.local_addr().expect("local addr");
     let hits = Arc::new(AtomicUsize::new(0));
     let hits_clone = Arc::clone(&hits);
+    let favicon_png = solid_rgba_png(32, [37, 99, 235, 255]);
 
     tokio::spawn(async move {
         while let Ok((mut socket, _)) = listener.accept().await {
             hits_clone.fetch_add(1, Ordering::SeqCst);
             let body = html.clone();
+            let icon = favicon_png.clone();
             tokio::spawn(async move {
                 let mut req_buf = [0_u8; 4096];
-                let _ = socket.read(&mut req_buf).await;
-                let response = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                    body.len(),
-                    body
+                let n = socket.read(&mut req_buf).await.unwrap_or(0);
+                let request = String::from_utf8_lossy(&req_buf[..n]);
+                let (content_type, body): (&str, &[u8]) =
+                    if request.starts_with("GET /favicon.png ") {
+                        ("image/png", icon.as_slice())
+                    } else {
+                        ("text/html; charset=utf-8", body.as_bytes())
+                    };
+                let header = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
                 );
-                let _ = socket.write_all(response.as_bytes()).await;
+                let _ = socket.write_all(header.as_bytes()).await;
+                let _ = socket.write_all(body).await;
             });
         }
     });
@@ -818,6 +844,49 @@ async fn test_crash_recovery_revokes_leases_and_respawns() {
 // E2E Test 5: Real C++23 MonelWebCore Daemon inside Real heel::Sandbox
 // ============================================================================
 
+/// Raster (non-SVG) favicon path: the page declares a PNG icon fetched through
+/// the brokered network stack and the engine publishes the rasterized pixels.
+async fn test_real_webcore_favicon_png_raster_path() {
+    let Some(webcore_bin) = locate_real_webcore_daemon() else {
+        eprintln!("skipping real_webcore_favicon_png_raster_path: MonelWebCore binary not built");
+        return;
+    };
+
+    let html = include_str!("fixtures/real_webcore_favicon_page.html").to_owned();
+    let (addr, _hits) = spawn_http_server(html).await;
+    let url = format!("http://{addr}/index.html");
+
+    let sandbox_cfg = WebCoreSandboxConfig::builder(&webcore_bin).build();
+    let engine_cfg = SandboxedEngineConfig::from_sandbox_config(sandbox_cfg)
+        .initial_viewport(800, 600, 1.0)
+        .handshake_timeout(Duration::from_secs(20));
+    let backend = SandboxedWebCoreBackend::new(engine_cfg);
+    let (sink, rx, _scene_sink) = make_sink();
+
+    backend
+        .start(&MonelConfig::new(&url), sink)
+        .expect("start real MonelWebCore for favicon raster path");
+
+    wait_for_update(&rx, Duration::from_secs(20), |u| match u {
+        BackendUpdate::Favicon { side, rgba } => {
+            assert_eq!(*side, monel_ipc::FAVICON_SIDE);
+            assert_eq!(rgba.len(), (side * side * 4) as usize);
+            // Interior pixel of the solid #2563eb PNG, in RGBA order; exact
+            // color catches channel swaps too.
+            let center = 16 * (side * 4) as usize + 16 * 4;
+            assert_eq!(&rgba[center..center + 4], &[37, 99, 235, 255]);
+            true
+        }
+        BackendUpdate::EngineStatus(BackendEngineStatus::Crashed(reason)) => {
+            panic!("real MonelWebCore crashed unexpectedly: {reason}");
+        }
+        _ => false,
+    })
+    .await;
+
+    backend.shutdown();
+}
+
 fn locate_real_webcore_daemon() -> Option<PathBuf> {
     if let Ok(path) = discover_webcore_executable() {
         return Some(path);
@@ -868,13 +937,28 @@ async fn test_real_webcore_daemon_inside_heel_sandbox() {
         .start(&MonelConfig::new(&url), sink)
         .expect("start real MonelWebCore inside heel sandbox");
 
-    // Wait for real TitleChanged from proxied HTTP page.
-    wait_for_update(&rx, Duration::from_secs(20), |u| match u {
-        BackendUpdate::Title(title) => title == "Monel Real WebCore",
-        BackendUpdate::EngineStatus(BackendEngineStatus::Crashed(reason)) => {
-            panic!("real MonelWebCore crashed unexpectedly: {reason}");
+    // Wait for real TitleChanged and the engine-rasterized SVG favicon from
+    // the proxied HTTP page; either may arrive first.
+    let mut saw_title = false;
+    let mut saw_favicon = false;
+    wait_for_update(&rx, Duration::from_secs(20), |u| {
+        match u {
+            BackendUpdate::Title(title) if title == "Monel Real WebCore" => saw_title = true,
+            BackendUpdate::Favicon { side, rgba } => {
+                assert_eq!(*side, monel_ipc::FAVICON_SIDE);
+                assert_eq!(rgba.len(), (side * side * 4) as usize);
+                // Center pixel of the blue #2563eb circle icon, in RGBA order;
+                // exact color catches channel swaps too.
+                let center = 16 * (side * 4) as usize + 16 * 4;
+                assert_eq!(&rgba[center..center + 4], &[37, 99, 235, 255]);
+                saw_favicon = true;
+            }
+            BackendUpdate::EngineStatus(BackendEngineStatus::Crashed(reason)) => {
+                panic!("real MonelWebCore crashed unexpectedly: {reason}");
+            }
+            _ => {}
         }
-        _ => false,
+        saw_title && saw_favicon
     })
     .await;
 

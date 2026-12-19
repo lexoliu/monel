@@ -1526,6 +1526,10 @@ impl HostActor {
                     .set_vsync_active(!self.vsync_pages.is_empty());
                 Ok(())
             }
+            EngineToHost::FaviconChanged { page_id, rgba } => {
+                self.handle_engine_favicon(page_id, rgba);
+                Ok(())
+            }
             EngineToHost::FetchRequest {
                 request_id,
                 page_id,
@@ -1658,6 +1662,12 @@ impl HostActor {
                 self.media_broker.control(player_id, action);
             }
             _ => {}
+        }
+    }
+
+    fn handle_engine_favicon(&mut self, page_id: u64, rgba: Vec<u8>) {
+        if page_id == PRIMARY_PAGE_ID {
+            self.sink.set_favicon(monel_ipc::FAVICON_SIDE, rgba);
         }
     }
 

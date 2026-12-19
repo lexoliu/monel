@@ -12,6 +12,8 @@ import sys
 import threading
 import time
 
+PROTOCOL_VERSION = 3
+
 
 class MsgPackError(Exception):
     pass
@@ -223,7 +225,7 @@ class DaemonClient:
         # vsync pacer thread sends concurrently and envelope seqs must stay
         # strictly monotonic.
         with self._write_lock:
-            env = {"version": 2, "seq": self.seq, "payload": payload}
+            env = {"version": PROTOCOL_VERSION, "seq": self.seq, "payload": payload}
             self.seq += 1
             body = pack_msgpack(env)
             frame = struct.pack("<I", len(body)) + body
@@ -256,7 +258,7 @@ class DaemonClient:
         if err is not None:
             raise err
         env = unpack_msgpack(body)
-        assert env["version"] == 2, f"bad version {env}"
+        assert env["version"] == PROTOCOL_VERSION, f"bad version {env}"
         self.events.append(env["payload"])
         return env["payload"]
 
@@ -440,9 +442,9 @@ def main():
     client = DaemonClient(binary)
 
     # 1. Handshake
-    client.send({"type": "Hello", "protocol_version": 2, "max_message_bytes": 8 * 1024 * 1024})
+    client.send({"type": "Hello", "protocol_version": PROTOCOL_VERSION, "max_message_bytes": 8 * 1024 * 1024})
     ready = client.wait_for(lambda m: m["type"] == "Ready")
-    assert ready["protocol_version"] == 2
+    assert ready["protocol_version"] == PROTOCOL_VERSION
     assert ready["engine_name"] == "monel-webcore"
     print(f"[PASS] Handshake: {ready}")
 

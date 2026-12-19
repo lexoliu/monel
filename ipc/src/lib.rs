@@ -3,7 +3,7 @@
 //!
 //! # Wire Format
 //! - Transport framing: 4-byte little-endian `u32` byte length prefix followed by
-//!   a `MessagePack` named-map payload (`{"version": 2, "seq": u64, "payload": ...}`).
+//!   a `MessagePack` named-map payload (`{"version": 3, "seq": u64, "payload": ...}`).
 //! - Byte buffers (`sfnt_bytes`, `pixels`, `data`, `body`, `rgba`) are encoded as
 //!   compact `MessagePack` `bin` payloads and decoded from either `bin` or integer arrays.
 //! - Hard size limits are enforced before allocating payload buffers or deserializing.
@@ -22,7 +22,7 @@ pub mod session;
 pub(crate) mod wire_bytes;
 
 /// Current wire protocol version enforced on every [`IpcEnvelope`], `Hello`, and `Ready`.
-pub const PROTOCOL_VERSION: u32 = 2;
+pub const PROTOCOL_VERSION: u32 = 3;
 
 /// Hard maximum `MessagePack` frame payload size (8 MiB). Larger blobs use shared-memory leases.
 pub const MAX_MESSAGE_BYTES: usize = 8 * 1024 * 1024;
@@ -62,6 +62,10 @@ pub const MAX_HEADER_VALUE_BYTES: usize = 64 * 1024;
 
 /// Maximum UTF-8 byte length of a document title.
 pub const MAX_TITLE_BYTES: usize = 4 * 1024;
+
+/// Square edge of the rasterized favicon in pixels (16 points at 2x).
+/// `FaviconChanged::rgba` must carry exactly `FAVICON_SIDE * FAVICON_SIDE * 4` bytes.
+pub const FAVICON_SIDE: u32 = 32;
 
 /// Maximum UTF-8 byte length of an error message.
 pub const MAX_ERROR_BYTES: usize = 16 * 1024;

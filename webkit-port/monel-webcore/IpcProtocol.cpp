@@ -2026,6 +2026,18 @@ bool IpcWriter::sendTitleChanged(uint64_t pageId, std::string_view title)
     }, false, 0, safeTitle.size() + 96u);
 }
 
+bool IpcWriter::sendFaviconChanged(uint64_t pageId, std::span<const uint8_t> rgba)
+{
+    if (pageId == 0 || rgba.size() != static_cast<size_t>(kFaviconSide) * kFaviconSide * 4u)
+        return false;
+    return writeEnvelope([&](MsgPack::Encoder& enc) {
+        enc.writeMapHeader(3);
+        enc.writeFieldString("type", "FaviconChanged");
+        enc.writeFieldUint("page_id", pageId);
+        enc.writeFieldBinary("rgba", rgba);
+    });
+}
+
 bool IpcWriter::sendNavigationFinished(uint64_t pageId, std::string_view url)
 {
     const auto safeUrl = truncateUtf8(url, kMaxUrlBytes);

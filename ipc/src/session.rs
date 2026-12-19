@@ -817,6 +817,7 @@ impl ProtocolSession {
             | EngineToHost::LoadProgress { page_id, .. }
             | EngineToHost::SetVsyncActive { page_id, .. }
             | EngineToHost::TitleChanged { page_id, .. }
+            | EngineToHost::FaviconChanged { page_id, .. }
             | EngineToHost::NavigationFinished { page_id, .. }
             | EngineToHost::NavigationFailed { page_id, .. }
             | EngineToHost::CursorChanged { page_id, .. }
