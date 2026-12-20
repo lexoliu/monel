@@ -3069,7 +3069,7 @@ fn translate_scene_op(op: &SceneOp, delta: Affine) -> SceneOp {
             blend: *blend,
         },
         SceneOp::CachedImage {
-            image_id,
+            source,
             clip,
             image_to_device,
             extend_x,
@@ -3078,7 +3078,7 @@ fn translate_scene_op(op: &SceneOp, delta: Affine) -> SceneOp {
             alpha,
             blend,
         } => SceneOp::CachedImage {
-            image_id: *image_id,
+            source: source.clone(),
             clip: clip.transformed(delta),
             image_to_device: delta * *image_to_device,
             extend_x: *extend_x,

@@ -44,10 +44,10 @@ use objc2_metal::{MTLCommandBuffer, MTLSharedEvent};
 use crate::{
     renderer::{PageTexture, RenderSize},
     scene::{
-        ColorSpace, ExternalImage, FilterImageSource, FilteredImage, ImageFilterNode,
-        ImageFilterOperation, NativeImageDescriptor, PageExtent, PixelFormat, PositionedGlyph,
-        Rgba8, SceneBlend, SceneOp, SceneProgram, SceneShape, SceneSubmission, VariationSetting,
-        similarity_transform_scale_rotation,
+        CachedImageSource, ColorSpace, ExternalImage, FilterImageSource, FilteredImage,
+        ImageFilterNode, ImageFilterOperation, NativeImageDescriptor, PageExtent, PixelFormat,
+        PositionedGlyph, Rgba8, SceneBlend, SceneOp, SceneProgram, SceneShape, SceneSubmission,
+        VariationSetting, similarity_transform_scale_rotation,
     },
 };
 
@@ -2868,7 +2868,10 @@ const RETAINED_LAYER_CACHE_MAX_BYTES: usize = 256 * 1024 * 1024;
 fn collect_ops_referenced_images(ops: &[SceneOp], out: &mut Vec<u64>) {
     for op in ops {
         match op {
-            SceneOp::CachedImage { image_id, .. } => out.push(*image_id),
+            SceneOp::CachedImage {
+                source: CachedImageSource::Live(image_id),
+                ..
+            } => out.push(*image_id),
             SceneOp::Transform { children, .. }
             | SceneOp::Clip { children, .. }
             | SceneOp::Group { children, .. }
@@ -2889,6 +2892,22 @@ fn collect_submission_referenced_images(submission: &SceneSubmission) -> Vec<u64
     ids.sort_unstable();
     ids.dedup();
     ids
+}
+
+fn freeze_canvas(ops: &mut [SceneOp], image_id: u64, snapshot: &CachedImageSource) {
+    for op in ops {
+        match op {
+            SceneOp::CachedImage { source, .. } if matches!(*source, CachedImageSource::Live(id) if id == image_id) =>
+            {
+                source.clone_from(snapshot);
+            }
+            SceneOp::Transform { children, .. }
+            | SceneOp::Clip { children, .. }
+            | SceneOp::Group { children, .. }
+            | SceneOp::ImageMask { children, .. } => freeze_canvas(children, image_id, snapshot),
+            _ => {}
+        }
+    }
 }
 
 struct RetainedLayerNode {
@@ -4794,9 +4813,27 @@ impl RenderWorker {
         } else {
             canvas_2d_image_id(canvas_id)
         };
+        // Retired pictures may need to rasterize again after a resize or eviction.
+        // Bind the last texture to their draws before the live ID can be reused.
+        if let Some((texture, source_kind)) = self.cached_images.get_gpu_texture(image_id) {
+            let snapshot = CachedImageSource::CanvasSnapshot {
+                texture: texture.clone(),
+                source_kind,
+            };
+            for node in self.retained_layers.nodes.values_mut() {
+                if let RetainedLayerContent::Picture { submission, .. } = &mut node.content
+                    && let Ok(index) = node.referenced_images.binary_search(&image_id)
+                {
+                    node.referenced_images.remove(index);
+                    let picture = Arc::make_mut(submission);
+                    freeze_canvas(&mut picture.program.ops, image_id, &snapshot);
+                    for filtered in &mut picture.filtered_images {
+                        freeze_canvas(&mut filtered.program.ops, image_id, &snapshot);
+                    }
+                }
+            }
+        }
         self.cached_images.remove(image_id);
-        self.retained_layers
-            .invalidate_layers_referencing_image(image_id);
     }
 
     fn collect_retained_layer_blur_map(
@@ -7951,7 +7988,10 @@ fn validate_cached_images(
 ) -> Result<(), RenderRuntimeError> {
     for op in ops {
         match op {
-            SceneOp::CachedImage { image_id, .. } => {
+            SceneOp::CachedImage {
+                source: CachedImageSource::Live(image_id),
+                ..
+            } => {
                 if cached_images.contains(*image_id) {
                     cached_images.touch(*image_id);
                 } else if cached_images.was_evicted(*image_id) {
@@ -8698,7 +8738,10 @@ fn is_pure_vector_slice(ops: &[SceneOp]) -> bool {
 
 fn contains_gpu_cached_image_op(op: &SceneOp, cached_images: &CachedImageCache) -> bool {
     match op {
-        SceneOp::CachedImage { image_id, .. } => cached_images.is_gpu_texture(*image_id),
+        SceneOp::CachedImage { source, .. } => match source {
+            CachedImageSource::Live(id) => cached_images.is_gpu_texture(*id),
+            CachedImageSource::CanvasSnapshot { .. } => true,
+        },
         SceneOp::Clip { children, .. }
         | SceneOp::Transform { children, .. }
         | SceneOp::Group { children, .. }
@@ -9659,7 +9702,7 @@ fn record_vector_op(
             });
         }
         SceneOp::CachedImage {
-            image_id,
+            source: CachedImageSource::Live(image_id),
             clip,
             image_to_device,
             extend_x,
@@ -10619,7 +10662,7 @@ fn lower_ops_into_layer(
                 }
             }
             SceneOp::CachedImage {
-                image_id,
+                source,
                 clip,
                 image_to_device,
                 extend_x,
@@ -10630,9 +10673,14 @@ fn lower_ops_into_layer(
             } => {
                 let total_transform = active_transform * *image_to_device;
                 let device_clip = clip.transformed(active_transform);
-                if let Some((gpu_texture, source_kind)) =
-                    ctx.cached_images.get_gpu_texture(*image_id)
-                {
+                let gpu_image = match source {
+                    CachedImageSource::CanvasSnapshot {
+                        texture,
+                        source_kind,
+                    } => Some((texture, *source_kind)),
+                    CachedImageSource::Live(id) => ctx.cached_images.get_gpu_texture(*id),
+                };
+                if let Some((gpu_texture, source_kind)) = gpu_image {
                     let src_w = f64::from(gpu_texture.width());
                     let src_h = f64::from(gpu_texture.height());
                     let src_rect = Rect::new(0.0, 0.0, src_w, src_h);
@@ -10678,6 +10726,9 @@ fn lower_ops_into_layer(
                     index += 1;
                     continue;
                 }
+                let CachedImageSource::Live(image_id) = source else {
+                    unreachable!("canvas snapshots are GPU textures")
+                };
                 let Some(cherenkov_id) = ctx.cached_images.get_id(*image_id) else {
                     index += 1;
                     continue;
@@ -11322,7 +11373,7 @@ fn try_extract_passthrough_cached_image(
                 ops = children;
             }
             SceneOp::CachedImage {
-                image_id,
+                source: CachedImageSource::Live(image_id),
                 clip,
                 image_to_device,
                 extend_x,
@@ -19227,7 +19278,7 @@ fn try_extract_cached_image_blit<'a>(
     cached_images: &CachedImageCache,
 ) -> Option<Option<ExternalBlitOp<'a>>> {
     let SceneOp::CachedImage {
-        image_id,
+        source: CachedImageSource::Live(image_id),
         clip,
         image_to_device,
         extend_x,
@@ -19512,11 +19563,19 @@ fn ops_require_wide_or_hdr(ops: &[SceneOp], cached_images: &CachedImageCache) ->
         SceneOp::ExternalImage { image, .. } | SceneOp::ExternalPatternStroke { image, .. } => {
             image.format.is_hdr_or_wide()
         }
-        SceneOp::CachedImage { image_id, .. } => {
-            cached_images.get_blit(*image_id).is_some_and(|b| {
-                b.source_kind != SOURCE_KIND_PREMUL_SRGB && b.source_kind != SOURCE_KIND_OPAQUE_SRGB
-            })
-        }
+        SceneOp::CachedImage {
+            source: CachedImageSource::CanvasSnapshot { source_kind, .. },
+            ..
+        } => !matches!(
+            *source_kind,
+            SOURCE_KIND_PREMUL_SRGB | SOURCE_KIND_OPAQUE_SRGB
+        ),
+        SceneOp::CachedImage {
+            source: CachedImageSource::Live(image_id),
+            ..
+        } => cached_images.get_blit(*image_id).is_some_and(|b| {
+            b.source_kind != SOURCE_KIND_PREMUL_SRGB && b.source_kind != SOURCE_KIND_OPAQUE_SRGB
+        }),
         SceneOp::FilteredImage { .. } => true,
         SceneOp::Clip { children, .. }
         | SceneOp::Transform { children, .. }
@@ -19605,7 +19664,7 @@ fn has_direct_eligible_work(
                     *external_blits += 1;
                 }
                 SceneOp::CachedImage {
-                    image_id,
+                    source: CachedImageSource::Live(image_id),
                     blend: SceneBlend::Native(BlendMode::Normal),
                     ..
                 } => {
@@ -26016,6 +26075,32 @@ mod tests {
             .expect("readback after Rgba16F retained layer render");
         assert_eq!(rb, vec![0, 255, 0, 255]);
 
+        runtime.destroy_canvas_2d(canvas_id);
+        assert!(!runtime.has_cached_image(canvas_2d_image_id(canvas_id)));
+        assert!(
+            runtime
+                .readback_canvas_2d(canvas_id, 10, 10, 1, 1, PixelFormat::Rgba8, false)
+                .is_err()
+        );
+        // The page can release a canvas before replacing the displayed picture.
+        // Its last pixels still belong to that picture, not to a new canvas.
+        for recreate in [false, true] {
+            if recreate {
+                runtime
+                    .create_canvas_2d(canvas_id, 64, 64, PixelFormat::Rgba8, ColorSpace::Srgb)
+                    .expect("reuse the canvas id with a transparent texture");
+            }
+            runtime
+                .render_retained_layers(
+                    &target,
+                    PixelFormat::Rgba16F,
+                    ColorSpace::LinearDisplayP3,
+                    1.0,
+                )
+                .expect("repaint the retained picture after canvas destruction");
+            let pixel = readback_rgba16f(runtime.device(), runtime.queue(), &target)[26 * 128 + 26];
+            assert!(pixel[1] > 0.7 && pixel[2] < 0.15, "canvas pixel: {pixel:?}");
+        }
         runtime.clear_retained_layers();
         runtime.destroy_canvas_2d(canvas_id);
     }
