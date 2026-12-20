@@ -1869,6 +1869,7 @@ dependencies = [
  "waterui-frame-rate",
  "web-sys",
  "wgpu 31.0.1 (git+https://github.com/water-rs/wgpu?branch=fix%2Fios-sim-icb-v31)",
+ "wgpu-external-frame",
 ]
 
 [[package]]
@@ -3144,6 +3145,7 @@ dependencies = [
 name = "edge-complex-list-example"
 version = "0.1.0"
 dependencies = [
+ "hydrolysis-m3",
  "waterui",
  "waterui-image",
  "waterui-testing",
@@ -3153,6 +3155,7 @@ dependencies = [
 name = "edge-empty-example"
 version = "0.1.0"
 dependencies = [
+ "hydrolysis-m3",
  "waterui",
  "waterui-testing",
 ]
@@ -11419,9 +11422,9 @@ dependencies = [
 
 [[package]]
 name = "sysinfo"
-version = "0.39.6"
+version = "0.40.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d2071df9448915b71c4fe6d25deaf1c22f12bd234f01540b77312bb8e41361e6"
+checksum = "0ebe31c61260d7bc4bfc204a2d096c428a4c9ef59ca48bfa693d17fec4f129ad"
 dependencies = [
  "libc",
  "memchr",
