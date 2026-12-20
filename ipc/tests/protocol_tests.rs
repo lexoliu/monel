@@ -1840,7 +1840,10 @@ fn websocket_ipc_validation_and_session_rules() {
 
 #[test]
 fn packed_draw_ops_roundtrip_all_24_opcodes_and_enums() {
-    use monel_ipc::{decode_packed_draw_ops, encode_packed_draw_ops};
+    use monel_ipc::{
+        decode_packed_draw_ops, encode_packed_draw_ops, for_each_packed_draw_op,
+        validate_packed_draw_ops,
+    };
 
     let mut ops = sample_all_draw_ops();
     // Cover blur_sigma: None as well as all ColorSpace / BlendMode / CompositeOperator /
@@ -1904,12 +1907,24 @@ fn packed_draw_ops_roundtrip_all_24_opcodes_and_enums() {
     let packed = encode_packed_draw_ops(&ops);
     let decoded = decode_packed_draw_ops(&packed).expect("decode all 24 packed opcodes");
     assert_eq!(decoded, ops);
+    let streamed = for_each_packed_draw_op(
+        &packed,
+        |error| error,
+        |index, op| {
+            assert_eq!(op, &ops[index]);
+            Ok(())
+        },
+    )
+    .expect("stream all 24 packed opcodes");
+    assert_eq!(streamed, ops.len());
 
     // Every strict prefix must fail cleanly with truncation error.
-    for cut in [0, 1, 3, 4, 5, packed.len() / 2, packed.len() - 1] {
-        assert!(
-            decode_packed_draw_ops(&packed[..cut]).is_err(),
-            "truncated prefix of len {cut} must fail"
+    for cut in 0..packed.len() {
+        let prefix = &packed[..cut];
+        assert_eq!(
+            decode_packed_draw_ops(prefix).expect_err("truncated display list"),
+            validate_packed_draw_ops(prefix).expect_err("truncated display list"),
+            "decoders disagree at byte {cut}"
         );
     }
 
