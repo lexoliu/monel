@@ -2,6 +2,7 @@
 //! active page tracking, request correlation, frame replay validation, lease discipline,
 //! and crash revocation.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use crate::draw::{ColorSpace, SceneReplay, SceneReplaySummary};
@@ -1336,18 +1337,28 @@ impl ProtocolSession {
             }));
         }
 
-        // Stage mutations onto a clone so a rejected commit never mutates live page state.
-        let mut staged = self.layer_trees.get(&page_id).cloned().unwrap_or_default();
+        // Only structural mutations need a private copy. A borrowed tree with the
+        // same roots has already passed the full forest validation.
+        let mut staged = self
+            .layer_trees
+            .get(&page_id)
+            .map_or_else(|| Cow::Owned(PageLayerTreeState::default()), Cow::Borrowed);
         for mutation in mutations {
             self.apply_staged_layer_mutation(page_id, &mut staged, mutation)?;
         }
-        validate_layer_tree_acyclic(root_layers, &staged.children_by_layer)?;
-        staged.root_layers = root_layers.to_vec();
+        let roots_changed = staged.root_layers != root_layers;
+        if matches!(staged, Cow::Owned(_)) || roots_changed {
+            validate_layer_tree_acyclic(root_layers, &staged.children_by_layer)?;
+            if roots_changed {
+                root_layers.clone_into(&mut staged.to_mut().root_layers);
+            }
+        }
         if let Some(scroll_root) = &scroll_root {
             validate_scroll_root_reachable(page_id, &staged, scroll_root)?;
         }
-
-        self.layer_trees.insert(page_id, staged);
+        if let Cow::Owned(tree) = staged {
+            self.layer_trees.insert(page_id, tree);
+        }
         let page = self.require_page_mut(page_id)?;
         page.width = viewport_width;
         page.height = viewport_height;
@@ -1361,7 +1372,7 @@ impl ProtocolSession {
     fn apply_staged_layer_mutation(
         &self,
         page_id: u64,
-        staged: &mut PageLayerTreeState,
+        staged: &mut Cow<'_, PageLayerTreeState>,
         mutation: &LayerMutation,
     ) -> Result<(), SessionError> {
         match mutation {
@@ -1383,6 +1394,7 @@ impl ProtocolSession {
                         max: MAX_LAYERS_PER_PAGE,
                     });
                 }
+                let staged = staged.to_mut();
                 if let Some(pid) = parent_id {
                     let parent_children = staged.children_by_layer.get_mut(pid).ok_or(
                         SessionError::UnknownLayer {
@@ -1407,7 +1419,7 @@ impl ProtocolSession {
                 children,
             } => {
                 mutation.validate()?;
-                apply_staged_set_children(page_id, staged, *parent_id, children)?;
+                apply_staged_set_children(page_id, staged.to_mut(), *parent_id, children)?;
             }
             LayerMutation::UpdateProperties { layer_id, .. } => {
                 mutation.validate()?;
@@ -1423,7 +1435,7 @@ impl ProtocolSession {
             }
             LayerMutation::Destroy { layer_id } => {
                 mutation.validate()?;
-                apply_staged_destroy_layer(page_id, staged, *layer_id)?;
+                apply_staged_destroy_layer(page_id, staged.to_mut(), *layer_id)?;
             }
         }
         Ok(())
@@ -1585,8 +1597,8 @@ fn apply_staged_set_children(
             });
         }
     }
-    if let Some(old_children) = staged.children_by_layer.get(&parent_id).cloned() {
-        for old_child in old_children {
+    if let Some(old_children) = staged.children_by_layer.get(&parent_id) {
+        for &old_child in old_children {
             if let Some(slot) = staged.parent_by_layer.get_mut(&old_child)
                 && *slot == Some(parent_id)
             {
