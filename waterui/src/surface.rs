@@ -2847,9 +2847,9 @@ mod tests {
     #[test]
     fn queued_picture_keeps_the_last_canvas_write_across_id_reuse() {
         use monel_gpu_process::renderer::readback_rgba8;
+        use monel_gpu_process::runtime::RenderRuntimeError;
         use monel_gpu_process::scene::{RetainedLayerContent, RetainedLayerProps};
 
-        let runtime = RenderRuntime::new().expect("create GPU runtime");
         let sink = SceneReplaySink::new();
         let canvas = 1;
         // The remote Canvas2D namespace occupies the high nibble of an IPC image ID.
@@ -2886,6 +2886,23 @@ mod tests {
         );
         sink.destroy_canvas_2d(canvas);
         sink.create_canvas_2d(canvas, 4, 4, PixelFormat::Rgba8, ColorSpace::Srgb);
+        let mut work = sink.take_pending_updates(0, (4, 4));
+        assert!(work.retained_commits.is_empty());
+        assert!(matches!(
+            work.canvas_2d.as_slice(),
+            [
+                Canvas2DCommand::Create { canvas_id: 1, .. },
+                Canvas2DCommand::PutPixels { canvas_id: 1, pixels, .. },
+                Canvas2DCommand::Destroy { canvas_id: 1, prior_commits, .. },
+                Canvas2DCommand::Create { canvas_id: 1, .. },
+            ] if *pixels == red.repeat(16) && prior_commits.len() == 1 && prior_commits[0].0 == 1
+        ));
+
+        let runtime = match RenderRuntime::new() {
+            Ok(runtime) => runtime,
+            Err(RenderRuntimeError::Adapter(wgpu::RequestAdapterError::NotFound { .. })) => return,
+            Err(error) => panic!("create GPU runtime: {error}"),
+        };
         let side = NonZeroU32::new(4).expect("nonzero");
         let target = PageTexture::new(
             runtime.device(),
@@ -2895,9 +2912,7 @@ mod tests {
             },
             Some("retained-canvas"),
         );
-        let mut generation = 0;
-        sink.drain_frame_into_runtime(&runtime, &mut generation, (4, 4))
-            .expect("queued picture");
+        MonelGpuSurface::process_resources(&runtime, &mut work);
         runtime
             .render_retained_layers(&target, PixelFormat::Rgba8, ColorSpace::Srgb, 1.0)
             .expect("render");
