@@ -12,7 +12,7 @@ use tracing_subscriber::EnvFilter;
 use waterui::app::{App, AppMenuBar, Windows};
 use waterui::prelude::*;
 
-pub use omnibox::{SearchEngine, favicon_letter_for, normalize_omnibox_input};
+pub use omnibox::{SearchEngine, normalize_omnibox_input};
 pub use state::{BrowserState, BrowserTab, ClosedTabRecord};
 pub use store::{
     BookmarkEntry, BrowserSettings, BrowserStoreData, DownloadEntry, DownloadStatus, HistoryEntry,
@@ -57,6 +57,7 @@ pub fn app_with_options(
         .state(&state)
         .window(
             Window::new("Monel", move || ui::browser_window_content(&window_state))
+                .state(&state.window_state)
                 .default_size(waterui::layout::Size::new(1280.0, 840.0)),
         )
         .menu_bar(ui::browser_menu_bar(&menu_state))

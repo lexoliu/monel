@@ -10,6 +10,7 @@ use monel_browser_app::{
 use monel_waterui::{EngineStatus, LocalSceneBackend, MonelView, SandboxMode};
 use tempfile::tempdir;
 use waterui::prelude::*;
+use waterui::window::WindowState;
 
 #[test]
 fn omnibox_normalizes_urls_localhost_bare_domains_and_search_queries() {
@@ -113,12 +114,46 @@ fn tab_lifecycle_open_switch_pin_duplicate_close_and_reopen() {
     );
     assert!(reopened_tab.is_pinned.snapshot());
 
-    // Closing every tab opens a fresh monel://newtab so workspace stays non-empty.
+    // Closing every tab closes the window instead of spawning a replacement.
     state.close_tab(reopened_id);
     state.close_tab(dup_id);
     state.close_tab(first_id);
+    assert_eq!(state.tabs.len(), 0);
+    assert!(state.active_tab().is_none());
+    assert_eq!(state.window_state.snapshot(), WindowState::Closed);
+}
+
+#[test]
+fn closing_the_last_tab_closes_the_window_without_a_replacement() {
+    let dir = tempdir().expect("tempdir");
+    let store_path = dir.path().join("tabs.json");
+    let state = BrowserState::load_with_store_local(store_path, Some("monel://newtab"));
+
+    // The browser starts on the New Tab page.
     assert_eq!(state.tabs.len(), 1);
+    let start_id = state.active_tab_id.snapshot();
+
+    let background = state.new_tab(Some("https://example.com/"));
+    let current = state.new_tab(Some("https://example.org/"));
+
+    // Closing a background tab keeps the active web page and the window open.
+    state.close_tab(background);
+    assert_eq!(state.tabs.len(), 2);
+    assert_eq!(state.active_tab_id.snapshot(), current);
+    assert_eq!(state.window_state.snapshot(), WindowState::Normal);
+
+    // An active close with an adjacent survivor falls back to the start page.
+    state.close_active_tab();
+    assert_eq!(state.tabs.len(), 1);
+    assert_eq!(state.active_tab_id.snapshot(), start_id);
     assert_eq!(state.active_url.snapshot().as_str(), "monel://newtab");
+    assert_eq!(state.window_state.snapshot(), WindowState::Normal);
+
+    // Closing the last start-page tab writes Closed; no replacement spawns.
+    state.close_active_tab();
+    assert_eq!(state.tabs.len(), 0);
+    assert!(state.active_tab().is_none());
+    assert_eq!(state.window_state.snapshot(), WindowState::Closed);
 }
 
 #[test]
@@ -239,6 +274,20 @@ fn app_builder_constructs_windows_and_menu_bar() {
     let _app = app_with_options(Environment::new(), store_path, Some("monel://newtab"));
 }
 
+/// Pumps the proxy until `ready` holds or 10s elapse (real `WebCore` page
+/// delivery races the test, so each probe re-pumps on a short sleep).
+fn wait_for_page(proxy: &monel_waterui::MonelProxy, ready: impl Fn() -> bool) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while std::time::Instant::now() < deadline {
+        proxy.pump_updates();
+        if ready() {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    panic!("page did not reach the expected state within 10s");
+}
+
 #[test]
 fn browser_state_renders_html_in_real_heel_sandbox_when_webcore_present() {
     if monel_engine::discover_webcore_executable().is_err() {
@@ -247,21 +296,34 @@ fn browser_state_renders_html_in_real_heel_sandbox_when_webcore_present() {
     let dir = tempdir().expect("tempdir");
     let store_path = dir.path().join("sandboxed_state.json");
     let state = BrowserState::load_with_store(store_path, Some("about:blank"));
+    let favicon = state.active_tab().expect("active tab").favicon();
     let proxy = state.active_proxy().expect("active proxy");
     proxy.load_html(
-        "<!doctype html><html><head><title>Monel App Live</title></head><body><h1>Hello</h1></body></html>",
+        include_str!("fixtures/site_icon.html"),
         "https://monel.local/",
     );
 
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-    while std::time::Instant::now() < deadline {
-        proxy.pump_updates();
-        if proxy.title().snapshot().as_str() == "Monel App Live" {
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(25));
-    }
+    wait_for_page(&proxy, || {
+        proxy.title().snapshot().as_str() == "Monel App Live" && favicon.snapshot().is_some()
+    });
     assert_eq!(proxy.title().snapshot().as_str(), "Monel App Live");
+    assert!(
+        favicon.snapshot().is_some(),
+        "real WebCore delivered the page favicon"
+    );
+    assert_eq!(proxy.engine_status().snapshot(), EngineStatus::Running);
+
+    proxy.navigate("about:blank");
+    wait_for_page(&proxy, || {
+        proxy.url().snapshot().as_str() == "about:blank"
+            && !proxy.is_loading().snapshot()
+            && favicon.snapshot().is_none()
+    });
+    assert_eq!(proxy.url().snapshot().as_str(), "about:blank");
+    assert!(
+        favicon.snapshot().is_none(),
+        "navigation to about:blank clears the previous favicon"
+    );
     assert_eq!(proxy.engine_status().snapshot(), EngineStatus::Running);
     proxy.shutdown();
 }
