@@ -95,8 +95,9 @@ pub(crate) fn decode_packed_draw_ops_raw(bytes: &[u8]) -> Result<Vec<DrawOp>, Va
         });
     }
     let mut ops = Vec::with_capacity(op_count.min(cursor.remaining()));
+    let mut scratch = PackedDecodeScratch::default();
     for _ in 0..op_count {
-        ops.push(decode_op(&mut cursor)?);
+        ops.push(decode_op_with_scratch(&mut cursor, &mut scratch)?);
     }
     if cursor.remaining() != 0 {
         return Err(ValidationError::InvalidValue {
@@ -245,6 +246,25 @@ fn decode_op_with_scratch(
 ) -> Result<DrawOp, ValidationError> {
     let tag = cursor.read_u8("packed_ops.op_tag")?;
     match tag {
+        OP_SAVE => Ok(DrawOp::Save),
+        OP_RESTORE => Ok(DrawOp::Restore),
+        OP_CONCAT_TRANSFORM => Ok(DrawOp::ConcatTransform {
+            transform: Transform2d {
+                a: cursor.read_f64("transform.a")?,
+                b: cursor.read_f64("transform.b")?,
+                c: cursor.read_f64("transform.c")?,
+                d: cursor.read_f64("transform.d")?,
+                e: cursor.read_f64("transform.e")?,
+                f: cursor.read_f64("transform.f")?,
+            },
+        }),
+        OP_CLIP_RECT => Ok(DrawOp::ClipRect {
+            rect: cursor.read_rect("clip_rect")?,
+        }),
+        OP_CLIP_ROUNDED_RECT => Ok(DrawOp::ClipRoundedRect {
+            rect: cursor.read_rect("clip_rounded_rect.rect")?,
+            radii: cursor.read_radii("clip_rounded_rect.radii")?,
+        }),
         OP_CLIP_PATH => {
             let fill_rule = decode_fill_rule(cursor.read_u8("clip_path.fill_rule")?)?;
             let mut elements = std::mem::take(&mut scratch.path_elements);
@@ -254,20 +274,12 @@ fn decode_op_with_scratch(
                 elements,
             })
         }
-        OP_FILL_PATH => {
-            let fill_rule = decode_fill_rule(cursor.read_u8("fill_path.fill_rule")?)?;
-            let mut elements = std::mem::take(&mut scratch.path_elements);
-            cursor.read_path_elements_into(&mut elements)?;
-            Ok(DrawOp::FillPath {
-                fill_rule,
-                elements,
-            })
-        }
-        OP_STROKE_PATH => {
-            let mut elements = std::mem::take(&mut scratch.path_elements);
-            cursor.read_path_elements_into(&mut elements)?;
-            Ok(DrawOp::StrokePath { elements })
-        }
+        OP_SET_FILL_COLOR => Ok(DrawOp::SetFillColor {
+            color: cursor.read_color("set_fill_color")?,
+        }),
+        OP_SET_STROKE_COLOR => Ok(DrawOp::SetStrokeColor {
+            color: cursor.read_color("set_stroke_color")?,
+        }),
         OP_SET_STROKE_STYLE => {
             let width = f64::from(cursor.read_f32("stroke.width")?);
             let cap = decode_stroke_cap(cursor.read_u8("stroke.cap")?)?;
@@ -299,7 +311,82 @@ fn decode_op_with_scratch(
                 },
             })
         }
+        OP_SET_ALPHA => Ok(DrawOp::SetAlpha {
+            alpha: cursor.read_f32("set_alpha.alpha")?,
+        }),
+        OP_SET_COMPOSITE_MODE => Ok(DrawOp::SetCompositeMode {
+            operator: decode_composite_operator(cursor.read_u8("composite.operator")?)?,
+            blend_mode: decode_blend_mode(cursor.read_u8("composite.blend_mode")?)?,
+        }),
+        OP_SET_DROP_SHADOW => Ok(DrawOp::SetDropShadow {
+            offset_x: cursor.read_f64("drop_shadow.offset_x")?,
+            offset_y: cursor.read_f64("drop_shadow.offset_y")?,
+            blur_radius: cursor.read_f64("drop_shadow.blur_radius")?,
+            color: cursor.read_color("drop_shadow.color")?,
+            opacity: cursor.read_f32("drop_shadow.opacity")?,
+        }),
+        OP_CLEAR_DROP_SHADOW => Ok(DrawOp::ClearDropShadow),
+        OP_BEGIN_TRANSPARENCY_LAYER => {
+            let opacity = cursor.read_f32("layer.opacity")?;
+            let composite_operator = decode_composite_operator(cursor.read_u8("layer.operator")?)?;
+            let blend_mode = decode_blend_mode(cursor.read_u8("layer.blend_mode")?)?;
+            let has_blur = cursor.read_u8("layer.has_blur")?;
+            let blur_sigma = match has_blur {
+                0 => None,
+                1 => Some(cursor.read_f32("layer.blur_sigma")?),
+                _ => {
+                    return Err(ValidationError::InvalidValue {
+                        field: "layer.has_blur",
+                        reason: "has_blur flag must be 0 or 1",
+                    });
+                }
+            };
+            Ok(DrawOp::BeginTransparencyLayer {
+                opacity,
+                composite_operator,
+                blend_mode,
+                blur_sigma,
+            })
+        }
+        OP_END_TRANSPARENCY_LAYER => Ok(DrawOp::EndTransparencyLayer),
+        OP_FILL_RECT => Ok(DrawOp::FillRect {
+            rect: cursor.read_rect("fill_rect")?,
+        }),
+        OP_FILL_ROUNDED_RECT => Ok(DrawOp::FillRoundedRect {
+            rect: cursor.read_rect("fill_rounded_rect.rect")?,
+            radii: cursor.read_radii("fill_rounded_rect.radii")?,
+        }),
+        OP_FILL_PATH => {
+            let fill_rule = decode_fill_rule(cursor.read_u8("fill_path.fill_rule")?)?;
+            let mut elements = std::mem::take(&mut scratch.path_elements);
+            cursor.read_path_elements_into(&mut elements)?;
+            Ok(DrawOp::FillPath {
+                fill_rule,
+                elements,
+            })
+        }
+        OP_STROKE_PATH => {
+            let mut elements = std::mem::take(&mut scratch.path_elements);
+            cursor.read_path_elements_into(&mut elements)?;
+            Ok(DrawOp::StrokePath { elements })
+        }
         OP_DRAW_GLYPHS => decode_draw_glyphs_with_scratch(cursor, scratch),
+        OP_DRAW_IMAGE => Ok(DrawOp::DrawImage {
+            image_id: cursor.read_u64("draw_image.image_id")?,
+            src_rect: cursor.read_rect("draw_image.src_rect")?,
+            dst_rect: cursor.read_rect("draw_image.dst_rect")?,
+            sampling: decode_image_sampling(cursor.read_u8("draw_image.sampling")?)?,
+            opacity: cursor.read_f32("draw_image.opacity")?,
+        }),
+        OP_DRAW_VIDEO_PLANE => Ok(DrawOp::DrawVideoPlane {
+            lease_id: cursor.read_u64("draw_video_plane.lease_id")?,
+            width: cursor.read_u32("draw_video_plane.width")?,
+            height: cursor.read_u32("draw_video_plane.height")?,
+            format: decode_video_plane_format(cursor.read_u8("draw_video_plane.format")?)?,
+            src_rect: cursor.read_rect("draw_video_plane.src_rect")?,
+            dst_rect: cursor.read_rect("draw_video_plane.dst_rect")?,
+            opacity: cursor.read_f32("draw_video_plane.opacity")?,
+        }),
         OP_FILL_LINEAR_GRADIENT => {
             let rect = cursor.read_rect("linear_gradient.rect")?;
             let start_x = cursor.read_f64("linear_gradient.start_x")?;
@@ -344,8 +431,6 @@ fn decode_op_with_scratch(
                 stops,
             })
         }
-        OP_SAVE..=OP_END_TRANSPARENCY_LAYER => decode_state_op(cursor, tag),
-        OP_FILL_RECT..=OP_FILL_RADIAL_GRADIENT => decode_primitive_op(cursor, tag),
         _ => Err(ValidationError::InvalidValue {
             field: "packed_ops.op_tag",
             reason: "unknown packed DrawOp opcode tag",
@@ -773,40 +858,30 @@ fn write_gradient_stops(out: &mut Vec<u8>, stops: &[GradientStop]) {
 
 struct BinaryCursor<'a> {
     bytes: &'a [u8],
-    offset: usize,
 }
 
 impl<'a> BinaryCursor<'a> {
     const fn new(bytes: &'a [u8]) -> Self {
-        Self { bytes, offset: 0 }
+        Self { bytes }
     }
 
     const fn remaining(&self) -> usize {
-        self.bytes.len().saturating_sub(self.offset)
+        self.bytes.len()
     }
 
     fn read_exact<const N: usize>(
         &mut self,
         field: &'static str,
     ) -> Result<[u8; N], ValidationError> {
-        let end = self
-            .offset
-            .checked_add(N)
-            .ok_or(ValidationError::InvalidValue {
-                field,
-                reason: "packed_ops cursor overflow",
-            })?;
-        let slice = self
-            .bytes
-            .get(self.offset..end)
-            .ok_or(ValidationError::InvalidValue {
-                field,
-                reason: "truncated packed_ops binary buffer",
-            })?;
-        self.offset = end;
-        let mut out = [0_u8; N];
-        out.copy_from_slice(slice);
-        Ok(out)
+        let (value, remaining) =
+            self.bytes
+                .split_first_chunk::<N>()
+                .ok_or(ValidationError::InvalidValue {
+                    field,
+                    reason: "truncated packed_ops binary buffer",
+                })?;
+        self.bytes = remaining;
+        Ok(*value)
     }
 
     fn read_u8(&mut self, field: &'static str) -> Result<u8, ValidationError> {
@@ -854,12 +929,6 @@ impl<'a> BinaryCursor<'a> {
         let a = self.read_f32(field)?;
         let space = decode_color_space(self.read_u8(field)?)?;
         Ok(ColorF32 { r, g, b, a, space })
-    }
-
-    fn read_path_elements(&mut self) -> Result<Vec<PathElement>, ValidationError> {
-        let mut elements = Vec::new();
-        self.read_path_elements_into(&mut elements)?;
-        Ok(elements)
     }
 
     fn read_path_elements_into(
@@ -914,12 +983,6 @@ impl<'a> BinaryCursor<'a> {
         Ok(())
     }
 
-    fn read_gradient_stops(&mut self) -> Result<Vec<GradientStop>, ValidationError> {
-        let mut stops = Vec::new();
-        self.read_gradient_stops_into(&mut stops)?;
-        Ok(stops)
-    }
-
     fn read_gradient_stops_into(
         &mut self,
         stops: &mut Vec<GradientStop>,
@@ -941,227 +1004,6 @@ impl<'a> BinaryCursor<'a> {
         }
         Ok(())
     }
-}
-
-fn decode_op(cursor: &mut BinaryCursor<'_>) -> Result<DrawOp, ValidationError> {
-    let tag = cursor.read_u8("packed_ops.op_tag")?;
-    match tag {
-        OP_SAVE..=OP_END_TRANSPARENCY_LAYER => decode_state_op(cursor, tag),
-        OP_FILL_RECT..=OP_FILL_RADIAL_GRADIENT => decode_primitive_op(cursor, tag),
-        _ => Err(ValidationError::InvalidValue {
-            field: "packed_ops.op_tag",
-            reason: "unknown packed DrawOp opcode tag",
-        }),
-    }
-}
-
-fn decode_state_op(cursor: &mut BinaryCursor<'_>, tag: u8) -> Result<DrawOp, ValidationError> {
-    match tag {
-        OP_SAVE => Ok(DrawOp::Save),
-        OP_RESTORE => Ok(DrawOp::Restore),
-        OP_CONCAT_TRANSFORM => Ok(DrawOp::ConcatTransform {
-            transform: Transform2d {
-                a: cursor.read_f64("transform.a")?,
-                b: cursor.read_f64("transform.b")?,
-                c: cursor.read_f64("transform.c")?,
-                d: cursor.read_f64("transform.d")?,
-                e: cursor.read_f64("transform.e")?,
-                f: cursor.read_f64("transform.f")?,
-            },
-        }),
-        OP_CLIP_RECT => Ok(DrawOp::ClipRect {
-            rect: cursor.read_rect("clip_rect")?,
-        }),
-        OP_CLIP_ROUNDED_RECT => Ok(DrawOp::ClipRoundedRect {
-            rect: cursor.read_rect("clip_rounded_rect.rect")?,
-            radii: cursor.read_radii("clip_rounded_rect.radii")?,
-        }),
-        OP_CLIP_PATH => Ok(DrawOp::ClipPath {
-            fill_rule: decode_fill_rule(cursor.read_u8("clip_path.fill_rule")?)?,
-            elements: cursor.read_path_elements()?,
-        }),
-        OP_SET_FILL_COLOR => Ok(DrawOp::SetFillColor {
-            color: cursor.read_color("set_fill_color")?,
-        }),
-        OP_SET_STROKE_COLOR => Ok(DrawOp::SetStrokeColor {
-            color: cursor.read_color("set_stroke_color")?,
-        }),
-        OP_SET_STROKE_STYLE => {
-            let width = f64::from(cursor.read_f32("stroke.width")?);
-            let cap = decode_stroke_cap(cursor.read_u8("stroke.cap")?)?;
-            let join = decode_stroke_join(cursor.read_u8("stroke.join")?)?;
-            let miter_limit = f64::from(cursor.read_f32("stroke.miter_limit")?);
-            let dash_offset = f64::from(cursor.read_f32("stroke.dash_offset")?);
-            let dash_count = cursor.read_u32("stroke.dash_pattern")? as usize;
-            if dash_count > MAX_DASH_PATTERN_LEN {
-                return Err(ValidationError::LengthExceeded {
-                    field: "stroke.dash_pattern",
-                    len: dash_count,
-                    max: MAX_DASH_PATTERN_LEN,
-                });
-            }
-            let mut dash_pattern = Vec::with_capacity(dash_count.min(cursor.remaining() / 4));
-            for _ in 0..dash_count {
-                dash_pattern.push(f64::from(cursor.read_f32("stroke.dash_pattern")?));
-            }
-            Ok(DrawOp::SetStrokeStyle {
-                style: StrokeStyle {
-                    width,
-                    cap,
-                    join,
-                    miter_limit,
-                    dash_pattern,
-                    dash_offset,
-                },
-            })
-        }
-        OP_SET_ALPHA => Ok(DrawOp::SetAlpha {
-            alpha: cursor.read_f32("set_alpha.alpha")?,
-        }),
-        OP_SET_COMPOSITE_MODE => Ok(DrawOp::SetCompositeMode {
-            operator: decode_composite_operator(cursor.read_u8("composite.operator")?)?,
-            blend_mode: decode_blend_mode(cursor.read_u8("composite.blend_mode")?)?,
-        }),
-        OP_SET_DROP_SHADOW => Ok(DrawOp::SetDropShadow {
-            offset_x: cursor.read_f64("drop_shadow.offset_x")?,
-            offset_y: cursor.read_f64("drop_shadow.offset_y")?,
-            blur_radius: cursor.read_f64("drop_shadow.blur_radius")?,
-            color: cursor.read_color("drop_shadow.color")?,
-            opacity: cursor.read_f32("drop_shadow.opacity")?,
-        }),
-        OP_CLEAR_DROP_SHADOW => Ok(DrawOp::ClearDropShadow),
-        OP_BEGIN_TRANSPARENCY_LAYER => {
-            let opacity = cursor.read_f32("layer.opacity")?;
-            let composite_operator = decode_composite_operator(cursor.read_u8("layer.operator")?)?;
-            let blend_mode = decode_blend_mode(cursor.read_u8("layer.blend_mode")?)?;
-            let has_blur = cursor.read_u8("layer.has_blur")?;
-            let blur_sigma = match has_blur {
-                0 => None,
-                1 => Some(cursor.read_f32("layer.blur_sigma")?),
-                _ => {
-                    return Err(ValidationError::InvalidValue {
-                        field: "layer.has_blur",
-                        reason: "has_blur flag must be 0 or 1",
-                    });
-                }
-            };
-            Ok(DrawOp::BeginTransparencyLayer {
-                opacity,
-                composite_operator,
-                blend_mode,
-                blur_sigma,
-            })
-        }
-        OP_END_TRANSPARENCY_LAYER => Ok(DrawOp::EndTransparencyLayer),
-        _ => unreachable!("decode_state_op only called for state/clip/layer tags"),
-    }
-}
-
-fn decode_primitive_op(cursor: &mut BinaryCursor<'_>, tag: u8) -> Result<DrawOp, ValidationError> {
-    match tag {
-        OP_FILL_RECT => Ok(DrawOp::FillRect {
-            rect: cursor.read_rect("fill_rect")?,
-        }),
-        OP_FILL_ROUNDED_RECT => Ok(DrawOp::FillRoundedRect {
-            rect: cursor.read_rect("fill_rounded_rect.rect")?,
-            radii: cursor.read_radii("fill_rounded_rect.radii")?,
-        }),
-        OP_FILL_PATH => Ok(DrawOp::FillPath {
-            fill_rule: decode_fill_rule(cursor.read_u8("fill_path.fill_rule")?)?,
-            elements: cursor.read_path_elements()?,
-        }),
-        OP_STROKE_PATH => Ok(DrawOp::StrokePath {
-            elements: cursor.read_path_elements()?,
-        }),
-        OP_DRAW_GLYPHS => decode_draw_glyphs(cursor),
-        OP_DRAW_IMAGE => Ok(DrawOp::DrawImage {
-            image_id: cursor.read_u64("draw_image.image_id")?,
-            src_rect: cursor.read_rect("draw_image.src_rect")?,
-            dst_rect: cursor.read_rect("draw_image.dst_rect")?,
-            sampling: decode_image_sampling(cursor.read_u8("draw_image.sampling")?)?,
-            opacity: cursor.read_f32("draw_image.opacity")?,
-        }),
-        OP_DRAW_VIDEO_PLANE => Ok(DrawOp::DrawVideoPlane {
-            lease_id: cursor.read_u64("draw_video_plane.lease_id")?,
-            width: cursor.read_u32("draw_video_plane.width")?,
-            height: cursor.read_u32("draw_video_plane.height")?,
-            format: decode_video_plane_format(cursor.read_u8("draw_video_plane.format")?)?,
-            src_rect: cursor.read_rect("draw_video_plane.src_rect")?,
-            dst_rect: cursor.read_rect("draw_video_plane.dst_rect")?,
-            opacity: cursor.read_f32("draw_video_plane.opacity")?,
-        }),
-        OP_FILL_LINEAR_GRADIENT => Ok(DrawOp::FillLinearGradient {
-            rect: cursor.read_rect("linear_gradient.rect")?,
-            start_x: cursor.read_f64("linear_gradient.start_x")?,
-            start_y: cursor.read_f64("linear_gradient.start_y")?,
-            end_x: cursor.read_f64("linear_gradient.end_x")?,
-            end_y: cursor.read_f64("linear_gradient.end_y")?,
-            spread: decode_gradient_spread(cursor.read_u8("linear_gradient.spread")?)?,
-            stops: cursor.read_gradient_stops()?,
-        }),
-        OP_FILL_RADIAL_GRADIENT => Ok(DrawOp::FillRadialGradient {
-            rect: cursor.read_rect("radial_gradient.rect")?,
-            start_x: cursor.read_f64("radial_gradient.start_x")?,
-            start_y: cursor.read_f64("radial_gradient.start_y")?,
-            start_radius: cursor.read_f32("radial_gradient.start_radius")?,
-            end_x: cursor.read_f64("radial_gradient.end_x")?,
-            end_y: cursor.read_f64("radial_gradient.end_y")?,
-            end_radius: cursor.read_f32("radial_gradient.end_radius")?,
-            aspect_ratio: cursor.read_f32("radial_gradient.aspect_ratio")?,
-            spread: decode_gradient_spread(cursor.read_u8("radial_gradient.spread")?)?,
-            stops: cursor.read_gradient_stops()?,
-        }),
-        _ => unreachable!("decode_primitive_op only called for primitive/gradient tags"),
-    }
-}
-
-fn decode_draw_glyphs(cursor: &mut BinaryCursor<'_>) -> Result<DrawOp, ValidationError> {
-    let font_id = cursor.read_u64("draw_glyphs.font_id")?;
-    let font_size = cursor.read_f32("draw_glyphs.font_size")?;
-    let synthetic_oblique_skew = cursor.read_f32("draw_glyphs.synthetic_oblique_skew")?;
-    let synthetic_bold_px = cursor.read_f32("draw_glyphs.synthetic_bold_px")?;
-
-    let glyph_count = cursor.read_u32("draw_glyphs.glyphs")? as usize;
-    if glyph_count > MAX_GLYPHS_PER_RUN {
-        return Err(ValidationError::LengthExceeded {
-            field: "draw_glyphs.glyphs",
-            len: glyph_count,
-            max: MAX_GLYPHS_PER_RUN,
-        });
-    }
-    let mut glyphs = Vec::with_capacity(glyph_count.min(cursor.remaining() / 12));
-    for _ in 0..glyph_count {
-        glyphs.push(PositionedGlyph {
-            glyph_id: cursor.read_u32("glyph.glyph_id")?,
-            x: cursor.read_f32("glyph.x")?,
-            y: cursor.read_f32("glyph.y")?,
-        });
-    }
-
-    let var_count = cursor.read_u32("draw_glyphs.variations")? as usize;
-    if var_count > MAX_VARIATIONS_PER_RUN {
-        return Err(ValidationError::LengthExceeded {
-            field: "draw_glyphs.variations",
-            len: var_count,
-            max: MAX_VARIATIONS_PER_RUN,
-        });
-    }
-    let mut variations = Vec::with_capacity(var_count.min(cursor.remaining() / 8));
-    for _ in 0..var_count {
-        variations.push(VariationSetting {
-            tag: cursor.read_u32("variation.tag")?,
-            value: cursor.read_f32("variation.value")?,
-        });
-    }
-
-    Ok(DrawOp::DrawGlyphs {
-        font_id,
-        font_size,
-        glyphs,
-        variations,
-        synthetic_oblique_skew,
-        synthetic_bold_px,
-    })
 }
 
 // ============================================================================
