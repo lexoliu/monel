@@ -190,6 +190,8 @@ enum Canvas2DCommand {
     },
     Destroy {
         canvas_id: u64,
+        clear_retained: bool,
+        prior_commits: VecDeque<(u64, RetainedLayerCommit)>,
     },
 }
 
@@ -760,18 +762,25 @@ impl SceneReplaySink {
         rx
     }
 
-    /// Enqueues destruction of a persistent Remote 2D Canvas and its GPU slot,
-    /// stripping superseded queued `CommitOps` and `PutPixels` for `canvas_id`
-    /// after its most recent `Readback` barrier.
+    /// Enqueues destruction after any retained pictures that can still sample
+    /// the canvas. Without a retained tree only readbacks need the last writes.
     pub fn destroy_canvas_2d(&self, canvas_id: u64) {
         let redraw = {
             let Ok(mut inner) = self.inner.lock() else {
                 return;
             };
-            coalesce_canvas_2d_after_barrier(&mut inner.canvas_2d, canvas_id, false);
-            inner
-                .canvas_2d
-                .push_back(Canvas2DCommand::Destroy { canvas_id });
+            if !inner.has_retained_state {
+                coalesce_canvas_2d_after_barrier(&mut inner.canvas_2d, canvas_id, false);
+            }
+            // The resource queue drains before the layer queue, including on a
+            // readback flush. Do not let a destroy overtake an earlier picture.
+            let prior_commits = std::mem::take(&mut inner.retained_commits);
+            let clear_retained = std::mem::take(&mut inner.clear_retained_pending);
+            inner.canvas_2d.push_back(Canvas2DCommand::Destroy {
+                canvas_id,
+                clear_retained,
+                prior_commits,
+            });
             inner.redraw.clone()
         };
         if let Some(handle) = redraw {
@@ -1729,13 +1738,37 @@ impl MonelGpuSurface {
                         .map_err(|err| err.to_string());
                     let _ = reply.try_send(result);
                 }
-                Canvas2DCommand::Destroy { canvas_id } => {
+                Canvas2DCommand::Destroy {
+                    canvas_id,
+                    clear_retained,
+                    prior_commits,
+                } => {
                     mutated = true;
+                    Self::apply_retained_commits(runtime, clear_retained, prior_commits);
                     runtime.destroy_canvas_2d(canvas_id);
                 }
             }
         }
         mutated
+    }
+
+    fn apply_retained_commits(
+        runtime: &RenderRuntime,
+        clear: bool,
+        commits: impl IntoIterator<Item = (u64, RetainedLayerCommit)>,
+    ) {
+        if clear {
+            runtime.clear_retained_layers();
+        }
+        for (generation, commit) in commits {
+            if let Err(err) = runtime.apply_retained_layer_commit_async(commit) {
+                warn!(
+                    generation,
+                    error = %err,
+                    "failed to apply retained layer commit in MonelGpuSurface"
+                );
+            }
+        }
     }
 
     fn process_resources(runtime: &RenderRuntime, work: &mut PendingSurfaceWork) {
@@ -1745,18 +1778,11 @@ impl MonelGpuSurface {
             &mut work.images,
             &mut work.canvas_2d,
         );
-        if work.clear_retained {
-            runtime.clear_retained_layers();
-        }
-        for (generation, commit) in work.retained_commits.drain(..) {
-            if let Err(err) = runtime.apply_retained_layer_commit_async(commit) {
-                warn!(
-                    generation,
-                    error = %err,
-                    "failed to apply retained layer commit in MonelGpuSurface"
-                );
-            }
-        }
+        Self::apply_retained_commits(
+            runtime,
+            work.clear_retained,
+            work.retained_commits.drain(..),
+        );
         // The transient scroll op always follows the drained commits so its
         // delta applies on top of the latest committed layer state.
         if let Some(set) = work.retained_scroll_set.take() {
@@ -2029,7 +2055,7 @@ fn coalesce_canvas_2d_put_pixels(
             Canvas2DCommand::Create { canvas_id: id, .. }
             | Canvas2DCommand::CommitOps { canvas_id: id, .. }
             | Canvas2DCommand::Readback { canvas_id: id, .. }
-            | Canvas2DCommand::Destroy { canvas_id: id } => *id == canvas_id,
+            | Canvas2DCommand::Destroy { canvas_id: id, .. } => *id == canvas_id,
             Canvas2DCommand::PutPixels { .. } => false,
         };
         if is_barrier {
@@ -2097,7 +2123,7 @@ fn coalesce_canvas_2d_after_barrier(
         let is_barrier = match cmd {
             Canvas2DCommand::Readback { canvas_id: id, .. } => *id == canvas_id,
             Canvas2DCommand::Create { canvas_id: id, .. }
-            | Canvas2DCommand::Destroy { canvas_id: id } => {
+            | Canvas2DCommand::Destroy { canvas_id: id, .. } => {
                 stop_at_create_destroy && *id == canvas_id
             }
             Canvas2DCommand::CommitOps { .. } | Canvas2DCommand::PutPixels { .. } => false,
@@ -2819,6 +2845,84 @@ mod tests {
     }
 
     #[test]
+    fn queued_picture_keeps_the_last_canvas_write_across_id_reuse() {
+        use monel_gpu_process::renderer::readback_rgba8;
+        use monel_gpu_process::runtime::RenderRuntimeError;
+        use monel_gpu_process::scene::{RetainedLayerContent, RetainedLayerProps};
+
+        let sink = SceneReplaySink::new();
+        let canvas = 1;
+        // The remote Canvas2D namespace occupies the high nibble of an IPC image ID.
+        let image_id = 0x2000_0000_0000_0000 | canvas;
+        let bounds = kurbo::Rect::new(0.0, 0.0, 4.0, 4.0);
+        sink.create_canvas_2d(canvas, 4, 4, PixelFormat::Rgba8, ColorSpace::Srgb);
+        let red = [255, 0, 0, 255];
+        sink.put_canvas_2d_pixels(canvas, 0, 0, 4, 4, red.repeat(16), PixelFormat::Rgba8, true);
+        sink.submit_retained_layer_commit(
+            1,
+            RetainedLayerCommit {
+                viewport_width: 4,
+                viewport_height: 4,
+                scale: 1.0,
+                root_layers: vec![1],
+                mutations: vec![
+                    RetainedLayerOp::Create {
+                        layer_id: 1,
+                        parent_id: None,
+                        properties: RetainedLayerProps {
+                            bounds,
+                            ..Default::default()
+                        },
+                    },
+                    RetainedLayerOp::UpdateContent {
+                        layer_id: 1,
+                        content: RetainedLayerContent::Picture {
+                            submission: Arc::new(make_cached_image_scene(image_id, 4, 4)),
+                            content_size: [4, 4],
+                        },
+                    },
+                ],
+            },
+        );
+        sink.destroy_canvas_2d(canvas);
+        sink.create_canvas_2d(canvas, 4, 4, PixelFormat::Rgba8, ColorSpace::Srgb);
+        let mut work = sink.take_pending_updates(0, (4, 4));
+        assert!(work.retained_commits.is_empty());
+        assert!(matches!(
+            work.canvas_2d.as_slice(),
+            [
+                Canvas2DCommand::Create { canvas_id: 1, .. },
+                Canvas2DCommand::PutPixels { canvas_id: 1, pixels, .. },
+                Canvas2DCommand::Destroy { canvas_id: 1, prior_commits, .. },
+                Canvas2DCommand::Create { canvas_id: 1, .. },
+            ] if *pixels == red.repeat(16) && prior_commits.len() == 1 && prior_commits[0].0 == 1
+        ));
+
+        let runtime = match RenderRuntime::new() {
+            Ok(runtime) => runtime,
+            Err(RenderRuntimeError::Adapter(wgpu::RequestAdapterError::NotFound { .. })) => return,
+            Err(error) => panic!("create GPU runtime: {error}"),
+        };
+        let side = NonZeroU32::new(4).expect("nonzero");
+        let target = PageTexture::new(
+            runtime.device(),
+            RenderSize {
+                width: side,
+                height: side,
+            },
+            Some("retained-canvas"),
+        );
+        MonelGpuSurface::process_resources(&runtime, &mut work);
+        runtime
+            .render_retained_layers(&target, PixelFormat::Rgba8, ColorSpace::Srgb, 1.0)
+            .expect("render");
+        let pixels = readback_rgba8(runtime.device(), runtime.queue(), &target);
+        assert_eq!(pixels, red.repeat(16));
+        runtime.clear_retained_layers();
+        runtime.destroy_canvas_2d(canvas);
+    }
+
+    #[test]
     fn commit_canvas_2d_ops_coalesces_500_resets_while_preserving_readback_barriers() {
         let sink = SceneReplaySink::new();
         let canvas_a = 1_u64;
@@ -2911,7 +3015,7 @@ mod tests {
         ));
         assert!(matches!(
             work.canvas_2d[4],
-            Canvas2DCommand::Destroy { canvas_id: 1 }
+            Canvas2DCommand::Destroy { canvas_id: 1, .. }
         ));
     }
 

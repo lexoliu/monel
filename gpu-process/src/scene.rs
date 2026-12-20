@@ -2149,6 +2149,16 @@ impl SceneProgram {
     }
 }
 
+/// A live image slot or the final pixels of a canvas released by its owner.
+#[derive(Clone)]
+pub(crate) enum CachedImageSource {
+    Live(u64),
+    CanvasSnapshot {
+        texture: wgpu::Texture,
+        source_kind: u32,
+    },
+}
+
 /// One node in the lowered `SceneProgram`.
 #[derive(Clone)]
 pub(crate) enum SceneOp {
@@ -2247,7 +2257,7 @@ pub(crate) enum SceneOp {
     },
     /// Persistent Cherenkov cached image rendered via `Paint::Image` inside batched `Picture`s.
     CachedImage {
-        image_id: u64,
+        source: CachedImageSource,
         clip: SceneShape,
         /// Maps physical image coordinates into device pixel coordinates.
         image_to_device: Affine,
@@ -3725,7 +3735,7 @@ impl CherenkovScene {
         let clip = SceneShape::Rect(destination).transformed(self.state.transform);
         self.ensure_layers_encoded();
         self.emit(SceneOp::CachedImage {
-            image_id,
+            source: CachedImageSource::Live(image_id),
             clip,
             image_to_device,
             extend_x: Extend::Pad,
@@ -3761,7 +3771,7 @@ impl CherenkovScene {
         let clip_bbox = clip.to_bez_path().bounding_box();
         let source_program = SceneProgram {
             ops: vec![SceneOp::CachedImage {
-                image_id: draw.image_id,
+                source: CachedImageSource::Live(draw.image_id),
                 clip,
                 image_to_device: self.state.transform * image_transform,
                 extend_x: Extend::Pad,
