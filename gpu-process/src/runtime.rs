@@ -9172,6 +9172,67 @@ fn rect_contains_rect(outer: Rect, inner: Rect) -> bool {
     outer.x0 <= inner.x0 && outer.y0 <= inner.y0 && outer.x1 >= inner.x1 && outer.y1 >= inner.y1
 }
 
+fn polygon_has_only_isolated_tips(shape: &SceneShape, transform: Affine, interior: Rect) -> bool {
+    let SceneShape::Path { path, .. } = shape else {
+        return false;
+    };
+    let [PathEl::MoveTo(first), edges @ .., PathEl::ClosePath] = path.elements() else {
+        return false;
+    };
+    // Cherenkov's analytic polygon representation has room for eight vertices.
+    if !(2..=7).contains(&edges.len()) {
+        return false;
+    }
+    let inside = |point| interior.contains_rect(Rect::from_points(point, point));
+    let first_inside = inside(transform * *first);
+    let mut previous_inside = first_inside;
+    for edge in edges {
+        let PathEl::LineTo(point) = edge else {
+            return false;
+        };
+        let current_inside = inside(transform * *point);
+        if !previous_inside && !current_inside {
+            return false;
+        }
+        previous_inside = current_inside;
+    }
+    previous_inside || first_inside
+}
+
+fn clip_contains_draws(clip: Rect, transform: Affine, children: &[SceneOp]) -> bool {
+    let [_, b, c, _, _, _] = transform.as_coeffs();
+    if b != 0.0 || c != 0.0 || clip.is_zero_area() {
+        return false;
+    }
+    // A separately sampled mask can still affect fractional edge pixels.
+    let interior = clip.trunc();
+    children.iter().all(|op| {
+        match op {
+            SceneOp::Fill {
+                shape,
+                transform: local,
+                blend: BlendMode::Normal,
+                ..
+            } => {
+                let device = transform * *local;
+                let bounds = device.transform_rect_bbox(fast_shape_control_bbox(shape));
+                // A contained polygon can touch the fractional edge at a
+                // vertex without losing area. Keep clips along entire edges.
+                interior.contains_rect(bounds)
+                    || (clip.contains_rect(bounds)
+                        && polygon_has_only_isolated_tips(shape, device, interior))
+            }
+            // An SVG viewport and its referenced symbol can impose the
+            // same clip. The inner clip still applies to its own children.
+            SceneOp::Clip {
+                shape: SceneShape::Rect(inner),
+                ..
+            } => interior.contains_rect(transform.transform_rect_bbox(*inner)),
+            _ => false,
+        }
+    })
+}
+
 /// Intersects axis-aligned rect clips and drops any rect clip that completely
 /// encloses another clip shape.
 fn simplify_clips(clips: &[SceneShape]) -> SimplifiedClips {
@@ -9606,7 +9667,9 @@ fn record_vector_op(
                 } else {
                     bounds
                 };
-                if rect_contains_rect(clip_rect, needed) {
+                if rect_contains_rect(clip_rect, needed)
+                    || clip_contains_draws(clip_rect, active_transform, children)
+                {
                     record_vector_op_slice(
                         r,
                         children,
@@ -24129,6 +24192,113 @@ mod tests {
         let px_b = readback_rgba8(runtime.device(), runtime.queue(), &target_b);
         assert_eq!(at(&px_b, 32, 32), [255, 255, 0, 255]);
         assert_eq!(at(&px_b, 4, 4), [0, 0, 255, 255]);
+    }
+
+    #[test]
+    fn fractional_viewport_preserves_a_touching_tip_but_clips_a_crossing_fill() {
+        let runtime = RenderRuntime::new().expect("GPU runtime");
+        let dimension = NonZeroU32::new(64).expect("nonzero");
+        let size = RenderSize {
+            width: dimension,
+            height: dimension,
+        };
+        let target = PageTexture::new(runtime.device(), size, Some("fractional viewport"));
+        let render = |right: Option<f64>| {
+            let mut scene = CherenkovScene::new(PageExtent::new(64.0, 64.0).expect("extent"));
+            scene.save();
+            if let Some(x) = right {
+                scene.clip_rect(Rect::new(2.0, 2.0, 62.0, 62.0));
+                scene.clip_rect(Rect::new(8.5, 8.0, x, 56.0));
+            }
+            scene.begin_path();
+            scene.path_move_to(Point::new(8.5, 32.0));
+            scene.path_line_to(Point::new(32.0, 10.0));
+            scene.path_line_to(Point::new(55.5, 32.0));
+            scene.path_line_to(Point::new(32.0, 54.0));
+            scene.path_close();
+            scene.fill_path(false);
+            scene.restore();
+            runtime
+                .render(
+                    &scene.finish_submission(),
+                    &target,
+                    PixelFormat::Rgba8,
+                    false,
+                )
+                .expect("render diamond");
+            readback_rgba8(runtime.device(), runtime.queue(), &target)
+        };
+        let plain = render(None);
+        let touching = render(Some(55.5));
+        let crossing = render(Some(40.5));
+        let alpha = |pixels: &[u8], x: usize| pixels[(32 * 64 + x) * 4 + 3];
+        for x in [8, 55] {
+            let coverage = alpha(&plain, x);
+            assert!((1..255).contains(&coverage));
+            assert!(coverage.abs_diff(alpha(&touching, x)) <= 1);
+        }
+        assert_eq!(alpha(&plain, 41), 255);
+        assert_eq!(alpha(&crossing, 41), 0);
+        assert!((126..=129).contains(&alpha(&crossing, 40)));
+    }
+
+    #[test]
+    fn vector_clip_checks_every_transformed_fill_and_nested_viewport() {
+        use super::{BlendMode, Paint, SceneOp, SceneShape, WorkingColor, clip_contains_draws};
+        use kurbo::{Affine, BezPath};
+
+        let triangle = |offset, bottom_x| {
+            let mut path = BezPath::new();
+            path.move_to((0.0, 0.0));
+            path.line_to((4.0, 1.0));
+            path.line_to((bottom_x, 4.0));
+            path.close_path();
+            SceneOp::Fill {
+                shape: SceneShape::Path {
+                    path,
+                    fill_rule: super::FillRule::NonZero,
+                },
+                transform: Affine::translate((offset, 2.0)),
+                paint: Paint::Solid(WorkingColor::WHITE),
+                blend: BlendMode::Normal,
+            }
+        };
+        let fill = triangle(1.0, 2.0);
+        let scale = Affine::scale(2.0);
+        let clip = Rect::new(2.0, 4.0, 10.0, 12.0);
+        assert!(clip_contains_draws(
+            clip,
+            scale,
+            std::slice::from_ref(&fill)
+        ));
+        let shifted = triangle(1.25, 2.0);
+        let touching = Rect::new(2.0, 4.0, 10.5, 12.0);
+        assert!(clip_contains_draws(
+            touching,
+            scale,
+            std::slice::from_ref(&shifted)
+        ));
+        // The two left vertices share an edge, not just a single tip.
+        let along_edge = Rect::new(2.5, 4.0, 11.0, 12.0);
+        let edge = triangle(1.25, 0.0);
+        assert!(!clip_contains_draws(along_edge, scale, &[edge]));
+        // The second fill reaches x=10.5, past the fractional clip edge.
+        let fractional = Rect::new(2.0, 4.0, 10.25, 12.0);
+        assert!(!clip_contains_draws(
+            fractional,
+            scale,
+            &[fill, shifted.clone()]
+        ));
+        let nested = SceneOp::Clip {
+            shape: SceneShape::Rect(Rect::new(1.0, 2.0, 5.0, 6.0)),
+            children: vec![shifted],
+        };
+        assert!(clip_contains_draws(
+            clip,
+            scale,
+            std::slice::from_ref(&nested)
+        ));
+        assert!(!clip_contains_draws(clip, Affine::IDENTITY, &[nested]));
     }
 
     #[test]
