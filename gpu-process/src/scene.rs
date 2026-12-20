@@ -2889,8 +2889,15 @@ impl CherenkovScene {
 
     /// Intersects subsequent drawing with a rectangle.
     pub fn clip_rect(&mut self, rect: Rect) {
-        let shape = SceneShape::Rect(rect).transformed(self.state.transform);
-        self.push_clip(shape);
+        let transform = self.state.transform;
+        let [_, b, c, _, _, _] = transform.as_coeffs();
+        if b == 0.0 && c == 0.0 {
+            self.push_clip(SceneShape::Rect(rect).transformed(transform));
+        } else {
+            // Keep the rectangle analytic when the enclosed draws can share
+            // the clip transform. emit_closed_clip decides once they are known.
+            self.push_clip_with_transform(SceneShape::Rect(rect), transform);
+        }
         self.operation_count += 1;
     }
 
@@ -5548,8 +5555,8 @@ mod tests {
     use super::{
         CherenkovScene, ColorF32, ColorSpace, GradientDefinition, GradientGeometry, GradientStop,
         ImageFilterGraph, ImageFilterNode, ImageFilterOperation, NativeImageDescriptor, PageExtent,
-        PatternCell, PixelFormat, Rgba8, Transform2d, external_image_composition,
-        lower_gradient_stops,
+        PatternCell, PixelFormat, Rgba8, SceneOp, SceneShape, Transform2d,
+        external_image_composition, lower_gradient_stops,
     };
     use kurbo::{Cap, Join, Point, Rect};
     #[cfg(target_os = "linux")]
@@ -5694,6 +5701,81 @@ mod tests {
     #[should_panic(expected = "DMA-BUF stride smaller than one image row")]
     fn dma_buf_layout_rejects_an_undersized_row() {
         let _ = NativeImageDescriptor::from_bridge(0, 16, 16, PixelFormat::Rgba8, 0, 63, 0);
+    }
+
+    #[test]
+    fn skewed_viewport_keeps_its_local_rectangle_across_transform_changes() {
+        use crate::{
+            renderer::{PageTexture, RenderSize, readback_rgba8},
+            runtime::RenderRuntime,
+        };
+        use std::num::NonZeroU32;
+
+        let mut scene = CherenkovScene::new(PageExtent::new(128.0, 96.0).unwrap());
+        let viewport = Rect::new(0.0, 0.0, 80.0, 32.0);
+        let skew = Transform2d {
+            c: -0.25,
+            e: 24.0,
+            f: 16.0,
+            ..Transform2d::IDENTITY
+        };
+        scene.save();
+        scene.set_transform(skew);
+        scene.clip_rect(viewport);
+        scene.set_transform(Transform2d::IDENTITY);
+        scene.begin_transparency_layer(0.5);
+        scene.fill_rect(Rect::new(0.0, 0.0, 128.0, 96.0));
+        scene.fill_rect(Rect::new(32.0, 0.0, 64.0, 96.0));
+        scene.end_transparency_layer();
+        scene.restore();
+
+        let frame = scene.finish_submission();
+        let [
+            SceneOp::Transform {
+                transform,
+                children,
+            },
+        ] = frame.program.ops.as_slice()
+        else {
+            panic!("expected the viewport transform");
+        };
+        assert_eq!(*transform, skew.affine());
+        let [
+            SceneOp::Clip {
+                shape: SceneShape::Rect(rect),
+                children,
+            },
+        ] = children.as_slice()
+        else {
+            panic!("expected an analytic rectangle");
+        };
+        assert_eq!(*rect, viewport);
+        let [
+            SceneOp::Transform {
+                transform: inverse, ..
+            },
+        ] = children.as_slice()
+        else {
+            panic!("expected the draw transform to be restored");
+        };
+        assert_eq!(*transform * *inverse, kurbo::Affine::IDENTITY);
+
+        let runtime = RenderRuntime::new().expect("GPU runtime");
+        let size = RenderSize {
+            width: NonZeroU32::new(128).unwrap(),
+            height: NonZeroU32::new(96).unwrap(),
+        };
+        let target = PageTexture::new(runtime.device(), size, Some("skewed viewport"));
+        runtime
+            .render(&frame, &target, PixelFormat::Rgba8, false)
+            .unwrap();
+        let pixels = readback_rgba8(runtime.device(), runtime.queue(), &target);
+        let alpha = |x: usize, y: usize| pixels[(y * 128 + x) * 4 + 3];
+        assert_eq!(alpha(20, 18), 0);
+        assert_eq!(alpha(100, 46), 0);
+        for (x, y) in [(20, 46), (100, 18), (48, 32)] {
+            assert!((126..=129).contains(&alpha(x, y)));
+        }
     }
 
     #[test]
