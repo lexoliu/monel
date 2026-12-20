@@ -1161,8 +1161,7 @@ async fn test_redirect_referer_ime_and_new_tab(exe: &Path, gpu: &RenderRuntime, 
 
     // 1. Verify DocumentLoader + address bar URL updated from /goto to /target!
     let saw_target_url = updates.iter().any(|u| {
-        matches!(u, BackendUpdate::Url(url) if url == &target_url)
-            || matches!(u, BackendUpdate::Event(BackendEvent::Committed { url }) if url == &target_url)
+        matches!(u, BackendUpdate::Event(BackendEvent::Committed { url, same_document: false }) if url == &target_url)
     });
     assert!(
         saw_target_url,
@@ -1202,8 +1201,7 @@ async fn test_redirect_referer_ime_and_new_tab(exe: &Path, gpu: &RenderRuntime, 
     let spa_updates = drain_updates(&rx, Duration::from_millis(400)).await;
     let expected_spa_url = format!("http://{addr}/spa-video");
     let saw_spa_url = spa_updates.iter().any(|u| {
-        matches!(u, BackendUpdate::Url(url) if url == &expected_spa_url)
-            || matches!(u, BackendUpdate::Event(BackendEvent::Committed { url }) if url == &expected_spa_url)
+        matches!(u, BackendUpdate::Event(BackendEvent::Committed { url, same_document: true }) if url == &expected_spa_url)
     });
     assert!(
         saw_spa_url,

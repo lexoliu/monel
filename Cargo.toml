@@ -78,7 +78,7 @@ color = "0.3.3"
 cxx = "=1.0.198"
 filtrate = { version = "0.3.0" }
 filtrate-core = { version = "0.3.0" }
-flate2 = { version = "=1.1.9", default-features = false, features = ["rust_backend"] }
+flate2 = { version = "=1.1.10", default-features = false, features = ["rust_backend"] }
 futures-util = "=0.3.34"
 http-body-util = "=0.1.5"
 headers = "=0.4.1"
@@ -100,7 +100,7 @@ rustls = { version = "=0.23.46", default-features = false, features = ["aws_lc_r
 rustls-native-certs = "=0.8.4"
 ruzstd = "=0.9.1"
 serde = { version = "=1.0.230", features = ["derive"] }
-serde_json = "=1.0.154"
+serde_json = "=1.0.157"
 shaderloom = { version = "0.4.0", default-features = false }
 rustix = { version = "=1.1.6", features = ["event", "fs"] }
 objc2 = "=0.6.5"
@@ -127,10 +127,10 @@ tokio-tungstenite = { version = "=0.29.0", default-features = false, features = 
 tokio-util = "=0.7.19"
 tracing = "=0.1.44"
 tracing-subscriber = { version = "=0.3.23", features = ["env-filter", "fmt"] }
-url = "=2.5.8"
+url = "=2.5.9"
 wgpu = { version = "31.0.1" }
 wgpu-hal = { version = "31.0.1" }
-wayland-client = "=0.31.11"
+wayland-client = "=0.31.15"
 windows = { version = "=0.62.2", features = ["Win32_Foundation", "Win32_Graphics_Direct3D12", "Win32_Graphics_Dxgi_Common", "Win32_System_Threading", "Win32_UI_WindowsAndMessaging"] }
 zenwave = { version = "=0.14.0", default-features = false, features = ["native-compio", "native-http2", "native-http3", "webtransport"] }
 zeroize = { version = "=1.9.2", features = ["derive"] }
@@ -187,8 +187,87 @@ strip = "none"
 
 [patch.crates-io]
 hyper-util = { path = "third_party/hyper-util" }
+cherenkov = { git = "https://github.com/water-rs/waterui", branch = "main" }
+cherenkov-cpu = { git = "https://github.com/water-rs/waterui", branch = "main" }
+cherenkov-gpu = { git = "https://github.com/water-rs/waterui", branch = "main" }
+cherenkov-record = { git = "https://github.com/water-rs/waterui", branch = "main" }
+filtrate = { git = "https://github.com/water-rs/waterui", branch = "main" }
+filtrate-core = { git = "https://github.com/water-rs/waterui", branch = "main" }
+filtrate-derive = { git = "https://github.com/water-rs/waterui", branch = "main" }
+glifo = { git = "https://github.com/lexoliu/vello", branch = "waterui/v0.11" }
+homedir = { git = "https://github.com/water-rs/homedir", branch = "windows-0.62-signed" }
+hydrolysis = { git = "https://github.com/water-rs/waterui", branch = "main" }
+hydrolysis-style = { git = "https://github.com/water-rs/waterui", branch = "main" }
 naga = { git = "https://github.com/water-rs/wgpu", branch = "fix/ios-sim-icb-v31" }
 naga-types = { git = "https://github.com/water-rs/wgpu", branch = "fix/ios-sim-icb-v31" }
+trybuild = { git = "https://github.com/lexoliu/trybuild", branch = "normalize-git-checkouts" }
+vello = { git = "https://github.com/lexoliu/vello", branch = "waterui/v0.11" }
+vello_common = { git = "https://github.com/lexoliu/vello", branch = "waterui/v0.11" }
+vello_gpu = { git = "https://github.com/lexoliu/vello", branch = "waterui/v0.11" }
+vello_gpu_shaders = { git = "https://github.com/lexoliu/vello", branch = "waterui/v0.11" }
+waterui = { git = "https://github.com/water-rs/waterui", branch = "main" }
+waterui-accessibility = { git = "https://github.com/water-rs/waterui", branch = "main" }
+waterui-animation = { git = "https://github.com/water-rs/waterui", branch = "main" }
+waterui-apple = { git = "https://github.com/water-rs/waterui", branch = "main" }
+waterui-apple-menu = { git = "https://github.com/water-rs/waterui", branch = "main" }
+waterui-assets = { git = "https://github.com/water-rs/waterui", branch = "main" }
+waterui-assets-core = { git = "https://github.com/water-rs/waterui", branch = "main" }
+waterui-assets-macros = { git = "https://github.com/water-rs/waterui", branch = "main" }
+waterui-assets-planner = { git = "https://github.com/water-rs/waterui", branch = "main" }
+waterui-backend-core = { git = "https://github.com/water-rs/waterui", branch = "main" }
+waterui-capture = { git = "https://github.com/water-rs/waterui", branch = "main" }
+waterui-catalog = { git = "https://github.com/water-rs/waterui", branch = "main" }
+waterui-chromium = { git = "https://github.com/water-rs/waterui", branch = "main" }
+waterui-cli = { git = "https://github.com/water-rs/waterui", branch = "main" }
+waterui-color = { git = "https://github.com/water-rs/waterui", branch = "main" }
+waterui-contract = { git = "https://github.com/water-rs/waterui", branch = "main" }
+waterui-controls = { git = "https://github.com/water-rs/waterui", branch = "main" }
+waterui-core = { git = "https://github.com/water-rs/waterui", branch = "main" }
+waterui-dylib = { git = "https://github.com/water-rs/waterui", branch = "main" }
+waterui-easing = { git = "https://github.com/water-rs/waterui", branch = "main" }
+waterui-form = { git = "https://github.com/water-rs/waterui", branch = "main" }
+waterui-frame-rate = { git = "https://github.com/water-rs/waterui", branch = "main" }
+waterui-git-head = { git = "https://github.com/water-rs/waterui", branch = "main" }
+waterui-graphics = { git = "https://github.com/water-rs/waterui", branch = "main" }
+waterui-icon = { git = "https://github.com/water-rs/waterui", branch = "main" }
+waterui-icons-codegen = { git = "https://github.com/water-rs/waterui", branch = "main" }
+waterui-icons-fontawesome7 = { git = "https://github.com/water-rs/waterui", branch = "main" }
+waterui-icons-lucide = { git = "https://github.com/water-rs/waterui", branch = "main" }
+waterui-icons-material-icon = { git = "https://github.com/water-rs/waterui", branch = "main" }
+waterui-inspector-app = { git = "https://github.com/water-rs/waterui", branch = "main" }
+waterui-inspector-protocol = { git = "https://github.com/water-rs/waterui", branch = "main" }
+waterui-inspector-runtime = { git = "https://github.com/water-rs/waterui", branch = "main" }
+waterui-interaction = { git = "https://github.com/water-rs/waterui", branch = "main" }
+waterui-internal = { git = "https://github.com/water-rs/waterui", branch = "main" }
+waterui-layout = { git = "https://github.com/water-rs/waterui", branch = "main" }
+waterui-locale = { git = "https://github.com/water-rs/waterui", branch = "main" }
+waterui-locale-parser = { git = "https://github.com/water-rs/waterui", branch = "main" }
+waterui-macros = { git = "https://github.com/water-rs/waterui", branch = "main" }
+waterui-map = { git = "https://github.com/water-rs/waterui", branch = "main" }
+waterui-markdown = { git = "https://github.com/water-rs/waterui", branch = "main" }
+waterui-mcp = { git = "https://github.com/water-rs/waterui", branch = "main" }
+waterui-mcp-protocol = { git = "https://github.com/water-rs/waterui", branch = "main" }
+waterui-media = { git = "https://github.com/water-rs/waterui", branch = "main" }
+waterui-meta = { git = "https://github.com/water-rs/waterui", branch = "main" }
+waterui-navigation = { git = "https://github.com/water-rs/waterui", branch = "main" }
+waterui-preview-host = { git = "https://github.com/water-rs/waterui", branch = "main" }
+waterui-preview-protocol = { git = "https://github.com/water-rs/waterui", branch = "main" }
+waterui-resources = { git = "https://github.com/water-rs/waterui", branch = "main" }
+waterui-shape = { git = "https://github.com/water-rs/waterui", branch = "main" }
+waterui-signal = { git = "https://github.com/water-rs/waterui", branch = "main" }
+waterui-structural-transition = { git = "https://github.com/water-rs/waterui", branch = "main" }
+waterui-testing = { git = "https://github.com/water-rs/waterui", branch = "main" }
+waterui-text = { git = "https://github.com/water-rs/waterui", branch = "main" }
+waterui-ts = { git = "https://github.com/water-rs/waterui", branch = "main" }
+waterui-ts-engine = { git = "https://github.com/water-rs/waterui", branch = "main" }
+waterui-ts-engine-jsc = { git = "https://github.com/water-rs/waterui", branch = "main" }
+waterui-ts-engine-quickjs = { git = "https://github.com/water-rs/waterui", branch = "main" }
+waterui-ts-schema = { git = "https://github.com/water-rs/waterui", branch = "main" }
+waterui-url = { git = "https://github.com/water-rs/waterui", branch = "main" }
+waterui-video = { git = "https://github.com/water-rs/waterui", branch = "main" }
+waterui-watcher-set = { git = "https://github.com/water-rs/waterui", branch = "main" }
+waterui-webview = { git = "https://github.com/water-rs/waterui", branch = "main" }
+waterui-widgets = { git = "https://github.com/water-rs/waterui", branch = "main" }
 wgpu = { git = "https://github.com/water-rs/wgpu", branch = "fix/ios-sim-icb-v31" }
 wgpu-core = { git = "https://github.com/water-rs/wgpu", branch = "fix/ios-sim-icb-v31" }
 wgpu-core-deps-apple = { git = "https://github.com/water-rs/wgpu", branch = "fix/ios-sim-icb-v31" }
@@ -198,52 +277,6 @@ wgpu-core-deps-wasm = { git = "https://github.com/water-rs/wgpu", branch = "fix/
 wgpu-core-deps-windows = { git = "https://github.com/water-rs/wgpu", branch = "fix/ios-sim-icb-v31" }
 wgpu-hal = { git = "https://github.com/water-rs/wgpu", branch = "fix/ios-sim-icb-v31" }
 wgpu-naga-bridge = { git = "https://github.com/water-rs/wgpu", branch = "fix/ios-sim-icb-v31" }
+wgpu-profiler = { git = "https://github.com/water-rs/wgpu-profiler", branch = "wgpu-31" }
 wgpu-sync = { git = "https://github.com/water-rs/wgpu", branch = "fix/ios-sim-icb-v31" }
 wgpu-types = { git = "https://github.com/water-rs/wgpu", branch = "fix/ios-sim-icb-v31" }
-
-[patch."https://github.com/water-rs/waterui"]
-apple-availability = { version = "=0.6.0" }
-cherenkov = { version = "=0.1.0" }
-cherenkov-gpu = { version = "=0.1.0" }
-cherenkov-record = { version = "=0.1.0" }
-cherenkov-shader = { version = "=0.2.0" }
-cherenkov-simd = { version = "=0.1.0" }
-cherenkov-stroke = { version = "=0.2.0" }
-filtrate = { version = "=0.3.0" }
-filtrate-core = { version = "=0.3.0" }
-filtrate-derive = { version = "=0.2.0" }
-waterui = { version = "=0.6.1" }
-waterui-accessibility = { version = "=0.6.0" }
-waterui-animation = { version = "=0.6.0" }
-waterui-assets = { version = "=0.6.0" }
-waterui-assets-core = { version = "=0.6.0" }
-waterui-assets-macros = { version = "=0.6.0" }
-waterui-assets-planner = { version = "=0.6.0" }
-waterui-backend-core = { version = "=0.6.0" }
-waterui-capture = { version = "=0.6.0" }
-waterui-color = { version = "=0.6.0" }
-waterui-contract = { version = "=0.6.0" }
-waterui-controls = { version = "=0.6.0" }
-waterui-core = { version = "=0.6.0" }
-waterui-easing = { version = "=0.6.0" }
-waterui-form = { version = "=0.6.0" }
-waterui-frame-rate = { version = "=0.6.0" }
-waterui-graphics = { version = "=0.6.0" }
-waterui-icon = { version = "=0.6.0" }
-waterui-icons-codegen = { version = "=0.6.0" }
-waterui-icons-lucide = { version = "=0.6.0" }
-waterui-interaction = { version = "=0.6.0" }
-waterui-internal = { version = "=0.6.0" }
-waterui-layout = { version = "=0.6.0" }
-waterui-locale = { version = "=0.6.0" }
-waterui-locale-parser = { version = "=0.6.0" }
-waterui-macros = { version = "=0.6.0" }
-waterui-meta = { version = "=0.6.0" }
-waterui-navigation = { version = "=0.6.0" }
-waterui-resources = { version = "=0.6.0" }
-waterui-shape = { version = "=0.6.0" }
-waterui-signal = { version = "=0.6.0" }
-waterui-structural-transition = { version = "=0.6.0" }
-waterui-text = { version = "=0.6.0" }
-waterui-url = { version = "=0.6.0" }
-waterui-watcher-set = { version = "=0.6.0" }

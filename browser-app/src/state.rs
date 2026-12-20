@@ -11,12 +11,12 @@ use monel_waterui::{
     MonelView, SandboxMode, clamp_zoom,
 };
 use tracing::{info, warn};
+use waterui::graphics::canvas::ImageSource;
 use waterui::prelude::*;
+use waterui::window::WindowState;
 use waterui::{Binding, Computed, Identifiable, Str, binding};
 
-use crate::omnibox::{
-    DEFAULT_HOMEPAGE_URL, NEWTAB_URL, SearchEngine, favicon_letter_for, normalize_omnibox_input,
-};
+use crate::omnibox::{DEFAULT_HOMEPAGE_URL, NEWTAB_URL, SearchEngine, normalize_omnibox_input};
 use crate::store::{
     BookmarkEntry, BrowserSettings, BrowserStoreData, DownloadEntry, DownloadStatus, HistoryEntry,
     PersistedSandboxMode, unix_now_secs,
@@ -81,14 +81,10 @@ impl BrowserTab {
             .computed()
     }
 
-    /// Reactive single-letter favicon placeholder derived from URL/title.
+    /// Reactive favicon rasterized by the engine, `None` until published.
     #[must_use]
-    pub fn favicon_letter(&self) -> Computed<Str> {
-        self.proxy
-            .url()
-            .zip(&self.proxy.title())
-            .map(|(url, title)| Str::from(favicon_letter_for(url.as_str(), title.as_str())))
-            .computed()
+    pub fn favicon(&self) -> Computed<Option<ImageSource>> {
+        self.proxy.favicon()
     }
 }
 
@@ -144,6 +140,9 @@ pub struct BrowserState {
     pub active_zoom: Binding<f64>,
     /// Whether active tab's engine is crashed.
     pub active_is_crashed: Binding<bool>,
+    /// The app window's lifecycle state; written `Closed` when the last tab
+    /// closes so the platform window tears down.
+    pub window_state: Binding<WindowState>,
 
     // Persistent library collections.
     /// Saved bookmarks (reactive vector for `SignalCollection` filtering).
@@ -260,6 +259,7 @@ impl BrowserState {
             active_find_matches: binding((0_u32, 0_u32)),
             active_zoom: Binding::f64(default_zoom),
             active_is_crashed: Binding::bool(false),
+            window_state: binding(WindowState::Normal),
             bookmarks: Binding::container(store.bookmarks),
             bookmark_filter: Binding::container(Str::from_static("")),
             history: Binding::container(store.history),
@@ -374,8 +374,8 @@ impl BrowserState {
     }
 
     /// Closes tab `tab_id`, pushes it onto the closed-tab stack for
-    /// `Cmd/Ctrl+Shift+T`, selects an adjacent tab, or opens a fresh new tab if
-    /// it was the last remaining tab.
+    /// `Cmd/Ctrl+Shift+T`, selects an adjacent tab, or closes the browser
+    /// window when it was the last remaining tab.
     pub fn close_tab(&self, tab_id: u64) {
         let Some(index) = self.tabs.position(&tab_id) else {
             return;
@@ -399,7 +399,10 @@ impl BrowserState {
         });
 
         if self.tabs.is_empty() {
-            let _ = self.new_tab(Some(NEWTAB_URL));
+            // The last tab closing closes the browser: the window's default
+            // last-window policy quits the app on `Closed`.
+            self.active_tab_id.set(0);
+            self.window_state.set(WindowState::Closed);
             return;
         }
 

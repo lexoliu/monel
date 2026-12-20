@@ -194,23 +194,3 @@ fn build_search_url(query: &str, engine: SearchEngine, custom_template: &str) ->
         format!("{template}{encoded}")
     }
 }
-
-/// Derives a single uppercase letter badge for a tab from its URL host or title.
-#[must_use]
-pub fn favicon_letter_for(url: &str, title: &str) -> String {
-    if url == NEWTAB_URL {
-        return "M".to_owned();
-    }
-    if let Ok(parsed) = Url::parse(url)
-        && let Some(host) = parsed.host_str()
-    {
-        let stripped = host.strip_prefix("www.").unwrap_or(host);
-        if let Some(ch) = stripped.chars().find(char::is_ascii_alphanumeric) {
-            return ch.to_ascii_uppercase().to_string();
-        }
-    }
-    title
-        .chars()
-        .find(char::is_ascii_alphanumeric)
-        .map_or_else(|| "W".to_owned(), |c| c.to_ascii_uppercase().to_string())
-}

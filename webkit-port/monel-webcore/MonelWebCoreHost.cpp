@@ -37,6 +37,7 @@
 #include <WebCore/BackForwardClient.h>
 #include <WebCore/BackForwardController.h>
 #include <WebCore/BarcodeDetectorInterface.h>
+#include <WebCore/BitmapImage.h>
 #include <WebCore/ChromeClient.h>
 #include <WebCore/ColorChooser.h>
 #include <WebCore/Cursor.h>
@@ -82,6 +83,7 @@
 #include <WebCore/GraphicsLayer.h>
 #include <WebCore/GraphicsLayerFactory.h>
 #include <WebCore/PaintInfo.h>
+#include <WebCore/PixelBuffer.h>
 #include <WebCore/HTMLFrameOwnerElement.h>
 #include <WebCore/HTMLMediaElementEnums.h>
 #include <WebCore/HandleUserInputEventResult.h>
@@ -90,12 +92,14 @@
 #include <WebCore/IDBConnectionToServer.h>
 #include <WebCore/IDBConnectionToServerDelegate.h>
 #include <WebCore/Icon.h>
+#include <WebCore/ImageBuffer.h>
 #include <WebCore/JSDOMGlobalObject.h>
 #include <WebCore/KeyboardEvent.h>
 #include <WebCore/LocalFrame.h>
 #include <WebCore/LocalFrameInlines.h>
 #include <WebCore/LocalFrameLoaderClient.h>
 #include <WebCore/HostWindow.h>
+#include <WebCore/LinkIcon.h>
 #include <WebCore/LocalFrameView.h>
 #include <WebCore/MIMETypeRegistry.h>
 #include <WebCore/NavigationAction.h>
@@ -128,6 +132,7 @@
 #include <WebCore/SearchPopupMenu.h>
 #include <WebCore/SecurityOrigin.h>
 #include <WebCore/Settings.h>
+#include <WebCore/SVGImage.h>
 #include <WebCore/SharedBuffer.h>
 #include <WebCore/StringWithDirection.h>
 #include <WebCore/SubstituteData.h>
@@ -150,10 +155,12 @@
 #include <pal/SessionID.h>
 #include <algorithm>
 #include <cmath>
+#include <tuple>
 #include <cstdio>
 #include <wtf/MonotonicTime.h>
 #include <wtf/RunLoop.h>
 #include <wtf/TZoneMallocInlines.h>
+#include <wtf/WeakPtr.h>
 
 namespace Monel {
 
@@ -762,6 +769,74 @@ private:
     MonelWebCorePage& m_owner;
 };
 
+// Decoded favicon sources larger than this are rejected before rasterizing;
+// real favicons are far smaller (a touch icon is 180px).
+constexpr float kFaviconMaxSourceDimension = 1024.0f;
+
+// Confirms the owning page is still alive, non-popup, and still showing the
+// document the icon decision was issued for. Icon fetch and SVG parsing can
+// complete after the page navigated away or was torn down.
+MonelWebCorePage* liveFaviconOwner(
+    const std::shared_ptr<MonelWebCorePage*>& ownerHandle,
+    const WeakPtr<WebCore::Document, WebCore::WeakPtrImplWithEventTargetData>& expectedDocument)
+{
+    auto* owner = ownerHandle ? *ownerHandle : nullptr;
+    if (!owner || owner->isPopup())
+        return nullptr;
+    auto* document = expectedDocument.get();
+    if (!document)
+        return nullptr;
+    auto* mainFrame = owner->mainFrame();
+    if (!mainFrame || mainFrame->document() != document)
+        return nullptr;
+    return owner;
+}
+
+// Rasterizes a decoded icon into the fixed 16pt @2x straight-alpha RGBA8
+// thumbnail and publishes it over IPC.
+void publishFavicon(MonelWebCorePage& owner, WebCore::Image& image, bool scalable)
+{
+    if (!owner.corePage())
+        return;
+    constexpr float side = static_cast<float>(Ipc::kFaviconSide);
+    if (scalable)
+        image.setContainerSize({ side, side });
+    const WebCore::FloatSize source = image.size();
+    // Scalable sources rasterize at container size; the dimension bound only
+    // applies to raster sources to reject hostile oversized bitmaps.
+    if (source.isEmpty()
+        || (!scalable && (source.width() > kFaviconMaxSourceDimension || source.height() > kFaviconMaxSourceDimension)))
+        return;
+    WebCore::HostWindow* hostWindow = nullptr;
+    if (auto* mainFrame = owner.mainFrame())
+        hostWindow = mainFrame->view() ? static_cast<WebCore::ScrollView*>(mainFrame->view())->hostWindow() : nullptr;
+    RefPtr<WebCore::ImageBuffer> buffer = WebCore::ImageBuffer::create(
+        { side, side },
+        WebCore::RenderingMode::Unaccelerated,
+        WebCore::RenderingPurpose::Snapshot,
+        1.0f,
+        WebCore::DestinationColorSpace::SRGB(),
+        WebCore::PixelFormat::BGRA8,
+        hostWindow);
+    if (!buffer)
+        return;
+    const float scale = std::min(side / source.width(), side / source.height());
+    const WebCore::FloatRect destination {
+        (side - source.width() * scale) / 2.0f,
+        (side - source.height() * scale) / 2.0f,
+        source.width() * scale,
+        source.height() * scale
+    };
+    if (buffer->context().drawImage(image, destination) != WebCore::ImageDrawResult::DidDraw)
+        return;
+    auto pixels = buffer->getPixelBuffer(
+        { WebCore::AlphaPremultiplication::Unpremultiplied, WebCore::PixelFormat::RGBA8, WebCore::DestinationColorSpace::SRGB() },
+        WebCore::IntRect { 0, 0, static_cast<int>(Ipc::kFaviconSide), static_cast<int>(Ipc::kFaviconSide) });
+    if (!pixels)
+        return;
+    owner.host().writer().sendFaviconChanged(owner.pageId(), pixels->bytes());
+}
+
 class MonelFrameLoaderClient final : public WebCore::LocalFrameLoaderClient {
 public:
     MonelFrameLoaderClient(WebCore::LocalFrame& frame, WebCore::FrameLoader& frameLoader, MonelWebCorePage& owner)
@@ -827,7 +902,8 @@ public:
                 m_owner.pageId(),
                 url,
                 m_owner.canGoBack(),
-                m_owner.canGoForward());
+                m_owner.canGoForward(),
+                /* sameDocument */ true);
         }
     }
 
@@ -867,6 +943,75 @@ public:
         m_owner.host().writer().sendTitleChanged(m_owner.pageId(), toStdString(title.string));
     }
 
+    void getLoadDecisionForIcons(const Vector<std::pair<WebCore::LinkIcon&, uint64_t>>& icons) final
+    {
+        RefPtr<WebCore::DocumentLoader> loader = m_frame->loader().documentLoader();
+        if (!loader)
+            return;
+        const auto rejectAll = [&] {
+            for (auto& entry : icons)
+                loader->didGetLoadDecisionForIcon(false, entry.second, [](WebCore::FragmentedSharedBuffer*) { });
+        };
+        if (!m_frame->isMainFrame() || m_owner.isPopup()) {
+            rejectAll();
+            return;
+        }
+
+        // Rank each icon: (0, size) favors exact then nearest larger favicon;
+        // (1, target - size) the largest smaller; (2, 0) unspecified size;
+        // (3, 0) non-favicon. The minimum wins or there is no favicon.
+        const auto rank = [](const std::pair<WebCore::LinkIcon&, uint64_t>& entry) -> std::tuple<unsigned, unsigned> {
+            const auto& icon = entry.first;
+            if (icon.type != WebCore::LinkIconType::Favicon)
+                return { 3u, 0u };
+            if (!icon.size)
+                return { 2u, 0u };
+            if (*icon.size >= Ipc::kFaviconSide)
+                return { 0u, *icon.size };
+            return { 1u, Ipc::kFaviconSide - *icon.size };
+        };
+        const auto best = std::ranges::min_element(icons, {}, rank);
+        if (std::get<0>(rank(*best)) == 3u) {
+            rejectAll();
+            return;
+        }
+        const auto& [selected, selectedId] = *best;
+
+        for (auto& entry : icons) {
+            if (&entry.first != &selected)
+                loader->didGetLoadDecisionForIcon(false, entry.second, [](WebCore::FragmentedSharedBuffer*) { });
+        }
+
+        // SVG by declared MIME type, .svg path, or an SVG data URL.
+        const bool isSvgIcon = selected.mimeType.startsWithIgnoringASCIICase("image/svg+xml"_s)
+            || selected.url.string().startsWith("data:image/svg"_s)
+            || selected.url.path().endsWithIgnoringASCIICase(".svg"_s);
+        const auto ownerHandle = m_owner.aliveHandle();
+        WeakPtr<WebCore::Document, WebCore::WeakPtrImplWithEventTargetData> expectedDocument { m_frame->document() };
+        loader->didGetLoadDecisionForIcon(true, selectedId,
+            [ownerHandle, expectedDocument = WTF::move(expectedDocument), isSvgIcon](WebCore::FragmentedSharedBuffer* data) mutable {
+                auto* owner = liveFaviconOwner(ownerHandle, expectedDocument);
+                if (!owner || !data || data->isEmpty() || data->size() > Ipc::kMaxMessageBytes)
+                    return;
+                if (isSvgIcon) {
+                    WebCore::SVGImage::tryCreateFromData(
+                        data->makeContiguous()->span(),
+                        [ownerHandle, expectedDocument](RefPtr<WebCore::SVGImage>&& image) mutable {
+                            auto* owner = liveFaviconOwner(ownerHandle, expectedDocument);
+                            if (!owner || !image || image->isNull())
+                                return;
+                            publishFavicon(*owner, *image, true);
+                        });
+                    return;
+                }
+                auto image = WebCore::BitmapImage::create();
+                image->setData(RefPtr { data }, true);
+                if (image->isNull())
+                    return;
+                publishFavicon(*owner, image.get(), false);
+            });
+    }
+
     void dispatchDidCommitLoad(std::optional<WebCore::HasInsecureContent>, std::optional<WebCore::UsedLegacyTLS>, std::optional<WebCore::WasPrivateRelayed>) final
     {
         m_owner.schedulePaint();
@@ -886,7 +1031,8 @@ public:
             m_owner.pageId(),
             url,
             m_owner.canGoBack(),
-            m_owner.canGoForward());
+            m_owner.canGoForward(),
+            /* sameDocument */ false);
     }
 
     void dispatchDidFailProvisionalLoad(const WebCore::ResourceError& error, WebCore::WillContinueLoading, WebCore::WillInternallyHandleFailure) final

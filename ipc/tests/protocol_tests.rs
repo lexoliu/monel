@@ -5,14 +5,14 @@ use std::io::Cursor;
 
 use monel_ipc::{
     AsyncFrameReader, AsyncFrameWriter, BlendMode, ColorF32, ColorSpace, CompositeOperator,
-    CornerRadii, CursorKind, DrawOp, EngineToHost, FillRule, FrameReader, FrameWriter,
-    GradientSpread, GradientStop, HostToEngine, ImagePixelFormat, ImageSampling, IpcEnvelope,
-    IpcError, LeaseError, LeaseKind, LeaseTable, MAX_ACTIVE_LEASES, MAX_DRAW_OPS_PER_FRAME,
-    MAX_HEADER_VALUE_BYTES, MAX_MESSAGE_BYTES, MAX_SHM_LEASE_BYTES, MAX_URL_BYTES,
-    MAX_VIEWPORT_DIM, MODIFIER_CONTROL, MODIFIER_SHIFT, PROTOCOL_VERSION, PathElement,
-    PointerButtonKind, PositionedGlyph, ProtocolSession, RectF64, SceneReplay, SessionError,
-    SessionState, ShmSliceRef, StrokeCap, StrokeJoin, StrokeStyle, Transform2d, Validate,
-    ValidationError, VariationSetting, VideoPlaneFormat, decode_envelope_with_limit,
+    CornerRadii, CursorKind, DrawOp, EngineToHost, FAVICON_SIDE, FillRule, FrameReader,
+    FrameWriter, GradientSpread, GradientStop, HostToEngine, ImagePixelFormat, ImageSampling,
+    IpcEnvelope, IpcError, LeaseError, LeaseKind, LeaseTable, MAX_ACTIVE_LEASES,
+    MAX_DRAW_OPS_PER_FRAME, MAX_HEADER_VALUE_BYTES, MAX_MESSAGE_BYTES, MAX_SHM_LEASE_BYTES,
+    MAX_URL_BYTES, MAX_VIEWPORT_DIM, MODIFIER_CONTROL, MODIFIER_SHIFT, PROTOCOL_VERSION,
+    PathElement, PointerButtonKind, PositionedGlyph, ProtocolSession, RectF64, SceneReplay,
+    SessionError, SessionState, ShmSliceRef, StrokeCap, StrokeJoin, StrokeStyle, Transform2d,
+    Validate, ValidationError, VariationSetting, VideoPlaneFormat, decode_envelope_with_limit,
     encode_envelope_with_limit, read_frame, read_frame_async, read_frame_with_limit,
     validate_draw_ops, write_frame, write_frame_async,
 };
@@ -353,6 +353,12 @@ fn sample_all_host_messages() -> Vec<HostToEngine> {
 }
 
 fn sample_all_engine_messages() -> Vec<EngineToHost> {
+    let mut msgs = sample_engine_navigation_and_ui_messages();
+    msgs.extend(sample_engine_resource_and_reply_messages());
+    msgs
+}
+
+fn sample_engine_navigation_and_ui_messages() -> Vec<EngineToHost> {
     vec![
         EngineToHost::Ready {
             protocol_version: PROTOCOL_VERSION,
@@ -367,6 +373,7 @@ fn sample_all_engine_messages() -> Vec<EngineToHost> {
             url: "https://example.com/".to_owned(),
             can_go_back: false,
             can_go_forward: false,
+            same_document: false,
         },
         EngineToHost::LoadProgress {
             page_id: 1,
@@ -375,6 +382,10 @@ fn sample_all_engine_messages() -> Vec<EngineToHost> {
         EngineToHost::TitleChanged {
             page_id: 1,
             title: "Example Domain".to_owned(),
+        },
+        EngineToHost::FaviconChanged {
+            page_id: 1,
+            rgba: vec![0xAB; (FAVICON_SIDE * FAVICON_SIDE * 4) as usize],
         },
         EngineToHost::NavigationFinished {
             page_id: 1,
@@ -395,6 +406,11 @@ fn sample_all_engine_messages() -> Vec<EngineToHost> {
             suggested_filename: "file.bin".to_owned(),
             mime_type: "application/octet-stream".to_owned(),
         },
+    ]
+}
+
+fn sample_engine_resource_and_reply_messages() -> Vec<EngineToHost> {
+    vec![
         EngineToHost::FetchRequest {
             request_id: 50,
             page_id: 1,
@@ -513,7 +529,7 @@ fn sync_framed_roundtrip_all_host_and_engine_messages() {
 
     let mut engine_buf = Vec::new();
     let engine_msgs = sample_all_engine_messages();
-    assert_eq!(engine_msgs.len(), 18);
+    assert_eq!(engine_msgs.len(), 19);
     for (idx, msg) in engine_msgs.iter().enumerate() {
         let env = IpcEnvelope::new((idx + 1) as u64, msg.clone());
         write_frame(&mut engine_buf, &env).expect("encode engine message");
@@ -1198,6 +1214,48 @@ fn protocol_session_enforces_handshake_and_sequence_order() {
             last: 1,
             actual: 1
         })
+    ));
+}
+
+#[test]
+fn favicon_changed_validates_exact_rgba_length_and_live_page() {
+    let rgba_len = (FAVICON_SIDE * FAVICON_SIDE * 4) as usize;
+    let mut session = establish_active_session_with_page_one();
+    session
+        .on_engine_message(&EngineToHost::FaviconChanged {
+            page_id: 1,
+            rgba: vec![0xAB; rgba_len],
+        })
+        .expect("valid FaviconChanged accepted");
+
+    for actual in [rgba_len - 1, rgba_len + 1] {
+        assert!(matches!(
+            EngineToHost::FaviconChanged {
+                page_id: 1,
+                rgba: vec![0; actual],
+            }
+            .validate(),
+            Err(ValidationError::ByteLengthMismatch {
+                field: "rgba",
+                expected,
+                ..
+            }) if expected == rgba_len
+        ));
+    }
+    assert!(matches!(
+        EngineToHost::FaviconChanged {
+            page_id: 0,
+            rgba: vec![0; rgba_len],
+        }
+        .validate(),
+        Err(ValidationError::ZeroIdentifier { field: "page_id" })
+    ));
+    assert!(matches!(
+        session.on_engine_message(&EngineToHost::FaviconChanged {
+            page_id: 99,
+            rgba: vec![0; rgba_len],
+        }),
+        Err(SessionError::UnknownPage { page_id: 99 })
     ));
 }
 

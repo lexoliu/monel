@@ -1,5 +1,5 @@
 repository=https://github.com/water-rs/waterui.git
-source=crates.io
-release=0.6.2
+source=git
+commit=a0fe85966c32ddee5d238aa8c53d9909ed59753f
 cherenkov=0.1.0
 filtrate=0.3.0

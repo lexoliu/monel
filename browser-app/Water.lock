@@ -1756,7 +1756,7 @@ dependencies = [
  "objc2-core-foundation",
  "objc2-core-video",
  "objc2-metal 0.3.2",
- "parley 0.12.0",
+ "parley 0.14.0",
  "peniko",
  "plist",
  "pollster 1.0.1",
@@ -1925,11 +1925,11 @@ name = "cherenkov-scene"
 version = "0.0.0"
 dependencies = [
  "blake3",
- "fontique 0.12.0",
+ "fontique 0.14.0",
  "half",
  "kurbo",
  "libm",
- "parley 0.12.0",
+ "parley 0.14.0",
  "png",
  "read-fonts 0.45.1",
  "serde",
@@ -3141,6 +3141,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "edge-complex-list-example"
+version = "0.1.0"
+dependencies = [
+ "waterui",
+ "waterui-image",
+ "waterui-testing",
+]
+
+[[package]]
+name = "edge-empty-example"
+version = "0.1.0"
+dependencies = [
+ "waterui",
+ "waterui-testing",
+]
+
+[[package]]
 name = "edge-layout-example"
 version = "0.1.0"
 dependencies = [
@@ -3848,9 +3865,9 @@ dependencies = [
 
 [[package]]
 name = "fontique"
-version = "0.12.0"
+version = "0.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bbf1df16263783918b7da396077521f92b729ef7c429444dfcf03581f1448b77"
+checksum = "ed8fc5fa81f4bf159a67873d2536575bc7b6e4cc21453aa232573372b19aac6b"
 dependencies = [
  "hashbrown 0.17.1",
  "linebender_resource_handle",
@@ -3860,7 +3877,7 @@ dependencies = [
  "objc2-core-text",
  "objc2-foundation 0.3.2",
  "parlance",
- "read-fonts 0.41.0",
+ "read-fonts 0.47.0",
  "roxmltree 0.21.1",
  "smallvec",
  "windows 0.62.2",
@@ -4717,9 +4734,23 @@ checksum = "c03d949a14aa089bbb282f7dd76a498a7f684428e4257202efc119ec010376f9"
 dependencies = [
  "bitflags 2.13.2",
  "bytemuck",
- "core_maths",
  "read-fonts 0.41.0",
  "smallvec",
+]
+
+[[package]]
+name = "harfrust"
+version = "0.16.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d29463af2039b1bd7ccf60cb9f11fafbfe14b18ab6fb1790dab57aba456e155f"
+dependencies = [
+ "bitflags 2.13.2",
+ "bytemuck",
+ "core_maths",
+ "read-fonts 0.47.0",
+ "smallvec",
+ "spin",
+ "yoke",
 ]
 
 [[package]]
@@ -4991,7 +5022,7 @@ dependencies = [
  "objc2-foundation 0.3.2",
  "objc2-ui-kit 0.3.2",
  "objc2-web-kit",
- "parley 0.12.0",
+ "parley 0.14.0",
  "peniko",
  "polling",
  "pollster 1.0.1",
@@ -5108,6 +5139,10 @@ dependencies = [
  "waterui-signal",
  "waterui-text",
 ]
+
+[[package]]
+name = "hydrolysis-smoke"
+version = "0.1.0"
 
 [[package]]
 name = "hydrolysis-style"
@@ -8537,9 +8572,9 @@ dependencies = [
 
 [[package]]
 name = "parlance"
-version = "0.1.1"
+version = "0.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "73072a9470554c8e794778acece2312661218aaabb635600957d952cf01c716e"
+checksum = "d4dcf6494b3c3efb17296ea83ed6b0040d857785b2806e66d61ef3f73f5e03ef"
 
 [[package]]
 name = "parley"
@@ -8548,7 +8583,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "22d2ff88bd3f7d68d1d9b09c7e6209f9a8e8c05088295140a2bcf2e9b17038c5"
 dependencies = [
  "fontique 0.11.1",
- "harfrust",
+ "harfrust 0.12.0",
  "hashbrown 0.17.1",
  "icu_normalizer",
  "icu_properties",
@@ -8561,12 +8596,12 @@ dependencies = [
 
 [[package]]
 name = "parley"
-version = "0.12.0"
+version = "0.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "61bd0c0c1737f0b3d3726dc06b225083af213b61913e4fbae1670613a106c6ce"
+checksum = "61c998861be0826caf644770d2c2471af7c8167d39094dc863fa02e46de7ae73"
 dependencies = [
  "core_maths",
- "fontique 0.12.0",
+ "fontique 0.14.0",
  "hashbrown 0.17.1",
  "linebender_resource_handle",
  "parlance",
@@ -8585,9 +8620,9 @@ dependencies = [
 
 [[package]]
 name = "parley_data"
-version = "0.12.0"
+version = "0.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c43b63f808f6cc8f4a3b07de0d62a977bddd2e0bb5c232bd9e93ba8ef92e5e4b"
+checksum = "adaec4150e143a9e107cb1d27b79874a05b7ffb451e0dbe26d90a1b5784de6fb"
 dependencies = [
  "icu_collections",
  "icu_properties",
@@ -8595,28 +8630,26 @@ dependencies = [
 
 [[package]]
 name = "parley_emoji"
-version = "0.12.0"
+version = "0.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9c4482d912d7671a7cd2089794f90ef3bb5f5f8c738230fb0fcd50fa020f0ed3"
+checksum = "5bbf00ee69c3c72a0ed82cd1a0f178db7953bbc9fb0e111a9f77e8cc9471f7a1"
 
 [[package]]
 name = "parley_engine"
-version = "0.12.0"
+version = "0.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b74c0d373e462e504ad4436710a39f099e18e848e1ee711f70cd2dcd5a69b290"
+checksum = "69dd62a75f25b47df7b5eebb57206a701b92b253b99500169b7aa9c7480d06b9"
 dependencies = [
- "fontique 0.12.0",
- "harfrust",
- "hashbrown 0.17.1",
+ "harfrust 0.16.2",
  "icu_locale_core",
  "icu_normalizer",
  "icu_properties",
+ "icu_provider",
  "icu_segmenter",
  "linebender_resource_handle",
  "parlance",
- "parley_data 0.12.0",
+ "parley_data 0.14.0",
  "parley_emoji",
- "skrifa 0.44.0",
 ]
 
 [[package]]
@@ -9491,7 +9524,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "046a7d674daf459825b32f5062056d6882db0d2f5a479fbd76ccfc870ac18709"
 dependencies = [
  "bytemuck",
- "core_maths",
  "font-types",
  "once_cell",
 ]
@@ -9506,6 +9538,21 @@ dependencies = [
  "foldhash 0.2.0",
  "font-types",
  "once_cell",
+ "yoke",
+]
+
+[[package]]
+name = "read-fonts"
+version = "0.47.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a39d2f8f681030a7bcbbcf3e8568775ac2393afd51401a2e2133ee89e3953897"
+dependencies = [
+ "bytemuck",
+ "core_maths",
+ "foldhash 0.2.0",
+ "font-types",
+ "once_cell",
+ "smallvec",
  "yoke",
 ]
 
@@ -9995,9 +10042,9 @@ dependencies = [
 
 [[package]]
 name = "rustix"
-version = "1.1.5"
+version = "1.1.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "891efababe418670775f199f0d233d84843c227a0949a883ce15b37c78d6629d"
+checksum = "e5e76742e5294153d4dde1207dbec5bdd81eef6fabdc0d2118babadabfd858aa"
 dependencies = [
  "bitflags 2.13.2",
  "errno",
@@ -10681,7 +10728,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "819ab7d62b1d3e72d9d9dea5650bac30424f9111364bb94928dbf5ecad1baa68"
 dependencies = [
  "bytemuck",
- "core_maths",
  "read-fonts 0.41.0",
 ]
 
@@ -10829,6 +10875,12 @@ dependencies = [
  "windows-sys 0.61.2",
  "x11rb 0.13.2",
 ]
+
+[[package]]
+name = "spin"
+version = "0.12.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0134f9043ed38b087ac4f7d4af44c79e2c9e5094421fe3164f435ce585953b10"
 
 [[package]]
 name = "spirv"
@@ -12286,7 +12338,7 @@ dependencies = [
  "data-url",
  "flate2",
  "fontdb",
- "harfrust",
+ "harfrust 0.12.0",
  "imagesize",
  "kurbo",
  "log",
@@ -13593,7 +13645,7 @@ dependencies = [
 
 [[package]]
 name = "waterui-cli"
-version = "0.6.1"
+version = "0.6.3"
 dependencies = [
  "aither-core",
  "aither-mcp",
@@ -13621,6 +13673,7 @@ dependencies = [
  "der",
  "dialoguer",
  "dunce",
+ "ed25519-dalek",
  "eyre",
  "filetime",
  "flate2",
@@ -13628,6 +13681,7 @@ dependencies = [
  "fs_extra",
  "futures-lite",
  "futures-util",
+ "getrandom 0.4.3",
  "glob",
  "half",
  "heck",
@@ -13687,6 +13741,7 @@ dependencies = [
  "waterui-meta",
  "waterui-preview-protocol",
  "waterui-testing",
+ "waterui-ts-schema",
  "waterui-widgets",
  "which",
  "whoami",
@@ -13832,7 +13887,7 @@ dependencies = [
  "event-listener",
  "filtrate",
  "filtrate-core",
- "fontique 0.12.0",
+ "fontique 0.14.0",
  "half",
  "image",
  "keyboard-types",
@@ -13854,6 +13909,7 @@ dependencies = [
  "waterui-color",
  "waterui-core",
  "waterui-frame-rate",
+ "waterui-interaction",
  "waterui-layout",
  "waterui-macros",
  "waterui-signal",
@@ -13867,7 +13923,7 @@ dependencies = [
 [[package]]
 name = "waterui-gtk"
 version = "0.2.1"
-source = "git+https://github.com/water-rs/gtk-backend?rev=0173db0e8e066305ff49bc4e12197c1056321831#0173db0e8e066305ff49bc4e12197c1056321831"
+source = "git+https://github.com/water-rs/gtk-backend?branch=main#0173db0e8e066305ff49bc4e12197c1056321831"
 dependencies = [
  "async-channel",
  "executor-core",
@@ -14509,7 +14565,7 @@ name = "waterui-text"
 version = "0.6.0"
 dependencies = [
  "nami 0.14.0",
- "parley 0.12.0",
+ "parley 0.14.0",
  "pulldown-cmark",
  "smallvec",
  "suiteki 0.2.0",
@@ -14742,7 +14798,7 @@ dependencies = [
 [[package]]
 name = "waterui-winui"
 version = "0.1.0"
-source = "git+https://github.com/water-rs/winui-backend?rev=4c8c82bb133940d1d2671c1d29c5b448ad035255#4c8c82bb133940d1d2671c1d29c5b448ad035255"
+source = "git+https://github.com/water-rs/winui-backend?branch=main#4c8c82bb133940d1d2671c1d29c5b448ad035255"
 dependencies = [
  "async-channel",
  "executor-core",
@@ -16132,7 +16188,7 @@ dependencies = [
 [[package]]
 name = "winui-bindgen"
 version = "0.1.0"
-source = "git+https://github.com/water-rs/winui-backend?rev=4c8c82bb133940d1d2671c1d29c5b448ad035255#4c8c82bb133940d1d2671c1d29c5b448ad035255"
+source = "git+https://github.com/water-rs/winui-backend?branch=main#4c8c82bb133940d1d2671c1d29c5b448ad035255"
 dependencies = [
  "sha2 0.10.9",
  "ureq",
@@ -16708,9 +16764,9 @@ dependencies = [
 
 [[package]]
 name = "zeroize"
-version = "1.9.1"
+version = "1.9.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e13084392c5e4bc371903e2935a5eaeed24905a7511356b883835e18a78f6879"
+checksum = "85ccff8a4805aba1eaa4cd4afcd49f7557dd2cf5fd79ffc37f8959466effc5aa"
 
 [[package]]
 name = "zerotrie"

@@ -94,7 +94,38 @@ verify_crates_io_pin() {
 }
 
 verify_crates_io_pin "WaterKit" "$repository_root/pins/WaterKit.lock" "^waterkit-"
-verify_crates_io_pin "WaterUI" "$repository_root/pins/WaterUI.lock" "^(cherenkov|filtrate)"
+
+python3 - "$repository_root" <<'PY'
+import hashlib
+import sys
+import tomllib
+from pathlib import Path
+root = Path(sys.argv[1])
+pin = dict(line.split('=', 1) for line in (root / 'pins/WaterUI.lock').read_text().splitlines())
+app = root / 'browser-app'
+framework = tomllib.loads((app / 'Water.toml').read_text())['framework']
+repo = 'https://github.com/water-rs/waterui'
+rev = pin['commit']
+if pin['repository'] != repo + '.git' or pin['source'] != 'git' or len(rev) != 40 or any(c not in '0123456789abcdef' for c in rev):
+    raise SystemExit('Invalid WaterUI source pin')
+if (framework['repository'], framework['channel'], framework['revision']) != (repo, 'dev', rev):
+    raise SystemExit('Water.toml disagrees with the WaterUI source pin')
+if hashlib.sha256((app / 'Water.lock').read_bytes()).hexdigest() != framework['lock_sha256']:
+    raise SystemExit('Water.lock digest mismatch')
+source = f'git+{repo}?branch=main#{rev}'
+packages = tomllib.loads((root / 'Cargo.lock').read_text())['package']
+members = {pkg['name'] for pkg in tomllib.loads((app / 'Water.lock').read_text())['package'] if 'source' not in pkg}
+required = {'waterui', 'waterui-text', 'waterui-icons-lucide', 'cherenkov', 'cherenkov-record', 'cherenkov-gpu', 'filtrate', 'filtrate-core'}
+missing = required.copy()
+for pkg in packages:
+    name = pkg['name']
+    if name in required or name.startswith(('cherenkov', 'filtrate')) or (name.startswith('waterui-') and name in members):
+        if pkg.get('source') != source or (name in pin and pkg['version'] != pin[name]):
+            raise SystemExit(f'{name} does not match the WaterUI pin')
+        missing.discard(name)
+if missing:
+    raise SystemExit(f'Missing WaterUI packages: {sorted(missing)}')
+PY
 
 if LC_ALL=C grep -n '[^ -~	]' "$repository_root/docs/research-and-roadmap.md"; then
     echo "The implementation plan contains non-ASCII text" >&2

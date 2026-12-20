@@ -34,13 +34,16 @@
 
 namespace Monel::Ipc {
 
-inline constexpr uint32_t kProtocolVersion = 2u;
+inline constexpr uint32_t kProtocolVersion = 3u;
 inline constexpr uint32_t kMaxMessageBytes = MsgPack::kMaxMessageBytes;
 inline constexpr uint32_t kMaxUrlBytes = 256u * 1024u;
 inline constexpr uint32_t kMaxHeaders = 1024u;
 inline constexpr uint32_t kMaxHeaderNameBytes = 1024u;
 inline constexpr uint32_t kMaxHeaderValueBytes = 64u * 1024u;
 inline constexpr uint32_t kMaxTitleBytes = 4u * 1024u;
+// Square favicon edge in pixels: 16 points rendered at 2x.
+// FaviconChanged carries exactly kFaviconSide * kFaviconSide * 4 RGBA8 bytes.
+inline constexpr uint32_t kFaviconSide = 32u;
 inline constexpr uint32_t kMaxErrorBytes = 16u * 1024u;
 inline constexpr uint32_t kMaxMethodBytes = 64u;
 inline constexpr uint32_t kMaxSuggestedFilenameBytes = 1024u;
@@ -843,10 +846,11 @@ public:
 
     bool sendReady(std::string_view engineName);
     bool sendNavigationStarted(uint64_t pageId, std::string_view url);
-    bool sendNavigationCommitted(uint64_t pageId, std::string_view url, bool canGoBack, bool canGoForward);
+    bool sendNavigationCommitted(uint64_t pageId, std::string_view url, bool canGoBack, bool canGoForward, bool sameDocument);
     bool sendLoadProgress(uint64_t pageId, float progress);
     bool sendSetVsyncActive(uint64_t pageId, bool active);
     bool sendTitleChanged(uint64_t pageId, std::string_view title);
+    bool sendFaviconChanged(uint64_t pageId, std::span<const uint8_t> rgba);
     bool sendNavigationFinished(uint64_t pageId, std::string_view url);
     bool sendNavigationFailed(uint64_t pageId, std::string_view url, std::string_view error);
     bool sendCursorChanged(uint64_t pageId, CursorKind cursor);

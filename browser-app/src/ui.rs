@@ -4,9 +4,12 @@
 use monel_waterui::SandboxMode;
 use waterui::border::Border as ViewBorder;
 use waterui::component::TitleLabel;
+use waterui::component::button::ButtonStyle;
 use waterui::component::label::LabelDisplayMode;
 use waterui::component::menu::MenuBarView;
+use waterui::component::progress::{Progress, ProgressConfig, ProgressStyle};
 use waterui::component::text_field::SubmitLabel;
+use waterui::graphics::canvas::{Canvas, ImageSource};
 use waterui::layout::scroll::scroll_horizontal;
 use waterui::prelude::*;
 use waterui::theme::color::{
@@ -332,6 +335,7 @@ fn toolbar_trailing_actions(state: &BrowserState) -> impl View + use<> {
             ),
         )
         .label_style(LabelDisplayMode::IconOnly)
+        .style(ButtonStyle::Borderless)
         .width(28.0)
         .height(28.0)
         .a11y_id("monel.nav.menu"),
@@ -370,21 +374,39 @@ fn tab_strip(state: &BrowserState) -> impl View + use<> {
     .border_with(ViewBorder::new(BorderColor, 1.0).edges(EdgeSet::BOTTOM))
 }
 
+/// Native one-line truncation for a tab title: the full title stays in the
+/// model, the backend truncates at the chip's 140pt cap with an ellipsis.
+fn tab_title(title: &Computed<Str>) -> Text {
+    text!("{title}").caption().line_limit(1)
+}
+
+const TAB_ICON_SIDE: f32 = 16.0;
+
+/// The tab's close affordance; the active tab's owns the physical Ctrl+W
+/// shortcut on macOS so it still lands when a page or a field has focus.
+fn tab_close_button(tab_id: u64, foreground: Computed<Color>, active: bool) -> impl View + use<> {
+    let close = button(label("Close Tab").icon(lucide::x().icon_size(11.0)))
+        .borderless()
+        .label_style(LabelDisplayMode::IconOnly);
+    let close = if cfg!(target_os = "macos") && active {
+        close.keyboard_shortcut(Shortcut::new('w').control())
+    } else {
+        close
+    };
+    close
+        .action(move |state: BrowserState| state.close_tab(tab_id))
+        .tint(foreground)
+        .width(22.0)
+        .height(22.0)
+        .a11y_id("monel.tab.close")
+}
+
 fn tab_chip(tab: &BrowserTab, active_tab_id: &Binding<u64>) -> impl View + use<> {
     let tab_id = tab.id;
     let is_active = active_tab_id.equal_to(tab_id);
-    let title = tab.title().map(|raw| {
-        let s = raw.as_str().trim();
-        let mut chars = s.chars();
-        let short: String = chars.by_ref().take(18).collect();
-        if chars.next().is_some() {
-            Str::from(format!("{short}..."))
-        } else {
-            Str::from(short)
-        }
-    });
-    let letter = tab.favicon_letter();
-    let is_loading = tab.is_loading();
+    let title = tab.title();
+    let favicon = tab.favicon();
+    let has_favicon = favicon.is_some();
     let is_crashed = tab.is_crashed();
     let is_pinned = tab.is_pinned.clone();
 
@@ -393,45 +415,61 @@ fn tab_chip(tab: &BrowserTab, active_tab_id: &Binding<u64>) -> impl View + use<>
     let tab_foreground =
         is_active.select(Color::from(SelectionForeground), Color::from(Foreground));
 
-    let badge = zstack((
-        Circle.fill(Accent).size(16.0, 16.0),
-        text!("{letter}")
-            .caption()
-            .foreground(Color::srgb(255, 255, 255)),
-    ))
-    .size(16.0, 16.0)
-    .visible(is_loading.not());
-
-    hstack((
-        lucide::pin()
-            .icon_size(12.0)
-            .foreground(Accent)
-            .visible(is_pinned),
-        badge,
-        loading().size(14.0, 14.0).visible(is_loading),
+    let globe_foreground = tab_foreground.clone();
+    let pin_foreground = tab_foreground.clone();
+    let close_foreground = tab_foreground.clone();
+    // Crash > favicon > globe placeholder: the status keeps a fixed square
+    // footprint so the chip never reshapes when the real icon arrives.
+    let status = when(is_crashed, || {
         lucide::triangle_alert()
             .icon_size(12.0)
             .foreground(ErrorColor)
-            .visible(is_crashed),
-        text!("{title}")
-            .caption()
-            .foreground(tab_foreground)
-            .max_width(140.0),
-        button(label("Close Tab").icon(lucide::x().icon_size(11.0)))
-            .borderless()
-            .label_style(LabelDisplayMode::IconOnly)
-            .action(move |state: BrowserState| state.close_tab(tab_id))
-            .width(18.0)
-            .height(18.0)
-            .a11y_id("monel.tab.close"),
+    })
+    .or(has_favicon, move || {
+        let icon = favicon.clone();
+        Canvas::new(move |cx| {
+            cx.scope(icon, |cx, image: &Option<ImageSource>| {
+                if let Some(image) = image {
+                    cx.image(image.clone(), cx.size().map(Rect::from_size));
+                }
+            });
+        })
+    })
+    .otherwise(move || {
+        lucide::globe()
+            .icon_size(14.0)
+            .foreground(globe_foreground.clone())
+    })
+    .size(TAB_ICON_SIDE, TAB_ICON_SIDE);
+
+    hstack((
+        hstack((
+            when(is_pinned, move || {
+                lucide::pin()
+                    .icon_size(12.0)
+                    .foreground(pin_foreground.clone())
+            })
+            .otherwise(|| ()),
+            status,
+            tab_title(&title)
+                .foreground(tab_foreground.clone())
+                .max_width(140.0),
+        ))
+        .spacing(6.0)
+        .height(26.0)
+        .on_tap(move |state: BrowserState| state.switch_tab(tab_id)),
+        when(is_active.clone(), {
+            let close_foreground = close_foreground.clone();
+            move || tab_close_button(tab_id, close_foreground.clone().computed(), true)
+        })
+        .otherwise(move || tab_close_button(tab_id, close_foreground.clone().computed(), false)),
     ))
-    .spacing(6.0)
-    .padding_horizontal(8.0)
+    .spacing(4.0)
+    .padding_horizontal(6.0)
     .height(26.0)
     .background(tab_background)
     .border_with(ViewBorder::new(BorderColor, 1.0).corner_radius(7.0))
     .selected(is_active)
-    .on_tap(move |state: BrowserState| state.switch_tab(tab_id))
     .context_menu((
         "Duplicate Tab".action(move |state: BrowserState| {
             let _ = state.duplicate_tab(tab_id);
@@ -447,12 +485,17 @@ fn tab_chip(tab: &BrowserTab, active_tab_id: &Binding<u64>) -> impl View + use<>
 }
 
 fn load_progress_strip(state: &BrowserState) -> impl View + use<> {
-    progress(state.active_progress.clone())
-        .label("Page load progress")
-        .linear()
-        .height(2.0)
-        .max_width(f32::INFINITY)
-        .visible(state.active_is_loading.clone())
+    Progress::from(ProgressConfig::new(
+        (),
+        (),
+        state.active_progress.clone().computed(),
+        ProgressStyle::Linear,
+        false,
+    ))
+    .a11y_label("Page load progress")
+    .height(2.0)
+    .max_width(f32::INFINITY)
+    .visible(state.active_is_loading.clone())
 }
 
 fn find_bar(state: &BrowserState) -> impl View + use<> {
@@ -859,4 +902,40 @@ fn settings_sheet(state: &BrowserState) -> Sheet<impl View + use<>> {
         .padding()
     })
     .detents([SheetDetent::Medium, SheetDetent::Large])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::num::NonZeroUsize;
+
+    #[test]
+    fn tab_title_keeps_full_text_and_uses_native_line_limit() {
+        let env = Environment::new();
+        let title = binding(Str::from_static(
+            "A very long English document title that never fits one hundred and forty points",
+        ));
+        let view = tab_title(&title.clone().computed());
+        let config = view.resolve(&env);
+
+        // Signal interpolation wraps the run in bidi isolation marks.
+        let isolated = |s: &str| format!("\u{2068}{s}\u{2069}");
+        assert_eq!(config.line_limit().snapshot(), NonZeroUsize::new(1));
+        assert_eq!(
+            config.content().snapshot().to_plain().as_str(),
+            isolated(
+                "A very long English document title that never fits one hundred and forty points"
+            )
+        );
+
+        // A reactive update swaps in a mixed CJK title verbatim; the resolved
+        // text is the full string, not an 18-character slice.
+        let cjk = "A long tab \u{4E2D}\u{6587}\u{6807}\u{9898}\u{957F}\u{5EA6}\u{8D85}\u{8FC7}\u{5341}\u{516B}\u{4E2A}\u{5B57}\u{7B26} \u{65E5}\u{672C}\u{8A9E}\u{306E}\u{30BF}\u{30A4}\u{30C8}\u{30EB} \u{D55C}\u{AD6D}\u{C5B4}\u{C758}\u{AE34}\u{D14C}\u{C774}\u{D2C0}";
+        title.set(Str::from(cjk));
+        assert_eq!(config.line_limit().snapshot(), NonZeroUsize::new(1));
+        assert_eq!(
+            config.content().snapshot().to_plain().as_str(),
+            isolated(cjk)
+        );
+    }
 }

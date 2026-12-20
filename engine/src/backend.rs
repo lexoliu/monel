@@ -1526,6 +1526,10 @@ impl HostActor {
                     .set_vsync_active(!self.vsync_pages.is_empty());
                 Ok(())
             }
+            EngineToHost::FaviconChanged { page_id, rgba } => {
+                self.handle_engine_favicon(page_id, rgba);
+                Ok(())
+            }
             EngineToHost::FetchRequest {
                 request_id,
                 page_id,
@@ -1661,6 +1665,12 @@ impl HostActor {
         }
     }
 
+    fn handle_engine_favicon(&mut self, page_id: u64, rgba: Vec<u8>) {
+        if page_id == PRIMARY_PAGE_ID {
+            self.sink.set_favicon(monel_ipc::FAVICON_SIDE, rgba);
+        }
+    }
+
     fn handle_engine_ui_event(&mut self, payload: EngineToHost) {
         match payload {
             EngineToHost::NavigationStarted { .. }
@@ -1753,13 +1763,15 @@ impl HostActor {
                 url,
                 can_go_back,
                 can_go_forward,
+                same_document,
             } => {
                 self.current_url.clone_from(&url);
                 self.bind_page_origin_from_url(page_id, &url);
                 self.sink.set_url(url.clone());
                 self.sink.set_secure(url.starts_with("https://"));
                 self.sink.set_navigation_state(can_go_back, can_go_forward);
-                self.sink.emit_event(BackendEvent::Committed { url });
+                self.sink
+                    .emit_event(BackendEvent::Committed { url, same_document });
             }
             EngineToHost::LoadProgress { progress, .. } => self.sink.set_progress(progress),
             EngineToHost::TitleChanged { title, .. } => {

@@ -9,11 +9,12 @@ use crate::draw::{
 use crate::error::ValidationError;
 use crate::layers::{LayerMutation, ScrollRoot, validate_commit_layer_tree_payload};
 use crate::{
-    GPU_SLOT_NAMESPACE_MASK, MAX_CANVAS_2D_BYTES, MAX_CANVAS_2D_DIM, MAX_DRAW_OPS_PER_FRAME,
-    MAX_ERROR_BYTES, MAX_HEADER_NAME_BYTES, MAX_HEADER_VALUE_BYTES, MAX_HEADERS, MAX_KEY_BYTES,
-    MAX_MESSAGE_BYTES, MAX_SCALE, MAX_SHM_LEASE_BYTES, MAX_TEXT_INPUT_BYTES, MAX_TITLE_BYTES,
-    MAX_URL_BYTES, MAX_VIEWPORT_DIM, MAX_WS_DATA_BYTES, MAX_WS_HEADER_BYTES, MAX_WS_PROTOCOLS,
-    MAX_WS_REASON_BYTES, MAX_WS_URL_BYTES, MAX_ZOOM, MIN_ZOOM, PROTOCOL_VERSION, Validate,
+    FAVICON_SIDE, GPU_SLOT_NAMESPACE_MASK, MAX_CANVAS_2D_BYTES, MAX_CANVAS_2D_DIM,
+    MAX_DRAW_OPS_PER_FRAME, MAX_ERROR_BYTES, MAX_HEADER_NAME_BYTES, MAX_HEADER_VALUE_BYTES,
+    MAX_HEADERS, MAX_KEY_BYTES, MAX_MESSAGE_BYTES, MAX_SCALE, MAX_SHM_LEASE_BYTES,
+    MAX_TEXT_INPUT_BYTES, MAX_TITLE_BYTES, MAX_URL_BYTES, MAX_VIEWPORT_DIM, MAX_WS_DATA_BYTES,
+    MAX_WS_HEADER_BYTES, MAX_WS_PROTOCOLS, MAX_WS_REASON_BYTES, MAX_WS_URL_BYTES, MAX_ZOOM,
+    MIN_ZOOM, PROTOCOL_VERSION, Validate,
 };
 
 /// Keyboard modifier bit: Shift.
@@ -1026,6 +1027,8 @@ pub enum EngineToHost {
         can_go_back: bool,
         /// Whether forward history navigation is available.
         can_go_forward: bool,
+        /// Whether this URL change keeps the current document alive.
+        same_document: bool,
     },
     /// Normalized page load progress update in `0.0..=1.0`.
     LoadProgress {
@@ -1047,6 +1050,14 @@ pub enum EngineToHost {
         page_id: u64,
         /// Updated document title.
         title: String,
+    },
+    /// Site favicon rasterized for the main frame.
+    FaviconChanged {
+        /// Source page identifier.
+        page_id: u64,
+        /// Straight-alpha RGBA8 pixels, exactly `FAVICON_SIDE * FAVICON_SIDE * 4` bytes.
+        #[serde(with = "crate::wire_bytes")]
+        rgba: Vec<u8>,
     },
     /// Main-frame load finished.
     NavigationFinished {
@@ -1468,6 +1479,7 @@ impl EngineToHost {
             Self::LoadProgress { .. } => "LoadProgress",
             Self::SetVsyncActive { .. } => "SetVsyncActive",
             Self::TitleChanged { .. } => "TitleChanged",
+            Self::FaviconChanged { .. } => "FaviconChanged",
             Self::NavigationFinished { .. } => "NavigationFinished",
             Self::NavigationFailed { .. } => "NavigationFailed",
             Self::CursorChanged { .. } => "CursorChanged",
@@ -1526,6 +1538,18 @@ impl Validate for EngineToHost {
             | Self::NavigationFailed { .. }
             | Self::CursorChanged { .. }
             | Self::DownloadRequested { .. } => self.validate_navigation_and_ui_message(),
+            Self::FaviconChanged { page_id, rgba } => {
+                check_non_zero_id(*page_id, "page_id")?;
+                let expected = (FAVICON_SIDE * FAVICON_SIDE * 4) as usize;
+                if rgba.len() != expected {
+                    return Err(ValidationError::ByteLengthMismatch {
+                        field: "rgba",
+                        expected,
+                        actual: rgba.len(),
+                    });
+                }
+                Ok(())
+            }
             Self::FetchRequest {
                 request_id,
                 page_id,
