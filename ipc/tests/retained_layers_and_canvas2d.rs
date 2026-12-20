@@ -1360,6 +1360,88 @@ fn seed_scrollable_tree(session: &mut ProtocolSession) {
 }
 
 #[test]
+fn retained_updates_validate_new_roots_before_publishing() {
+    let mut session = active_session_with_page_one();
+    seed_scrollable_tree(&mut session);
+    session
+        .on_engine_message(&commit_layer_tree(
+            2,
+            0,
+            None,
+            vec![LayerMutation::Create {
+                layer_id: 2,
+                parent_id: None,
+                properties: sample_layer_properties(),
+            }],
+        ))
+        .expect("create detached layer");
+    let second = ScrollRoot {
+        layer_id: 2,
+        ..sample_scroll_root()
+    };
+    let with_roots = |roots: Vec<u64>, scroll| {
+        let mut msg = commit_layer_tree(3, 0, Some(scroll), vec![]);
+        let EngineToHost::CommitLayerTree { root_layers, .. } = &mut msg else {
+            unreachable!()
+        };
+        *root_layers = roots;
+        msg
+    };
+    for invalid in [
+        with_roots(vec![2, 2], second),
+        with_roots(vec![2], sample_scroll_root()),
+        with_roots(vec![1], second),
+    ] {
+        assert!(matches!(
+            session.on_engine_message(&invalid),
+            Err(SessionError::Validation(
+                ValidationError::InvalidValue { .. }
+            ))
+        ));
+        assert_eq!(session.page(1).expect("page 1").last_frame_generation, 2);
+    }
+    session
+        .on_engine_message(&with_roots(vec![2], second))
+        .expect("switch roots without mutations");
+}
+
+#[test]
+fn retained_updates_roll_back_a_late_structural_change() {
+    let mut session = active_session_with_page_one();
+    seed_scrollable_tree(&mut session);
+    let updates = || {
+        vec![
+            LayerMutation::UpdateProperties {
+                layer_id: 1,
+                properties: sample_layer_properties(),
+            },
+            LayerMutation::UpdateContent {
+                layer_id: 1,
+                content: LayerContentKind::None,
+            },
+        ]
+    };
+    let mut mixed = updates();
+    mixed.push(LayerMutation::Destroy { layer_id: 1 });
+    assert!(matches!(
+        session.on_engine_message(&commit_layer_tree(2, 0, None, mixed)),
+        Err(SessionError::Validation(
+            ValidationError::InvalidValue { .. }
+        ))
+    ));
+    assert_eq!(session.page_layer_count(1), 1);
+    session
+        .on_engine_message(&commit_layer_tree(
+            2,
+            0,
+            Some(sample_scroll_root()),
+            updates(),
+        ))
+        .expect("original root survives rejected destroy");
+    assert_eq!(session.page(1).expect("page 1").last_frame_generation, 2);
+}
+
+#[test]
 fn commit_layer_tree_wheel_ack_tracks_host_wheel_seq() {
     let mut session = active_session_with_page_one();
     seed_scrollable_tree(&mut session);
