@@ -1,0 +1,29 @@
+# Changelog
+
+All notable changes to this project will be documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
+and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [Unreleased]
+
+## [0.1.0](https://github.com/lexoliu/monel/releases/tag/monel-engine-v0.1.0) - 2026-12-20
+
+### Added
+
+- *(monel-ipc)* [**breaking**] deliver bounded site icons from sandboxed WebCore
+
+### Fixed
+
+- *(monel-waterui)* [**breaking**] keep the site icon across same-document navigation
+
+### Other
+
+- *(monel-ipc)* [**breaking**] scroll retained page tiles ahead of WebCore commits
+- compositor animations, packed draw streaming, and CJK glyph-run cache ([#32](https://github.com/lexoliu/monel/pull/32))
+- Fix E2E stability, IME underline, history, media seek, input focus, and 60fps pacing ([#31](https://github.com/lexoliu/monel/pull/31))
+- retained compositing layer tree and Remote 2D Canvas command stream ([#30](https://github.com/lexoliu/monel/pull/30))
+- Fix video cache eviction stalls, B-frame stuttering, and offload video decode
+- Complete dual-process WaterUI browser, Phase-2 brokers, and rendering/IPC hardening
+- Grant co-located frameworks and DLLs in heel sandbox and format workspace
+- Integrate monel-engine and wire SandboxedWebCoreBackend into monel-browser-app
