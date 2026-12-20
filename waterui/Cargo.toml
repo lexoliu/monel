@@ -19,7 +19,7 @@ thiserror = "2.0"
 tracing = "0.1"
 url = "2.5"
 waterkit-clipboard = { workspace = true }
-waterui = { version = "=0.6.1" }
+waterui = { git = "https://github.com/water-rs/waterui", branch = "main" }
 wgpu = { version = "31.0.1" }
 
 [lints]

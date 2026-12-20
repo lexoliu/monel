@@ -135,7 +135,13 @@ int main()
         return 5;
     if (waterui.find("repository=https://github.com/water-rs/waterui.git") == std::string::npos)
         return 6;
-    if (waterui.find("source=crates.io") == std::string::npos || waterui.find("release=") == std::string::npos)
+    if (waterui.find("source=git") == std::string::npos)
+        return 7;
+    const auto commit = waterui.find("commit=");
+    if (commit == std::string::npos)
+        return 7;
+    const auto start = commit + 7;
+    if (waterui.find_first_not_of("0123456789abcdef", start) != start + 40)
         return 7;
 
     auto session = monel::new_network_session_bridge("");
