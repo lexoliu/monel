@@ -2,13 +2,15 @@
 //! multi-tab lifecycle, crash isolation, and persistent JSON store round-trip.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use monel_browser_app::{
     BrowserState, BrowserStoreData, DownloadStatus, SearchEngine, app_with_options,
     normalize_omnibox_input,
 };
-use monel_waterui::{EngineStatus, LocalSceneBackend, MonelView, SandboxMode};
+use monel_waterui::{EngineStatus, LocalSceneBackend, MonelProxy, MonelView, SandboxMode};
 use tempfile::tempdir;
+use tokio::time::timeout;
 use waterui::prelude::*;
 use waterui::window::WindowState;
 
@@ -274,22 +276,23 @@ fn app_builder_constructs_windows_and_menu_bar() {
     let _app = app_with_options(Environment::new(), store_path, Some("monel://newtab"));
 }
 
-/// Pumps the proxy until `ready` holds or 10s elapse (real `WebCore` page
-/// delivery races the test, so each probe re-pumps on a short sleep).
-fn wait_for_page(proxy: &monel_waterui::MonelProxy, ready: impl Fn() -> bool) {
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-    while std::time::Instant::now() < deadline {
-        proxy.pump_updates();
-        if ready() {
-            return;
+/// Pumps the proxy until `ready` holds or 10s elapse; `wait_and_pump` parks
+/// on the engine update channel, so readiness is driven by delivery itself.
+async fn wait_for_page(proxy: &MonelProxy, ready: impl Fn() -> bool) {
+    timeout(Duration::from_secs(10), async {
+        while !ready() {
+            assert!(
+                proxy.wait_and_pump().await,
+                "engine update channel closed before page was ready"
+            );
         }
-        std::thread::sleep(std::time::Duration::from_millis(25));
-    }
-    panic!("page did not reach the expected state within 10s");
+    })
+    .await
+    .expect("page did not reach the expected state within 10s");
 }
 
-#[test]
-fn browser_state_renders_html_in_real_heel_sandbox_when_webcore_present() {
+#[tokio::test(flavor = "current_thread")]
+async fn browser_state_renders_html_in_real_heel_sandbox_when_webcore_present() {
     if monel_engine::discover_webcore_executable().is_err() {
         return;
     }
@@ -305,7 +308,8 @@ fn browser_state_renders_html_in_real_heel_sandbox_when_webcore_present() {
 
     wait_for_page(&proxy, || {
         proxy.title().snapshot().as_str() == "Monel App Live" && favicon.snapshot().is_some()
-    });
+    })
+    .await;
     assert_eq!(proxy.title().snapshot().as_str(), "Monel App Live");
     assert!(
         favicon.snapshot().is_some(),
@@ -318,7 +322,8 @@ fn browser_state_renders_html_in_real_heel_sandbox_when_webcore_present() {
         proxy.url().snapshot().as_str() == "about:blank"
             && !proxy.is_loading().snapshot()
             && favicon.snapshot().is_none()
-    });
+    })
+    .await;
     assert_eq!(proxy.url().snapshot().as_str(), "about:blank");
     assert!(
         favicon.snapshot().is_none(),
