@@ -4749,17 +4749,41 @@ impl MediaPlayerSession {
         }
         self.ended = false;
         self.clock.play();
+        self.start_audio();
+    }
+
+    /// Opens the output player lazily and starts it at the requested rate.
+    #[allow(clippy::cast_possible_truncation)]
+    fn start_audio(&mut self) {
+        if self.seek_pending {
+            return;
+        }
         self.ensure_audio_player();
         if let Some(player) = &self.audio_player {
-            let _ = player.play();
+            if let Err(err) = player.set_playback_rate(self.clock.playback_rate() as f32) {
+                self.error_message = err.to_string();
+            }
+            if let Err(err) = player.play() {
+                self.error_message = err.to_string();
+            }
         }
     }
 
     /// Pauses playback, freezing the current frame and audio output.
     pub fn pause(&mut self) {
-        self.clock.pause();
-        if let Some(player) = &self.audio_player {
-            let _ = player.pause();
+        // Sample the audio output at the same instant the clock freezes so the
+        // paused anchor is the exact consumed position, never an estimate.
+        let now = Instant::now();
+        if self.clock.is_playing()
+            && let Some(pts) = self.active_audio_position()
+        {
+            self.clock.reanchor_to_audio(pts, now);
+        }
+        self.clock.pause_at(now);
+        if let Some(player) = &self.audio_player
+            && let Err(err) = player.pause()
+        {
+            self.error_message = err.to_string();
         }
     }
 
@@ -4787,9 +4811,18 @@ impl MediaPlayerSession {
         let target = Duration::from_secs_f64(clamped);
 
         self.ended = false;
-        self.seek_pending = true;
+        self.seek_pending = self.video_track_key.is_some();
         self.seek_target = target;
         self.clock.seek(target);
+
+        // Stop and re-anchor live audio output before any video work:
+        // `reset_to` rewinds the player's consumed-position queue to target.
+        if let Some(player) = &self.audio_player
+            && let Err(error) = player.pause().and_then(|()| player.reset_to(target))
+        {
+            self.error_message = error.to_string();
+            return;
+        }
 
         for buffer in self.tracks.values_mut() {
             let _ = buffer.mse.seek_to(target);
@@ -4823,16 +4856,18 @@ impl MediaPlayerSession {
         if let Some(audio_decoder) = &mut self.audio_decoder {
             audio_decoder.reset();
         }
-        if let Some(player) = &self.audio_player {
-            let _ = player.reset_to(target);
-        }
 
         let _ = self.decode_ahead(
             SESSION_MAX_DECODED_BGRA_FRAMES,
             SESSION_MAX_DECODED_BGRA_FRAMES,
         );
         self.pump_audio_ahead();
-        self.apply_seek_frame();
+        if self.seek_pending {
+            self.apply_seek_frame();
+        } else if self.clock.is_playing() {
+            // No video to gate on (audio-only): resume output immediately.
+            self.start_audio();
+        }
     }
 
     /// Updates output audio volume in `[0.0, 1.0]`.
@@ -4880,17 +4915,46 @@ impl MediaPlayerSession {
             self.ensure_initial_frame();
         }
 
-        let now_pts = self.clock.position();
-        if self.clock.is_playing() {
+        self.present_at(self.active_audio_position(), Instant::now())
+    }
+
+    /// The live audio-output PTS, or `None` once the player has fully drained
+    /// at end-of-stream so the wall clock continues from its last anchor for
+    /// trailing silent video.
+    fn active_audio_position(&self) -> Option<Duration> {
+        self.audio_player.as_ref().and_then(|player| {
+            let drained = self.end_of_stream_signaled && player.buffered_duration().is_zero();
+            (!drained).then(|| player.position())
+        })
+    }
+
+    /// Selects the frame due at `now` against the presentation clock and
+    /// snapshots session state. When audio output is live, the clock
+    /// interpolates between `pts` reports and only reanchors once audio jumps
+    /// backwards or drifts beyond the resync threshold, so chunky ~42ms PCM
+    /// batches don't skip every fourth picture.
+    fn present_at(&mut self, audio_pts: Option<Duration>, now: Instant) -> MediaSessionSnapshot {
+        if self.clock.is_playing() && !self.seek_pending {
+            if let Some(pts) = audio_pts {
+                let estimate = self.clock.position_at(now);
+                if estimate > pts
+                    || pts.saturating_sub(estimate) >= AvSyncConfig::default().resync_threshold
+                {
+                    self.clock.reanchor_to_audio(pts, now);
+                }
+            }
+            let now_pts = self.clock.position_at(now);
             let remaining_video_samples = self.remaining_video_samples();
             let pending_video_work = self.video_has_pending_work();
             // Hold popping until the B-frame reorder window is filled (or no
             // further undecoded/in-flight video samples remain / EOS / seek),
             // then pop all due frames keeping only the latest `pts <= now_pts`.
+            // AV1 from WaterKit's rav1d already arrives in display order, so it
+            // never waits on the reorder depth.
             let mut latest_due: Option<DecodedBgraFrame> = None;
             while (self.end_of_stream_signaled
-                || self.seek_pending
                 || (remaining_video_samples == 0 && !pending_video_work)
+                || self.video_codec == Some(Codec::Av1)
                 || self.decoded_frames.len() >= SESSION_BFRAME_REORDER_DEPTH)
                 && self
                     .decoded_frames
@@ -4916,10 +4980,17 @@ impl MediaPlayerSession {
                 self.clock.pause();
                 self.ended = true;
             }
+
+            self.sync_audio_buffering(audio_pts, video_exhausted);
         }
 
         MediaSessionSnapshot {
-            current_time_s: self.clock.position().as_secs_f64(),
+            current_time_s: if self.seek_pending {
+                self.seek_target
+            } else {
+                self.clock.position_at(now)
+            }
+            .as_secs_f64(),
             duration_s: self.computed_duration_s(),
             width: self.video_width,
             height: self.video_height,
@@ -4930,6 +5001,44 @@ impl MediaPlayerSession {
             has_audio: self.audio_track_key.is_some(),
             frame_sequence: self.frame_sequence,
             error_message: self.error_message.clone(),
+        }
+    }
+
+    /// Whether playback is starved for a picture: audio has run ahead of the
+    /// current frame's PTS while no newer image is decoded. Future decoded
+    /// images cover long-duration frames, so only an empty decode queue waits;
+    /// a silent EOS tail and audio-only sessions never hold. Zero remaining
+    /// samples during MSE init or an append gap is not video exhaustion.
+    /// More segments can still arrive, so only signaled EOS drains on clock.
+    fn waiting_for_picture(&self, audio_pts: Duration, video_exhausted: bool) -> bool {
+        if self.video_track_key.is_none() || (self.end_of_stream_signaled && video_exhausted) {
+            return false;
+        }
+        let Some(frame) = &self.current_frame else {
+            return true;
+        };
+        self.decoded_frames.is_empty()
+            && audio_pts.saturating_sub(frame.pts) >= AvSyncConfig::default().resync_threshold
+    }
+
+    /// Pauses audio output while the picture is starved past the resync
+    /// threshold and resumes it as soon as a newer frame is decoded.
+    fn sync_audio_buffering(&mut self, audio_pts: Option<Duration>, video_exhausted: bool) {
+        let Some(pts) = audio_pts else {
+            return;
+        };
+        let waiting = self.waiting_for_picture(pts, video_exhausted);
+        if let Some(player) = self.audio_player.as_ref()
+            && waiting != player.is_paused()
+        {
+            let result = if waiting {
+                player.pause()
+            } else {
+                player.play()
+            };
+            if let Err(err) = result {
+                self.error_message = err.to_string();
+            }
         }
     }
 
@@ -5087,6 +5196,12 @@ impl MediaPlayerSession {
                     }
                 }
             }
+        }
+
+        // AAC track metadata can arrive after playback started; begin output
+        // the moment a decoder exists instead of waiting for the next play().
+        if self.clock.is_playing() && self.audio_decoder.is_some() && !self.audio_output_attempted {
+            self.start_audio();
         }
 
         Ok(())
@@ -5322,12 +5437,16 @@ impl MediaPlayerSession {
             match decoder.decode(packet) {
                 Ok(frames) => {
                     for pcm in frames {
-                        let _ = player.enqueue(pcm);
+                        if let Err(err) = player.enqueue(pcm) {
+                            self.error_message =
+                                format!("WaterKit audio output enqueue failed: {err}");
+                            return;
+                        }
                     }
                 }
                 Err(err) => {
-                    debug!(error = %err, "WaterKit AAC audio packet decode failed");
-                    break;
+                    self.error_message = format!("WaterKit AAC audio packet decode failed: {err}");
+                    return;
                 }
             }
         }
@@ -5340,15 +5459,21 @@ impl MediaPlayerSession {
         self.audio_output_attempted = true;
         match StreamingAudioPlayer::new() {
             Ok(player) => {
+                // A seek armed before the player existed must anchor its
+                // output clock at the target instead of replaying from 0.
+                if !self.seek_target.is_zero()
+                    && let Err(error) = player.reset_to(self.seek_target)
+                {
+                    self.error_message = error.to_string();
+                    return;
+                }
                 self.audio_player = Some(Box::new(player));
                 self.sync_audio_gain();
                 self.pump_audio_ahead();
             }
             Err(err) => {
-                debug!(
-                    error = %err,
-                    "WaterKit audio output unavailable (headless environment); continuing with MediaClock"
-                );
+                self.error_message = format!("WaterKit audio output failed: {err}");
+                self.clock.pause();
             }
         }
     }
@@ -5362,6 +5487,9 @@ impl MediaPlayerSession {
     }
 
     fn ensure_initial_frame(&mut self) {
+        if self.seek_pending {
+            return;
+        }
         if self.current_frame.is_none()
             && let Some(first) = self.decoded_frames.pop_front()
         {
@@ -5371,6 +5499,15 @@ impl MediaPlayerSession {
 
     fn apply_seek_frame(&mut self) {
         if self.decoded_frames.is_empty() {
+            // EOS drained with no buffered or remaining video: resolve the
+            // seek at the target instead of waiting on frames that will
+            // never arrive.
+            if self.end_of_stream_signaled
+                && self.remaining_video_samples() == 0
+                && !self.video_has_pending_work()
+            {
+                self.finish_seek();
+            }
             return;
         }
         let target = self.seek_target;
@@ -5388,12 +5525,28 @@ impl MediaPlayerSession {
             .get(1)
             .is_some_and(|next| next.pts > target)
             || front_pts.is_some_and(|pts| pts >= target)
-            || (self.remaining_video_samples() == 0 && !self.video_has_pending_work());
+            || (self.end_of_stream_signaled
+                && self.remaining_video_samples() == 0
+                && !self.video_has_pending_work());
+        if !reached_target {
+            // The front is still pre-roll content; keep it buffered without
+            // presenting anything until the target frame arrives.
+            return;
+        }
         if let Some(frame) = self.decoded_frames.pop_front() {
             self.set_current_frame(frame);
-            if reached_target {
-                self.seek_pending = false;
-            }
+            self.finish_seek();
+        }
+    }
+
+    /// Resolves an armed seek: clears the pending flag, re-anchors the clock
+    /// at the seek target and resumes audio when playback is live.
+    fn finish_seek(&mut self) {
+        self.seek_pending = false;
+        self.clock
+            .reanchor_to_audio(self.seek_target, Instant::now());
+        if self.clock.is_playing() {
+            self.start_audio();
         }
     }
 
@@ -6075,15 +6228,32 @@ mod tests {
         }
     }
 
-    #[test]
-    fn bframe_out_of_order_pts_reordering_and_bounded_hold() {
+    /// An AV1-init session with the decoder detached and one undecoded sample
+    /// still queued in track 1, so tests can drive `decoded_frames` directly
+    /// while `remaining_video_samples() > 0`.
+    fn session_with_pending_video(codec: Codec) -> MediaPlayerSession {
         let mut session = MediaPlayerSession::with_clock_mode(ClockMode::Manual);
         let init = build_cmaf_av1_init(2, 2, &[0x81, 0x00, 0x0C, 0x00]);
-        let _ = session.append_bytes(1, &init);
-        // Disconnect the live decoder so this unit test drives `decoded_frames`
-        // directly while keeping remaining undecoded samples > 0 in track 1.
+        let out = session.append_bytes(1, &init);
+        assert!(out.ok, "init failed: {}", out.error_message);
         session.video_decoder = None;
-        let dummy_sample = EncodedSample::new(
+        // The AV1 init only seeds a decoder configuration; callers declare the
+        // codec the scenario models so AV1 does not take the display-order
+        // fast path when H264 reordering is under test.
+        session.video_codec = Some(codec);
+        session
+            .tracks
+            .get_mut(&1)
+            .expect("track 1 present")
+            .mse
+            .push_video_sample(pending_video_sample())
+            .expect("pending sample fits");
+        session
+    }
+
+    /// One undecoded video access unit for track 1's MSE queue.
+    fn pending_video_sample() -> EncodedSample {
+        EncodedSample::new(
             waterkit_video::container::TrackId::new(1).expect("non-zero track id"),
             waterkit_video::container::MediaTime::new(
                 0,
@@ -6099,13 +6269,12 @@ mod tests {
             ),
             false,
             vec![0_u8; 4].into(),
-        );
-        let _ = session
-            .tracks
-            .get_mut(&1)
-            .expect("track 1 present")
-            .mse
-            .push_video_sample(dummy_sample);
+        )
+    }
+
+    #[test]
+    fn bframe_out_of_order_pts_reordering_and_bounded_hold() {
+        let mut session = session_with_pending_video(Codec::H264);
 
         // Initial IDR frame displays immediately even with only 1 decoded frame.
         session.insert_decoded_frame(synthetic_bgra_frame(0, 10));
@@ -6150,6 +6319,222 @@ mod tests {
             let frame = session.current_frame.as_ref().expect("presented frame");
             assert_eq!(frame.bgra[0], expected_tag);
         }
+    }
+
+    #[test]
+    fn av1_display_order_does_not_wait_for_reorder_depth() {
+        // Same synthetic fixture, but the init declares AV1: rav1d emits
+        // display-order pictures, so a due frame pops immediately instead of
+        // stalling behind the H264 reorder window.
+        let mut session = session_with_pending_video(Codec::Av1);
+
+        session.insert_decoded_frame(synthetic_bgra_frame(0, 10));
+        let snap0 = session.tick_and_state();
+        assert_eq!(snap0.frame_sequence, 1);
+
+        session.play();
+        session.insert_decoded_frame(synthetic_bgra_frame(133, 40));
+        let _ = session.advance_manual_clock(Duration::from_millis(140));
+        let snap = session.tick_and_state();
+        assert_eq!(
+            snap.frame_sequence, 2,
+            "AV1 presents the due frame without filling the reorder window"
+        );
+        assert_eq!(
+            session
+                .current_frame
+                .as_ref()
+                .expect("presented frame")
+                .bgra[0],
+            40
+        );
+    }
+
+    #[test]
+    fn present_at_reanchors_to_audio_and_selects_due_frame() {
+        let mut session = MediaPlayerSession::with_clock_mode(ClockMode::Manual);
+        for (pts_ms, tag) in [(0_u64, 10_u8), (33, 20), (66, 30), (99, 40)] {
+            session.insert_decoded_frame(synthetic_bgra_frame(pts_ms, tag));
+        }
+        session.play();
+        // ~4s of wall passed while the first PCM batch was still decoding.
+        let _ = session.advance_manual_clock(Duration::from_secs(4));
+        let now = Instant::now();
+
+        // Audio reporting position 0 rewinds the runaway clock instead of
+        // skipping four seconds of pictures.
+        let snap = session.present_at(Some(Duration::ZERO), now);
+        assert_eq!(snap.current_time_s, 0.0);
+        assert_eq!(
+            session
+                .current_frame
+                .as_ref()
+                .expect("presented frame")
+                .bgra[0],
+            10
+        );
+
+        // A 70ms audio report selects the 66ms picture and reports .070.
+        let snap = session.present_at(Some(Duration::from_millis(70)), now);
+        assert_eq!(
+            session
+                .current_frame
+                .as_ref()
+                .expect("presented frame")
+                .bgra[0],
+            30
+        );
+        assert!((snap.current_time_s - 0.07).abs() < 1e-9);
+
+        // A paused clock never reanchors: its position freezes exactly.
+        session.clock.pause();
+        let paused_pts = session.clock.position();
+        let snap = session.present_at(Some(Duration::from_millis(800)), now);
+        assert_eq!(snap.current_time_s, paused_pts.as_secs_f64());
+
+        // Playing again with no audio report keeps interpolating on the wall
+        // clock and advances past the paused anchor.
+        session.clock.play();
+        let _ = session.advance_manual_clock(Duration::from_millis(200));
+        let snap = session.present_at(None, now);
+        assert!(snap.current_time_s > paused_pts.as_secs_f64());
+    }
+
+    #[test]
+    fn present_at_interpolates_under_chunky_audio_reports() {
+        // WaterKit reports consumed audio position in ~42-43ms chunks; inside a
+        // batch the clock interpolates rather than snapping ahead to 43ms.
+        let mut session = MediaPlayerSession::with_clock_mode(ClockMode::Manual);
+        session.play();
+        let reported = Duration::from_millis(43);
+        let now = Instant::now();
+
+        // Ticks land at +10, +34, +60 and +400ms on a single 43ms report:
+        // interpolation inside the batch, then a pinned position once the
+        // report is stale.
+        for (advance_ms, expected_ms) in [(10_u64, 10_u64), (24, 34), (26, 43), (340, 43)] {
+            let _ = session.advance_manual_clock(Duration::from_millis(advance_ms));
+            let snap = session.present_at(Some(reported), now);
+            assert_eq!(
+                snap.current_time_s,
+                Duration::from_millis(expected_ms).as_secs_f64(),
+                "advanced +{advance_ms}ms"
+            );
+        }
+    }
+
+    #[test]
+    fn seek_preroll_is_not_presented() {
+        let mut session = session_with_pending_video(Codec::Av1);
+        session.insert_decoded_frame(synthetic_bgra_frame(0, 10));
+        let snap0 = session.tick_and_state();
+        assert_eq!(snap0.frame_sequence, 1);
+        session.play();
+
+        // Seeking to 12s while only a 10s frame is buffered keeps the
+        // pre-roll picture up but unpresented: the snapshot reports the
+        // pending target, not a stale timestamp.
+        session.set_duration(60.0);
+        session.seek(12.0);
+        assert!(session.seek_pending);
+        assert_eq!(session.seek_target, Duration::from_secs(12));
+        // Leave one undecoded sample queued so the seek still has future
+        // video to wait on instead of settling for the pre-roll frame.
+        session
+            .tracks
+            .get_mut(&1)
+            .expect("track 1 present")
+            .mse
+            .push_video_sample(pending_video_sample())
+            .expect("pending sample fits");
+        session.insert_decoded_frame(synthetic_bgra_frame(10_000, 20));
+        session.apply_seek_frame();
+        assert_eq!(session.frame_sequence, 1, "pre-roll frame must not present");
+        assert_eq!(
+            session.current_frame.as_ref().expect("current frame").bgra[0],
+            10
+        );
+        assert!(session.seek_pending);
+        let snap = session.present_at(None, Instant::now());
+        assert_eq!(snap.current_time_s, 12.0);
+
+        // A partial MSE buffer can hold zero readable samples mid-gap while
+        // more segments are still coming: without signaled EOS the seek must
+        // not settle for pre-roll just because nothing is left to decode.
+        let _ = session
+            .tracks
+            .get_mut(&1)
+            .expect("track 1 present")
+            .mse
+            .next_video_sample();
+        assert_eq!(
+            session
+                .tracks
+                .get(&1)
+                .expect("track 1 present")
+                .mse
+                .remaining_video_samples(),
+            0
+        );
+        session.apply_seek_frame();
+        assert_eq!(session.frame_sequence, 1, "MSE gap still holds pre-roll");
+        assert!(session.seek_pending);
+
+        // Once frames straddling the target arrive, the seek resolves on the
+        // last frame at-or-before 12s and playback continues.
+        session.insert_decoded_frame(synthetic_bgra_frame(11_966, 30));
+        session.insert_decoded_frame(synthetic_bgra_frame(12_000, 40));
+        session.insert_decoded_frame(synthetic_bgra_frame(12_033, 50));
+        session.apply_seek_frame();
+        let frame = session.current_frame.as_ref().expect("presented frame");
+        assert_eq!(frame.pts, Duration::from_secs(12));
+        assert_eq!(frame.bgra[0], 40);
+        assert!(!session.seek_pending);
+        assert!(session.clock.is_playing());
+
+        // A seek issued while paused resolves without restarting output.
+        session.pause();
+        session.seek(12.0);
+        assert!(session.seek_pending);
+        assert_eq!(session.seek_target, Duration::from_secs(12));
+        session.insert_decoded_frame(synthetic_bgra_frame(12_000, 60));
+        session.apply_seek_frame();
+        assert!(!session.seek_pending);
+        assert!(!session.clock.is_playing(), "paused seek stays paused");
+    }
+
+    #[test]
+    fn audio_buffering_waits_only_while_starved_for_a_picture() {
+        let mut session = session_with_pending_video(Codec::Av1);
+        let audio_pts = Duration::from_millis(33);
+        // No picture yet: hold audio for a picture. MSE track metadata can
+        // precede the first video segment, so this is not exhaustion.
+        assert!(
+            session.waiting_for_picture(audio_pts, true),
+            "MSE metadata can precede the first video segment"
+        );
+
+        session.set_current_frame(synthetic_bgra_frame(0, 10));
+        // 33ms behind the picture stays under the resync threshold.
+        assert!(!session.waiting_for_picture(audio_pts, false));
+        // 100ms behind an exhausted decode queue exceeds the 50ms threshold.
+        assert!(session.waiting_for_picture(Duration::from_millis(100), false));
+
+        // A newer frame already decoded means the picture is not starved.
+        session.insert_decoded_frame(synthetic_bgra_frame(200, 20));
+        assert!(!session.waiting_for_picture(Duration::from_millis(100), false));
+        let _ = session.decoded_frames.pop_front();
+
+        // An MSE append gap with no buffered samples is not EOS. The session
+        // keeps holding for the next picture instead of draining on clock.
+        assert!(session.waiting_for_picture(Duration::from_millis(100), true));
+        // Video truly exhausted at signaled EOS drains on the clock.
+        session.end_of_stream_signaled = true;
+        assert!(!session.waiting_for_picture(Duration::from_millis(100), true));
+
+        // Audio-only sessions have no picture to wait on.
+        let audio_only = MediaPlayerSession::with_clock_mode(ClockMode::Manual);
+        assert!(!audio_only.waiting_for_picture(Duration::from_secs(30), false));
     }
 
     #[allow(

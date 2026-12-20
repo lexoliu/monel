@@ -1202,6 +1202,17 @@ impl HostActor {
                         }
                     }
                 }
+                // Present due frames before a burst of response chunks can starve the media queue.
+                media_event = self.media_event_rx.recv() => {
+                    if let Some(event) = media_event
+                        && let Err(reason) = self.handle_media_broker_event(live, event).await
+                    {
+                        return LoopAction::Failed {
+                            reason,
+                            kill_child: true,
+                        };
+                    }
+                }
                 fetch_msg = live.fetch_reply_rx.recv() => {
                     if let Some(msg) = fetch_msg
                         && let Err(reason) = self.forward_fetch_reply(live, msg).await
@@ -1225,16 +1236,6 @@ impl HostActor {
                 ws_msg = live.ws_reply_rx.recv() => {
                     if let Some(msg) = ws_msg
                         && let Err(reason) = live.send(msg).await
-                    {
-                        return LoopAction::Failed {
-                            reason,
-                            kill_child: true,
-                        };
-                    }
-                }
-                media_event = self.media_event_rx.recv() => {
-                    if let Some(event) = media_event
-                        && let Err(reason) = self.handle_media_broker_event(live, event).await
                     {
                         return LoopAction::Failed {
                             reason,
