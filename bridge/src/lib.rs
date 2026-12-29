@@ -208,14 +208,14 @@ mod ffi {
         space: ColorSpace,
     }
 
-    /// One point in WebCore logical coordinates.
+    /// One point in `WebCore` logical coordinates.
     #[derive(Debug, Clone, Copy)]
     struct Point {
         x: f64,
         y: f64,
     }
 
-    /// One rectangle in WebCore logical coordinates.
+    /// One rectangle in `WebCore` logical coordinates.
     #[derive(Debug, Clone, Copy)]
     struct Rect {
         x: f64,
@@ -233,14 +233,14 @@ mod ffi {
         bottom_left: f64,
     }
 
-    /// Axis-aligned rounded rectangle in WebCore logical coordinates.
+    /// Axis-aligned rounded rectangle in `WebCore` logical coordinates.
     #[derive(Debug, Clone, Copy)]
     struct RoundedRect {
         rect: Rect,
         radii: RoundedRectRadii,
     }
 
-    /// WebCore affine transform components.
+    /// `WebCore` affine transform components.
     #[derive(Debug, Clone, Copy)]
     struct Transform {
         a: f64,
