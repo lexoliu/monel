@@ -11736,7 +11736,7 @@ fn estimate_retained_subtree_device_bbox(
 #[allow(clippy::too_many_arguments)]
 fn push_retained_quad_op(
     steps: &mut Vec<RetainedDrawStep>,
-    source: RetainedBlitSource,
+    source: impl Into<RetainedInput>,
     pipeline: RetainedBlitPipeline,
     opaque_src: f32,
     tex_width: u32,
@@ -11800,7 +11800,7 @@ fn push_retained_quad_op(
     let (clip_rect, clip_radii, clip_rect2, clip_radii2) =
         shader_params_for_rounded_clips(active_rounded_clips, quad_bbox);
     steps.push(RetainedDrawStep::Quad(RetainedBlitOp {
-        source,
+        source: source.into(),
         pipeline,
         opaque_src,
         tex_width,
@@ -12054,12 +12054,6 @@ fn retained_layer_props_direct_eligible(props: &RetainedLayerProps) -> Result<()
     {
         return Err("blend_mode");
     }
-    if props
-        .backdrop_blur_sigma
-        .is_some_and(|sigma| sigma.is_finite() && sigma > 0.0)
-    {
-        return Err("backdrop_blur_sigma");
-    }
     Ok(())
 }
 
@@ -12179,9 +12173,54 @@ fn collect_retained_direct_blit_node(
         None
     };
 
-    // Only reject blend / backdrop_blur after visibility culling so offscreen
+    // Only reject blend after visibility culling so offscreen
     // clipped layers do not force a fullscreen Cherenkov fallback.
     retained_layer_props_direct_eligible(props)?;
+
+    if let Some(sigma) = props
+        .backdrop_blur_sigma
+        .filter(|s| s.is_finite() && *s > 0.0)
+    {
+        let visible = transformed_rect_device_bbox(local_bounds, layer_to_device)
+            .intersect(node_clip)
+            .intersect(target_rect);
+        if visible.width() > 0.0 && visible.height() > 0.0 {
+            let sigma = sigma * scale;
+            // The horizontal kernel reads directly from the target. Only the
+            // vertical pass needs extra rows of horizontal results.
+            let halo = f64::from((sigma * 2.5).ceil());
+            let region = visible.inflate(0.0, halo).expand().intersect(target_rect);
+            let size = RenderSize {
+                width: NonZeroU32::new(region.width() as u32).ok_or("empty backdrop width")?,
+                height: NonZeroU32::new(region.height() as u32).ok_or("empty backdrop height")?,
+            };
+            let source_kind = source_kind_for_preserved(target_format, output_space);
+            let (pipeline, opaque_src) =
+                select_retained_blit_pipeline(target_format, output_space, source_kind)
+                    .ok_or("backdrop format")?;
+            push_retained_quad_op(
+                steps,
+                RetainedInput::Backdrop {
+                    origin: [region.x0 as u32, region.y0 as u32],
+                    size,
+                    sigma,
+                    source_kind,
+                },
+                pipeline,
+                opaque_src,
+                size.width.get(),
+                size.height.get(),
+                local_bounds,
+                layer_to_device,
+                Affine::translate((region.x0, region.y0)),
+                node_clip,
+                push_device_rounded_clip(active_rounded_clips, local_rc)?,
+                target_rect,
+                target_size,
+                parent_alpha * opacity,
+            )?;
+        }
+    }
 
     let blur_sigma_dev = props
         .blur_sigma
@@ -14795,7 +14834,8 @@ struct GaussianBlurParameters {
     sigma: f32,
     radius: u32,
     edge_mode: u32,
-    _padding: [u32; 3],
+    _padding: u32,
+    origin: [u32; 2],
 }
 
 #[derive(Clone, Copy)]
@@ -14808,6 +14848,7 @@ struct GaussianBlurSpec {
 struct GaussianBlur {
     bind_group_layout: wgpu::BindGroupLayout,
     pipeline: wgpu::ComputePipeline,
+    backdrop_pipeline: wgpu::ComputePipeline,
 }
 
 impl GaussianBlur {
@@ -14839,10 +14880,56 @@ impl GaussianBlur {
             compilation_options: wgpu::PipelineCompilationOptions::default(),
             cache: None,
         });
+        let backdrop_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("Monel retained backdrop blur"),
+            layout: None,
+            module: &shader,
+            entry_point: Some("backdrop"),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            cache: None,
+        });
         Self {
             bind_group_layout,
             pipeline,
+            backdrop_pipeline,
         }
+    }
+
+    fn backdrop(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        target: &wgpu::Texture,
+        origin: [u32; 2],
+        size: RenderSize,
+        sigma: f32,
+    ) -> wgpu::Texture {
+        let mut input = target.clone();
+        for (direction, offset) in [([1, 0], origin), ([0, 1], [0, 0])] {
+            let destination = storage_texture(
+                device,
+                size,
+                "Monel backdrop",
+                wgpu::TextureFormat::Rgba16Float,
+            );
+            self.dispatch(
+                device,
+                queue,
+                &input,
+                &destination,
+                size,
+                GaussianBlurParameters {
+                    direction,
+                    sigma,
+                    radius: (sigma * 2.5).ceil().to_u32().expect("finite blur radius"),
+                    edge_mode: 1,
+                    _padding: 0,
+                    origin: offset,
+                },
+            );
+            input = destination;
+        }
+        input
     }
 
     fn blur(
@@ -14886,7 +14973,8 @@ impl GaussianBlur {
                         .to_u32()
                         .expect("Cherenkov horizontal Gaussian radius exceeds wgpu limits"),
                     edge_mode: u32::from(edge_mode),
-                    _padding: [0; 3],
+                    _padding: 0,
+                    origin: [0; 2],
                 },
             );
             destination
@@ -14910,7 +14998,8 @@ impl GaussianBlur {
                     .to_u32()
                     .expect("Cherenkov vertical Gaussian radius exceeds wgpu limits"),
                 edge_mode: u32::from(edge_mode),
-                _padding: [0; 3],
+                _padding: 0,
+                origin: [0; 2],
             },
         );
         destination
@@ -14932,16 +15021,24 @@ impl GaussianBlur {
         });
         let source_view = source.create_view(&wgpu::TextureViewDescriptor::default());
         let destination_view = destination.create_view(&wgpu::TextureViewDescriptor::default());
+        let backdrop_layout;
+        let (pipeline, layout, output) = if destination.format() == wgpu::TextureFormat::Rgba16Float
+        {
+            backdrop_layout = self.backdrop_pipeline.get_bind_group_layout(0);
+            (&self.backdrop_pipeline, &backdrop_layout, 3)
+        } else {
+            (&self.pipeline, &self.bind_group_layout, 1)
+        };
         let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("Monel Gaussian blur bind group"),
-            layout: &self.bind_group_layout,
+            layout,
             entries: &[
                 wgpu::BindGroupEntry {
                     binding: 0,
                     resource: wgpu::BindingResource::TextureView(&source_view),
                 },
                 wgpu::BindGroupEntry {
-                    binding: 1,
+                    binding: output,
                     resource: wgpu::BindingResource::TextureView(&destination_view),
                 },
                 wgpu::BindGroupEntry {
@@ -14958,7 +15055,7 @@ impl GaussianBlur {
                 label: Some("Monel Gaussian blur pass"),
                 timestamp_writes: None,
             });
-            pass.set_pipeline(&self.pipeline);
+            pass.set_pipeline(pipeline);
             pass.set_bind_group(0, &bind_group, &[]);
             pass.dispatch_workgroups(
                 size.width.get().div_ceil(Self::WORKGROUP_SIZE),
@@ -15603,6 +15700,15 @@ impl ParameterizedUnaryFilter {
 }
 
 fn rgba_storage_texture(device: &wgpu::Device, size: RenderSize, label: &str) -> wgpu::Texture {
+    storage_texture(device, size, label, wgpu::TextureFormat::Rgba8Unorm)
+}
+
+fn storage_texture(
+    device: &wgpu::Device,
+    size: RenderSize,
+    label: &str,
+    format: wgpu::TextureFormat,
+) -> wgpu::Texture {
     device.create_texture(&wgpu::TextureDescriptor {
         label: Some(label),
         size: wgpu::Extent3d {
@@ -15613,7 +15719,7 @@ fn rgba_storage_texture(device: &wgpu::Device, size: RenderSize, label: &str) ->
         mip_level_count: 1,
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
-        format: wgpu::TextureFormat::Rgba8Unorm,
+        format,
         usage: wgpu::TextureUsages::TEXTURE_BINDING
             | wgpu::TextureUsages::STORAGE_BINDING
             | wgpu::TextureUsages::COPY_SRC,
@@ -16222,8 +16328,25 @@ enum RetainedBlitSource {
     SolidBlack,
 }
 
-struct RetainedBlitOp {
-    source: RetainedBlitSource,
+#[derive(Clone, Copy)]
+enum RetainedInput {
+    Image(RetainedBlitSource),
+    Backdrop {
+        origin: [u32; 2],
+        size: RenderSize,
+        sigma: f32,
+        source_kind: u32,
+    },
+}
+
+impl From<RetainedBlitSource> for RetainedInput {
+    fn from(source: RetainedBlitSource) -> Self {
+        Self::Image(source)
+    }
+}
+
+struct RetainedBlitOp<S = RetainedBlitSource> {
+    source: S,
     pipeline: RetainedBlitPipeline,
     opaque_src: f32,
     tex_width: u32,
@@ -16239,7 +16362,7 @@ struct RetainedBlitOp {
 }
 
 enum RetainedDrawStep {
-    Quad(RetainedBlitOp),
+    Quad(RetainedBlitOp<RetainedInput>),
     Group {
         scratch_size: RenderSize,
         scratch_wgpu_format: wgpu::TextureFormat,
@@ -17017,13 +17140,52 @@ impl ExternalImageBlitter {
         clear_color: wgpu::Color,
         scratch_cursor: &mut usize,
     ) {
+        let mut load = wgpu::LoadOp::Clear(clear_color);
         let mut flat_ops = Vec::with_capacity(steps.len());
         let mut ephemeral_blits: Vec<CachedImageBlit> = Vec::new();
         for step in steps {
             match step {
                 RetainedDrawStep::Quad(op) => {
+                    let source = match op.source {
+                        RetainedInput::Image(source) => source,
+                        RetainedInput::Backdrop {
+                            origin,
+                            size,
+                            sigma,
+                            source_kind,
+                        } => {
+                            // End the render pass before sampling its target. Later
+                            // layers must see the filtered pixels in paint order.
+                            self.render_retained_draws(
+                                device,
+                                queue,
+                                retained_layers,
+                                cached_images,
+                                &ephemeral_blits,
+                                &flat_ops,
+                                target,
+                                target_size,
+                                load,
+                            );
+                            load = wgpu::LoadOp::Load;
+                            flat_ops.clear();
+                            ephemeral_blits.clear();
+                            let blurred =
+                                gaussian_blur.backdrop(device, queue, target, origin, size, sigma);
+                            let index = ephemeral_blits.len();
+                            ephemeral_blits.push(self.create_blit_resource_for_texture(
+                                device,
+                                blurred,
+                                source_kind,
+                            ));
+                            RetainedBlitSource::Ephemeral {
+                                index,
+                                nearest: true,
+                            }
+                        }
+                    };
                     flat_ops.push(RetainedBlitOp {
-                        source: op.source,
+                        source,
                         pipeline: op.pipeline,
                         opaque_src: op.opaque_src,
                         tex_width: op.tex_width,
@@ -17130,7 +17292,7 @@ impl ExternalImageBlitter {
             &flat_ops,
             target,
             target_size,
-            clear_color,
+            load,
         );
     }
 
@@ -17145,7 +17307,7 @@ impl ExternalImageBlitter {
         items: &[RetainedBlitOp],
         target: &wgpu::Texture,
         target_size: RenderSize,
-        clear_color: wgpu::Color,
+        load: wgpu::LoadOp<wgpu::Color>,
     ) {
         let draws = self.build_retained_draw_batches(items, target_size);
         let total_vertices = self.vertices_scratch.len();
@@ -17171,7 +17333,7 @@ impl ExternalImageBlitter {
                     depth_slice: None,
                     resolve_target: None,
                     ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(clear_color),
+                        load,
                         store: wgpu::StoreOp::Store,
                     },
                 })],
@@ -25741,7 +25903,7 @@ mod tests {
             direct_before_blur + 1
         );
 
-        // Backdrop blur still falls back cleanly to Cherenkov Surface<Gpu>.
+        // Backdrop sampling also stays on the direct path for linear P3.
         runtime
             .apply_retained_layer_commit(&RetainedLayerCommit {
                 viewport_width: 160,
@@ -25767,10 +25929,10 @@ mod tests {
                 ColorSpace::LinearDisplayP3,
                 1.0,
             )
-            .expect("render backdrop_blur_sigma fallback");
+            .expect("render backdrop_blur_sigma direct");
         assert_eq!(
             runtime.retained_direct_blit_count_for_test(),
-            direct_before_backdrop
+            direct_before_backdrop + 1
         );
     }
 
@@ -26568,6 +26730,96 @@ mod tests {
         runtime.set_force_cherenkov_retained_for_test(false);
         runtime.clear_retained_layers();
         runtime.destroy_canvas_2d(canvas_id);
+    }
+
+    #[test]
+    fn retained_backdrop_samples_prior_layers_only_inside_the_clip() {
+        use super::{RetainedLayerCommit, RetainedLayerOp, RetainedLayerProps};
+        let runtime = RenderRuntime::new().expect("GPU");
+        let mut mutations = Vec::new();
+        for (id, bounds, color) in [
+            (
+                1,
+                Rect::new(0., 0., 64., 32.),
+                Rgba8 {
+                    red: 255,
+                    green: 0,
+                    blue: 0,
+                    alpha: 255,
+                },
+            ),
+            (
+                2,
+                Rect::new(32., 0., 64., 32.),
+                Rgba8 {
+                    red: 0,
+                    green: 0,
+                    blue: 255,
+                    alpha: 255,
+                },
+            ),
+            (
+                4,
+                Rect::new(30., 16., 34., 20.),
+                Rgba8 {
+                    red: 0,
+                    green: 255,
+                    blue: 0,
+                    alpha: 255,
+                },
+            ),
+        ] {
+            mutations.extend(make_solid_picture_ops(
+                id,
+                None,
+                RetainedLayerProps {
+                    bounds,
+                    ..Default::default()
+                },
+                [64, 32],
+                color,
+            ));
+        }
+        mutations.push(RetainedLayerOp::Create {
+            layer_id: 3,
+            parent_id: None,
+            properties: RetainedLayerProps {
+                bounds: Rect::new(32., 8., 52., 24.),
+                backdrop_blur_sigma: Some(4.0),
+                ..Default::default()
+            },
+        });
+        runtime
+            .apply_retained_layer_commit(&RetainedLayerCommit {
+                viewport_width: 64,
+                viewport_height: 32,
+                scale: 1.0,
+                root_layers: vec![1, 2, 3, 4],
+                mutations,
+            })
+            .expect("scene");
+        let target = PageTexture::new(
+            runtime.device(),
+            RenderSize {
+                width: NonZeroU32::new(64).unwrap(),
+                height: NonZeroU32::new(32).unwrap(),
+            },
+            None,
+        );
+        runtime
+            .render_retained_layers(&target, PixelFormat::Rgba8, ColorSpace::Srgb, 1.0)
+            .expect("render");
+        let pixels = readback_rgba8(runtime.device(), runtime.queue(), &target);
+        let pixel = |x: usize, y: usize| &pixels[(64 * y + x) * 4..(64 * y + x + 1) * 4];
+        let edge = pixel(32, 12);
+        assert!(
+            edge[0] > 80 && edge[2] > 100 && edge[1] == 0,
+            "background mix: {edge:?}"
+        );
+        assert_eq!(pixel(31, 12), [255, 0, 0, 255]);
+        assert_eq!(pixel(32, 7), [0, 0, 255, 255]);
+        assert_eq!(pixel(32, 16), [0, 255, 0, 255]);
+        assert_eq!(runtime.retained_direct_blit_count_for_test(), 1);
     }
 
     #[test]
