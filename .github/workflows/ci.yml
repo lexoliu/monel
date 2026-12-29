@@ -48,6 +48,11 @@ jobs:
 
   rust:
     name: Rust workspace (${{ matrix.os }})
+    # The binary audit reads undefined symbols with nm. Neither it nor
+    # the tests consume debug line tables. Keep debug assertions enabled.
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
     needs: scope
     # No job-level gate: the check names are required, so each matrix leg
     # must report; the steps gate on a non-empty scope instead.
