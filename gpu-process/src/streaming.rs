@@ -943,7 +943,8 @@ impl MseSourceBuffer {
     /// Returns the presentation timestamp of the selected keyframe when buffered
     /// video covers `target`, or `None` when no buffered video samples exist.
     pub fn seek_to(&mut self, target: Duration) -> Option<Duration> {
-        self.abort();
+        // Seeking moves the playback cursors. Only an explicit SourceBuffer
+        // abort can discard a fragment split across append calls.
         self.playback_position_hint = target;
 
         let audio_index = self
