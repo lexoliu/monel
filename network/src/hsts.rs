@@ -147,9 +147,16 @@ impl HstsService {
     /// Creates an actor backed by `storage_directory`, or an ephemeral actor
     /// when no directory was supplied.
     pub fn new(runtime: &Handle, storage_directory: Option<PathBuf>) -> Self {
-        let (sender, receiver) = mpsc::channel(COMMAND_CAPACITY);
-        let _owner = runtime.spawn(run_owner(receiver, storage_directory));
-        Self { commands: sender }
+        Self::spawn(runtime, storage_directory).0
+    }
+
+    fn spawn(
+        runtime: &Handle,
+        storage_directory: Option<PathBuf>,
+    ) -> (Self, tokio::task::JoinHandle<()>) {
+        let (commands, receiver) = mpsc::channel(COMMAND_CAPACITY);
+        let owner = runtime.spawn(run_owner(receiver, storage_directory));
+        (Self { commands }, owner)
     }
 
     /// Returns an HTTPS target before transport starts when policy requires it.
@@ -616,57 +623,54 @@ mod tests {
     async fn observed_policy_is_persistent_and_removable() {
         let directory = tempdir().expect("temporary directory");
         let policy = HstsRequestPolicy::new(true, true);
-        let service = HstsService::new(
-            &tokio::runtime::Handle::current(),
-            Some(directory.path().to_path_buf()),
-        );
+        let start = || {
+            HstsService::spawn(
+                &tokio::runtime::Handle::current(),
+                Some(directory.path().to_path_buf()),
+            )
+        };
+        let (mut service, mut owner) = start();
         let uri = "https://webkit.org/".parse::<Uri>().expect("URI");
-        let mut headers = HeaderMap::new();
-        headers.insert(
-            hyper::header::STRICT_TRANSPORT_SECURITY,
-            "max-age=60; includeSubDomains".parse().expect("header"),
-        );
-        service
-            .observe_secure_response(&uri, &headers, policy)
-            .await
-            .expect("store policy");
         let child = "http://bugs.webkit.org/".parse::<Uri>().expect("URI");
-        assert!(
+        for (header, upgrade) in [
+            ("max-age=60; includeSubDomains", true),
+            ("max-age=0", false),
+        ] {
+            let mut headers = HeaderMap::new();
+            headers.insert(
+                hyper::header::STRICT_TRANSPORT_SECURITY,
+                header.parse().expect("header"),
+            );
             service
-                .upgraded_uri(&child, policy)
+                .observe_secure_response(&uri, &headers, policy)
                 .await
-                .expect("lookup")
-                .is_some()
-        );
+                .expect("observe policy");
+            assert_eq!(
+                service
+                    .upgraded_uri(&child, policy)
+                    .await
+                    .expect("lookup")
+                    .is_some(),
+                upgrade
+            );
 
-        headers.insert(
-            hyper::header::STRICT_TRANSPORT_SECURITY,
-            "max-age=0".parse().expect("header"),
-        );
-        service
-            .observe_secure_response(&uri, &headers, policy)
-            .await
-            .expect("remove policy");
-        assert!(
-            service
-                .upgraded_uri(&child, policy)
+            // Observation only acknowledges the in-memory change. Closing
+            // the command channel lets the owner finish its pending write.
+            drop(service);
+            tokio::time::timeout(Duration::from_secs(1), owner)
                 .await
-                .expect("lookup")
-                .is_none()
-        );
-
-        tokio::time::sleep(Duration::from_millis(10)).await;
-        let restarted = HstsService::new(
-            &tokio::runtime::Handle::current(),
-            Some(directory.path().to_path_buf()),
-        );
-        assert!(
-            restarted
-                .upgraded_uri(&child, policy)
-                .await
-                .expect("lookup")
-                .is_none()
-        );
+                .expect("HSTS owner did not finish flushing")
+                .expect("HSTS owner panicked");
+            (service, owner) = start();
+            assert_eq!(
+                service
+                    .upgraded_uri(&child, policy)
+                    .await
+                    .expect("restart lookup")
+                    .is_some(),
+                upgrade
+            );
+        }
     }
 
     #[tokio::test]
