@@ -1019,6 +1019,37 @@ fn assert_expected_bgra_frame(bgra: &[u8], frame_index: usize) {
 }
 
 #[test]
+fn seek_preserves_partial_cmaf_fragment() {
+    let mut session = MediaPlayerSession::with_clock_mode(ClockMode::Manual);
+    session.set_duration(0.2);
+    // Two complete frames and all but the last byte of the third fragment.
+    let (prefix, suffix) = AV1_CMAF_6_FRAMES.split_at(1298 - 1);
+    let first = session.append_bytes(1, prefix);
+    assert!(first.ok, "{}", first.error_message);
+    let initial = session.tick_and_state();
+
+    // Frame 3 starts at 100 ms and has not arrived yet.
+    session.seek(0.101);
+    assert_eq!(
+        session.tick_and_state().frame_sequence,
+        initial.frame_sequence
+    );
+    let rest = session.append_bytes(1, suffix);
+    assert!(rest.ok, "{}", rest.error_message);
+    let sought = session.tick_and_state();
+    assert!(sought.frame_sequence > initial.frame_sequence);
+    let mut bgra = vec![0; 64 * 64 * 4];
+    assert!(session.copy_current_frame_bgra(&mut bgra).copied);
+    assert_expected_bgra_frame(&bgra, 3);
+
+    session.play();
+    let _ = session.advance_manual_clock(Duration::from_millis(34));
+    assert!(session.tick_and_state().frame_sequence > sought.frame_sequence);
+    assert!(session.copy_current_frame_bgra(&mut bgra).copied);
+    assert_expected_bgra_frame(&bgra, 4);
+}
+
+#[test]
 fn media_player_session_cmaf_mse_moving_bgra_frames_and_controls() {
     assert_eq!(
         probe_media_type_support("video/mp4", "av01.0.04M.08"),
