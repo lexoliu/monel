@@ -189,7 +189,12 @@ debug-assertions = false
 [profile.test]
 debug = 1
 
+# Tests inherit the development package overrides unless reset explicitly.
+[profile.test.package.waterkit-codec]
+opt-level = 0
+
 [profile.test.package.rav1d]
+opt-level = 0
 debug-assertions = true
 
 [profile.profiling]
