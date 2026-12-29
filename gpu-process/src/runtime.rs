@@ -4898,6 +4898,7 @@ impl RenderWorker {
         // skipping zero-copy single-slot CachedImage pass-through Pictures and enforcing the
         // bounded LRU VRAM budget.
         let dirty_layers = self.rasterize_dirty_retained_layers(
+            target_size,
             effective_scale,
             max_dim,
             target_format,
@@ -5102,12 +5103,7 @@ impl RenderWorker {
         {
             return Err("unsupported_target");
         }
-        let target_rect = Rect::new(
-            0.0,
-            0.0,
-            f64::from(target_size.width.get()),
-            f64::from(target_size.height.get()),
-        );
+        let target_rect = retained_target_rect(target_size);
         let root_transform = Affine::scale(f64::from(scale));
         let mut sorted_roots = self.retained_layers.root_layers.clone();
         sorted_roots.sort_by_key(|id| {
@@ -5185,6 +5181,7 @@ impl RenderWorker {
 
     fn prepare_dirty_retained_layer_work(
         &mut self,
+        target_size: RenderSize,
         scale: f32,
         max_dim: u32,
         target_format: PixelFormat,
@@ -5192,9 +5189,16 @@ impl RenderWorker {
         current_frame: u64,
     ) -> Vec<DirtyRetainedLayerWork> {
         let mut work = Vec::new();
-        let mut stack: Vec<u64> = self.retained_layers.root_layers.clone();
+        let viewport = retained_target_rect(target_size);
+        let root_transform = Affine::scale(f64::from(scale));
+        let mut stack: Vec<_> = self
+            .retained_layers
+            .root_layers
+            .iter()
+            .map(|&id| (id, root_transform, Some(viewport)))
+            .collect();
         let mut visited = HashSet::new();
-        while let Some(layer_id) = stack.pop() {
+        while let Some((layer_id, parent_to_device, clip)) = stack.pop() {
             if !visited.insert(layer_id) {
                 continue;
             }
@@ -5205,8 +5209,28 @@ impl RenderWorker {
             if opacity <= 0.0 {
                 continue;
             }
+            let placement = RetainedLayerPlacement::new(node, parent_to_device);
+            // A blur group can sample beyond the viewport. Leave its input
+            // bounds to the compositor, including for nested groups.
+            let clip = clip
+                .filter(|_| !node.properties.blur_sigma.is_some_and(|sigma| sigma > 0.0))
+                .map(|rect| placement.clip(&node.properties, rect));
+            // Children can overflow an unclipped parent. Only defer the
+            // picture itself, keeping its dirty bit until first exposure.
+            stack.extend(
+                node.children
+                    .iter()
+                    .map(|&id| (id, placement.child_to_device, clip)),
+            );
+            if let Some(clip) = clip {
+                let visible =
+                    transformed_rect_device_bbox(placement.local_bounds, placement.layer_to_device)
+                        .intersect(clip);
+                if visible.width() <= 0.0 || visible.height() <= 0.0 {
+                    continue;
+                }
+            }
             node.last_used_frame = current_frame;
-            stack.extend(node.children.iter().copied());
             let RetainedLayerContent::Picture {
                 submission,
                 content_size,
@@ -5267,6 +5291,7 @@ impl RenderWorker {
     #[allow(clippy::too_many_lines)]
     fn rasterize_dirty_retained_layers(
         &mut self,
+        target_size: RenderSize,
         scale: f32,
         max_dim: u32,
         target_format: PixelFormat,
@@ -5288,6 +5313,7 @@ impl RenderWorker {
                 )
             };
         let work = self.prepare_dirty_retained_layer_work(
+            target_size,
             scale,
             max_dim,
             target_format,
@@ -11242,19 +11268,59 @@ fn convert_from_premul_rgba8_in_place(
     }
 }
 
-fn retained_layer_local_affine(node: &RetainedLayerNode) -> Affine {
-    let props = &node.properties;
-    let w = props.bounds.width();
-    let h = props.bounds.height();
-    let ax = props.anchor_point[0] * w;
-    let ay = props.anchor_point[1] * h;
-    let t = node.effective_transform;
-    let local = Affine::new([t.a, t.b, t.c, t.d, t.e, t.f]);
-    Affine::translate((
-        props.bounds.x0 + ax - node.async_scroll_delta[0],
-        props.bounds.y0 + ay - node.async_scroll_delta[1],
-    )) * local
-        * Affine::translate((-ax, -ay))
+fn retained_target_rect(target_size: RenderSize) -> Rect {
+    Rect::new(
+        0.0,
+        0.0,
+        f64::from(target_size.width.get()),
+        f64::from(target_size.height.get()),
+    )
+}
+
+struct RetainedLayerPlacement {
+    local_bounds: Rect,
+    layer_to_device: Affine,
+    child_to_device: Affine,
+}
+
+impl RetainedLayerPlacement {
+    fn new(node: &RetainedLayerNode, parent_to_device: Affine) -> Self {
+        let props = &node.properties;
+        let w = props.bounds.width();
+        let h = props.bounds.height();
+        let ax = props.anchor_point[0] * w;
+        let ay = props.anchor_point[1] * h;
+        let t = node.effective_transform;
+        let local = Affine::new([t.a, t.b, t.c, t.d, t.e, t.f]);
+        let local_to_parent = Affine::translate((
+            props.bounds.x0 + ax - node.async_scroll_delta[0],
+            props.bounds.y0 + ay - node.async_scroll_delta[1],
+        )) * local
+            * Affine::translate((-ax, -ay));
+        let layer_to_device = parent_to_device * local_to_parent;
+        Self {
+            layer_to_device,
+            child_to_device: layer_to_device
+                * Affine::translate((-props.scroll_offset[0], -props.scroll_offset[1])),
+            local_bounds: Rect::new(0.0, 0.0, w, h),
+        }
+    }
+
+    fn clip(&self, props: &RetainedLayerProps, mut rect: Rect) -> Rect {
+        if props.masks_to_bounds
+            && self.local_bounds.width() > 0.0
+            && self.local_bounds.height() > 0.0
+        {
+            rect = rect.intersect(transformed_rect_device_bbox(
+                self.local_bounds,
+                self.layer_to_device,
+            ));
+        }
+        if let Some((clip, _)) = props.rounded_clip {
+            rect = rect.intersect(transformed_rect_device_bbox(clip, self.layer_to_device));
+        }
+        rect
+    }
 }
 
 struct DirtyRetainedLayerWork {
@@ -11701,11 +11767,15 @@ fn estimate_retained_subtree_device_bbox(
     if node.effective_opacity <= 0.0 {
         return None;
     }
-    let layer_to_device = parent_to_device * retained_layer_local_affine(node);
+    let placement = RetainedLayerPlacement::new(node, parent_to_device);
+    let RetainedLayerPlacement {
+        local_bounds,
+        layer_to_device,
+        child_to_device,
+    } = placement;
     if !layer_to_device.as_coeffs().iter().all(|c| c.is_finite()) {
         return None;
     }
-    let local_bounds = Rect::new(0.0, 0.0, props.bounds.width(), props.bounds.height());
     let mut acc: Option<Rect> = None;
     if local_bounds.width() > 0.0
         && local_bounds.height() > 0.0
@@ -11713,8 +11783,6 @@ fn estimate_retained_subtree_device_bbox(
     {
         acc = Some(transformed_rect_device_bbox(local_bounds, layer_to_device));
     }
-    let child_to_device =
-        layer_to_device * Affine::translate((-props.scroll_offset[0], -props.scroll_offset[1]));
     for &child_id in &node.children {
         if let Some(child_bbox) =
             estimate_retained_subtree_device_bbox(tree, child_id, child_to_device, visited)
@@ -11722,14 +11790,7 @@ fn estimate_retained_subtree_device_bbox(
             acc = Some(acc.map_or(child_bbox, |cur| cur.union(child_bbox)));
         }
     }
-    if props.masks_to_bounds && local_bounds.width() > 0.0 && local_bounds.height() > 0.0 {
-        let mask_bbox = transformed_rect_device_bbox(local_bounds, layer_to_device);
-        acc = acc.map(|r| r.intersect(mask_bbox));
-    }
-    if let Some((clip_rect, _)) = props.rounded_clip {
-        let clip_bbox = transformed_rect_device_bbox(clip_rect, layer_to_device);
-        acc = acc.map(|r| r.intersect(clip_bbox));
-    }
+    let acc = acc.map(|bounds| placement.clip(props, bounds));
     acc.filter(|r| r.width() > 0.0 && r.height() > 0.0)
 }
 
@@ -12116,13 +12177,15 @@ fn collect_retained_direct_blit_node(
         return Ok(());
     }
 
-    let layer_to_device = parent_to_device * retained_layer_local_affine(node);
+    let placement = RetainedLayerPlacement::new(node, parent_to_device);
+    let RetainedLayerPlacement {
+        local_bounds,
+        layer_to_device,
+        child_to_device,
+    } = placement;
     if !layer_to_device.as_coeffs().iter().all(|c| c.is_finite()) {
         return Err("non_finite_transform");
     }
-    let child_to_device =
-        layer_to_device * Affine::translate((-props.scroll_offset[0], -props.scroll_offset[1]));
-    let local_bounds = Rect::new(0.0, 0.0, props.bounds.width(), props.bounds.height());
 
     let mut sorted_children = node.children.clone();
     sorted_children.sort_by_key(|child_id| {
@@ -12459,33 +12522,15 @@ fn emit_retained_layer_node(
         return;
     }
 
-    let layer_to_device = parent_to_device * retained_layer_local_affine(node);
-    let child_to_device =
-        layer_to_device * Affine::translate((-props.scroll_offset[0], -props.scroll_offset[1]));
-    let local_bounds = Rect::new(0.0, 0.0, props.bounds.width(), props.bounds.height());
-    let transformed_rect_bbox = |r: Rect| {
-        let p00 = layer_to_device * Point::new(r.x0, r.y0);
-        let p10 = layer_to_device * Point::new(r.x1, r.y0);
-        let p01 = layer_to_device * Point::new(r.x0, r.y1);
-        let p11 = layer_to_device * Point::new(r.x1, r.y1);
-        Rect::new(
-            p00.x.min(p10.x).min(p01.x).min(p11.x),
-            p00.y.min(p10.y).min(p01.y).min(p11.y),
-            p00.x.max(p10.x).max(p01.x).max(p11.x),
-            p00.y.max(p10.y).max(p01.y).max(p11.y),
-        )
-    };
-    if props.masks_to_bounds && local_bounds.width() > 0.0 && local_bounds.height() > 0.0 {
-        let vis = transformed_rect_bbox(local_bounds).intersect(ctx.visible_bounds);
-        if vis.width() <= 0.0 || vis.height() <= 0.0 {
-            return;
-        }
-    }
-    if let Some((clip_rect, _)) = props.rounded_clip {
-        let vis = transformed_rect_bbox(clip_rect).intersect(ctx.visible_bounds);
-        if vis.width() <= 0.0 || vis.height() <= 0.0 {
-            return;
-        }
+    let placement = RetainedLayerPlacement::new(node, parent_to_device);
+    let RetainedLayerPlacement {
+        local_bounds,
+        layer_to_device,
+        child_to_device,
+    } = placement;
+    let visible = placement.clip(props, ctx.visible_bounds);
+    if visible.width() <= 0.0 || visible.height() <= 0.0 {
+        return;
     }
 
     let mut layer_clips = parent_clips.to_vec();
@@ -26056,6 +26101,80 @@ mod tests {
     }
 
     #[test]
+    fn retained_picture_keeps_hidden_updates_until_parent_exposes_overflow() {
+        use super::{RetainedLayerCommit, RetainedLayerOp, RetainedLayerProps};
+        let runtime = RenderRuntime::new().expect("create runtime");
+        let target = PageTexture::new(
+            runtime.device(),
+            RenderSize {
+                width: NonZeroU32::new(64).unwrap(),
+                height: NonZeroU32::new(64).unwrap(),
+            },
+            Some("overflow"),
+        );
+        // The parent sits just beyond the viewport. Its child extends left
+        // into the viewport unless the parent clips to its own bounds.
+        let parent = |masks_to_bounds| RetainedLayerProps {
+            bounds: Rect::new(64.0, 0.0, 128.0, 64.0),
+            masks_to_bounds,
+            ..RetainedLayerProps::default()
+        };
+        let clip = |masks_to_bounds| RetainedLayerOp::UpdateProperties {
+            layer_id: 1,
+            properties: parent(masks_to_bounds),
+        };
+        let child = |red| {
+            make_solid_picture_ops(
+                2,
+                Some(1),
+                RetainedLayerProps {
+                    bounds: Rect::new(-64.0, 0.0, 0.0, 64.0),
+                    ..RetainedLayerProps::default()
+                },
+                [64, 64],
+                Rgba8 {
+                    red,
+                    green: 0,
+                    blue: 255,
+                    alpha: 255,
+                },
+            )
+        };
+        let render = |mutations, count, pixel: [u8; 4]| {
+            runtime
+                .apply_retained_layer_commit(&RetainedLayerCommit {
+                    viewport_width: 64,
+                    viewport_height: 64,
+                    scale: 1.0,
+                    root_layers: vec![1],
+                    mutations,
+                })
+                .expect("commit");
+            runtime
+                .render_retained_layers(&target, PixelFormat::Rgba8, ColorSpace::Srgb, 1.0)
+                .expect("render");
+            assert_eq!(runtime.retained_layer_rasterize_count_for_test(), count);
+            let pixels = readback_rgba8(runtime.device(), runtime.queue(), &target);
+            assert_eq!(pixels[..4], pixel);
+        };
+        for force_cherenkov in [false, true] {
+            runtime.set_force_cherenkov_retained_for_test(force_cherenkov);
+            let count = runtime.retained_layer_rasterize_count_for_test();
+            let mut mutations = vec![RetainedLayerOp::Create {
+                layer_id: 1,
+                parent_id: None,
+                properties: parent(false),
+            }];
+            mutations.extend(child(0));
+            render(mutations, count + 1, [0, 0, 255, 255]);
+            let [_, update] = child(255);
+            render(vec![clip(true), update], count + 1, [0; 4]);
+            render(vec![clip(false)], count + 2, [255, 0, 255, 255]);
+            runtime.clear_retained_layers();
+        }
+    }
+
+    #[test]
     fn retained_layer_tree_vram_budget_evicts_lru_and_rerasterizes_cleanly() {
         use super::{RetainedLayerCommit, RetainedLayerOp};
 
@@ -27212,7 +27331,7 @@ mod tests {
 
         // Root scrolled layer 1 carries two green child bands at local
         // y 0..50 and 200..250; a +100 staged scroll delta must move the
-        // whole subtree up by 100 without re-rasterizing any content.
+        // whole subtree up by 100. Rasterize each band on first exposure.
         let green = Rgba8 {
             red: 0,
             green: 255,
@@ -27261,7 +27380,11 @@ mod tests {
         runtime
             .render_retained_layers(&target, PixelFormat::Rgba8, ColorSpace::Srgb, 1.0)
             .expect("render baseline");
-        let rasters = runtime.retained_layer_rasterize_count_for_test();
+        assert_eq!(
+            runtime.retained_layer_rasterize_count_for_test(),
+            1,
+            "defer the hidden band"
+        );
 
         let px_at = |buf: &[u8], x: usize, y: usize| -> [u8; 4] {
             let i = (y * 128 + x) * 4;
@@ -27283,8 +27406,8 @@ mod tests {
             .expect("render shifted");
         assert_eq!(
             runtime.retained_layer_rasterize_count_for_test(),
-            rasters,
-            "async scroll shift must not re-rasterize layer content"
+            2,
+            "only the newly exposed band needs rasterization"
         );
         let px1 = readback_rgba8(runtime.device(), runtime.queue(), &target);
         assert_ne!(
@@ -27305,6 +27428,11 @@ mod tests {
         runtime
             .render_retained_layers(&target, PixelFormat::Rgba8, ColorSpace::Srgb, 1.0)
             .expect("render restored");
+        assert_eq!(
+            runtime.retained_layer_rasterize_count_for_test(),
+            2,
+            "reuse the first band"
+        );
         let px2 = readback_rgba8(runtime.device(), runtime.queue(), &target);
         assert_eq!(px_at(&px2, 64, 10), [0, 255, 0, 255]);
         assert_ne!(px_at(&px2, 64, 120), [0, 255, 0, 255]);
