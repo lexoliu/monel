@@ -582,6 +582,9 @@ struct BufferedSample {
     duration: Duration,
     is_keyframe: bool,
     sample: EncodedSample,
+    // An adaptive stream can append its next initialization long before
+    // the read cursor reaches it. Share the description across that run.
+    video_description: Option<Arc<TrackInfo>>,
 }
 
 impl BufferedSample {
@@ -600,6 +603,7 @@ impl BufferedSample {
 pub struct MseSourceBuffer {
     config: MseBufferConfig,
     initialization: Option<CmafInitialization>,
+    video_description: Option<Arc<TrackInfo>>,
     chunk_demuxer: Option<CmafChunkDemuxer>,
     pending_stream: Vec<u8>,
     pending_discontinuity: bool,
@@ -627,6 +631,7 @@ impl MseSourceBuffer {
         Ok(Self {
             config,
             initialization: None,
+            video_description: None,
             chunk_demuxer: None,
             pending_stream: Vec::new(),
             pending_discontinuity: false,
@@ -662,6 +667,7 @@ impl MseSourceBuffer {
         let tracks = initialization.tracks().to_vec();
         self.chunk_demuxer = Some(CmafChunkDemuxer::new(initialization.clone()));
         self.initialization = Some(initialization);
+        self.video_description = self.video_track().cloned().map(Arc::new);
         debug!(
             track_count = tracks.len(),
             "parsed CMAF initialization segment in MseSourceBuffer"
@@ -952,21 +958,29 @@ impl MseSourceBuffer {
             return None;
         }
 
-        // Find the last video sample whose PTS is <= target, then walk backward
-        // to the nearest random-access keyframe.
-        let candidate = self
+        // Append order can diverge from the timeline when a player refetches
+        // an earlier fragment. Keep decode order within each keyframe group.
+        let keyframe_index = self
             .video_samples
             .iter()
-            .rposition(|sample| sample.pts <= target)
-            .unwrap_or(0);
-
-        let keyframe_index = (0..=candidate)
-            .rev()
-            .find(|&index| self.video_samples[index].is_keyframe)
-            .unwrap_or(0);
+            .enumerate()
+            .filter(|(_, sample)| sample.is_keyframe && sample.pts <= target)
+            .max_by_key(|(_, sample)| sample.pts)
+            .map_or(0, |(index, _)| index);
 
         self.video_cursor = keyframe_index;
         Some(self.video_samples[keyframe_index].pts)
+    }
+
+    // Decode from the keyframe, but only convert pictures that could be
+    // displayed. Decode order need not match presentation order. Keep all
+    // candidate frames when the target lies in an unbuffered gap.
+    fn seek_picture_start(&self, target: Duration) -> Option<Duration> {
+        self.video_samples[self.video_cursor..]
+            .iter()
+            .filter(|sample| sample.pts <= target && target < sample.end_time())
+            .map(|sample| sample.pts)
+            .max()
     }
 
     /// Advances the video read cursor and returns the next coded video sample
@@ -1185,6 +1199,40 @@ impl MseSourceBuffer {
         (target as usize).min(self.config.max_bytes)
     }
 
+    // A retry of an already buffered fragment must not replay its pictures
+    // at the live tail. Sequence appends deliberately assign fresh timestamps.
+    fn repeats_video_fragment(
+        &self,
+        staged: &[(TrackKind, EncodedSample)],
+    ) -> Result<bool, StreamingError> {
+        if self.config.append_mode != MseAppendMode::Segments {
+            return Ok(false);
+        }
+        let video = staged
+            .iter()
+            .filter_map(|(kind, sample)| (*kind == TrackKind::Video).then_some(sample));
+        let Some(first) = video.clone().next() else {
+            return Ok(false);
+        };
+        let start = first
+            .presentation_time()
+            .to_duration()?
+            .saturating_add(self.config.timestamp_offset);
+        let Some(index) = self.video_samples.iter().position(|s| s.pts == start) else {
+            return Ok(false);
+        };
+        let mut existing = self.video_samples[index..].iter();
+        for sample in video {
+            let Some(entry) = existing.next() else {
+                return Ok(false);
+            };
+            if entry.sample != *sample || entry.video_description != self.video_description {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
     fn drain_pending_stream(&mut self, report: &mut AppendReport) -> Result<(), StreamingError> {
         while let Some(action) = classify_next_isobmff_unit(&self.pending_stream)? {
             match action {
@@ -1220,18 +1268,22 @@ impl MseSourceBuffer {
                     // for the entire fragment atomically before mutating state.
                     let mut staged: Vec<(TrackKind, EncodedSample)> =
                         Vec::with_capacity(samples.len());
-                    let mut total_payload_bytes = 0_usize;
                     for sample in samples {
                         let kind = track_kinds.iter().find_map(|&(id, kind)| {
                             (id == sample.track_id().get()).then_some(kind)
                         });
                         if let Some(kind @ (TrackKind::Video | TrackKind::Audio)) = kind {
-                            total_payload_bytes =
-                                total_payload_bytes.saturating_add(sample.data().len());
                             staged.push((kind, sample));
                         }
                     }
 
+                    if self.repeats_video_fragment(&staged)? {
+                        let before = staged.len();
+                        staged.retain(|(kind, _)| *kind != TrackKind::Video);
+                        report.demuxed_video_samples += before - staged.len();
+                    }
+                    let total_payload_bytes =
+                        staged.iter().map(|(_, sample)| sample.data().len()).sum();
                     let batch_eviction =
                         self.ensure_batch_sample_capacity(staged.len(), total_payload_bytes)?;
                     report.eviction.accumulate(batch_eviction);
@@ -1313,6 +1365,11 @@ impl MseSourceBuffer {
             duration,
             is_keyframe,
             sample,
+            video_description: if is_video {
+                self.video_description.clone()
+            } else {
+                None
+            },
         })
     }
 
@@ -4076,86 +4133,52 @@ fn run_video_decode_loop(
     output_tx: &SyncSender<VideoDecodeOutput>,
     in_flight_worker: &AtomicUsize,
     cancel_worker: &AtomicBool,
+    picture_start: Duration,
 ) {
     let mut biplanar_scratch = Vec::new();
     while let Ok(cmd) = cmd_rx.recv() {
         if cancel_worker.load(Ordering::Acquire) {
             break;
         }
-        match cmd {
+        let (frames, packet_pts, fallback_color) = match cmd {
             VideoDecodeCommand::Decode {
                 sample,
                 pts,
                 fallback_color,
             } => {
                 let packet = DecodePacket::new(sample.data().as_ref(), pts);
-                let mut closed = false;
-                for item in decoder.decode(packet) {
-                    if cancel_worker.load(Ordering::Acquire) {
-                        closed = true;
-                        break;
-                    }
-                    match item {
-                        Ok(frame) => {
-                            let bgra = convert_decoded_frame_to_bgra_with_scratch(
-                                &frame,
-                                fallback_color,
-                                &mut biplanar_scratch,
-                            );
-                            if output_tx.send(VideoDecodeOutput::Frame(bgra)).is_err() {
-                                closed = true;
-                                break;
-                            }
-                        }
-                        Err(err) => {
-                            warn!(
-                                pts_ms = pts.as_millis(),
-                                error = %err,
-                                "WaterKit background video packet decode failed"
-                            );
-                            let _ = output_tx.send(VideoDecodeOutput::Error(err.to_string()));
-                            break;
-                        }
+                (decoder.decode(packet), Some(pts), fallback_color)
+            }
+            VideoDecodeCommand::Drain { fallback_color } => (decoder.drain(), None, fallback_color),
+        };
+        for item in frames {
+            if cancel_worker.load(Ordering::Acquire) {
+                return;
+            }
+            match item {
+                Ok(frame) if frame.timestamp() >= picture_start => {
+                    let bgra = convert_decoded_frame_to_bgra_with_scratch(
+                        &frame,
+                        fallback_color,
+                        &mut biplanar_scratch,
+                    );
+                    if output_tx.send(VideoDecodeOutput::Frame(bgra)).is_err() {
+                        return;
                     }
                 }
-                in_flight_worker.fetch_sub(1, Ordering::AcqRel);
-                if closed {
+                // The decoder still needs pre-roll packets for references.
+                Ok(_) => {}
+                Err(err) => {
+                    warn!(?packet_pts, error = %err, "WaterKit background video decode failed");
+                    let _ = output_tx.send(VideoDecodeOutput::Error(err.to_string()));
                     break;
                 }
             }
-            VideoDecodeCommand::Drain { fallback_color } => {
-                let mut closed = false;
-                for item in decoder.drain() {
-                    if cancel_worker.load(Ordering::Acquire) {
-                        closed = true;
-                        break;
-                    }
-                    match item {
-                        Ok(frame) => {
-                            let bgra = convert_decoded_frame_to_bgra_with_scratch(
-                                &frame,
-                                fallback_color,
-                                &mut biplanar_scratch,
-                            );
-                            if output_tx.send(VideoDecodeOutput::Frame(bgra)).is_err() {
-                                closed = true;
-                                break;
-                            }
-                        }
-                        Err(err) => {
-                            warn!(
-                                error = %err,
-                                "WaterKit background video decoder drain failed"
-                            );
-                            let _ = output_tx.send(VideoDecodeOutput::Error(err.to_string()));
-                            break;
-                        }
-                    }
-                }
-                if closed || output_tx.send(VideoDecodeOutput::Drained).is_err() {
-                    break;
-                }
-            }
+        }
+        if packet_pts.is_some() {
+            in_flight_worker.fetch_sub(1, Ordering::AcqRel);
+        } else if output_tx.send(VideoDecodeOutput::Drained).is_err() {
+            return;
         }
     }
 }
@@ -4166,6 +4189,7 @@ impl VideoDecodeWorker {
         codec_config: Vec<u8>,
         width: u32,
         height: u32,
+        picture_start: Duration,
     ) -> Result<Self, StreamingError> {
         let (cmd_tx, cmd_rx) =
             mpsc::sync_channel::<VideoDecodeCommand>(WORKER_DECODE_INPUT_CAPACITY + 2);
@@ -4201,6 +4225,7 @@ impl VideoDecodeWorker {
                     &output_tx,
                     &in_flight_worker,
                     &cancel_worker,
+                    picture_start,
                 );
             })
             .map_err(|_| {
@@ -4303,7 +4328,6 @@ struct SessionTrackBuffer {
     mse: MseSourceBuffer,
     raw_bytes: Vec<u8>,
     progressive_extracted: bool,
-    video_track: Option<TrackInfo>,
     audio_track: Option<TrackInfo>,
     progressive_duration: Option<Duration>,
     progressive_color: Option<VideoColorInfo>,
@@ -4318,7 +4342,6 @@ impl SessionTrackBuffer {
             mse,
             raw_bytes: Vec::new(),
             progressive_extracted: false,
-            video_track: None,
             audio_track: None,
             progressive_duration: None,
             progressive_color: None,
@@ -4385,10 +4408,15 @@ impl SessionTrackBuffer {
         Ok(())
     }
 
+    fn next_video_description(&self) -> Option<&Arc<TrackInfo>> {
+        self.mse
+            .video_samples
+            .get(self.mse.video_cursor)
+            .and_then(|sample| sample.video_description.as_ref())
+            .or(self.mse.video_description.as_ref())
+    }
+
     fn sync_cmaf_tracks(&mut self) {
-        if let Some(track) = self.mse.video_track() {
-            self.video_track = Some(track.clone());
-        }
         if let Some(track) = self.mse.audio_track() {
             self.audio_track = Some(track.clone());
         }
@@ -4419,7 +4447,7 @@ impl SessionTrackBuffer {
             if let Ok(color) = probe_mp4_color_info(temp_path.path(), height_hint) {
                 self.progressive_color = Some(color);
             }
-            self.video_track = Some(track.info().clone());
+            self.mse.video_description = Some(Arc::new(track.info().clone()));
             while let Some(sample) = video_reader.read_sample()? {
                 let _ = self.mse.push_video_sample(sample)?;
             }
@@ -4552,7 +4580,7 @@ pub struct MediaPlayerSession {
     video_track_key: Option<u32>,
     audio_track_key: Option<u32>,
     video_codec: Option<Codec>,
-    video_config_bytes: Vec<u8>,
+    active_video_track: Option<Arc<TrackInfo>>,
     video_width: u32,
     video_height: u32,
     video_color: VideoColorInfo,
@@ -4560,7 +4588,7 @@ pub struct MediaPlayerSession {
     video_worker: Option<VideoDecodeWorker>,
     #[cfg(test)]
     video_decoder_open_count: usize,
-    video_drained_eos: bool,
+    video_drain_submitted: bool,
     biplanar_scratch: Vec<u8>,
     decoded_frames: VecDeque<DecodedBgraFrame>,
     current_frame: Option<DecodedBgraFrame>,
@@ -4608,7 +4636,7 @@ impl MediaPlayerSession {
             video_track_key: None,
             audio_track_key: None,
             video_codec: None,
-            video_config_bytes: Vec::new(),
+            active_video_track: None,
             video_width: 0,
             video_height: 0,
             video_color: VideoColorInfo::default(),
@@ -4616,7 +4644,7 @@ impl MediaPlayerSession {
             video_worker: None,
             #[cfg(test)]
             video_decoder_open_count: 0,
-            video_drained_eos: false,
+            video_drain_submitted: false,
             biplanar_scratch: Vec::new(),
             decoded_frames: VecDeque::with_capacity(SESSION_MAX_DECODED_BGRA_FRAMES),
             current_frame: None,
@@ -4828,29 +4856,19 @@ impl MediaPlayerSession {
             let _ = buffer.mse.seek_to(target);
         }
         self.decoded_frames.clear();
-        self.video_drained_eos = false;
+        self.video_drain_submitted = false;
         // Drop any active background decode worker first so stale pre-seek
         // frames are cancelled and its thread is joined before reopening.
         self.video_worker = None;
         self.video_decoder = None;
 
-        if let Some(codec) = self.video_codec
-            && self.video_width > 0
-            && self.video_height > 0
+        if let Some(key) = self.video_track_key
+            && let Some(buffer) = self.tracks.get(&key)
+            && let Some(track) = buffer.next_video_description().cloned()
+            && let Err(err) = self.activate_video_track(&track, buffer.progressive_color)
         {
-            let cfg_bytes = self.video_config_bytes.clone();
-            if let Err(err) =
-                self.open_video_decoder(codec, &cfg_bytes, self.video_width, self.video_height)
-            {
-                warn!(
-                    codec = ?codec,
-                    width = self.video_width,
-                    height = self.video_height,
-                    error = %err,
-                    "failed to reopen WaterKit video decoder on seek"
-                );
-                self.error_message = err.to_string();
-            }
+            self.error_message = err.to_string();
+            return;
         }
 
         if let Some(audio_decoder) = &mut self.audio_decoder {
@@ -5132,46 +5150,16 @@ impl MediaPlayerSession {
         let Some(buffer) = self.tracks.get(&track_id) else {
             return Ok(());
         };
-        let video_track = buffer.video_track.clone();
+        let video_track = buffer.next_video_description().cloned();
         let audio_track = buffer.audio_track.clone();
         let progressive_color = buffer.progressive_color;
 
         if let Some(track) = video_track {
             self.video_track_key = Some(track_id);
-            if let Some(dims) = track.video_dimensions() {
-                self.video_width = dims.width.get();
-                self.video_height = dims.height.get();
-            }
-            if let Some(color) = progressive_color.or_else(|| track.video_color_info()) {
-                self.video_color = color;
-            }
-            let cfg_slice = track.decoder_configuration();
-            let config_changed = !cfg_slice.is_empty() && self.video_config_bytes != cfg_slice;
-            let has_decoder = self.video_decoder.is_some() || self.video_worker.is_some();
-            let needs_open =
-                !has_decoder || self.video_codec != Some(track.codec()) || config_changed;
-            if needs_open && self.video_width > 0 && self.video_height > 0 {
-                let width = self.video_width;
-                let height = self.video_height;
-                match self.open_video_decoder(track.codec(), cfg_slice, width, height) {
-                    Ok(()) => {
-                        self.video_codec = Some(track.codec());
-                        self.video_config_bytes = cfg_slice.to_vec();
-                        self.video_drained_eos = false;
-                    }
-                    Err(err) => {
-                        warn!(
-                            track_id,
-                            codec = ?track.codec(),
-                            width,
-                            height,
-                            config_len = cfg_slice.len(),
-                            error = %err,
-                            "failed to open WaterKit video decoder"
-                        );
-                        return Err(err);
-                    }
-                }
+            // A new initialization only describes subsequent appends. Once
+            // samples exist, switch at the decode cursor, never at append time.
+            if buffer.mse.video_samples.is_empty() || self.video_codec.is_none() {
+                self.activate_video_track(&track, progressive_color)?;
             }
         }
 
@@ -5207,6 +5195,40 @@ impl MediaPlayerSession {
         Ok(())
     }
 
+    fn uses_video_track(&self, track: &Arc<TrackInfo>) -> bool {
+        self.active_video_track.as_ref().is_some_and(|active| {
+            Arc::ptr_eq(active, track)
+                || (active.codec() == track.codec()
+                    && active.video_dimensions() == track.video_dimensions()
+                    && active.decoder_configuration() == track.decoder_configuration())
+        })
+    }
+
+    fn activate_video_track(
+        &mut self,
+        track: &Arc<TrackInfo>,
+        color: Option<VideoColorInfo>,
+    ) -> Result<(), StreamingError> {
+        let Some(dims) = track.video_dimensions() else {
+            return Ok(());
+        };
+        let (width, height) = (dims.width.get(), dims.height.get());
+        if (self.video_decoder.is_none() && self.video_worker.is_none())
+            || !self.uses_video_track(track)
+        {
+            self.open_video_decoder(track.codec(), track.decoder_configuration(), width, height)?;
+            self.video_codec = Some(track.codec());
+            self.active_video_track = Some(Arc::clone(track));
+            self.video_width = width;
+            self.video_height = height;
+            self.video_drain_submitted = false;
+        }
+        self.video_color = color
+            .or_else(|| track.video_color_info())
+            .unwrap_or_default();
+        Ok(())
+    }
+
     fn open_video_decoder(
         &mut self,
         codec: Codec,
@@ -5218,11 +5240,18 @@ impl MediaPlayerSession {
         self.video_worker = None;
         self.video_decoder = None;
         if self.clock.mode() == ClockMode::MonotonicWallClock {
+            let picture_start = self
+                .video_track_key
+                .filter(|_| self.seek_pending)
+                .and_then(|key| self.tracks.get(&key))
+                .and_then(|buffer| buffer.mse.seek_picture_start(self.seek_target))
+                .unwrap_or_default();
             self.video_worker = Some(VideoDecodeWorker::spawn(
                 codec,
                 codec_config.to_vec(),
                 width,
                 height,
+                picture_start,
             )?);
         } else {
             let cfg = if codec_config.is_empty() {
@@ -5285,8 +5314,6 @@ impl MediaPlayerSession {
     }
 
     fn decode_ahead_worker(&mut self, video_key: u32, target_queue: usize, max_samples: usize) {
-        self.drain_video_worker_outputs();
-
         let mut submitted_samples = 0_usize;
         while submitted_samples < max_samples {
             let Some(worker) = self.video_worker.as_ref() else {
@@ -5313,16 +5340,6 @@ impl MediaPlayerSession {
             }
         }
 
-        if self.end_of_stream_signaled && !self.video_drained_eos {
-            let remaining = self.remaining_video_samples();
-            if remaining == 0
-                && let Some(worker) = self.video_worker.as_mut()
-                && worker.submit_drain(self.video_color)
-            {
-                self.video_drained_eos = true;
-            }
-        }
-
         self.drain_video_worker_outputs();
     }
 
@@ -5334,14 +5351,54 @@ impl MediaPlayerSession {
         let Some(video_key) = self.video_track_key else {
             return Ok(());
         };
+        if self.video_worker.is_none() && self.video_decoder.is_none() {
+            return Ok(());
+        }
+        self.drain_video_worker_outputs();
+        let buffer = self
+            .tracks
+            .get(&video_key)
+            .ok_or(StreamingError::DecoderNotInitialized)?;
+        let samples = &buffer.mse.video_samples[buffer.mse.video_cursor..];
+        let mut batch = max_samples;
+        if let Some(description) = samples.first().and_then(|s| s.video_description.as_ref()) {
+            // Keep each submission batch within a single initialization,
+            // including when a seek has rewound into an earlier rendition.
+            batch = samples
+                .iter()
+                .take(max_samples)
+                .take_while(|s| {
+                    s.video_description
+                        .as_ref()
+                        .is_some_and(|other| Arc::ptr_eq(description, other))
+                })
+                .count();
+            if !self.uses_video_track(description) {
+                let track = Arc::clone(description);
+                self.drain_video_decoder()?;
+                if self.video_has_pending_work() || !self.video_drain_submitted {
+                    return Ok(());
+                }
+                self.activate_video_track(&track, None)?;
+            }
+        }
         if self.video_worker.is_some() {
-            self.decode_ahead_worker(video_key, target_queue, max_samples);
-            return Ok(());
+            self.decode_ahead_worker(video_key, target_queue, batch);
+        } else {
+            self.decode_ahead_inline(video_key, target_queue, batch)?;
         }
-        if self.video_decoder.is_none() {
-            return Ok(());
+        if self.end_of_stream_signaled && self.remaining_video_samples() == 0 {
+            self.drain_video_decoder()?;
         }
+        Ok(())
+    }
 
+    fn decode_ahead_inline(
+        &mut self,
+        video_key: u32,
+        target_queue: usize,
+        max_samples: usize,
+    ) -> Result<(), StreamingError> {
         let mut submitted_samples = 0_usize;
         while submitted_samples < max_samples && self.decoded_frames.len() < target_queue {
             let next_sample = self
@@ -5384,35 +5441,41 @@ impl MediaPlayerSession {
             }
         }
 
-        if self.end_of_stream_signaled && !self.video_drained_eos {
-            let remaining = self.remaining_video_samples();
-            if remaining == 0 {
-                self.video_drained_eos = true;
-                let mut yielded = Vec::new();
-                if let Some(decoder) = self.video_decoder.as_mut() {
-                    for item in decoder.drain() {
-                        match item {
-                            Ok(frame) => yielded.push(frame),
-                            Err(err) => {
-                                warn!(
-                                    codec = ?self.video_codec,
-                                    error = %err,
-                                    "WaterKit video decoder drain failed"
-                                );
-                                return Err(StreamingError::Codec(err));
-                            }
-                        }
+        Ok(())
+    }
+
+    fn drain_video_decoder(&mut self) -> Result<(), StreamingError> {
+        if self.video_drain_submitted {
+            return Ok(());
+        }
+        if let Some(worker) = self.video_worker.as_mut() {
+            self.video_drain_submitted = worker.submit_drain(self.video_color);
+            return Ok(());
+        }
+        self.video_drain_submitted = true;
+        let mut yielded = Vec::new();
+        if let Some(decoder) = self.video_decoder.as_mut() {
+            for item in decoder.drain() {
+                match item {
+                    Ok(frame) => yielded.push(frame),
+                    Err(err) => {
+                        warn!(
+                            codec = ?self.video_codec,
+                            error = %err,
+                            "WaterKit video decoder drain failed"
+                        );
+                        return Err(StreamingError::Codec(err));
                     }
                 }
-                for frame in yielded {
-                    let bgra = convert_decoded_frame_to_bgra_with_scratch(
-                        &frame,
-                        self.video_color,
-                        &mut self.biplanar_scratch,
-                    );
-                    self.insert_decoded_frame(bgra);
-                }
             }
+        }
+        for frame in yielded {
+            let bgra = convert_decoded_frame_to_bgra_with_scratch(
+                &frame,
+                self.video_color,
+                &mut self.biplanar_scratch,
+            );
+            self.insert_decoded_frame(bgra);
         }
 
         Ok(())
@@ -5610,12 +5673,13 @@ impl MediaPlayerSession {
         let Some(buffer) = self.tracks.get(&track_id) else {
             return (false, false, false, 0, 0);
         };
-        let has_video = buffer.video_track.is_some();
+        let has_video = buffer.mse.video_description.is_some();
         let has_audio = buffer.audio_track.is_some();
         let initialized = has_video || has_audio;
         let (width, height) = buffer
-            .video_track
-            .as_ref()
+            .mse
+            .video_description
+            .as_deref()
             .and_then(TrackInfo::video_dimensions)
             .map_or((0, 0), |dims| (dims.width.get(), dims.height.get()));
         let (width, height) = if has_video && width == 0 && height == 0 {
@@ -6192,6 +6256,42 @@ mod tests {
     }
 
     #[test]
+    fn adaptive_switch_keeps_the_decoder_for_unread_samples() {
+        let mut session = MediaPlayerSession::with_clock_mode(ClockMode::Manual);
+        let a = build_cmaf_av1_init(64, 64, &[0x81, 0x00, 0x0C, 0x00]);
+        let b = build_cmaf_av1_init(128, 72, &[0x81, 0x04, 0x0C, 0x00]);
+        assert!(session.append_bytes(1, &a).ok);
+        session.current_frame = Some(synthetic_bgra_frame(0, 1));
+        session
+            .tracks
+            .get_mut(&1)
+            .expect("video track")
+            .mse
+            .push_video_sample(pending_video_sample())
+            .expect("sample A");
+        assert!(session.append_bytes(1, &b).ok);
+        assert_eq!(session.video_decoder_open_count, 1);
+        assert_eq!((session.video_width, session.video_height), (64, 64));
+
+        let buffer = session.tracks.get_mut(&1).expect("video track");
+        buffer
+            .mse
+            .push_video_sample(pending_video_sample())
+            .expect("sample B");
+        buffer.mse.next_video_sample().expect("sample A");
+        // A full output queue lets us exercise the boundary without sending
+        // the synthetic packet to a codec.
+        session.decode_ahead(0, 1).expect("activate B");
+        assert_eq!(session.video_decoder_open_count, 2);
+        assert_eq!((session.video_width, session.video_height), (128, 72));
+        let buffer = session.tracks.get_mut(&1).expect("video track");
+        buffer.mse.seek_to(Duration::ZERO);
+        session.decode_ahead(0, 1).expect("return to A");
+        assert_eq!(session.video_decoder_open_count, 3);
+        assert_eq!((session.video_width, session.video_height), (64, 64));
+    }
+
+    #[test]
     fn same_codec_decoder_configuration_switch_reopens_decoder() {
         let mut session = MediaPlayerSession::with_clock_mode(ClockMode::Manual);
         let init_a = build_cmaf_av1_init(64, 64, &[0x81, 0x00, 0x0C, 0x00]);
@@ -6214,7 +6314,10 @@ mod tests {
         assert_eq!(session.video_height, 72);
         assert!(
             session
-                .video_config_bytes
+                .active_video_track
+                .as_ref()
+                .expect("active video track")
+                .decoder_configuration()
                 .ends_with(&[0x81, 0x04, 0x0C, 0x00])
         );
     }
@@ -6421,6 +6524,79 @@ mod tests {
                 "advanced +{advance_ms}ms"
             );
         }
+    }
+
+    #[test]
+    fn repeated_video_requires_the_same_timeline_and_complete_payload() {
+        let mut buffer = MseSourceBuffer::new(MseBufferConfig::default()).expect("buffer");
+        buffer
+            .push_video_sample(pending_video_sample())
+            .expect("sample");
+        let fragment = [
+            (TrackKind::Video, pending_video_sample()),
+            (TrackKind::Video, pending_video_sample()),
+        ];
+        assert!(
+            buffer
+                .repeats_video_fragment(&fragment[..1])
+                .expect("retry")
+        );
+        assert!(
+            !buffer
+                .repeats_video_fragment(&fragment)
+                .expect("partial match")
+        );
+        buffer.set_timestamp_offset(Duration::from_secs(1));
+        assert!(
+            !buffer
+                .repeats_video_fragment(&fragment[..1])
+                .expect("shifted")
+        );
+        buffer.set_timestamp_offset(Duration::ZERO);
+        buffer.config.append_mode = MseAppendMode::Sequence;
+        assert!(
+            !buffer
+                .repeats_video_fragment(&fragment[..1])
+                .expect("sequence")
+        );
+    }
+
+    #[test]
+    fn seek_uses_presentation_time_when_the_first_fragment_is_appended_again() {
+        let mut buffer = MseSourceBuffer::new(MseBufferConfig::default()).expect("buffer");
+        // Keyframes from a 30 fps stream followed by a repeat of its opening
+        // fragment and a switch to 60 fps.
+        for pts in [33, 4066, 8400, 13266, 33, 20150] {
+            buffer
+                .push_video_sample(pending_video_sample())
+                .expect("sample");
+            let sample = buffer.video_samples.last_mut().expect("inserted");
+            sample.pts = Duration::from_millis(pts);
+            sample.is_keyframe = true;
+        }
+        assert_eq!(
+            buffer.seek_to(Duration::from_millis(14506)),
+            Some(Duration::from_millis(13266))
+        );
+        assert_eq!(buffer.video_cursor, 3);
+    }
+
+    #[test]
+    fn seek_picture_includes_the_target_in_presentation_order() {
+        let mut buffer = MseSourceBuffer::new(MseBufferConfig::default()).expect("buffer");
+        for pts in [0, 66, 33] {
+            buffer
+                .push_video_sample(pending_video_sample())
+                .expect("sample");
+            buffer.video_samples.last_mut().expect("inserted").pts = Duration::from_millis(pts);
+        }
+        for (target, start) in [(42, 33), (66, 66)] {
+            assert_eq!(
+                buffer.seek_picture_start(Duration::from_millis(target)),
+                Some(Duration::from_millis(start))
+            );
+        }
+        assert_eq!(buffer.seek_picture_start(Duration::from_millis(99)), None);
     }
 
     #[test]
