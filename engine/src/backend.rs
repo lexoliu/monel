@@ -580,6 +580,7 @@ impl MonelEngineBackend for SandboxedWebCoreBackend {
             next_js_request_id: 1,
             pending_js: BTreeMap::new(),
             resources: SceneResourceTable::new(),
+            pictures: RetainedPictures::default(),
             active_frame_lease: None,
             vsync_pages: BTreeSet::new(),
         };
@@ -853,10 +854,165 @@ struct HostActor {
     next_js_request_id: u64,
     pending_js: BTreeMap<u64, JsEvalReply>,
     resources: SceneResourceTable,
+    pictures: RetainedPictures,
     active_frame_lease: Option<u64>,
     /// Pages with an active `SetVsyncActive` demand; drives the explicit
     /// headless clock while no `WaterUI` presentation surface is attached.
     vsync_pages: BTreeSet<u64>,
+}
+
+/// Exact wire data for the current picture of each retained layer. Geometry
+/// and scroll-only commits leave this content in place. The aggregate payload
+/// is bounded by the same budget as one IPC message.
+#[derive(Default)]
+struct RetainedPictures {
+    layers: BTreeMap<u64, PackedPicture>,
+    bytes: usize,
+}
+
+#[derive(PartialEq)]
+struct PackedPicture {
+    packed_ops: Vec<u8>,
+    op_count: u32,
+    content_size: [u32; 2],
+}
+
+impl RetainedPictures {
+    fn clear(&mut self) {
+        self.layers.clear();
+        self.bytes = 0;
+    }
+
+    fn remove(&mut self, layer_id: u64) {
+        if let Some(old) = self.layers.remove(&layer_id) {
+            self.bytes -= old.packed_ops.len();
+        }
+    }
+
+    fn update_picture(
+        &mut self,
+        layer_id: u64,
+        picture: PackedPicture,
+        resources: &SceneResourceTable,
+    ) -> Result<Option<RetainedLayerContent>, String> {
+        if self.layers.get(&layer_id) == Some(&picture) {
+            return Ok(None);
+        }
+        let content_size = picture.content_size;
+        let submission = translate_prevalidated_packed_frame(
+            content_size[0],
+            content_size[1],
+            1.0,
+            &picture.packed_ops,
+            picture.op_count,
+            resources,
+        )
+        .map_err(|err| format!("CommitLayerTree(layer={layer_id}) translation failed: {err}"))?;
+        self.insert(layer_id, picture);
+        Ok(Some(RetainedLayerContent::Picture {
+            submission: Arc::new(submission),
+            content_size,
+        }))
+    }
+
+    fn insert(&mut self, layer_id: u64, picture: PackedPicture) {
+        self.remove(layer_id);
+        if self.bytes + picture.packed_ops.len() > MAX_MESSAGE_BYTES {
+            self.clear();
+        }
+        self.bytes += picture.packed_ops.len();
+        self.layers.insert(layer_id, picture);
+    }
+
+    // ProtocolSession has already validated every command and resource. Only
+    // omit unchanged content, never the commit carrying the scroll acknowledgement.
+    fn translate(
+        &mut self,
+        resources: &mut SceneResourceTable,
+        mutations: Vec<LayerMutation>,
+    ) -> Result<Vec<RetainedLayerOp>, String> {
+        if resources.take_binding_invalidation() {
+            self.clear();
+        }
+        let mut translated = Vec::with_capacity(mutations.len());
+        for mutation in mutations {
+            let op = match mutation {
+                LayerMutation::Create {
+                    layer_id,
+                    parent_id,
+                    properties,
+                } => {
+                    self.remove(layer_id);
+                    RetainedLayerOp::Create {
+                        layer_id,
+                        parent_id,
+                        properties: translate_layer_properties(&properties),
+                    }
+                }
+                LayerMutation::SetChildren {
+                    parent_id,
+                    children,
+                } => RetainedLayerOp::SetChildren {
+                    parent_id,
+                    children,
+                },
+                LayerMutation::UpdateProperties {
+                    layer_id,
+                    properties,
+                } => RetainedLayerOp::UpdateProperties {
+                    layer_id,
+                    properties: translate_layer_properties(&properties),
+                },
+                LayerMutation::UpdateContent { layer_id, content } => {
+                    let gpu_content = match content {
+                        LayerContentKind::None => {
+                            self.remove(layer_id);
+                            RetainedLayerContent::None
+                        }
+                        LayerContentKind::PicturePacked {
+                            packed_ops,
+                            op_count,
+                            content_size,
+                        } => {
+                            let picture = PackedPicture {
+                                packed_ops,
+                                op_count,
+                                content_size,
+                            };
+                            let Some(content) =
+                                self.update_picture(layer_id, picture, resources)?
+                            else {
+                                continue;
+                            };
+                            content
+                        }
+                        LayerContentKind::ExternalSlot {
+                            image_id,
+                            src_size,
+                            sampling,
+                        } => {
+                            self.remove(layer_id);
+                            RetainedLayerContent::ExternalSlot {
+                                image_id,
+                                src_size,
+                                sampling: ipc_sampling_to_gpu(sampling),
+                            }
+                        }
+                    };
+                    RetainedLayerOp::UpdateContent {
+                        layer_id,
+                        content: gpu_content,
+                    }
+                }
+                LayerMutation::Destroy { layer_id } => {
+                    self.remove(layer_id);
+                    RetainedLayerOp::Destroy { layer_id }
+                }
+            };
+            translated.push(op);
+        }
+        Ok(translated)
+    }
 }
 
 enum LoopAction {
@@ -2270,6 +2426,7 @@ impl HostActor {
             draw_calls = translated.summary.draw_call_count,
             "submitting translated Cherenkov scene to MonelEngineSink"
         );
+        self.pictures.clear();
         self.sink.scene_sink().submit_scene(translated.submission);
         self.flush_deferred_video_unregisters(Some(&mut live.session));
 
@@ -2401,10 +2558,8 @@ impl HostActor {
         root_layers: Vec<u64>,
         mutations: Vec<LayerMutation>,
     ) -> Result<(), String> {
-        let mut translated_mutations = Vec::with_capacity(mutations.len());
-        for mutation in mutations {
-            translated_mutations.push(self.translate_layer_mutation(mutation)?);
-        }
+        let mutation_count = mutations.len();
+        let translated_mutations = self.pictures.translate(&mut self.resources, mutations)?;
 
         trace!(
             generation,
@@ -2412,7 +2567,8 @@ impl HostActor {
             viewport_height,
             scale,
             root_count = root_layers.len(),
-            mutation_count = translated_mutations.len(),
+            mutation_count,
+            unchanged_pictures = mutation_count - translated_mutations.len(),
             "submitting retained layer tree commit to MonelEngineSink"
         );
         // A commit the engine produced before it processed the latest
@@ -2452,74 +2608,6 @@ impl HostActor {
             self.sync_lease_count(&live.session);
         }
         Ok(())
-    }
-
-    fn translate_layer_mutation(&self, mutation: LayerMutation) -> Result<RetainedLayerOp, String> {
-        match mutation {
-            LayerMutation::Create {
-                layer_id,
-                parent_id,
-                properties,
-            } => Ok(RetainedLayerOp::Create {
-                layer_id,
-                parent_id,
-                properties: translate_layer_properties(&properties),
-            }),
-            LayerMutation::SetChildren {
-                parent_id,
-                children,
-            } => Ok(RetainedLayerOp::SetChildren {
-                parent_id,
-                children,
-            }),
-            LayerMutation::UpdateProperties {
-                layer_id,
-                properties,
-            } => Ok(RetainedLayerOp::UpdateProperties {
-                layer_id,
-                properties: translate_layer_properties(&properties),
-            }),
-            LayerMutation::UpdateContent { layer_id, content } => {
-                let gpu_content = match content {
-                    LayerContentKind::None => RetainedLayerContent::None,
-                    LayerContentKind::PicturePacked {
-                        packed_ops,
-                        op_count,
-                        content_size,
-                    } => {
-                        let submission = translate_prevalidated_packed_frame(
-                            content_size[0],
-                            content_size[1],
-                            1.0,
-                            &packed_ops,
-                            op_count,
-                            &self.resources,
-                        )
-                        .map_err(|err| {
-                            format!("CommitLayerTree(layer={layer_id}) translation failed: {err}")
-                        })?;
-                        RetainedLayerContent::Picture {
-                            submission: Arc::new(submission),
-                            content_size,
-                        }
-                    }
-                    LayerContentKind::ExternalSlot {
-                        image_id,
-                        src_size,
-                        sampling,
-                    } => RetainedLayerContent::ExternalSlot {
-                        image_id,
-                        src_size,
-                        sampling: ipc_sampling_to_gpu(sampling),
-                    },
-                };
-                Ok(RetainedLayerOp::UpdateContent {
-                    layer_id,
-                    content: gpu_content,
-                })
-            }
-            LayerMutation::Destroy { layer_id } => Ok(RetainedLayerOp::Destroy { layer_id }),
-        }
     }
 
     async fn handle_media_broker_event(
@@ -2811,6 +2899,7 @@ impl HostActor {
         self.sink.scene_sink().set_vsync_active(false);
         self.sink.scene_sink().clear_retained_layers();
         self.resources.clear();
+        self.pictures.clear();
         self.sync_resource_counts();
     }
 
@@ -2846,8 +2935,8 @@ impl HostActor {
 
     fn sync_resource_counts(&self) {
         if let Ok(mut state) = self.shared.lock() {
-            state.registered_font_count = self.resources.font_ids().len();
-            state.registered_image_count = self.resources.image_ids().len();
+            (state.registered_font_count, state.registered_image_count) =
+                self.resources.resource_counts();
         }
     }
 
@@ -3156,6 +3245,140 @@ impl DeferredVideoUnregisters {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn picture_update(layer_id: u64, width: u32, x: f64) -> LayerMutation {
+        use monel_ipc::draw::{DrawOp, RectF64};
+        let packed_ops = monel_ipc::encode_packed_draw_ops(&[DrawOp::FillRect {
+            rect: RectF64::new(x, 0.0, 4.0, 4.0),
+        }]);
+        LayerMutation::UpdateContent {
+            layer_id,
+            content: LayerContentKind::PicturePacked {
+                packed_ops,
+                op_count: 1,
+                content_size: [width, 16],
+            },
+        }
+    }
+
+    #[test]
+    fn identical_pictures_skip_repaint_but_changes_survive_in_order() {
+        let mut previous = RetainedPictures::default();
+        let mut translate = |ops| {
+            previous
+                .translate(&mut SceneResourceTable::new(), ops)
+                .unwrap()
+        };
+        let a = picture_update(1, 16, 0.0);
+        let b = picture_update(1, 16, 1.0);
+        assert_eq!(translate(vec![a.clone()]).len(), 1);
+        assert!(translate(vec![a.clone()]).is_empty());
+        assert_eq!(translate(vec![a.clone(), b, a.clone()]).len(), 2);
+        assert!(translate(vec![a]).is_empty());
+        assert_eq!(translate(vec![picture_update(1, 32, 0.0)]).len(), 1);
+        assert_eq!(translate(vec![picture_update(2, 32, 0.0)]).len(), 1);
+        let scroll = LayerMutation::UpdateProperties {
+            layer_id: 1,
+            properties: monel_ipc::LayerProperties {
+                bounds: monel_ipc::draw::RectF64::new(0.0, 0.0, 32.0, 16.0),
+                anchor_point: [0.5, 0.5],
+                transform: monel_ipc::draw::Transform2d::IDENTITY,
+                scroll_offset: [0.0, 8.0],
+                opacity: 1.0,
+                blend_mode: monel_ipc::draw::BlendMode::Normal,
+                masks_to_bounds: false,
+                rounded_clip: None,
+                blur_sigma: None,
+                backdrop_blur_sigma: None,
+                z_order: 0,
+                animations: Vec::new(),
+            },
+        };
+        assert!(matches!(
+            translate(vec![scroll]).as_slice(),
+            [RetainedLayerOp::UpdateProperties { layer_id: 1, .. }]
+        ));
+        assert!(translate(vec![picture_update(1, 32, 0.0)]).is_empty());
+        assert_eq!(previous.layers.len(), 2);
+    }
+
+    #[test]
+    fn replacing_or_destroying_content_forgets_the_previous_picture() {
+        let mut previous = RetainedPictures::default();
+        let mut resources = SceneResourceTable::new();
+        let picture = picture_update(1, 16, 0.0);
+        let clear = LayerMutation::UpdateContent {
+            layer_id: 1,
+            content: LayerContentKind::None,
+        };
+        let external = LayerMutation::UpdateContent {
+            layer_id: 1,
+            content: LayerContentKind::ExternalSlot {
+                image_id: 4,
+                src_size: [16, 16],
+                sampling: monel_ipc::draw::ImageSampling::Linear,
+            },
+        };
+        let destroy = LayerMutation::Destroy { layer_id: 1 };
+        previous
+            .translate(&mut resources, vec![picture.clone()])
+            .unwrap();
+        let updates = previous
+            .translate(
+                &mut resources,
+                vec![clear, picture.clone(), external, picture, destroy],
+            )
+            .unwrap();
+        assert_eq!(updates.len(), 5);
+        assert!(previous.layers.is_empty());
+        assert_eq!(previous.bytes, 0);
+    }
+
+    #[test]
+    fn only_changed_bindings_invalidate_prior_pictures() {
+        let mut cache = RetainedPictures::default();
+        let mut resources = SceneResourceTable::new();
+        let mut paint = |resources: &mut SceneResourceTable| {
+            cache
+                .translate(resources, vec![picture_update(1, 16, 0.0)])
+                .unwrap()
+                .len()
+        };
+        assert_eq!(paint(&mut resources), 1);
+        resources.register_font(7, 1, 0);
+        resources.register_image(8, 16, 16, ImagePixelFormat::Rgba8, true);
+        assert_eq!(paint(&mut resources), 0);
+        resources.register_image(8, 16, 16, ImagePixelFormat::Rgba8, true);
+        assert_eq!(paint(&mut resources), 0);
+        resources.register_image(8, 16, 16, ImagePixelFormat::Bgrx8, true);
+        assert_eq!(paint(&mut resources), 1);
+        resources.register_font(7, 2, 0);
+        assert_eq!(paint(&mut resources), 1);
+        resources.unregister_image(8);
+        resources.register_image(8, 16, 16, ImagePixelFormat::Bgrx8, true);
+        assert_eq!(paint(&mut resources), 1);
+        resources.clear();
+        assert_eq!(paint(&mut resources), 1);
+    }
+
+    #[test]
+    fn packed_picture_budget_reclaims_replaced_and_evicted_bytes() {
+        let mut pictures = RetainedPictures::default();
+        let picture = |bytes| PackedPicture {
+            packed_ops: vec![0; bytes],
+            op_count: 1,
+            content_size: [16, 16],
+        };
+        pictures.insert(1, picture(MAX_MESSAGE_BYTES - 1));
+        pictures.insert(2, picture(1));
+        pictures.insert(2, picture(1));
+        assert_eq!(pictures.bytes, MAX_MESSAGE_BYTES);
+        assert_eq!(pictures.layers.len(), 2);
+        pictures.insert(3, picture(1));
+        assert_eq!(pictures.bytes, 1);
+        assert_eq!(pictures.layers.len(), 1);
+        assert!(pictures.layers.contains_key(&3));
+    }
 
     #[test]
     fn maps_pointer_buttons_and_modifiers_exactly() {

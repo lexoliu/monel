@@ -82,6 +82,9 @@ pub struct SceneResourceTable {
     fonts: BTreeMap<u64, RegisteredFontInfo>,
     images: BTreeMap<u64, RegisteredImageInfo>,
     video_planes: BTreeMap<u64, RegisteredVideoPlaneInfo>,
+    // A newly registered ID cannot have been referenced by a validated picture.
+    // Replacement or removal can change how the same commands are translated.
+    invalidated_bindings: bool,
 }
 
 impl SceneResourceTable {
@@ -92,7 +95,7 @@ impl SceneResourceTable {
 
     /// Registers or updates metadata for `font_id`.
     pub fn register_font(&mut self, font_id: u64, content_hash: u64, face_index: u32) {
-        self.fonts.insert(
+        let old = self.fonts.insert(
             font_id,
             RegisteredFontInfo {
                 font_id,
@@ -100,11 +103,14 @@ impl SceneResourceTable {
                 face_index,
             },
         );
+        self.invalidated_bindings |= old.is_some();
     }
 
     /// Unregisters `font_id`, returning its prior metadata if present.
     pub fn unregister_font(&mut self, font_id: u64) -> Option<RegisteredFontInfo> {
-        self.fonts.remove(&font_id)
+        let removed = self.fonts.remove(&font_id);
+        self.invalidated_bindings |= removed.is_some();
+        removed
     }
 
     /// Registers or updates metadata for `image_id`.
@@ -116,21 +122,24 @@ impl SceneResourceTable {
         format: ImagePixelFormat,
         premultiplied: bool,
     ) {
-        self.images.insert(
+        let image = RegisteredImageInfo {
             image_id,
-            RegisteredImageInfo {
-                image_id,
-                width,
-                height,
-                format,
-                premultiplied,
-            },
-        );
+            width,
+            height,
+            format,
+            premultiplied,
+        };
+        // Pixel updates dirty the referencing layers in RenderRuntime. Only
+        // changed metadata can alter translation of the same packed commands.
+        let old = self.images.insert(image_id, image);
+        self.invalidated_bindings |= old.is_some_and(|prior| prior != image);
     }
 
     /// Unregisters `image_id`, returning its prior metadata if present.
     pub fn unregister_image(&mut self, image_id: u64) -> Option<RegisteredImageInfo> {
-        self.images.remove(&image_id)
+        let removed = self.images.remove(&image_id);
+        self.invalidated_bindings |= removed.is_some();
+        removed
     }
 
     /// Binds a leased video plane (`lease_id`) to a Cherenkov cached image slot.
@@ -142,7 +151,7 @@ impl SceneResourceTable {
         height: u32,
         format: VideoPlaneFormat,
     ) {
-        self.video_planes.insert(
+        let old = self.video_planes.insert(
             lease_id,
             RegisteredVideoPlaneInfo {
                 lease_id,
@@ -152,11 +161,14 @@ impl SceneResourceTable {
                 format,
             },
         );
+        self.invalidated_bindings |= old.is_some();
     }
 
     /// Unregisters a leased video plane, returning its prior binding if present.
     pub fn unregister_video_plane(&mut self, lease_id: u64) -> Option<RegisteredVideoPlaneInfo> {
-        self.video_planes.remove(&lease_id)
+        let removed = self.video_planes.remove(&lease_id);
+        self.invalidated_bindings |= removed.is_some();
+        removed
     }
 
     /// Returns metadata for `font_id`, if registered.
@@ -174,6 +186,14 @@ impl SceneResourceTable {
         self.video_planes.get(&lease_id).copied()
     }
 
+    pub(crate) fn take_binding_invalidation(&mut self) -> bool {
+        std::mem::take(&mut self.invalidated_bindings)
+    }
+
+    pub(crate) fn resource_counts(&self) -> (usize, usize) {
+        (self.fonts.len(), self.images.len())
+    }
+
     /// Returns all registered font IDs.
     pub fn font_ids(&self) -> Vec<u64> {
         self.fonts.keys().copied().collect()
@@ -189,6 +209,7 @@ impl SceneResourceTable {
         self.fonts.clear();
         self.images.clear();
         self.video_planes.clear();
+        self.invalidated_bindings = true;
     }
 }
 
