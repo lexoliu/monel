@@ -287,9 +287,15 @@ class BenchmarkHttpHandler(SimpleHTTPRequestHandler):
         return super().guess_type(path)
 
 
+class BenchmarkHTTPServer(ThreadingHTTPServer):
+    # Parallel module and chart requests can overflow the five-connection
+    # listen queue used by older Python versions.
+    request_queue_size = socket.SOMAXCONN
+
+
 def start_suite_server(root_dir: Path, host: str) -> tuple[ThreadingHTTPServer, int]:
     handler = functools.partial(BenchmarkHttpHandler, directory=str(root_dir))
-    server = ThreadingHTTPServer((host, 0), handler)
+    server = BenchmarkHTTPServer((host, 0), handler)
     port = int(server.server_address[1])
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
