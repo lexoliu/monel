@@ -39,7 +39,7 @@ use waterkit_codec::{
     CicpColor, CodecError, CodecType, DecodePacket, DecodedFrame, DecodedPixelLayout, GpuFrame,
 };
 use waterkit_video::container::{
-    CmafChunkDemuxer, CmafInitialization, Codec, EncodedSample, ProgressiveTrackReader,
+    CmafChunkDemuxer, CmafInitialization, Codec, EncodedSample, MediaTime, ProgressiveTrackReader,
     TimedMetadata, TrackInfo, TrackKind, probe_mp4_color_info,
 };
 use waterkit_video::{
@@ -953,7 +953,10 @@ impl MseSourceBuffer {
             .position(|sample| sample.end_time() > target)
             .unwrap_or(self.audio_samples.len());
         self.audio_cursor = audio_index;
+        self.seek_video(target)
+    }
 
+    fn seek_video(&mut self, target: Duration) -> Option<Duration> {
         if self.video_samples.is_empty() {
             self.video_cursor = 0;
             return None;
@@ -975,13 +978,22 @@ impl MseSourceBuffer {
 
     // Decode from the keyframe, but only convert pictures that could be
     // displayed. Decode order need not match presentation order. Keep all
-    // candidate frames when the target lies in an unbuffered gap.
+    // later pictures queued until this one has arrived.
     fn seek_picture_start(&self, target: Duration) -> Option<Duration> {
         self.video_samples[self.video_cursor..]
             .iter()
             .filter(|sample| sample.pts <= target && target < sample.end_time())
             .map(|sample| sample.pts)
             .max()
+            .or_else(|| {
+                // A composition offset can delay the first picture even
+                // when decoding starts at zero. Do not jump a missing run.
+                let first = self.video_samples.first()?;
+                (target < first.pts
+                    && first.sample.decode_time().ticks() == 0
+                    && first.sample.presentation_time().to_duration().ok() == Some(first.pts))
+                .then_some(first.pts)
+            })
     }
 
     /// Advances the video read cursor and returns the next coded video sample
@@ -1293,6 +1305,7 @@ impl MseSourceBuffer {
                         report.demuxed_metadata.saturating_add(metadata.len());
                     self.push_timed_metadata(metadata);
 
+                    let video_start = self.video_samples.len();
                     let mut inserted_any = false;
                     for (kind, sample) in staged {
                         match kind {
@@ -1318,12 +1331,35 @@ impl MseSourceBuffer {
                         }
                     }
                     if inserted_any {
+                        self.place_video_fragment(video_start);
                         self.rebuild_buffered_ranges();
                     }
                 }
             }
         }
         Ok(())
+    }
+
+    // A seek can fill a hole before a buffered keyframe. Move the entire
+    // fragment together so its internal decode order survives B-frames.
+    fn place_video_fragment(&mut self, start: usize) {
+        let Some(first) = self.video_samples.get(start) else {
+            return;
+        };
+        let preceding = &self.video_samples[..start];
+        if !first.is_keyframe || preceding.last().is_none_or(|last| last.pts <= first.pts) {
+            return;
+        }
+        if let Some(index) = preceding
+            .iter()
+            .position(|s| s.is_keyframe && s.pts > first.pts)
+        {
+            let count = self.video_samples.len() - start;
+            self.video_samples[index..].rotate_right(count);
+            if index < self.video_cursor {
+                self.video_cursor += count;
+            }
+        }
     }
 
     fn consume_pending_prefix(&mut self, length: usize) {
@@ -1357,8 +1393,25 @@ impl MseSourceBuffer {
         sample: EncodedSample,
         is_video: bool,
     ) -> Result<BufferedSample, StreamingError> {
-        let raw_pts = sample.presentation_time().to_duration()?;
-        let duration = sample.duration().to_duration()?;
+        let start = sample.presentation_time();
+        let raw_pts = start.to_duration()?;
+        let span = sample.duration();
+        // In segment mode adjacent samples share a boundary. Converting the
+        // start and duration separately can lose a nanosecond at 30 fps.
+        let duration = if self.config.append_mode == MseAppendMode::Segments
+            && start.timescale() == span.timescale()
+        {
+            let end = start
+                .ticks()
+                .checked_add(span.ticks())
+                .ok_or(StreamingError::InvalidParameter("sample end time overflow"))?;
+            MediaTime::new(end, start.timescale())
+                .to_duration()?
+                .checked_sub(raw_pts)
+                .ok_or(StreamingError::InvalidParameter("negative sample duration"))?
+        } else {
+            span.to_duration()?
+        };
         let is_keyframe = sample.is_keyframe();
         let pts = self.assign_sample_pts(raw_pts, duration, is_video);
         Ok(BufferedSample {
@@ -4572,6 +4625,12 @@ fn has_complete_moov_and_mdat(data: &[u8]) -> bool {
     false
 }
 
+struct VideoSeek {
+    position: Duration,
+    // Unknown until an append supplies the sample covering the target.
+    picture_start: Option<Duration>,
+}
+
 /// Complete panic-free `WaterKit` playback session backing `WebCore`'s
 /// `MediaPlayerPrivateMonel` and MSE `SourceBufferPrivateMonel` across the CXX
 /// bridge.
@@ -4603,7 +4662,7 @@ pub struct MediaPlayerSession {
     explicit_duration_s: Option<f64>,
     end_of_stream_signaled: bool,
     ended: bool,
-    seek_pending: bool,
+    pending_seek: Option<VideoSeek>,
     seek_target: Duration,
     error_message: String,
 }
@@ -4659,7 +4718,7 @@ impl MediaPlayerSession {
             explicit_duration_s: None,
             end_of_stream_signaled: false,
             ended: false,
-            seek_pending: false,
+            pending_seek: None,
             seek_target: Duration::ZERO,
             error_message: String::new(),
         }
@@ -4676,6 +4735,21 @@ impl MediaPlayerSession {
 
         match append_result {
             Ok(()) => {
+                // A new MSE append reopens an ended stream. A later EOS
+                // must drain the newly submitted packets as well.
+                if self.end_of_stream_signaled && !data.is_empty() {
+                    self.end_of_stream_signaled = false;
+                    self.video_drain_submitted = false;
+                    self.ended = false;
+                }
+                if let Some(seek) = &mut self.pending_seek
+                    && self.video_track_key == Some(track_id)
+                    && seek.picture_start.is_none()
+                    && let Some(buffer) = self.tracks.get_mut(&track_id)
+                {
+                    buffer.mse.seek_video(seek.position);
+                    seek.picture_start = buffer.mse.seek_picture_start(seek.position);
+                }
                 if let Err(err) = self.setup_tracks_from_buffer(track_id) {
                     return self.append_error_outcome(track_id, &err);
                 }
@@ -4784,7 +4858,7 @@ impl MediaPlayerSession {
     /// Opens the output player lazily and starts it at the requested rate.
     #[allow(clippy::cast_possible_truncation)]
     fn start_audio(&mut self) {
-        if self.seek_pending {
+        if self.pending_seek.is_some() {
             return;
         }
         self.ensure_audio_player();
@@ -4833,14 +4907,33 @@ impl MediaPlayerSession {
             return;
         }
         let mut clamped = seconds.max(0.0);
-        let duration = self.computed_duration_s();
-        if duration.is_finite() && duration > 0.0 {
-            clamped = clamped.min(duration);
+        // A growing MSE buffer's current end is not the end of the movie.
+        let duration = self.explicit_duration_s.or_else(|| {
+            (self.end_of_stream_signaled
+                || self
+                    .tracks
+                    .values()
+                    .any(|b| b.progressive_duration.is_some()))
+            .then(|| self.computed_duration_s())
+        });
+        if let Some(end) = duration.filter(|end| end.is_finite() && *end > 0.0) {
+            clamped = clamped.min(end);
         }
-        let target = Duration::from_secs_f64(clamped);
+        let Ok(target) = Duration::try_from_secs_f64(clamped) else {
+            return;
+        };
 
         self.ended = false;
-        self.seek_pending = self.video_track_key.is_some();
+        // Sample intervals are half-open. At the movie end, select the
+        // final picture while anchoring the clock at the requested time.
+        self.pending_seek = self.video_track_key.map(|_| VideoSeek {
+            position: if duration == Some(clamped) {
+                target.saturating_sub(Duration::from_nanos(1))
+            } else {
+                target
+            },
+            picture_start: None,
+        });
         self.seek_target = target;
         self.clock.seek(target);
 
@@ -4853,8 +4946,13 @@ impl MediaPlayerSession {
             return;
         }
 
-        for buffer in self.tracks.values_mut() {
-            let _ = buffer.mse.seek_to(target);
+        for (&track, buffer) in &mut self.tracks {
+            buffer.mse.seek_to(target);
+            if let Some(seek) = &mut self.pending_seek
+                && self.video_track_key == Some(track)
+            {
+                seek.picture_start = buffer.mse.seek_picture_start(seek.position);
+            }
         }
         self.decoded_frames.clear();
         self.video_drain_submitted = false;
@@ -4876,12 +4974,15 @@ impl MediaPlayerSession {
             audio_decoder.reset();
         }
 
-        let _ = self.decode_ahead(
+        if let Err(error) = self.decode_ahead(
             SESSION_MAX_DECODED_BGRA_FRAMES,
             SESSION_MAX_DECODED_BGRA_FRAMES,
-        );
+        ) {
+            self.error_message = error.to_string();
+            return;
+        }
         self.pump_audio_ahead();
-        if self.seek_pending {
+        if self.pending_seek.is_some() {
             self.apply_seek_frame();
         } else if self.clock.is_playing() {
             // No video to gate on (audio-only): resume output immediately.
@@ -4912,7 +5013,7 @@ impl MediaPlayerSession {
     /// Advances decoding and frame selection against the active playback clock
     /// and returns an instantaneous [`MediaSessionSnapshot`].
     pub fn tick_and_state(&mut self) -> MediaSessionSnapshot {
-        let decode_result = if self.seek_pending {
+        let decode_result = if self.pending_seek.is_some() {
             self.decode_ahead(
                 SESSION_MAX_DECODED_BGRA_FRAMES,
                 SESSION_MAX_DECODED_BGRA_FRAMES,
@@ -4928,7 +5029,7 @@ impl MediaPlayerSession {
         }
         self.pump_audio_ahead();
 
-        if self.seek_pending {
+        if self.pending_seek.is_some() {
             self.apply_seek_frame();
         } else {
             self.ensure_initial_frame();
@@ -4953,7 +5054,7 @@ impl MediaPlayerSession {
     /// backwards or drifts beyond the resync threshold, so chunky ~42ms PCM
     /// batches don't skip every fourth picture.
     fn present_at(&mut self, audio_pts: Option<Duration>, now: Instant) -> MediaSessionSnapshot {
-        if self.clock.is_playing() && !self.seek_pending {
+        if self.clock.is_playing() && self.pending_seek.is_none() {
             if let Some(pts) = audio_pts {
                 let estimate = self.clock.position_at(now);
                 if estimate > pts
@@ -5004,7 +5105,7 @@ impl MediaPlayerSession {
         }
 
         MediaSessionSnapshot {
-            current_time_s: if self.seek_pending {
+            current_time_s: if self.pending_seek.is_some() {
                 self.seek_target
             } else {
                 self.clock.position_at(now)
@@ -5242,10 +5343,9 @@ impl MediaPlayerSession {
         self.video_decoder = None;
         if self.clock.mode() == ClockMode::MonotonicWallClock {
             let picture_start = self
-                .video_track_key
-                .filter(|_| self.seek_pending)
-                .and_then(|key| self.tracks.get(&key))
-                .and_then(|buffer| buffer.mse.seek_picture_start(self.seek_target))
+                .pending_seek
+                .as_ref()
+                .and_then(|seek| seek.picture_start)
                 .unwrap_or_default();
             self.video_worker = Some(VideoDecodeWorker::spawn(
                 codec,
@@ -5360,6 +5460,19 @@ impl MediaPlayerSession {
             .tracks
             .get(&video_key)
             .ok_or(StreamingError::DecoderNotInitialized)?;
+        // Leave the queue free for a missing run. EOS permits draining a
+        // silent video tail, but never turns an interior gap into a picture.
+        if let Some(seek) = &self.pending_seek
+            && seek.picture_start.is_none()
+            && (!self.end_of_stream_signaled
+                || buffer
+                    .mse
+                    .buffered_ranges()
+                    .last()
+                    .is_some_and(|range| range.end > seek.position))
+        {
+            return Ok(());
+        }
         let samples = &buffer.mse.video_samples[buffer.mse.video_cursor..];
         let mut batch = max_samples;
         if let Some(description) = samples.first().and_then(|s| s.video_description.as_ref()) {
@@ -5551,7 +5664,7 @@ impl MediaPlayerSession {
     }
 
     fn ensure_initial_frame(&mut self) {
-        if self.seek_pending {
+        if self.pending_seek.is_some() {
             return;
         }
         if self.current_frame.is_none()
@@ -5562,43 +5675,31 @@ impl MediaPlayerSession {
     }
 
     fn apply_seek_frame(&mut self) {
-        if self.decoded_frames.is_empty() {
-            // EOS drained with no buffered or remaining video: resolve the
-            // seek at the target instead of waiting on frames that will
-            // never arrive.
-            if self.end_of_stream_signaled
-                && self.remaining_video_samples() == 0
-                && !self.video_has_pending_work()
-            {
-                self.finish_seek();
-            }
+        // A reference frame can arrive before the B-frame we need. Conversely,
+        // the target can be the last buffered frame, with no successor yet.
+        let Some(seek) = &self.pending_seek else {
             return;
-        }
-        let target = self.seek_target;
-        while self.decoded_frames.len() > 1
-            && self
-                .decoded_frames
-                .get(1)
-                .is_some_and(|next| next.pts <= target)
-        {
-            let _ = self.decoded_frames.pop_front();
-        }
-        let front_pts = self.decoded_frames.front().map(|f| f.pts);
-        let reached_target = self
+        };
+        let expected = seek.picture_start.unwrap_or(self.seek_target);
+        let drained = self.end_of_stream_signaled
+            && self.remaining_video_samples() == 0
+            && !self.video_has_pending_work();
+        // At the end of the movie the target is just past the last picture.
+        // Retain the closest preceding frame until the decoder has drained.
+        while self
             .decoded_frames
             .get(1)
-            .is_some_and(|next| next.pts > target)
-            || front_pts.is_some_and(|pts| pts >= target)
-            || (self.end_of_stream_signaled
-                && self.remaining_video_samples() == 0
-                && !self.video_has_pending_work());
-        if !reached_target {
-            // The front is still pre-roll content; keep it buffered without
-            // presenting anything until the target frame arrives.
-            return;
+            .is_some_and(|next| next.pts <= expected)
+        {
+            self.decoded_frames.pop_front();
         }
-        if let Some(frame) = self.decoded_frames.pop_front() {
+        if let Some(frame) = self
+            .decoded_frames
+            .pop_front_if(|frame| frame.pts == expected || (drained && frame.pts < expected))
+        {
             self.set_current_frame(frame);
+            self.finish_seek();
+        } else if drained && self.decoded_frames.is_empty() {
             self.finish_seek();
         }
     }
@@ -5606,7 +5707,7 @@ impl MediaPlayerSession {
     /// Resolves an armed seek: clears the pending flag, re-anchors the clock
     /// at the seek target and resumes audio when playback is live.
     fn finish_seek(&mut self) {
-        self.seek_pending = false;
+        self.pending_seek = None;
         self.clock
             .reanchor_to_audio(self.seek_target, Instant::now());
         if self.clock.is_playing() {
@@ -5652,7 +5753,7 @@ impl MediaPlayerSession {
             return READY_STATE_HAVE_NOTHING;
         }
         if self.video_track_key.is_some() {
-            if self.current_frame.is_none() {
+            if self.current_frame.is_none() || self.pending_seek.is_some() {
                 return READY_STATE_HAVE_METADATA;
             }
             if self.end_of_stream_signaled || self.decoded_frames.len() >= 2 {
@@ -6601,6 +6702,44 @@ mod tests {
     }
 
     #[test]
+    fn opening_composition_offset_is_not_a_missing_fragment() {
+        let mut buffer = MseSourceBuffer::new(MseBufferConfig::default()).expect("buffer");
+        buffer
+            .push_video_sample(pending_video_sample())
+            .expect("sample");
+        assert_eq!(
+            buffer.seek_picture_start(Duration::ZERO),
+            Some(Duration::from_millis(200))
+        );
+        buffer.clear();
+        buffer.set_timestamp_offset(Duration::from_secs(2));
+        buffer
+            .push_video_sample(pending_video_sample())
+            .expect("later run");
+        assert_eq!(buffer.seek_picture_start(Duration::ZERO), None);
+    }
+
+    #[test]
+    fn seek_waits_for_the_covering_picture_in_decode_order() {
+        let mut session = session_with_pending_video(Codec::H264);
+        // Present the later reference picture to the queue before its B-frame.
+        let buffer = session.tracks.get_mut(&1).expect("video track");
+        buffer.mse.video_samples[0].pts = Duration::from_millis(7567);
+        session.seek_target = Duration::from_millis(7599);
+        session.pending_seek = Some(VideoSeek {
+            position: session.seek_target,
+            picture_start: buffer.mse.seek_picture_start(session.seek_target),
+        });
+        session.insert_decoded_frame(synthetic_bgra_frame(7600, 20));
+        session.apply_seek_frame();
+        assert_eq!(session.frame_sequence, 0);
+        session.insert_decoded_frame(synthetic_bgra_frame(7567, 10));
+        session.apply_seek_frame();
+        assert_eq!(session.current_frame.as_ref().expect("target").bgra[0], 10);
+        assert_eq!(session.decoded_frames.front().expect("next").bgra[0], 20);
+    }
+
+    #[test]
     fn seek_preroll_is_not_presented() {
         let mut session = session_with_pending_video(Codec::Av1);
         session.insert_decoded_frame(synthetic_bgra_frame(0, 10));
@@ -6613,17 +6752,10 @@ mod tests {
         // pending target, not a stale timestamp.
         session.set_duration(60.0);
         session.seek(12.0);
-        assert!(session.seek_pending);
+        assert!(session.pending_seek.is_some());
         assert_eq!(session.seek_target, Duration::from_secs(12));
-        // Leave one undecoded sample queued so the seek still has future
-        // video to wait on instead of settling for the pre-roll frame.
-        session
-            .tracks
-            .get_mut(&1)
-            .expect("track 1 present")
-            .mse
-            .push_video_sample(pending_video_sample())
-            .expect("pending sample fits");
+        // The undecoded sample stays queued while the target is missing.
+        assert_eq!(session.remaining_video_samples(), 1);
         session.insert_decoded_frame(synthetic_bgra_frame(10_000, 20));
         session.apply_seek_frame();
         assert_eq!(session.frame_sequence, 1, "pre-roll frame must not present");
@@ -6631,7 +6763,7 @@ mod tests {
             session.current_frame.as_ref().expect("current frame").bgra[0],
             10
         );
-        assert!(session.seek_pending);
+        assert!(session.pending_seek.is_some());
         let snap = session.present_at(None, Instant::now());
         assert_eq!(snap.current_time_s, 12.0);
 
@@ -6655,7 +6787,7 @@ mod tests {
         );
         session.apply_seek_frame();
         assert_eq!(session.frame_sequence, 1, "MSE gap still holds pre-roll");
-        assert!(session.seek_pending);
+        assert!(session.pending_seek.is_some());
 
         // Once frames straddling the target arrive, the seek resolves on the
         // last frame at-or-before 12s and playback continues.
@@ -6666,17 +6798,17 @@ mod tests {
         let frame = session.current_frame.as_ref().expect("presented frame");
         assert_eq!(frame.pts, Duration::from_secs(12));
         assert_eq!(frame.bgra[0], 40);
-        assert!(!session.seek_pending);
+        assert!(session.pending_seek.is_none());
         assert!(session.clock.is_playing());
 
         // A seek issued while paused resolves without restarting output.
         session.pause();
         session.seek(12.0);
-        assert!(session.seek_pending);
+        assert!(session.pending_seek.is_some());
         assert_eq!(session.seek_target, Duration::from_secs(12));
         session.insert_decoded_frame(synthetic_bgra_frame(12_000, 60));
         session.apply_seek_frame();
-        assert!(!session.seek_pending);
+        assert!(session.pending_seek.is_none());
         assert!(!session.clock.is_playing(), "paused seek stays paused");
     }
 
