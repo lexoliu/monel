@@ -176,8 +176,26 @@ must_use_candidate = "allow"
 [profile.dev]
 debug = 1
 
+# AV1 seeks decode every reference from the previous keyframe. Keep that
+# path fast enough for real-time playback in development builds.
+[profile.dev.package.waterkit-codec]
+opt-level = 3
+
+[profile.dev.package.rav1d]
+opt-level = 3
+# rav1d tracks disjoint borrows on every plane access in debug builds.
+debug-assertions = false
+
 [profile.test]
 debug = 1
+
+# Tests inherit the development package overrides unless reset explicitly.
+[profile.test.package.waterkit-codec]
+opt-level = 0
+
+[profile.test.package.rav1d]
+opt-level = 0
+debug-assertions = true
 
 [profile.profiling]
 inherits = "release"
