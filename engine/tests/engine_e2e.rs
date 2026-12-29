@@ -1116,8 +1116,17 @@ async fn test_real_webcore_daemon_inside_heel_sandbox() {
 
     let gen_before_restart = scene_sink.submission_generation();
     backend.restart().expect("restart real MonelWebCore");
-    wait_for_update(&rx, Duration::from_secs(20), |u| {
-        matches!(u, BackendUpdate::Event(BackendEvent::EngineRestarted))
+    // The first submitted frame can still belong to the blank document.
+    // Wait for both signals even when the title arrives before the restart event.
+    let mut restarted = false;
+    let mut restored = false;
+    wait_for_update(&rx, Duration::from_secs(20), |update| {
+        match update {
+            BackendUpdate::Event(BackendEvent::EngineRestarted) => restarted = true,
+            BackendUpdate::Title(title) if title == "Monel Real WebCore" => restored = true,
+            _ => {}
+        }
+        restarted && restored
     })
     .await;
     wait_for_generation(&scene_sink, gen_before_restart + 1, Duration::from_secs(20)).await;
