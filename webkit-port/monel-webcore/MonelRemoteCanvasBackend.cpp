@@ -368,6 +368,13 @@ public:
 
     void markRevoked() { m_revoked = true; }
 
+    MonelIpcGraphicsContext* drawingContext(uint64_t pageId, WebCore::GraphicsContext& target) const
+    {
+        if (m_revoked || m_pageId != pageId || m_context.get() != &target)
+            return nullptr;
+        return m_context.get();
+    }
+
     WebCore::GraphicsContext& context() final
     {
         return *m_context;
@@ -978,6 +985,19 @@ bool MonelRemoteCanvasRegistry::isEnabled()
         return !env || std::strcmp(env, "0") != 0;
     }();
     return enabled;
+}
+
+// The caller owns the borrowed drawing target for the duration of paint.
+// Resolve it under the registry lock, then release the lock before recording.
+MonelIpcGraphicsContext* MonelRemoteCanvasRegistry::drawingContext(uint64_t pageId, WebCore::GraphicsContext& target)
+{
+    auto& st = remoteCanvasState();
+    std::lock_guard<std::mutex> lock(st.registryMutex);
+    for (auto* backend : st.liveBackends) {
+        if (auto* context = backend->drawingContext(pageId, target))
+            return context;
+    }
+    return nullptr;
 }
 
 void MonelRemoteCanvasRegistry::flushAllForPage(uint64_t pageId)

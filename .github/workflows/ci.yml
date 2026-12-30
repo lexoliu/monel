@@ -74,7 +74,7 @@ jobs:
         if: needs.scope.outputs.packages != ''
         run: git submodule update --init --depth 1 third_party/hstspreload
 
-      # monel-acceptance embeds 8 EXIF orientation fixtures from the pinned
+      # monel-acceptance embeds image and video fixtures from the pinned
       # upstream WebKit/WebKit submodule, and tools/prepare-webkit.sh --check
       # verifies all Monel Source/ patches apply cleanly against that exact SHA.
       # Sparse-checkout only those files so PR CI avoids fetching hundreds of
@@ -88,7 +88,7 @@ jobs:
           git -C WebKit remote add origin "$webkit_url"
           patch_paths=$(python3 -c '
           import glob, re
-          paths = {"/LayoutTests/fast/images/resources/exif-orientation-*.jpg"}
+          paths = {"/LayoutTests/fast/images/resources/exif-orientation-*.jpg", "/LayoutTests/media/content/test.mp4"}
           for p in sorted(glob.glob("webkit-port/patches/*.patch")):
               for line in open(p):
                   m = re.match(r"^(?:--- a/|rename from )(.+)$", line.strip())
@@ -216,7 +216,8 @@ jobs:
           git init -q WebKit
           git -C WebKit remote add origin "$webkit_url"
           git -C WebKit sparse-checkout set --no-cone \
-            '/LayoutTests/fast/images/resources/exif-orientation-*.jpg'
+            '/LayoutTests/fast/images/resources/exif-orientation-*.jpg' \
+            '/LayoutTests/media/content/test.mp4'
           git -C WebKit fetch --depth=1 --filter=blob:none origin "$webkit_sha"
           git -C WebKit checkout -q FETCH_HEAD
 

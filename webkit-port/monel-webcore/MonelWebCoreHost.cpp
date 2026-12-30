@@ -492,16 +492,10 @@ public:
         WebCore::ImageBufferFormat format) const final
     {
         if (purpose == WebCore::RenderingPurpose::Canvas && !m_owner.isPopup()) {
-            // Keep small 2D canvases (<= 128x128 logical px, e.g. ImageData read/write
-            // tiles) in WebCore's in-process CPU ImageBuffer to avoid synchronous GPU
-            // readback stalls and per-tile IPC storms; use persistent GPU Remote 2D
-            // Canvas for full-size/large animated canvases.
-            const double logicalPixels = static_cast<double>(size.width()) * static_cast<double>(size.height());
-            constexpr double kRemoteCanvasMinLogicalPixels = 128.0 * 128.0;
-            if (std::isfinite(logicalPixels) && logicalPixels > kRemoteCanvasMinLogicalPixels) {
-                if (auto remote = createRemoteCanvasImageBuffer(m_owner.pageId(), size, resolutionScale, colorSpace, format))
-                    return remote;
-            }
+            // A canvas of any size can sample a GPU-resident video frame.
+            // Its dimensions alone do not determine the backing it needs.
+            if (auto remote = createRemoteCanvasImageBuffer(m_owner.pageId(), size, resolutionScale, colorSpace, format))
+                return remote;
         }
 #if USE(CHERENKOV) && !USE(CG) && !USE(SKIA)
         return createSoftwareImageBuffer(size, renderingMode, purpose, resolutionScale, colorSpace, format);

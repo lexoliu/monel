@@ -204,6 +204,56 @@ async function runWebGpu() {
   return `WebGPU adapter, device, canvas configuration, submission, and completion passed (${format}).`;
 }
 
+async function runVideoCanvas(phase) {
+  const video = document.createElement("video");
+  video.muted = true;
+  video.playsInline = true;
+  video.src = "/motion.mp4";
+  const canvas = document.createElement("canvas");
+  canvas.width = 96;
+  canvas.height = 54;
+  const context = canvas.getContext("2d", { willReadFrequently: true });
+  function pixels() {
+    context.drawImage(video, 0, 0, canvas.width, canvas.height);
+    const data = context.getImageData(0, 0, canvas.width, canvas.height).data;
+    assert(data.some((v, i) => i % 4 !== 3 && v > 0), "Empty video frame");
+    return data;
+  }
+  function playUntil(time) {
+    return new Promise((resolve, reject) => {
+      const controller = new AbortController();
+      const options = { signal: controller.signal };
+      function check() {
+        if (video.error || video.currentTime >= time || video.ended) {
+          controller.abort();
+          if (video.error) reject(new Error(video.error.message));
+          else if (video.currentTime < time) reject(new Error("Video ended early"));
+          else resolve();
+        }
+      }
+      video.addEventListener("timeupdate", check, options);
+      video.addEventListener("ended", check, options);
+      video.addEventListener("error", check, options);
+      check();
+    });
+  }
+  try {
+    phase("sampling the playing video");
+    await video.play();
+    await playUntil(0.3);
+    const first = pixels();
+    phase("checking for motion on the same canvas");
+    await playUntil(2.3);
+    video.pause();
+    assert(pixels().some((v, i) => v !== first[i]), "Video frame did not advance");
+    return "Video canvas captured distinct nonempty frames during playback.";
+  } finally {
+    video.pause();
+    video.removeAttribute("src");
+    video.load();
+  }
+}
+
 async function runMediaSource() {
   assert("MediaSource" in globalThis, "Media Source Extensions are unavailable");
   const mediaSource = new MediaSource();
@@ -332,6 +382,7 @@ const tests = [
   ["Canvas 2D", runCanvas2d],
   ["WebGL2", runWebGl2],
   ["WebGPU", runWebGpu],
+  ["Video canvas", runVideoCanvas],
   ["Media Source", runMediaSource],
   ["WebAudio", runWebAudio],
   ["WebRTC", runWebRtc],
