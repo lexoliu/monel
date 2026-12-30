@@ -3256,7 +3256,16 @@ impl CherenkovScene {
         let shape = SceneShape::from_kurbo_rect(rect);
         self.draw_shape_shadow(&shape);
         let paint = PaintBrush::gradient(&definition, gradient_space_transform);
-        self.fill_paint(&paint, &shape, self.state.composite);
+        // A transparent source leaves the destination untouched under source-over.
+        // Copy and clear still replace pixels even when every stop is transparent.
+        if !self.state.composite.is_default()
+            || definition
+                .stops
+                .iter()
+                .any(|stop| stop.components[3] != 0.0)
+        {
+            self.fill_paint(&paint, &shape, self.state.composite);
+        }
         self.operation_count += 1;
     }
 
@@ -5632,6 +5641,49 @@ mod tests {
             external_image_composition(PixelFormat::Bgrx8, 0.5, 1),
             (true, 2)
         );
+    }
+
+    #[test]
+    fn transparent_gradient_elides_only_source_over_work() {
+        let rect = Rect::new(2.0, 3.0, 15.0, 17.0);
+        let render = |operator, alpha| {
+            let mut scene = CherenkovScene::new(PageExtent::new(20.0, 20.0).expect("extent"));
+            scene.set_composite_mode(operator, 1);
+            let before = scene.operation_count();
+            scene.fill_gradient(
+                rect,
+                GradientDefinition {
+                    geometry: GradientGeometry::Linear {
+                        start: Point::new(2.0, 3.0),
+                        end: Point::new(15.0, 17.0),
+                    },
+                    spread_method: 0,
+                    alpha_premultiplied: false,
+                    stops: vec![
+                        GradientStop {
+                            offset: 0.0,
+                            components: [1.0, 0.0, 0.0, 0.0],
+                        },
+                        GradientStop {
+                            offset: 1.0,
+                            components: [0.0, 1.0, 0.0, alpha],
+                        },
+                    ],
+                },
+                Transform2d::IDENTITY,
+            );
+            assert_eq!(scene.operation_count(), before + 1);
+            scene.finish_submission().program.ops
+        };
+        // WebCore composite operators: source-over, copy, and clear.
+        assert!(render(2, 0.0).is_empty());
+        assert!(matches!(render(2, 0.5).as_slice(), [SceneOp::Fill { .. }]));
+        for operator in [1, 0] {
+            assert!(matches!(
+                render(operator, 0.0).first(),
+                Some(SceneOp::Clear { .. })
+            ));
+        }
     }
 
     #[test]
