@@ -102,6 +102,7 @@ fn application() -> Router {
         .route("/composite", get(composite))
         .route("/controls", get(controls))
         .route("/svg-filters", get(svg_filters))
+        .route("/empty.mp4", get(async || StatusCode::NO_CONTENT))
         .route("/motion.mp4", get(motion_video))
         .route("/orientation", get(orientation))
         .route("/glyph-coordinates", get(glyph_coordinates))

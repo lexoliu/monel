@@ -217,7 +217,6 @@ async function runVideoCanvas(phase) {
   const video = document.createElement("video");
   video.muted = true;
   video.playsInline = true;
-  video.src = "/motion.mp4";
   const canvas = document.createElement("canvas");
   canvas.width = 96;
   canvas.height = 54;
@@ -273,7 +272,16 @@ async function runVideoCanvas(phase) {
     });
   }
   try {
-    phase("sampling the playing video");
+    phase("waiting for an empty media response to fail");
+    await new Promise(resolve => {
+      video.addEventListener("error", resolve, { once: true });
+      video.src = "/empty.mp4";
+      video.load();
+    });
+    assert(video.error?.code === MediaError.MEDIA_ERR_SRC_NOT_SUPPORTED, "Wrong empty media error");
+    assert(!video.seeking && video.readyState === video.HAVE_NOTHING, "Empty media retained playback state");
+    phase("sampling the playing video after replacing the failed source");
+    video.src = "/motion.mp4";
     await video.play();
     await playUntil(0.3);
     const first = pixels();
