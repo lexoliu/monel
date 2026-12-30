@@ -965,29 +965,37 @@ impl MseSourceBuffer {
             return None;
         }
 
-        // Append order can diverge from the timeline when a player refetches
-        // an earlier fragment. Keep decode order within each keyframe group.
+        // A new rendition can repeat a keyframe before the rest of its
+        // fragment arrives. Prefer a group that can actually decode the
+        // target, then the nearest keyframe and the most recent append.
         let keyframe_index = self
             .video_samples
             .iter()
             .enumerate()
             .filter(|(_, sample)| sample.is_keyframe && sample.pts <= target)
-            .max_by_key(|(_, sample)| sample.pts)
+            .max_by_key(|(index, sample)| {
+                (self.covering_picture(*index, target).is_some(), sample.pts)
+            })
             .map_or(0, |(index, _)| index);
 
         self.video_cursor = keyframe_index;
         Some(self.video_samples[keyframe_index].pts)
     }
 
-    // Decode from the keyframe, but only convert pictures that could be
-    // displayed. Decode order need not match presentation order. Keep all
-    // later pictures queued until this one has arrived.
-    fn seek_picture_start(&self, target: Duration) -> Option<Duration> {
-        self.video_samples[self.video_cursor..]
+    // Restrict the search to this decode group. Presentation timestamps
+    // within the group can be reordered by B-frames.
+    fn covering_picture(&self, start: usize, target: Duration) -> Option<Duration> {
+        self.video_samples[start..]
+            .chunk_by(|_, next| !next.is_keyframe)
+            .next()?
             .iter()
             .filter(|sample| sample.pts <= target && target < sample.end_time())
             .map(|sample| sample.pts)
             .max()
+    }
+
+    fn seek_picture_start(&self, target: Duration) -> Option<Duration> {
+        self.covering_picture(self.video_cursor, target)
             .or_else(|| {
                 // A composition offset can delay the first picture even
                 // when decoding starts at zero. Do not jump a missing run.
@@ -6794,6 +6802,35 @@ mod tests {
             buffer.seek_to(Duration::from_millis(14506)),
             Some(Duration::from_millis(13266))
         );
+        assert_eq!(buffer.video_cursor, 3);
+    }
+
+    #[test]
+    fn seek_keeps_the_covering_picture_when_a_new_rendition_only_repeats_the_keyframe() {
+        let mut buffer = MseSourceBuffer::new(MseBufferConfig::default()).expect("buffer");
+        for (width, height, times) in [(64, 64, &[0, 33, 66][..]), (128, 72, &[0][..])] {
+            let init = build_cmaf_av1_init(width, height, &[0x81, 0x00, 0x0C, 0x00]);
+            buffer.append_init_segment(&init).expect("video track");
+            for &pts in times {
+                buffer
+                    .push_video_sample(pending_video_sample())
+                    .expect("sample");
+                let sample = buffer.video_samples.last_mut().expect("inserted");
+                sample.pts = Duration::from_millis(pts);
+                sample.is_keyframe = pts == 0;
+            }
+        }
+
+        let target = Duration::from_millis(72);
+        buffer.seek_to(target);
+        assert_eq!(
+            buffer.seek_picture_start(target),
+            Some(Duration::from_millis(66))
+        );
+        assert_eq!(buffer.video_cursor, 0);
+
+        // The new rendition wins when it actually contains the target.
+        buffer.seek_to(Duration::ZERO);
         assert_eq!(buffer.video_cursor, 3);
     }
 
