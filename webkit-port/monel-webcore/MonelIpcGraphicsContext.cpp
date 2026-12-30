@@ -2932,15 +2932,32 @@ void MonelIpcGraphicsContext::drawGlyphsImmediate(const WebCore::Font& font, std
         CTFontRef ctFont = font.platformData().ctFont();
         if (ctFont && CGAffineTransformIsIdentity(CTFontGetMatrix(ctFont))) {
             const size_t count = glyphs.size();
-            std::vector<CGGlyph> cgGlyphs(count);
-            std::vector<float> relX(count);
-            std::vector<float> relY(count);
+            const auto& ctm = currentState().ctm;
+            const double ctmScale = std::max(
+                std::hypot(ctm.a(), ctm.b()),
+                std::hypot(ctm.c(), ctm.d()));
+            const double rasterScale = std::clamp(std::max(ctmScale, 2.0), 1.0, 4.0);
+            const float boldPx = std::max(0.0f, font.syntheticBoldOffset());
+            const bool hasShadow = m_tracked.dropShadow.active;
+            const uint64_t fontKey = font.renderingResourceIdentifier().toUInt64();
+            auto rgba = [](const Ipc::ColorF32& c) {
+                return std::array { c.r, c.g, c.b, c.a };
+            };
+            using RunKey = ImageRegistrationCache::GlyphRunKey;
+            RunKey key {
+                fontKey ? fontKey : reinterpret_cast<uintptr_t>(ctFont),
+                fontSize, boldPx, rasterScale, rgba(m_tracked.fillColor),
+                std::nullopt, { glyphs.begin(), glyphs.end() }, { }
+            };
+            if (hasShadow) {
+                const auto& shadow = m_tracked.dropShadow;
+                key.shadow = RunKey::Shadow { shadow.offsetX, shadow.offsetY, shadow.blurRadius, rgba(shadow.color), shadow.opacity };
+            }
+            key.positions.reserve(count);
             float penX = 0.0f;
             float penY = 0.0f;
             for (size_t i = 0; i < count; ++i) {
-                cgGlyphs[i] = static_cast<CGGlyph>(glyphs[i]);
-                relX[i] = penX;
-                relY[i] = penY;
+                key.positions.push_back({ penX, penY });
                 if (i < advances.size()) {
                     const auto adv = WebCore::size(advances[i]);
                     if (std::isfinite(adv.width()) && std::isfinite(adv.height())) {
@@ -2950,8 +2967,23 @@ void MonelIpcGraphicsContext::drawGlyphsImmediate(const WebCore::Font& font, std
                 }
             }
 
+            auto drawRun = [&](const ImageRegistrationCache::GlyphRunCacheEntry& run) {
+                auto destination = run.bounds;
+                destination.x += localAnchor.x();
+                destination.y += localAnchor.y();
+                m_tracked.dropShadow.active = false;
+                emitDrawImage(run.imageId,
+                    Ipc::RectF64 { 0.0, 0.0, static_cast<double>(run.width), static_cast<double>(run.height) },
+                    destination, Ipc::ImageSampling::Linear, 1.0f);
+                m_tracked.dropShadow.active = hasShadow;
+            };
+            if (auto* cached = m_imageCache.lookupGlyphRun(key)) {
+                drawRun(*cached);
+                return;
+            }
+
             std::vector<CGRect> bboxes(count);
-            CTFontGetBoundingRectsForGlyphs(ctFont, kCTFontOrientationHorizontal, cgGlyphs.data(), bboxes.data(), static_cast<CFIndex>(count));
+            CTFontGetBoundingRectsForGlyphs(ctFont, kCTFontOrientationHorizontal, key.glyphs.data(), bboxes.data(), static_cast<CFIndex>(count));
             double minX = std::numeric_limits<double>::infinity();
             double minY = std::numeric_limits<double>::infinity();
             double maxX = -std::numeric_limits<double>::infinity();
@@ -2960,10 +2992,10 @@ void MonelIpcGraphicsContext::drawGlyphsImmediate(const WebCore::Font& font, std
                 const CGRect& br = bboxes[i];
                 if (br.size.width <= 0.0 || br.size.height <= 0.0)
                     continue;
-                const double gx0 = static_cast<double>(relX[i]) + br.origin.x;
+                const double gx0 = static_cast<double>(key.positions[i].x) + br.origin.x;
                 const double gx1 = gx0 + br.size.width;
-                const double gy0 = static_cast<double>(relY[i]) - (br.origin.y + br.size.height);
-                const double gy1 = static_cast<double>(relY[i]) - br.origin.y;
+                const double gy0 = static_cast<double>(key.positions[i].y) - (br.origin.y + br.size.height);
+                const double gy1 = static_cast<double>(key.positions[i].y) - br.origin.y;
                 minX = std::min(minX, gx0);
                 maxX = std::max(maxX, gx1);
                 minY = std::min(minY, gy0);
@@ -2972,14 +3004,12 @@ void MonelIpcGraphicsContext::drawGlyphsImmediate(const WebCore::Font& font, std
             if (!std::isfinite(minX) || !std::isfinite(maxX) || maxX <= minX || maxY <= minY)
                 return;
 
-            const float boldPx = std::max(0.0f, font.syntheticBoldOffset());
             const double pad = 2.0 + std::ceil(static_cast<double>(boldPx));
             double boxMinX = minX - pad;
             double boxMinY = minY - pad;
             double boxMaxX = maxX + pad;
             double boxMaxY = maxY + pad;
 
-            const bool hasShadow = m_tracked.dropShadow.active;
             if (hasShadow) {
                 const double blurPad = std::ceil(std::max(0.0, m_tracked.dropShadow.blurRadius) * 2.5) + 2.0;
                 const double sx0 = minX + m_tracked.dropShadow.offsetX - pad - blurPad;
@@ -3007,146 +3037,76 @@ void MonelIpcGraphicsContext::drawGlyphsImmediate(const WebCore::Font& font, std
 
             const double logicalW = boxMaxX - boxMinX;
             const double logicalH = boxMaxY - boxMinY;
-            const auto& ctm = currentState().ctm;
-            const double ctmScale = std::max(
-                std::hypot(ctm.a(), ctm.b()),
-                std::hypot(ctm.c(), ctm.d()));
-            const double rasterScale = std::clamp(std::max(ctmScale, 2.0), 1.0, 4.0);
             const uint32_t physW = static_cast<uint32_t>(std::ceil(logicalW * rasterScale));
             const uint32_t physH = static_cast<uint32_t>(std::ceil(logicalH * rasterScale));
             const size_t byteSize = static_cast<size_t>(physW) * static_cast<size_t>(physH) * 4u;
 
             if (logicalW > 0.0 && logicalH > 0.0 && physW >= 1u && physH >= 1u
                 && physW <= 4096u && physH <= 1024u && byteSize <= 8u * 1024u * 1024u) {
-                uint64_t fontKey = font.renderingResourceIdentifier().toUInt64();
-                if (fontKey == 0)
-                    fontKey = reinterpret_cast<uintptr_t>(ctFont);
-                uint64_t runHash = 14695981039346656037ULL;
-                auto mixU64 = [&](uint64_t v) {
-                    runHash ^= v;
-                    runHash *= 1099511628211ULL;
-                };
-                auto mixF32 = [&](float f) {
-                    uint32_t bits = 0;
-                    std::memcpy(&bits, &f, 4);
-                    mixU64(bits);
-                };
-                mixU64(fontKey);
-                mixF32(fontSize);
-                mixF32(boldPx);
-                mixU64((static_cast<uint64_t>(physW) << 32) | physH);
-                mixU64(static_cast<uint64_t>(std::llround(boxMinX * 4.0)));
-                mixU64(static_cast<uint64_t>(std::llround(boxMinY * 4.0)));
-                mixF32(static_cast<float>(logicalW));
-                mixF32(static_cast<float>(logicalH));
-                mixF32(m_tracked.fillColor.r);
-                mixF32(m_tracked.fillColor.g);
-                mixF32(m_tracked.fillColor.b);
-                mixF32(m_tracked.fillColor.a);
-                mixU64(hasShadow ? 1u : 0u);
-                if (hasShadow) {
-                    mixF32(static_cast<float>(m_tracked.dropShadow.offsetX));
-                    mixF32(static_cast<float>(m_tracked.dropShadow.offsetY));
-                    mixF32(static_cast<float>(m_tracked.dropShadow.blurRadius));
-                    mixF32(m_tracked.dropShadow.color.r);
-                    mixF32(m_tracked.dropShadow.color.g);
-                    mixF32(m_tracked.dropShadow.color.b);
-                    mixF32(m_tracked.dropShadow.color.a);
-                    mixF32(m_tracked.dropShadow.opacity);
-                }
-                for (size_t i = 0; i < count; ++i) {
-                    mixU64(cgGlyphs[i]);
-                    mixU64(static_cast<uint64_t>(std::llround(relX[i] * 8.0f)));
-                    mixU64(static_cast<uint64_t>(std::llround(relY[i] * 8.0f)));
-                }
-
-                ImageRegistrationCache::GlyphRunCacheEntry cachedEntry;
-                uint64_t imageId = 0;
-                uint32_t imgW = physW;
-                uint32_t imgH = physH;
-                if (m_imageCache.lookupGlyphRun(runHash, cachedEntry)
-                    && cachedEntry.width == physW && cachedEntry.height == physH) {
-                    imageId = cachedEntry.imageId;
-                } else {
-                    std::vector<uint8_t> pixels(byteSize, 0);
-                    static CGColorSpaceRef srgbSpace = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
-                    if (srgbSpace) {
-                        auto cg = adoptCF(CGBitmapContextCreate(
-                            pixels.data(),
-                            physW,
-                            physH,
-                            8,
-                            static_cast<size_t>(physW) * 4u,
-                            srgbSpace,
-                            static_cast<uint32_t>(kCGImageAlphaPremultipliedLast) | static_cast<uint32_t>(kCGBitmapByteOrder32Big)));
-                        if (cg) {
-                            const double scaleX = static_cast<double>(physW) / logicalW;
-                            const double scaleY = static_cast<double>(physH) / logicalH;
-                            CGContextSetShouldAntialias(cg.get(), true);
-                            CGContextSetAllowsAntialiasing(cg.get(), true);
-                            CGContextSetShouldSmoothFonts(cg.get(), false);
-                            CGContextSetAllowsFontSmoothing(cg.get(), false);
-                            if (hasShadow) {
-                                const CGFloat sc[4] = {
-                                    m_tracked.dropShadow.color.r,
-                                    m_tracked.dropShadow.color.g,
-                                    m_tracked.dropShadow.color.b,
-                                    m_tracked.dropShadow.color.a * m_tracked.dropShadow.opacity
-                                };
-                                auto shadowColor = adoptCF(CGColorCreate(srgbSpace, sc));
-                                if (shadowColor) {
-                                    CGContextSetShadowWithColor(
-                                        cg.get(),
-                                        CGSizeMake(m_tracked.dropShadow.offsetX * scaleX, -m_tracked.dropShadow.offsetY * scaleY),
-                                        std::max(0.0, m_tracked.dropShadow.blurRadius) * std::max(scaleX, scaleY),
-                                        shadowColor.get());
-                                }
+                std::vector<uint8_t> pixels(byteSize, 0);
+                static CGColorSpaceRef srgbSpace = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+                if (srgbSpace) {
+                    auto cg = adoptCF(CGBitmapContextCreate(
+                        pixels.data(),
+                        physW,
+                        physH,
+                        8,
+                        static_cast<size_t>(physW) * 4u,
+                        srgbSpace,
+                        static_cast<uint32_t>(kCGImageAlphaPremultipliedLast) | static_cast<uint32_t>(kCGBitmapByteOrder32Big)));
+                    if (cg) {
+                        const double scaleX = static_cast<double>(physW) / logicalW;
+                        const double scaleY = static_cast<double>(physH) / logicalH;
+                        CGContextSetShouldAntialias(cg.get(), true);
+                        CGContextSetAllowsAntialiasing(cg.get(), true);
+                        CGContextSetShouldSmoothFonts(cg.get(), false);
+                        CGContextSetAllowsFontSmoothing(cg.get(), false);
+                        if (hasShadow) {
+                            const CGFloat sc[4] = {
+                                m_tracked.dropShadow.color.r,
+                                m_tracked.dropShadow.color.g,
+                                m_tracked.dropShadow.color.b,
+                                m_tracked.dropShadow.color.a * m_tracked.dropShadow.opacity
+                            };
+                            auto shadowColor = adoptCF(CGColorCreate(srgbSpace, sc));
+                            if (shadowColor) {
+                                CGContextSetShadowWithColor(
+                                    cg.get(),
+                                    CGSizeMake(m_tracked.dropShadow.offsetX * scaleX, -m_tracked.dropShadow.offsetY * scaleY),
+                                    std::max(0.0, m_tracked.dropShadow.blurRadius) * std::max(scaleX, scaleY),
+                                    shadowColor.get());
                             }
-                            CGContextScaleCTM(cg.get(), scaleX, scaleY);
-                            CGContextSetRGBFillColor(
-                                cg.get(),
-                                m_tracked.fillColor.r,
-                                m_tracked.fillColor.g,
-                                m_tracked.fillColor.b,
-                                m_tracked.fillColor.a);
+                        }
+                        CGContextScaleCTM(cg.get(), scaleX, scaleY);
+                        CGContextSetRGBFillColor(
+                            cg.get(),
+                            m_tracked.fillColor.r,
+                            m_tracked.fillColor.g,
+                            m_tracked.fillColor.b,
+                            m_tracked.fillColor.a);
 
-                            std::vector<CGPoint> cgPositions(count);
-                            for (size_t i = 0; i < count; ++i) {
-                                cgPositions[i] = CGPointMake(
-                                    static_cast<double>(relX[i]) - boxMinX,
-                                    boxMaxY - static_cast<double>(relY[i]));
-                            }
-                            CTFontDrawGlyphs(ctFont, cgGlyphs.data(), cgPositions.data(), count, cg.get());
-                            if (boldPx > 0.0f) {
-                                for (size_t i = 0; i < count; ++i)
-                                    cgPositions[i].x += static_cast<double>(boldPx);
-                                CTFontDrawGlyphs(ctFont, cgGlyphs.data(), cgPositions.data(), count, cg.get());
-                            }
+                        std::vector<CGPoint> cgPositions(count);
+                        for (size_t i = 0; i < count; ++i) {
+                            cgPositions[i] = CGPointMake(
+                                static_cast<double>(key.positions[i].x) - boxMinX,
+                                boxMaxY - static_cast<double>(key.positions[i].y));
+                        }
+                        CTFontDrawGlyphs(ctFont, key.glyphs.data(), cgPositions.data(), count, cg.get());
+                        if (boldPx > 0.0f) {
+                            for (size_t i = 0; i < count; ++i)
+                                cgPositions[i].x += static_cast<double>(boldPx);
+                            CTFontDrawGlyphs(ctFont, key.glyphs.data(), cgPositions.data(), count, cg.get());
+                        }
 
-                            const uint64_t slotId = m_imageCache.allocateGlyphRunSlot(runHash, physW, physH);
-                            if (m_writer.sendRegisterImageOwned(slotId, physW, physH, Ipc::ImagePixelFormat::Rgba8, true, std::move(pixels)))
-                                imageId = slotId;
+                        const uint64_t slotId = m_imageCache.allocateGlyphRunSlot();
+                        if (m_writer.sendRegisterImageOwned(slotId, physW, physH, Ipc::ImagePixelFormat::Rgba8, true, std::move(pixels))) {
+                            ImageRegistrationCache::GlyphRunCacheEntry run { slotId, physW, physH,
+                                { boxMinX, boxMinY, logicalW, logicalH }, ++m_imageCache.glyphRunUseSeq };
+                            m_imageCache.glyphRuns.emplace(std::move(key), run);
+                            drawRun(run);
+                            return;
                         }
                     }
-                }
-
-                if (imageId != 0) {
-                    const bool prevShadowActive = m_tracked.dropShadow.active;
-                    if (hasShadow)
-                        m_tracked.dropShadow.active = false;
-                    emitDrawImage(
-                        imageId,
-                        Ipc::RectF64 { 0.0, 0.0, static_cast<double>(imgW), static_cast<double>(imgH) },
-                        Ipc::RectF64 {
-                            static_cast<double>(localAnchor.x()) + boxMinX,
-                            static_cast<double>(localAnchor.y()) + boxMinY,
-                            logicalW,
-                            logicalH
-                        },
-                        Ipc::ImageSampling::Linear,
-                        1.0f);
-                    m_tracked.dropShadow.active = prevShadowActive;
-                    return;
                 }
             }
         }

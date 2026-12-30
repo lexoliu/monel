@@ -25,12 +25,15 @@
 
 #include <WebCore/IntSize.h>
 #include <WebCore/Page.h>
+#include <array>
 #include <atomic>
 #include <memory>
 #include <optional>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
+#include <vector>
+#include <wtf/Hasher.h>
 #include <wtf/MonotonicTime.h>
 #include <wtf/RefPtr.h>
 #include <wtf/RunLoop.h>
@@ -99,51 +102,102 @@ struct ImageRegistrationCache {
     static constexpr uint64_t kCanvasStaleFrames = 4;
     static constexpr size_t kMaxGlyphRunSlots = 1024;
 
+    // Compare the exact raster inputs even on a hash collision. The absolute
+    // anchor is applied when drawing and is independent of the bitmap.
+    struct GlyphRunKey {
+        struct Position {
+            float x;
+            float y;
+            bool operator==(const Position&) const = default;
+        };
+        struct Shadow {
+            double offsetX;
+            double offsetY;
+            double blurRadius;
+            std::array<float, 4> color;
+            float opacity;
+            bool operator==(const Shadow&) const = default;
+        };
+
+        uint64_t font;
+        float size;
+        float bold;
+        double scale;
+        std::array<float, 4> fill;
+        std::optional<Shadow> shadow;
+        std::vector<uint16_t> glyphs;
+        std::vector<Position> positions;
+        bool operator==(const GlyphRunKey&) const = default;
+    };
+
+    struct GlyphRunHash {
+        size_t operator()(const GlyphRunKey& key) const noexcept
+        {
+            WTF::Hasher hasher;
+            // WTF hashes floating point bit patterns. Equal zeros must
+            // hash identically even for negative offsets and advances.
+            auto addNumber = [&](auto value) { WTF::add(hasher, value == 0 ? decltype(value) { 0 } : value); };
+            WTF::add(hasher, key.font);
+            addNumber(key.size);
+            addNumber(key.bold);
+            addNumber(key.scale);
+            for (auto component : key.fill)
+                addNumber(component);
+            if (auto& shadow = key.shadow) {
+                addNumber(shadow->offsetX);
+                addNumber(shadow->offsetY);
+                addNumber(shadow->blurRadius);
+                for (auto component : shadow->color)
+                    addNumber(component);
+                addNumber(shadow->opacity);
+            }
+            for (size_t i = 0; i < key.glyphs.size(); ++i) {
+                WTF::add(hasher, key.glyphs[i]);
+                addNumber(key.positions[i].x);
+                addNumber(key.positions[i].y);
+            }
+            return hasher.hash();
+        }
+    };
+
     struct GlyphRunCacheEntry {
         uint64_t imageId { 0 };
         uint32_t width { 0 };
         uint32_t height { 0 };
+        Ipc::RectF64 bounds;
         uint64_t lastUseSeq { 0 };
     };
 
     std::unordered_set<uint64_t> registeredImageIds;
     std::unordered_map<uint64_t, uint64_t> resourceIdToImageId;
     std::unordered_map<CgImageProviderKey, uint64_t, CgImageProviderKeyHash> cgProviderToImageId;
-    std::unordered_map<uint64_t, GlyphRunCacheEntry> glyphRunByHash;
+    std::unordered_map<GlyphRunKey, GlyphRunCacheEntry, GlyphRunHash> glyphRuns;
     uint64_t nextGlyphRunSlot { 1 };
     uint64_t glyphRunUseSeq { 0 };
 
-    bool lookupGlyphRun(uint64_t hash, GlyphRunCacheEntry& out)
+    const GlyphRunCacheEntry* lookupGlyphRun(const GlyphRunKey& key)
     {
-        auto it = glyphRunByHash.find(hash);
-        if (it == glyphRunByHash.end())
-            return false;
+        auto it = glyphRuns.find(key);
+        if (it == glyphRuns.end())
+            return nullptr;
         it->second.lastUseSeq = ++glyphRunUseSeq;
-        out = it->second;
-        return true;
+        return &it->second;
     }
 
-    uint64_t allocateGlyphRunSlot(uint64_t hash, uint32_t width, uint32_t height)
+    uint64_t allocateGlyphRunSlot()
     {
-        if (auto it = glyphRunByHash.find(hash); it != glyphRunByHash.end()) {
-            it->second.width = width;
-            it->second.height = height;
-            it->second.lastUseSeq = ++glyphRunUseSeq;
-            return it->second.imageId;
-        }
         uint64_t slotId = 0;
-        if (glyphRunByHash.size() >= kMaxGlyphRunSlots) {
-            auto victim = glyphRunByHash.begin();
-            for (auto it = glyphRunByHash.begin(); it != glyphRunByHash.end(); ++it) {
+        if (glyphRuns.size() >= kMaxGlyphRunSlots) {
+            auto victim = glyphRuns.begin();
+            for (auto it = glyphRuns.begin(); it != glyphRuns.end(); ++it) {
                 if (it->second.lastUseSeq < victim->second.lastUseSeq)
                     victim = it;
             }
             slotId = victim->second.imageId;
-            glyphRunByHash.erase(victim);
+            glyphRuns.erase(victim);
         } else {
             slotId = kGlyphRunImageIdBase | ((nextGlyphRunSlot++) & 0x07FFFFFFFFFFFFFFULL);
         }
-        glyphRunByHash.emplace(hash, GlyphRunCacheEntry { slotId, width, height, ++glyphRunUseSeq });
         return slotId;
     }
 
