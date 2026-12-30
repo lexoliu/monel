@@ -315,7 +315,7 @@ PACKED_OP_NAMES = {
 }
 
 
-def decode_packed_op_types(data, circles=None):
+def decode_packed_op_types(data, circles=None, images=None):
     pos = 0
     n = len(data)
 
@@ -402,6 +402,8 @@ def decode_packed_op_types(data, circles=None):
             vn = read_u32()
             skip(vn * 8)
         elif tag == 20:
+            if images is not None:
+                images.append(struct.unpack_from("<Q32x4d", data, pos))
             skip(8 + 32 + 32 + 1 + 4)
         elif tag == 21:
             skip(8 + 4 + 4 + 1 + 32 + 32 + 4)
@@ -877,6 +879,21 @@ def main():
     geometry = [op for op in types if op in ("StrokeCircularArc", "FillCircularPie", "StrokePath", "FillPath")]
     assert geometry == ["StrokeCircularArc", "StrokeCircularArc", "FillCircularPie", "FillPath", "StrokePath"], geometry
     print("[PASS] Canvas circular arcs, sector, chord and connected stroke")
+
+    if sys.platform == "darwin":
+        # PingFang uses CoreText bitmap runs. Translation can reuse a run,
+        # but even a 1/32 px advance changes its raster input.
+        fixture = Path(__file__).parent / "fixtures" / "glyph-runs.html"
+        client.send({"type": "LoadHtml", "page_id": 1, "html": fixture.read_text(encoding="ascii"), "base_url": "https://example.test/"})
+        frame = client.wait_for(lambda m: m["type"] == "CommitLayerTree" and frame_op_types(m).count("DrawImage") >= 5)
+        images = []
+        for mutation in frame["mutations"]:
+            content = mutation.get("content") or {}
+            if content.get("type") == "PicturePacked":
+                decode_packed_op_types(content["packed_ops"], images=images)
+        first, moved, spaced, colored, shadowed = images[:5]
+        assert first == moved, images
+        assert len({first[0], spaced[0], colored[0], shadowed[0]}) == 4, images
 
     # 11. ClosePage + Shutdown
     # Stop the pacer before ClosePage so no tick races the page teardown.
