@@ -43,6 +43,7 @@
 #include <bit>
 #include <cmath>
 #include <cstring>
+#include <numbers>
 #include <wtf/TZoneMallocInlines.h>
 
 #if OS(LINUX) && USE(FREETYPE)
@@ -282,6 +283,53 @@ Ipc::ImagePixelFormat toIpcImagePixelFormat(WebCore::PixelFormat format, bool is
 }
 #endif
 
+// Keep the directed sweep until replay. A chord, an arcTo, or a curve
+// already materialized by a platform path must stay on the general path.
+struct CircularArc {
+    WebCore::FloatPoint center;
+    double radius;
+    double start;
+    double sweep;
+
+    void appendTo(std::vector<uint8_t>&) const;
+};
+
+std::optional<CircularArc> circularArc(const WebCore::PathArc& arc)
+{
+    if (!(arc.radius > 0 && arc.radius <= Ipc::kMaxViewportDim)
+        || !std::isfinite(arc.center.x()) || !std::isfinite(arc.center.y()))
+        return std::nullopt;
+    constexpr double turn = 2 * std::numbers::pi;
+    const bool clockwise = arc.direction == WebCore::RotationDirection::Clockwise;
+    const double direction = clockwise ? 1 : -1;
+    double sweep = direction * (static_cast<double>(arc.endAngle) - arc.startAngle);
+    // CanvasPath normalizes full turns in float precision. Leave ambiguous
+    // multi-turn inputs to the platform path rather than rounding a short arc.
+    if (arc.endAngle == arc.startAngle + static_cast<float>(direction * turn))
+        sweep = turn;
+    else if (sweep < 0 && sweep > -turn)
+        sweep += turn;
+    if (!(sweep > 0 && sweep <= turn))
+        return std::nullopt;
+    double start = std::fmod(arc.startAngle, turn);
+    if (start < 0)
+        start += turn;
+    return CircularArc { arc.center, arc.radius, start == turn ? 0 : start, direction * sweep };
+}
+
+std::optional<CircularArc> circularPie(const WebCore::Path& path)
+{
+    const auto* segments = path.segmentsIfExists();
+    if (!segments || segments->size() != 3)
+        return std::nullopt;
+    const auto* from = std::get_if<WebCore::PathMoveTo>(&(*segments)[0].data());
+    const auto* arc = std::get_if<WebCore::PathArc>(&(*segments)[1].data());
+    const auto* to = std::get_if<WebCore::PathLineTo>(&(*segments)[2].data());
+    if (!from || !arc || !to || from->point != arc->center || to->point != arc->center)
+        return std::nullopt;
+    return circularArc(*arc);
+}
+
 void toIpcPathElements(const WebCore::Path& path, std::vector<Ipc::PathElement>& elements)
 {
     elements.clear();
@@ -455,6 +503,15 @@ inline uint8_t packedGradientSpread(Ipc::GradientSpread spread)
     case Ipc::GradientSpread::Repeat: return 2;
     }
     return 0;
+}
+
+void CircularArc::appendTo(std::vector<uint8_t>& out) const
+{
+    appendF64(out, center.x());
+    appendF64(out, center.y());
+    appendF64(out, radius);
+    appendF64(out, start);
+    appendF64(out, sweep);
 }
 
 inline void appendPackedRect(std::vector<uint8_t>& out, const Ipc::RectF64& r)
@@ -2162,6 +2219,16 @@ void MonelIpcGraphicsContext::fillPath(const WebCore::Path& path)
     appendStateChangeItemIfNecessary();
     if (!m_tracked.fillGradient && m_tracked.compositeOperator == Ipc::CompositeOperator::SourceOver && m_tracked.fillColor.a <= 0.0f)
         return;
+    if (!m_tracked.fillGradient) {
+        if (auto pie = circularPie(path)) {
+            if (syncStateForDraw(kStateNeedFill | kStateNeedCommon)) {
+                ++m_opCount;
+                m_packedOps.push_back(25); // FillCircularPie
+                pie->appendTo(m_packedOps);
+            }
+            return;
+        }
+    }
     toIpcPathElements(path, m_pathScratch);
     if (m_pathScratch.empty())
         return;
@@ -3154,6 +3221,16 @@ void MonelIpcGraphicsContext::strokePath(const WebCore::Path& path)
 {
     appendStateChangeItemIfNecessary();
     if (const auto* seg = path.singleSegmentIfExists()) {
+        if (const auto* source = std::get_if<WebCore::PathArc>(&seg->data())) {
+            if (auto arc = circularArc(*source)) {
+                if (syncStateForDraw(kStateNeedStroke | kStateNeedCommon)) {
+                    ++m_opCount;
+                    m_packedOps.push_back(24); // StrokeCircularArc
+                    arc->appendTo(m_packedOps);
+                }
+                return;
+            }
+        }
         if (const auto* line = std::get_if<WebCore::PathDataLine>(&seg->data())) {
             const auto p0 = line->start();
             const auto p1 = line->end();
