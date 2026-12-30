@@ -2294,11 +2294,34 @@ impl CachedImageBlit {
 }
 
 enum CachedImageBacking {
-    CpuImage(Image<CherenkovRgba8>),
+    CpuImage {
+        image: Image<CherenkovRgba8>,
+        transparent_black: bool,
+    },
     GpuTexture {
         texture: wgpu::Texture,
         source_kind: u32,
     },
+}
+
+impl CachedImageBacking {
+    fn cpu_image(
+        engine: &Engine<Gpu>,
+        width: u32,
+        height: u32,
+        pixel_bytes: Vec<u8>,
+        color_space: ImageColorSpace,
+        premultiplied: bool,
+    ) -> Result<Option<Self>, RenderRuntimeError> {
+        let transparent_black = pixel_bytes.iter().all(|&byte| byte == 0);
+        let mut data = ImageData::<CherenkovRgba8>::new(width, height, pixel_bytes)?;
+        data.color_space = color_space;
+        data.premultiplied = premultiplied;
+        Ok(engine.image(data).ok().map(|image| Self::CpuImage {
+            image,
+            transparent_black,
+        }))
+    }
 }
 
 struct CachedImageEntry {
@@ -2404,9 +2427,16 @@ impl CachedImageCache {
         )
     }
 
-    fn get_id(&self, image_id: u64) -> Option<ImageId> {
+    fn paint_id(&self, image_id: u64, blend: BlendMode) -> Option<ImageId> {
         match self.entries.get(&image_id).map(|entry| &entry.backing) {
-            Some(CachedImageBacking::CpuImage(image)) => Some(image.id()),
+            Some(CachedImageBacking::CpuImage {
+                image,
+                transparent_black,
+            }) => {
+                // Keep the resource for copy and mask operations. Only a normal
+                // source-over draw can discard a fully zero source here.
+                (!*transparent_black || blend != BlendMode::Normal).then(|| image.id())
+            }
             _ => None,
         }
     }
@@ -2598,14 +2628,19 @@ impl CachedImageCache {
             .as_ref()
             .expect("checked blit")
             .update_pixels(queue, &pixel_bytes);
-        let mut data = ImageData::<CherenkovRgba8>::new(width, height, pixel_bytes)?;
-        data.color_space = color_space;
-        data.premultiplied = premultiplied;
-        let Ok(image) = engine.image(data) else {
+        let Some(backing) = CachedImageBacking::cpu_image(
+            engine,
+            width,
+            height,
+            pixel_bytes,
+            color_space,
+            premultiplied,
+        )?
+        else {
             self.remove(image_id);
             return Ok(false);
         };
-        existing.backing = CachedImageBacking::CpuImage(image);
+        existing.backing = backing;
         self.clear_evicted(image_id);
         self.touch(image_id);
         Ok(true)
@@ -2694,10 +2729,15 @@ impl CachedImageCache {
         } else {
             None
         };
-        let mut data = ImageData::<CherenkovRgba8>::new(width, height, pixel_bytes)?;
-        data.color_space = color_space;
-        data.premultiplied = premultiplied;
-        let Ok(image) = engine.image(data) else {
+        let Some(backing) = CachedImageBacking::cpu_image(
+            engine,
+            width,
+            height,
+            pixel_bytes,
+            color_space,
+            premultiplied,
+        )?
+        else {
             if let Ok(mut guard) = self.shared_ids.lock() {
                 guard.remove(&image_id);
             }
@@ -2708,7 +2748,7 @@ impl CachedImageCache {
         self.entries.insert(
             image_id,
             CachedImageEntry {
-                backing: CachedImageBacking::CpuImage(image),
+                backing,
                 bytes: byte_len,
                 blit,
                 pinned: false,
@@ -9791,7 +9831,7 @@ fn record_vector_op(
             alpha,
             blend: SceneBlend::Native(BlendMode::Normal),
         } => {
-            let Some(cherenkov_id) = cached_images.get_id(*image_id) else {
+            let Some(cherenkov_id) = cached_images.paint_id(*image_id, BlendMode::Normal) else {
                 return;
             };
             let paint = Paint::Image(ImagePattern {
@@ -10809,7 +10849,7 @@ fn lower_ops_into_layer(
                 let CachedImageSource::Live(image_id) = source else {
                     unreachable!("canvas snapshots are GPU textures")
                 };
-                let Some(cherenkov_id) = ctx.cached_images.get_id(*image_id) else {
+                let Some(cherenkov_id) = ctx.cached_images.paint_id(*image_id, *blend) else {
                     index += 1;
                     continue;
                 };
@@ -12752,7 +12792,7 @@ fn emit_retained_external_slot(
             ctx,
             nested,
         );
-    } else if let Some(cherenkov_id) = ctx.cached_images.get_id(image_id) {
+    } else if let Some(cherenkov_id) = ctx.cached_images.paint_id(image_id, BlendMode::Normal) {
         let src_w = f64::from(src_size[0].max(1));
         let src_h = f64::from(src_size[1].max(1));
         let image_to_device = layer_to_device
@@ -23266,7 +23306,7 @@ mod tests {
             interpolation_quality: 1,
             composite_operator: 2,
             blend_mode: 1,
-            is_opaque: true,
+            is_opaque: false,
         });
         let submission = scene.finish_submission();
         assert!(
@@ -23274,23 +23314,47 @@ mod tests {
             "Normal-blend CachedImage must batch inside the pure vector Picture path"
         );
 
-        runtime
-            .render(&submission, &target, PixelFormat::Rgba8, false)
-            .expect("render cached image");
-        let pixels = readback_rgba8(runtime.device(), runtime.queue(), &target);
-        let px = |x: usize, y: usize| -> [u8; 4] {
-            let i = (y * 64 + x) * 4;
-            [pixels[i], pixels[i + 1], pixels[i + 2], pixels[i + 3]]
+        let render = || {
+            runtime
+                .render(&submission, &target, PixelFormat::Rgba8, false)
+                .expect("render cached image");
+            let pixels = readback_rgba8(runtime.device(), runtime.queue(), &target);
+            let sample = |x: usize, y: usize| -> [u8; 4] {
+                let i = (y * 64 + x) * 4;
+                pixels[i..i + 4].try_into().expect("RGBA sample")
+            };
+            assert_eq!(sample(2, 2), [255; 4], "outside remains white");
+            [
+                sample(15, 15),
+                sample(25, 15),
+                sample(15, 25),
+                sample(25, 25),
+            ]
         };
-        assert_eq!(px(15, 15), [255, 0, 0, 255], "top-left quadrant red");
-        assert_eq!(px(25, 15), [0, 255, 0, 255], "top-right quadrant green");
-        assert_eq!(px(15, 25), [0, 0, 255, 255], "bottom-left quadrant blue");
-        assert_eq!(
-            px(25, 25),
+        let quadrants = [
+            [255, 0, 0, 255],
+            [0, 255, 0, 255],
+            [0, 0, 255, 255],
             [255, 255, 0, 255],
-            "bottom-right quadrant yellow"
-        );
-        assert_eq!(px(2, 2), [255, 255, 255, 255], "outside remains white");
+        ];
+        assert_eq!(render(), quadrants);
+        // Reuse the recorded scene and backing texture across both transitions.
+        for (bytes, expected) in [([0; 16], [[255; 4]; 4]), (bgra_pixels, quadrants)] {
+            assert!(
+                runtime
+                    .replace_cached_image_owned(
+                        42,
+                        2,
+                        2,
+                        bytes.to_vec(),
+                        PixelFormat::Bgra8,
+                        ColorSpace::Srgb,
+                        true,
+                    )
+                    .expect("replace image")
+            );
+            assert_eq!(render(), expected);
+        }
 
         runtime.unregister_cached_image(42);
         assert!(!runtime.has_cached_image(42));
