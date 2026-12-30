@@ -3013,8 +3013,7 @@ void MonelWebCorePage::paintNow()
     m_page->updateRendering();
     if (view->needsLayout())
         view->updateLayoutAndStyleIfNeededRecursive();
-    if (retainedLayersEnabled() && (m_rootGraphicsLayer || m_overlayGraphicsLayer))
-        view->flushCompositingStateIncludingSubframes();
+    // WebCore flushes each local root and its subframes during finalization.
     m_page->finalizeRenderingUpdate({ });
 
     if (m_needsImeCaretUpdate) {
