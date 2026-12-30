@@ -204,6 +204,95 @@ async function runWebGpu() {
   return `WebGPU adapter, device, canvas configuration, submission, and completion passed (${format}).`;
 }
 
+async function runVideoCanvas(phase) {
+  const video = document.createElement("video");
+  video.muted = true;
+  video.playsInline = true;
+  video.src = "/motion.mp4";
+  const canvas = document.createElement("canvas");
+  canvas.width = 96;
+  canvas.height = 54;
+  const context = canvas.getContext("2d", { willReadFrequently: true });
+  function pixels() {
+    context.drawImage(video, 0, 0, canvas.width, canvas.height);
+    const data = context.getImageData(0, 0, canvas.width, canvas.height).data;
+    assert(data.some((v, i) => i % 4 !== 3 && v > 0), "Empty video frame");
+    return data;
+  }
+  function seekFrame(target, replacement) {
+    return new Promise((resolve, reject) => {
+      const controller = new AbortController();
+      const options = { signal: controller.signal };
+      video.addEventListener("error", () => {
+        controller.abort();
+        reject(new Error(video.error.message));
+      }, options);
+      video.addEventListener("seeked", () => {
+        controller.abort();
+        try {
+          assert(!video.seeking, "Seek completed while another request was pending");
+          assert(Math.abs(video.currentTime - (replacement ?? target)) < 0.01, "Wrong seek completed");
+          resolve(pixels());
+        } catch (error) {
+          reject(error);
+        }
+      }, options);
+      if (replacement !== undefined) {
+        video.addEventListener("seeking", () => {
+          video.currentTime = replacement;
+        }, { once: true, signal: controller.signal });
+      }
+      video.currentTime = target;
+    });
+  }
+  function playUntil(time) {
+    return new Promise((resolve, reject) => {
+      const controller = new AbortController();
+      const options = { signal: controller.signal };
+      function check() {
+        if (video.error || video.currentTime >= time || video.ended) {
+          controller.abort();
+          if (video.error) reject(new Error(video.error.message));
+          else if (video.currentTime < time) reject(new Error("Video ended early"));
+          else resolve();
+        }
+      }
+      video.addEventListener("timeupdate", check, options);
+      video.addEventListener("ended", check, options);
+      video.addEventListener("error", check, options);
+      check();
+    });
+  }
+  try {
+    phase("sampling the playing video");
+    await video.play();
+    await playUntil(0.3);
+    const first = pixels();
+    phase("checking for motion on the same canvas");
+    await playUntil(2.3);
+    video.pause();
+    assert(pixels().some((v, i) => v !== first[i]), "Video frame did not advance");
+    phase("reading the paused frame in seeked");
+    const before = pixels();
+    const back = await seekFrame(0.5);
+    assert(back.some((v, i) => v !== before[i]), "Seek returned the old picture");
+    phase("replacing a pending seek");
+    const forward = await seekFrame(1, 2.3);
+    assert(forward.some((v, i) => v !== back[i]), "Replacement seek kept the old picture");
+    await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+    assert(pixels().every((v, i) => v === forward[i]), "Paused video frame changed");
+    phase("resuming playback after the seek");
+    await video.play();
+    await playUntil(3);
+    assert(pixels().some((v, i) => v !== forward[i]), "Playback did not resume");
+    return "Canvas video frames advanced, held on pause and matched completed seeks.";
+  } finally {
+    video.pause();
+    video.removeAttribute("src");
+    video.load();
+  }
+}
+
 async function runMediaSource() {
   assert("MediaSource" in globalThis, "Media Source Extensions are unavailable");
   const mediaSource = new MediaSource();
@@ -332,6 +421,7 @@ const tests = [
   ["Canvas 2D", runCanvas2d],
   ["WebGL2", runWebGl2],
   ["WebGPU", runWebGpu],
+  ["Video canvas", runVideoCanvas],
   ["Media Source", runMediaSource],
   ["WebAudio", runWebAudio],
   ["WebRTC", runWebRtc],

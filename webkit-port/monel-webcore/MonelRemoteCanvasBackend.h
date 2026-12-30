@@ -31,6 +31,7 @@
 
 namespace Monel {
 
+class MonelIpcGraphicsContext;
 struct FontRegistrationCache;
 struct ImageRegistrationCache;
 class MonelRemoteCanvasImageBufferBackend;
@@ -71,6 +72,7 @@ public:
     static void uninstall();
 
     static bool isEnabled();
+    static MonelIpcGraphicsContext* drawingContext(uint64_t pageId, WebCore::GraphicsContext&);
     static void flushAllForPage(uint64_t pageId);
     static void revokePage(uint64_t pageId);
 

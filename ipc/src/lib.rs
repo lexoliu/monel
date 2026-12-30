@@ -22,7 +22,7 @@ pub mod session;
 pub(crate) mod wire_bytes;
 
 /// Current wire protocol version enforced on every [`IpcEnvelope`], `Hello`, and `Ready`.
-pub const PROTOCOL_VERSION: u32 = 3;
+pub const PROTOCOL_VERSION: u32 = 5;
 
 /// Hard maximum `MessagePack` frame payload size (8 MiB). Larger blobs use shared-memory leases.
 pub const MAX_MESSAGE_BYTES: usize = 8 * 1024 * 1024;
@@ -168,7 +168,7 @@ pub trait Validate {
 }
 
 pub use draw::{
-    BlendMode, ColorF32, ColorSpace, CompositeOperator, CornerRadii, DrawOp, FillRule,
+    BlendMode, CircularArc, ColorF32, ColorSpace, CompositeOperator, CornerRadii, DrawOp, FillRule,
     GradientSpread, GradientStop, ImageSampling, PathElement, PositionedGlyph, RectF64,
     SceneReplay, SceneReplaySummary, StrokeCap, StrokeJoin, StrokeStyle, Transform2d,
     VariationSetting, VideoPlaneFormat, validate_draw_ops,

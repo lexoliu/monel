@@ -34,7 +34,7 @@
 
 namespace Monel::Ipc {
 
-inline constexpr uint32_t kProtocolVersion = 3u;
+inline constexpr uint32_t kProtocolVersion = 5u;
 inline constexpr uint32_t kMaxMessageBytes = MsgPack::kMaxMessageBytes;
 inline constexpr uint32_t kMaxUrlBytes = 256u * 1024u;
 inline constexpr uint32_t kMaxHeaders = 1024u;
@@ -613,6 +613,7 @@ struct MsgMediaStateUpdate {
     bool ended { false };
     bool hasVideo { false };
     bool hasAudio { false };
+    uint64_t completedSeekId { 0 };
     uint64_t frameSequence { 0 };
     uint64_t videoImageId { 0 };
     std::vector<std::pair<double, double>> buffered;
@@ -985,7 +986,7 @@ public:
     bool sendMediaAbortBuffer(uint64_t playerId, uint32_t trackId);
     bool sendMediaEndOfStream(uint64_t playerId);
     bool sendMediaControlSimple(uint64_t playerId, std::string_view action);
-    bool sendMediaControlSeek(uint64_t playerId, double seconds);
+    bool sendMediaControlSeek(uint64_t playerId, uint64_t requestId, double seconds);
     bool sendMediaControlRate(uint64_t playerId, double rate);
     bool sendMediaControlVolume(uint64_t playerId, double volume);
     bool sendMediaControlMuted(uint64_t playerId, bool muted);

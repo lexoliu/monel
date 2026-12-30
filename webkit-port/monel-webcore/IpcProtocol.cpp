@@ -1197,12 +1197,15 @@ EnvelopeDecodeResult decodeHostEnvelope(std::span<const uint8_t> frameBytes)
         auto ended = reqBool(*payload, "ended");
         auto hasV = reqBool(*payload, "has_video");
         auto hasA = reqBool(*payload, "has_audio");
+        auto seek = reqU64(*payload, "completed_seek_id");
         auto seq = reqU64(*payload, "frame_sequence");
         auto imgId = reqU64(*payload, "video_image_id");
         auto err = reqString(*payload, "error_message", 65536);
         const auto* bufVal = payload->mapGet("buffered");
-        if (!pid || *pid == 0 || !cur || !dur || !w || !h || !rs || !paused || !ended || !hasV || !hasA || !seq || !imgId || !err || !bufVal || !bufVal->isArray())
+        if (!pid || *pid == 0 || !cur || !dur || !w || !h || !rs || !paused || !ended || !hasV || !hasA || !seek || !seq || !imgId || !err || !bufVal || !bufVal->isArray())
             return fail(kErrInvalidField, "invalid MediaStateUpdate fields");
+        if (*seek && err->empty() && *hasV && (!*seq || !*imgId || !*w || !*h))
+            return fail(kErrInvalidField, "video seek completed without a frame");
         std::vector<std::pair<double, double>> buffered;
         const auto* bufArr = bufVal->asArray();
         buffered.reserve(bufArr->size());
@@ -1216,7 +1219,7 @@ EnvelopeDecodeResult decodeHostEnvelope(std::span<const uint8_t> frameBytes)
                 return fail(kErrInvalidField, "invalid MediaStateUpdate buffered floats");
             buffered.emplace_back(*s, *e);
         }
-        return makeOk(MsgMediaStateUpdate { *pid, *cur, *dur, *w, *h, *rs, *paused, *ended, *hasV, *hasA, *seq, *imgId, std::move(buffered), std::move(*err) });
+        return makeOk(MsgMediaStateUpdate { *pid, *cur, *dur, *w, *h, *rs, *paused, *ended, *hasV, *hasA, *seek, *seq, *imgId, std::move(buffered), std::move(*err) });
     }
     if (type == "Phase2") {
         const auto* inner = payload->mapGet("payload");
@@ -2701,15 +2704,16 @@ bool IpcWriter::sendMediaControlSimple(uint64_t playerId, std::string_view actio
     });
 }
 
-bool IpcWriter::sendMediaControlSeek(uint64_t playerId, double seconds)
+bool IpcWriter::sendMediaControlSeek(uint64_t playerId, uint64_t requestId, double seconds)
 {
     return writeEnvelope([&](MsgPack::Encoder& enc) {
         enc.writeMapHeader(3);
         enc.writeFieldString("type", "MediaControl");
         enc.writeFieldUint("player_id", playerId);
         enc.writeKey("action");
-        enc.writeMapHeader(2);
+        enc.writeMapHeader(3);
         enc.writeFieldString("action", "Seek");
+        enc.writeFieldUint("request_id", requestId);
         enc.writeFieldFloat64("seconds", (std::isfinite(seconds) && seconds >= 0.0) ? seconds : 0.0);
     });
 }

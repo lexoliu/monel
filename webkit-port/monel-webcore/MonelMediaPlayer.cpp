@@ -18,6 +18,7 @@
 #include "MonelMediaPlayer.h"
 
 #include "MonelIpcGraphicsContext.h"
+#include "MonelRemoteCanvasBackend.h"
 
 #if ENABLE(VIDEO)
 
@@ -624,6 +625,9 @@ public:
         if (!player)
             return;
 
+        // A replaced seek can still have a reply queued on the IPC thread.
+        if (update.completedSeekId && (!m_seek || update.completedSeekId != m_seekId))
+            return;
         bool sizeChanged = false;
         bool durationChanged = false;
         bool readyStateChanged = false;
@@ -718,8 +722,16 @@ public:
             player->timeChanged();
         if (acceleratedChanged)
             player->renderingModeChanged();
-        if (videoBindingChanged || sizeChanged || readyStateChanged)
+        if (videoBindingChanged || sizeChanged || readyStateChanged || update.completedSeekId)
             player->repaint();
+
+        // Player notifications can reenter seekToTarget or cancelLoad.
+        if (update.completedSeekId && m_seek && update.completedSeekId == m_seekId) {
+            if (update.errorMessage.empty())
+                std::exchange(m_seek, std::nullopt)->resolve(m_currentTime);
+            else
+                rejectSeek(update.hasVideo ? WebCore::PlatformMediaError::VideoDecodingError : WebCore::PlatformMediaError::AudioDecodingError);
+        }
     }
 
 private:
@@ -879,17 +891,21 @@ private:
 
     Ref<WebCore::MediaTimePromise> seekToTarget(const WebCore::SeekTarget& target) final
     {
-        double targetSeconds = target.time.isValid() ? std::max(0.0, target.time.toDouble()) : 0.0;
+        rejectSeek(WebCore::PlatformMediaError::Cancelled);
+        if (!target.time.isValid() || !std::isfinite(target.time.toDouble()))
+            return WebCore::MediaTimePromise::createAndReject(WebCore::PlatformMediaError::InvalidState);
         ensureCreatedInHost();
-        if (auto* writer = registryState().writer)
-            writer->sendMediaControlSeek(m_playerId, targetSeconds);
+        auto* writer = registryState().writer;
+        if (!m_createdInHost || !writer || !writer->sendMediaControlSeek(m_playerId, ++m_seekId, std::max(0.0, target.time.toDouble())))
+            return WebCore::MediaTimePromise::createAndReject(WebCore::PlatformMediaError::IPCError);
         m_ended = false;
-        m_currentTime = MediaTime::createWithDouble(targetSeconds);
-        if (RefPtr player = m_player.get()) {
-            player->timeChanged();
-            player->repaint();
-        }
-        return WebCore::MediaTimePromise::createAndResolve(m_currentTime);
+        return m_seek.emplace().promise();
+    }
+
+    void rejectSeek(WebCore::PlatformMediaError error)
+    {
+        if (auto producer = std::exchange(m_seek, std::nullopt))
+            producer->reject(error);
     }
 
     void setRate(float rate) final
@@ -951,7 +967,10 @@ private:
             return;
 
         if (m_videoImageId != 0 && m_videoWidth > 0 && m_videoHeight > 0) {
-            if (auto* ipcCtx = activeMonelIpcGraphicsContext(); ipcCtx && &context == ipcCtx) {
+            auto* ipcCtx = activeMonelIpcGraphicsContext();
+            if (&context != ipcCtx)
+                ipcCtx = MonelRemoteCanvasRegistry::drawingContext(m_pageId, context);
+            if (ipcCtx) {
                 ipcCtx->drawExternalImage(m_videoImageId, m_videoWidth, m_videoHeight, rect);
                 return;
             }
@@ -1065,6 +1084,7 @@ private:
 
     void handleProgressiveFailed(const String& errorDescription)
     {
+        rejectSeek(WebCore::PlatformMediaError::NetworkError);
         m_errorMessage = errorDescription;
         m_networkState = WebCore::MediaPlayer::NetworkState::NetworkError;
         if (RefPtr player = m_player.get())
@@ -1076,6 +1096,8 @@ private:
     uint64_t m_playerId { 0 };
     uint64_t m_pageId { 0 };
     bool m_createdInHost { false };
+    uint64_t m_seekId { 0 };
+    std::optional<WebCore::MediaTimePromise::Producer> m_seek;
 
     RefPtr<WebCore::PlatformMediaResource> m_resource;
     RefPtr<ProgressiveResourceClient> m_resourceClient;
@@ -1561,6 +1583,7 @@ void MonelIpcMediaPlayerPrivate::load(const URL&, const WebCore::MediaPlayerLoad
 
 void MonelIpcMediaPlayerPrivate::cancelLoad()
 {
+    rejectSeek(WebCore::PlatformMediaError::Cancelled);
     if (m_resourceClient) {
         m_resourceClient->clearOwner();
         m_resourceClient = nullptr;
