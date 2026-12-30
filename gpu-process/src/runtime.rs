@@ -402,7 +402,7 @@ enum RenderCommand {
     },
     #[cfg(test)]
     GetRetainedRasterizeCountForTest {
-        reply: mpsc::Sender<u64>,
+        reply: mpsc::Sender<(u64, u64)>,
     },
     #[cfg(test)]
     GetRetainedDirectBlitCountForTest {
@@ -1289,6 +1289,11 @@ impl RenderRuntime {
 
     #[cfg(test)]
     fn retained_layer_rasterize_count_for_test(&self) -> u64 {
+        self.retained_raster_stats().0
+    }
+
+    #[cfg(test)]
+    fn retained_raster_stats(&self) -> (u64, u64) {
         let (reply_tx, reply_rx) = mpsc::channel();
         self.send_command(RenderCommand::GetRetainedRasterizeCountForTest { reply: reply_tx })
             .expect("send GetRetainedRasterizeCountForTest");
@@ -3189,7 +3194,10 @@ struct RenderWorker {
     canvas_slots: HashMap<u64, Canvas2DSlot>,
     canvas_readback_staging: Option<wgpu::Buffer>,
     retained_layers: RetainedLayerTree,
+    #[cfg(test)]
     retained_rasterize_count: u64,
+    #[cfg(test)]
+    retained_batch_count: u64,
     #[cfg(test)]
     retained_direct_blit_count: u64,
     #[cfg(test)]
@@ -3326,7 +3334,10 @@ impl RenderWorker {
             canvas_slots: HashMap::new(),
             canvas_readback_staging: None,
             retained_layers: RetainedLayerTree::default(),
+            #[cfg(test)]
             retained_rasterize_count: 0,
+            #[cfg(test)]
+            retained_batch_count: 0,
             #[cfg(test)]
             retained_direct_blit_count: 0,
             #[cfg(test)]
@@ -3818,7 +3829,7 @@ impl RenderWorker {
                 }
                 #[cfg(test)]
                 RenderCommand::GetRetainedRasterizeCountForTest { reply } => {
-                    let _ = reply.send(self.retained_rasterize_count);
+                    let _ = reply.send((self.retained_rasterize_count, self.retained_batch_count));
                 }
                 #[cfg(test)]
                 RenderCommand::GetRetainedDirectBlitCountForTest { reply } => {
@@ -5124,6 +5135,11 @@ impl RenderWorker {
         storage_space: BlendSpace,
         dims: (u32, u32),
     ) -> Result<wgpu::Texture, RenderRuntimeError> {
+        self.render_primary_surfaces()?;
+        self.primary_texture((storage_space, dims, 0))
+    }
+
+    fn render_primary_surfaces(&mut self) -> Result<(), RenderRuntimeError> {
         self.primary_surfaces.drain_wakes();
         let mut next = self.engine.render(FrameTime::now())?;
         while self.engine.stats().filters_pending > 0 {
@@ -5132,19 +5148,26 @@ impl RenderWorker {
             }
             next = self.engine.render(FrameTime::now())?;
         }
+        Ok(())
+    }
+
+    fn primary_texture(
+        &mut self,
+        key: SurfaceCacheKey,
+    ) -> Result<wgpu::Texture, RenderRuntimeError> {
         let cached = self
             .primary_surfaces
             .entries
-            .get_mut(&(storage_space, dims, 0))
+            .get_mut(&key)
             .expect("acquired primary surface entry");
         while let Ok(texture) = cached.textures.try_recv() {
             cached.current = Some(texture);
         }
-        Ok(cached
-            .current
-            .as_ref()
-            .expect("Cherenkov TextureTarget delivered no rendered texture")
-            .clone())
+        cached.current.clone().ok_or_else(|| {
+            RenderRuntimeError::ExternalImage(
+                "Cherenkov TextureTarget delivered no rendered texture".into(),
+            )
+        })
     }
 
     fn prepare_dirty_retained_layer_work(
@@ -5289,6 +5312,7 @@ impl RenderWorker {
             current_frame,
         );
         let dirty_count = work.len();
+        let mut batch = RetainedBatch::default();
 
         for DirtyRetainedLayerWork {
             layer_id,
@@ -5309,7 +5333,6 @@ impl RenderWorker {
             } else {
                 (default_wgpu_fmt, default_layer_fmt, default_layer_space)
             };
-            let layer_source_kind = source_kind_for_preserved(layer_fmt, layer_space);
             let size = RenderSize {
                 width: NonZeroU32::new(phys_w).expect("clamped nonzero width"),
                 height: NonZeroU32::new(phys_h).expect("clamped nonzero height"),
@@ -5338,10 +5361,43 @@ impl RenderWorker {
                 phys_w,
                 phys_h,
             );
+            let raster = RetainedRaster {
+                layer_id,
+                texture,
+                size,
+                format: layer_fmt,
+                space: layer_space,
+                reused,
+            };
+            // A retained picture fully replaces its own texture. Only group independent
+            // single-pass pictures that already use the linear Cherenkov vector path.
+            let ops = &scaled_submission.program.ops;
+            if dirty_count > 1
+                && layer_fmt == PixelFormat::Rgba16F
+                && scaled_submission.filtered_images.is_empty()
+                && !ops.is_empty()
+                && is_pure_vector_slice(ops)
+                && !contains_gpu_cached_image_slice(ops, &self.cached_images)
+                && !program_needs_multipass(ops, &[], Affine::IDENTITY)
+            {
+                // Every active slot was just touched in the LRU. Flush before the
+                // next acquisition could evict an unconsumed output.
+                if batch.pictures.len() == self.primary_surfaces.capacity {
+                    self.flush_retained_batch(&mut batch, current_frame)?;
+                }
+                let dims = (phys_w, phys_h);
+                let slot = batch.slots.entry(dims).or_default();
+                let key = (BlendSpace::Linear, dims, *slot);
+                *slot += 1;
+                self.prepare_vector_surface(ops, (0, 0), retained_target_rect(size), key)?;
+                batch.pictures.push((key, raster));
+                continue;
+            }
+            self.flush_retained_batch(&mut batch, current_frame)?;
             let layer_t0 = std::time::Instant::now();
             self.render_submission(
                 &scaled_submission,
-                texture.texture(),
+                raster.texture.texture(),
                 size,
                 layer_fmt,
                 layer_space,
@@ -5362,41 +5418,92 @@ impl RenderWorker {
                     "slow dirty retained layer rasterize"
                 );
             }
-            self.retained_rasterize_count = self.retained_rasterize_count.saturating_add(1);
-            let bytes = retained_texture_bytes(phys_w, phys_h, wgpu_fmt);
-            let needs_blit = !reused
-                || self
-                    .retained_layers
-                    .nodes
-                    .get(&layer_id)
-                    .is_none_or(|node| {
-                        node.cached_blit
-                            .as_ref()
-                            .is_none_or(|blit| blit.source_kind != layer_source_kind)
-                    });
-            if needs_blit {
-                let blit = self.external_blitter.create_blit_resource_for_texture(
-                    &self.shared.device,
-                    texture.texture().clone(),
-                    layer_source_kind,
-                );
-                self.retained_layers.set_node_cached_texture(
-                    layer_id,
-                    texture,
-                    blit,
-                    (phys_w, phys_h),
-                    wgpu_fmt,
-                    bytes,
-                    current_frame,
-                );
-            } else if let Some(node) = self.retained_layers.nodes.get_mut(&layer_id) {
-                node.content_dirty = false;
-                node.last_used_frame = current_frame;
-            }
-            self.retained_layers.evict_over_budget(current_frame);
+            self.cache_retained_raster(raster, current_frame);
         }
+        self.flush_retained_batch(&mut batch, current_frame)?;
         self.retained_layers.evict_over_budget(current_frame);
         Ok(dirty_count)
+    }
+
+    fn flush_retained_batch(
+        &mut self,
+        batch: &mut RetainedBatch,
+        current_frame: u64,
+    ) -> Result<(), RenderRuntimeError> {
+        if batch.pictures.is_empty() {
+            return Ok(());
+        }
+        batch.slots.clear();
+        #[cfg(test)]
+        {
+            self.retained_batch_count += 1;
+        }
+        self.render_primary_surfaces()?;
+        tracing::trace!(pictures = batch.pictures.len(), "retained picture batch");
+        for (key, raster) in batch.pictures.drain(..) {
+            let rendered = self.primary_texture(key)?;
+            self.present_to_target(
+                &rendered,
+                key.0,
+                raster.texture.texture(),
+                raster.size,
+                raster.format,
+                raster.space,
+                1.0,
+            );
+            self.cache_retained_raster(raster, current_frame);
+        }
+        self.shared.device.poll(wgpu::PollType::Poll)?;
+        Ok(())
+    }
+
+    fn cache_retained_raster(&mut self, raster: RetainedRaster, current_frame: u64) {
+        let RetainedRaster {
+            layer_id,
+            texture,
+            size,
+            format,
+            space,
+            reused,
+        } = raster;
+        let (phys_w, phys_h) = (size.width.get(), size.height.get());
+        let wgpu_fmt = texture.texture().format();
+        let layer_source_kind = source_kind_for_preserved(format, space);
+        #[cfg(test)]
+        {
+            self.retained_rasterize_count += 1;
+        }
+        let bytes = retained_texture_bytes(phys_w, phys_h, wgpu_fmt);
+        let needs_blit = !reused
+            || self
+                .retained_layers
+                .nodes
+                .get(&layer_id)
+                .is_none_or(|node| {
+                    node.cached_blit
+                        .as_ref()
+                        .is_none_or(|blit| blit.source_kind != layer_source_kind)
+                });
+        if needs_blit {
+            let blit = self.external_blitter.create_blit_resource_for_texture(
+                &self.shared.device,
+                texture.texture().clone(),
+                layer_source_kind,
+            );
+            self.retained_layers.set_node_cached_texture(
+                layer_id,
+                texture,
+                blit,
+                (phys_w, phys_h),
+                wgpu_fmt,
+                bytes,
+                current_frame,
+            );
+        } else if let Some(node) = self.retained_layers.nodes.get_mut(&layer_id) {
+            node.content_dirty = false;
+            node.last_used_frame = current_frame;
+        }
+        self.retained_layers.evict_over_budget(current_frame);
     }
 
     fn ensure_blur_filter(&mut self, sigma: f32, space: BlendSpace) -> FilterId {
@@ -6597,6 +6704,18 @@ impl RenderWorker {
         visible_bounds: Rect,
         storage_space: BlendSpace,
     ) -> Result<wgpu::Texture, RenderRuntimeError> {
+        let dims = (crop_size.width.get(), crop_size.height.get());
+        self.prepare_vector_surface(ops, src_origin, visible_bounds, (storage_space, dims, 0))?;
+        self.render_primary_surface_to_texture(storage_space, dims)
+    }
+
+    fn prepare_vector_surface(
+        &mut self,
+        ops: &[SceneOp],
+        src_origin: (u32, u32),
+        visible_bounds: Rect,
+        (storage_space, dims, slot): SurfaceCacheKey,
+    ) -> Result<(), RenderRuntimeError> {
         let mut blur_sigmas = Vec::new();
         collect_blur_sigmas(ops, &mut blur_sigmas);
         let mut blur_map = HashMap::new();
@@ -6606,13 +6725,9 @@ impl RenderWorker {
         }
         validate_fonts(ops, &self.fonts, &self.rejected_fonts)?;
         validate_cached_images(ops, &mut self.cached_images)?;
-        let dims = (crop_size.width.get(), crop_size.height.get());
-        let cached = Self::acquire_surface(
-            &self.engine,
-            &mut self.primary_surfaces,
-            dims,
-            storage_space,
-        )?;
+        let cached = self
+            .primary_surfaces
+            .acquire_slot(&self.engine, dims, storage_space, slot)?;
         cached.surface.clear_color(WorkingColor::TRANSPARENT);
         let old_children = std::mem::take(&mut cached.live_root_children);
         let _old_layers = std::mem::take(&mut cached.live_layers);
@@ -6637,33 +6752,7 @@ impl RenderWorker {
             tx[root].clear_content();
             tx[root].content(picture);
         });
-        self.primary_surfaces.drain_wakes();
-        let mut next = self
-            .engine
-            .render(FrameTime::now())
-            .map_err(|error| RenderRuntimeError::ExternalImage(error.to_string()))?;
-        while self.engine.stats().filters_pending > 0 {
-            if matches!(next, cherenkov::Next::Idle) {
-                self.primary_surfaces.wait_for_wake();
-            }
-            next = self
-                .engine
-                .render(FrameTime::now())
-                .map_err(|error| RenderRuntimeError::ExternalImage(error.to_string()))?;
-        }
-        let cached = self
-            .primary_surfaces
-            .entries
-            .get_mut(&(storage_space, dims, 0))
-            .expect("acquired cropped surface entry");
-        while let Ok(texture) = cached.textures.try_recv() {
-            cached.current = Some(texture);
-        }
-        cached.current.clone().ok_or_else(|| {
-            RenderRuntimeError::ExternalImage(
-                "Cherenkov TextureTarget delivered no cropped frame texture".into(),
-            )
-        })
+        Ok(())
     }
 
     #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
@@ -11289,6 +11378,21 @@ impl RetainedLayerPlacement {
         }
         rect
     }
+}
+
+struct RetainedRaster {
+    layer_id: u64,
+    texture: PageTexture,
+    size: RenderSize,
+    format: PixelFormat,
+    space: ColorSpace,
+    reused: bool,
+}
+
+#[derive(Default)]
+struct RetainedBatch {
+    pictures: Vec<(SurfaceCacheKey, RetainedRaster)>,
+    slots: HashMap<(u32, u32), usize>,
 }
 
 struct DirtyRetainedLayerWork {
@@ -26207,6 +26311,118 @@ mod tests {
             root_layers: vec![1, 2],
             mutations,
         }
+    }
+
+    fn linear_picture(layer_id: u64, width: u32, [r, g, b]: [f32; 3]) -> super::RetainedLayerOp {
+        use super::{RetainedLayerContent, RetainedLayerOp};
+        let w = f64::from(width);
+        let mut scene = CherenkovScene::new(PageExtent::new(w, 16.0).unwrap());
+        scene.fill_rect_with_color_f32(
+            Rect::new(0.0, 0.0, w, 16.0),
+            ColorF32 {
+                r,
+                g,
+                b,
+                a: 1.0,
+                space: ColorSpace::LinearDisplayP3,
+            },
+        );
+        RetainedLayerOp::UpdateContent {
+            layer_id,
+            content: RetainedLayerContent::Picture {
+                submission: std::sync::Arc::new(scene.finish_submission()),
+                content_size: [width, 16],
+            },
+        }
+    }
+
+    #[test]
+    fn retained_linear_pictures_keep_distinct_outputs_across_resize_and_reuse() {
+        use super::{RetainedLayerCommit, RetainedLayerOp, RetainedLayerProps};
+
+        let runtime = RenderRuntime::new().expect("create runtime");
+        let size = RenderSize {
+            width: NonZeroU32::new(32).unwrap(),
+            height: NonZeroU32::new(16).unwrap(),
+        };
+        let target = PageTexture::new_with_format(
+            runtime.device(),
+            size,
+            Some("retained linear pictures"),
+            wgpu::TextureFormat::Rgba16Float,
+        );
+        let props = |x: f64, width: f64| RetainedLayerProps {
+            bounds: Rect::new(x, 0.0, x + width, 16.0),
+            ..RetainedLayerProps::default()
+        };
+        let draw = |mutations, expected_stats, cached_width: usize| {
+            runtime
+                .apply_retained_layer_commit(&RetainedLayerCommit {
+                    viewport_width: 32,
+                    viewport_height: 16,
+                    scale: 1.0,
+                    root_layers: vec![1, 2],
+                    mutations,
+                })
+                .unwrap();
+            runtime
+                .render_retained_layers(
+                    &target,
+                    PixelFormat::Rgba16F,
+                    ColorSpace::LinearDisplayP3,
+                    1.0,
+                )
+                .unwrap();
+            assert_eq!(runtime.retained_raster_stats(), expected_stats);
+            assert_eq!(
+                runtime.retained_layer_cached_bytes_for_test(),
+                cached_width * 16 * 8
+            );
+            readback_rgba16f(runtime.device(), runtime.queue(), &target)
+        };
+        let first = draw(
+            vec![
+                RetainedLayerOp::Create {
+                    layer_id: 1,
+                    parent_id: None,
+                    properties: props(0.0, 16.0),
+                },
+                RetainedLayerOp::Create {
+                    layer_id: 2,
+                    parent_id: None,
+                    properties: props(16.0, 16.0),
+                },
+                linear_picture(1, 16, [1.0, 0.0, 0.0]),
+                linear_picture(2, 16, [0.0, 1.0, 0.0]),
+            ],
+            (2, 1),
+            32,
+        );
+        let check = |pixel: [f32; 4], channel: usize| {
+            for (i, value) in pixel.into_iter().enumerate() {
+                let expected = if i == channel || i == 3 { 1.0 } else { 0.0 };
+                assert!(
+                    (value - expected).abs() < 0.02,
+                    "channel {channel} in {pixel:?}"
+                );
+            }
+        };
+        check(first[8 * 32 + 4], 0);
+        check(first[8 * 32 + 28], 1);
+        let second = draw(
+            vec![
+                RetainedLayerOp::UpdateProperties {
+                    layer_id: 2,
+                    properties: props(16.0, 8.0),
+                },
+                linear_picture(2, 8, [0.0, 0.0, 1.0]),
+            ],
+            (3, 1),
+            24,
+        );
+        check(second[8 * 32 + 4], 0);
+        check(second[8 * 32 + 20], 2);
+        assert!(second[8 * 32 + 28][3] < 0.01);
     }
 
     #[test]
