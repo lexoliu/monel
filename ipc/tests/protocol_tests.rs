@@ -4,10 +4,10 @@ use std::collections::BTreeSet;
 use std::io::Cursor;
 
 use monel_ipc::{
-    AsyncFrameReader, AsyncFrameWriter, BlendMode, ColorF32, ColorSpace, CompositeOperator,
-    CornerRadii, CursorKind, DrawOp, EngineToHost, FAVICON_SIDE, FillRule, FrameReader,
-    FrameWriter, GradientSpread, GradientStop, HostToEngine, ImagePixelFormat, ImageSampling,
-    IpcEnvelope, IpcError, LeaseError, LeaseKind, LeaseTable, MAX_ACTIVE_LEASES,
+    AsyncFrameReader, AsyncFrameWriter, BlendMode, CircularArc, ColorF32, ColorSpace,
+    CompositeOperator, CornerRadii, CursorKind, DrawOp, EngineToHost, FAVICON_SIDE, FillRule,
+    FrameReader, FrameWriter, GradientSpread, GradientStop, HostToEngine, ImagePixelFormat,
+    ImageSampling, IpcEnvelope, IpcError, LeaseError, LeaseKind, LeaseTable, MAX_ACTIVE_LEASES,
     MAX_DRAW_OPS_PER_FRAME, MAX_HEADER_VALUE_BYTES, MAX_MESSAGE_BYTES, MAX_SHM_LEASE_BYTES,
     MAX_URL_BYTES, MAX_VIEWPORT_DIM, MODIFIER_CONTROL, MODIFIER_SHIFT, PROTOCOL_VERSION,
     PathElement, PointerButtonKind, PositionedGlyph, ProtocolSession, RectF64, SceneReplay,
@@ -801,7 +801,7 @@ async fn async_negative_framing_rejects_oversized_and_truncated() {
 #[test]
 fn draw_op_validation_rejects_nan_inf_and_out_of_range_values() {
     let ops = sample_all_draw_ops();
-    let summary = validate_draw_ops(&ops).expect("all 24 valid ops should pass");
+    let summary = validate_draw_ops(&ops).expect("all valid ops should pass");
     assert_eq!(summary.op_count, ops.len());
     assert_eq!(summary.max_stack_depth, 2);
     assert!(summary.referenced_fonts.contains(&11));
@@ -1838,14 +1838,32 @@ fn websocket_ipc_validation_and_session_rules() {
         .expect("active WsOpened accepted");
 }
 
+fn sample_arc() -> CircularArc {
+    CircularArc {
+        center_x: 19.5,
+        center_y: -7.0,
+        radius: 12.5,
+        start_angle: 4.0,
+        sweep_angle: -std::f64::consts::TAU,
+    }
+}
+
 #[test]
-fn packed_draw_ops_roundtrip_all_24_opcodes_and_enums() {
+fn packed_draw_ops_roundtrip_all_opcodes_and_enums() {
     use monel_ipc::{
         decode_packed_draw_ops, encode_packed_draw_ops, for_each_packed_draw_op,
         validate_packed_draw_ops,
     };
 
     let mut ops = sample_all_draw_ops();
+    let arc = sample_arc();
+    ops.push(DrawOp::StrokeCircularArc { arc });
+    ops.push(DrawOp::FillCircularPie {
+        arc: CircularArc {
+            sweep_angle: 0.75,
+            ..arc
+        },
+    });
     // Cover blur_sigma: None as well as all ColorSpace / BlendMode / CompositeOperator /
     // StrokeCap / StrokeJoin / ImageSampling / VideoPlaneFormat / GradientSpread values.
     ops.push(DrawOp::BeginTransparencyLayer {
@@ -1905,7 +1923,7 @@ fn packed_draw_ops_roundtrip_all_24_opcodes_and_enums() {
     ops.push(DrawOp::EndTransparencyLayer);
 
     let packed = encode_packed_draw_ops(&ops);
-    let decoded = decode_packed_draw_ops(&packed).expect("decode all 24 packed opcodes");
+    let decoded = decode_packed_draw_ops(&packed).expect("decode all packed opcodes");
     assert_eq!(decoded, ops);
     let streamed = for_each_packed_draw_op(
         &packed,
@@ -1915,7 +1933,7 @@ fn packed_draw_ops_roundtrip_all_24_opcodes_and_enums() {
             Ok(())
         },
     )
-    .expect("stream all 24 packed opcodes");
+    .expect("stream all packed opcodes");
     assert_eq!(streamed, ops.len());
 
     // Every strict prefix must fail cleanly with truncation error.
@@ -1941,6 +1959,53 @@ fn packed_draw_ops_roundtrip_all_24_opcodes_and_enums() {
 }
 
 #[test]
+fn rejects_invalid_circular_geometry_before_replay() {
+    use monel_ipc::{decode_packed_draw_ops, encode_packed_draw_ops, validate_packed_draw_ops};
+    let arc = sample_arc();
+    for invalid in [
+        CircularArc {
+            center_x: f64::NAN,
+            ..arc
+        },
+        CircularArc {
+            center_y: f64::INFINITY,
+            ..arc
+        },
+        CircularArc { radius: 0.0, ..arc },
+        CircularArc {
+            radius: f64::MAX,
+            ..arc
+        },
+        CircularArc {
+            start_angle: -1.0,
+            ..arc
+        },
+        CircularArc {
+            sweep_angle: 0.0,
+            ..arc
+        },
+        CircularArc {
+            sweep_angle: -7.0,
+            ..arc
+        },
+        CircularArc {
+            sweep_angle: f64::NAN,
+            ..arc
+        },
+    ] {
+        for op in [
+            DrawOp::StrokeCircularArc { arc: invalid },
+            DrawOp::FillCircularPie { arc: invalid },
+        ] {
+            assert!(op.validate().is_err());
+            let bytes = encode_packed_draw_ops(&[op]);
+            assert!(decode_packed_draw_ops(&bytes).is_err());
+            assert!(validate_packed_draw_ops(&bytes).is_err());
+        }
+    }
+}
+
+#[test]
 fn packed_draw_ops_reject_unknown_tags_oversized_counts_and_bad_values() {
     use monel_ipc::decode_packed_draw_ops;
 
@@ -1951,10 +2016,10 @@ fn packed_draw_ops_reject_unknown_tags_oversized_counts_and_bad_values() {
         Err(ValidationError::TooManyDrawOps { .. })
     ));
 
-    // Unknown opcode tag 24.
+    // Unknown opcode tag 26.
     let mut bad_op = Vec::new();
     bad_op.extend_from_slice(&1_u32.to_le_bytes());
-    bad_op.push(24);
+    bad_op.push(26);
     assert!(matches!(
         decode_packed_draw_ops(&bad_op),
         Err(ValidationError::InvalidValue {

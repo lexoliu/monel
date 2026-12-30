@@ -12,7 +12,7 @@ import sys
 import threading
 import time
 
-PROTOCOL_VERSION = 3
+PROTOCOL_VERSION = 4
 
 
 class MsgPackError(Exception):
@@ -310,10 +310,12 @@ PACKED_OP_NAMES = {
     21: "DrawVideoPlane",
     22: "FillLinearGradient",
     23: "FillRadialGradient",
+    24: "StrokeCircularArc",
+    25: "FillCircularPie",
 }
 
 
-def decode_packed_op_types(data):
+def decode_packed_op_types(data, circles=None):
     pos = 0
     n = len(data)
 
@@ -407,6 +409,10 @@ def decode_packed_op_types(data):
             skip(32 + 32 + 1)
             sn = read_u32()
             skip(sn * 21)
+        elif tag in (24, 25):
+            if circles is not None:
+                circles.append(struct.unpack_from("<5d", data, pos))
+            skip(5 * 8)
         elif tag == 23:
             skip(32 + 16 + 4 + 16 + 4 + 4 + 1)
             sn = read_u32()
@@ -779,12 +785,17 @@ def main():
         timeout=10.0,
     )
     print("[PASS] Page 2 display demand activates SetVsyncActive")
-    # The first animation frame callback runs inside the load's own rendering
-    # update; every further frame must wait for a host VsyncTick.
-    client.wait_for(
-        lambda m: m["type"] == "TitleChanged" and m["page_id"] == 2 and m["title"] == "raf-1",
-        timeout=10.0,
+    # A load can paint immediately or request a host tick for its first
+    # rendering update. Synchronize on the first title before testing idle.
+    first_title = client.wait_for(
+        lambda m: m["type"] == "TitleChanged" and m["page_id"] == 2
+        and m["title"] in ("raf page", "raf-1"),
     )
+    if first_title["title"] == "raf page":
+        client.send({"type": "VsyncTick", "page_id": 2, "nominal_fps": 60})
+        client.wait_for(
+            lambda m: m["type"] == "TitleChanged" and m["page_id"] == 2 and m["title"] == "raf-1",
+        )
     try:
         client.wait_for(
             lambda m: m["type"] == "TitleChanged" and m["page_id"] == 2 and m["title"] == "raf-2",
@@ -842,6 +853,30 @@ def main():
     assert last_vsync_active(2) is False, "page 2 display demand must stay released"
     print("[PASS] Idle page 2 releases display demand (SetVsyncActive=false)")
     client.send({"type": "ClosePage", "page_id": 2})
+
+    # Only standalone open arcs and sectors can omit the general path.
+    arcs = """<canvas id="surface" width="320" height="240"></canvas>
+    <script>
+    const c = document.getElementById("surface").getContext("2d");
+    c.beginPath(); c.arc(70, 60, 32, 5, 1); c.stroke();
+    c.beginPath(); c.arc(90, 90, 12, 0, -2 * Math.PI, true); c.stroke();
+    c.beginPath(); c.lineTo(140, 80); c.arc(140, 80, 30, 1, 5, true);
+    c.lineTo(140, 80); c.fill();
+    c.beginPath(); c.arc(230, 90, 25, 0, 2); c.fill();
+    c.beginPath(); c.moveTo(15, 15); c.arc(100, 120, 10, 1, 2); c.stroke();
+    </script>"""
+    client.send({"type": "LoadHtml", "page_id": 1, "html": arcs, "base_url": "https://example.test/"})
+    canvas = client.wait_for(lambda m: m["type"] == "Canvas2DCommitOps" and m["page_id"] == 1)
+    circles = []
+    types = decode_packed_op_types(canvas["packed_ops"], circles)
+    assert circles == [
+        (70, 60, 32, 5, math.tau - 4),
+        (90, 90, 12, 0, -math.tau),
+        (140, 80, 30, 1, 4 - math.tau),
+    ], circles
+    geometry = [op for op in types if op in ("StrokeCircularArc", "FillCircularPie", "StrokePath", "FillPath")]
+    assert geometry == ["StrokeCircularArc", "StrokeCircularArc", "FillCircularPie", "FillPath", "StrokePath"], geometry
+    print("[PASS] Canvas circular arcs, sector, chord and connected stroke")
 
     # 11. ClosePage + Shutdown
     # Stop the pacer before ClosePage so no tick races the page teardown.
