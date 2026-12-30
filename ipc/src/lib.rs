@@ -22,7 +22,7 @@ pub mod session;
 pub(crate) mod wire_bytes;
 
 /// Current wire protocol version enforced on every [`IpcEnvelope`], `Hello`, and `Ready`.
-pub const PROTOCOL_VERSION: u32 = 4;
+pub const PROTOCOL_VERSION: u32 = 5;
 
 /// Hard maximum `MessagePack` frame payload size (8 MiB). Larger blobs use shared-memory leases.
 pub const MAX_MESSAGE_BYTES: usize = 8 * 1024 * 1024;

@@ -12,11 +12,14 @@
 //!   video pixel round-trips over IPC.
 
 use std::collections::BTreeMap;
+use std::num::NonZeroU64;
 use std::sync::mpsc as std_mpsc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use monel_gpu_process::streaming::{MediaPlayerSession, TimeRange, probe_media_type_support};
+use monel_gpu_process::streaming::{
+    MediaPlayerSession, MediaSessionSnapshot, TimeRange, probe_media_type_support,
+};
 use monel_ipc::{HostToEngine, MAX_ERROR_BYTES, MediaControlAction};
 use tokio::sync::mpsc as tokio_mpsc;
 
@@ -278,6 +281,7 @@ impl MediaBroker {
 struct TrackedPlayer {
     _page_id: u64,
     session: MediaPlayerSession,
+    pending_seek: Option<NonZeroU64>,
     last_uploaded_frame_seq: u64,
     last_reported_video_image_id: u64,
     last_reported_ready_state: u8,
@@ -303,6 +307,7 @@ impl TrackedPlayer {
         Self {
             _page_id: page_id,
             session,
+            pending_seek: None,
             last_uploaded_frame_seq: 0,
             last_reported_video_image_id: 0,
             last_reported_ready_state: 0,
@@ -322,8 +327,28 @@ impl TrackedPlayer {
         }
     }
 
+    fn take_completed_seek(&mut self, snap: &mut MediaSessionSnapshot, previous_frame: u64) -> u64 {
+        // HostActor registers this batch's frames before sending its state messages.
+        // A video seek must never acknowledge the image left by the previous seek.
+        if self.pending_seek.is_some()
+            && (!self.session.is_seeking() || !snap.error_message.is_empty())
+        {
+            if snap.error_message.is_empty()
+                && snap.has_video
+                && (previous_frame == self.last_uploaded_frame_seq
+                    || self.last_uploaded_frame_seq != snap.frame_sequence)
+            {
+                snap.error_message = "Cannot upload the requested video frame".into();
+            }
+            self.pending_seek.take().map_or(0, NonZeroU64::get)
+        } else {
+            0
+        }
+    }
+
     fn tick_and_collect(&mut self, player_id: u64, force_emit: bool, out: &mut MediaBrokerOutput) {
-        let snap = self.session.tick_and_state();
+        let mut snap = self.session.tick_and_state();
+        let previous_frame = self.last_uploaded_frame_seq;
         let video_image_id =
             if snap.has_video && snap.width > 0 && snap.height > 0 && snap.frame_sequence > 0 {
                 let image_id = video_image_id_for_player(player_id);
@@ -357,6 +382,7 @@ impl TrackedPlayer {
                 0
             };
 
+        let completed_seek_id = self.take_completed_seek(&mut snap, previous_frame);
         let time_ms = finite_ms(snap.current_time_s);
         let duration_ms = finite_ms(snap.duration_s);
         let structural_change = !self.has_sent_initial_update
@@ -374,7 +400,7 @@ impl TrackedPlayer {
         let time_changed = time_ms != self.last_reported_time_ms
             && self.last_update_sent_at.elapsed() >= Duration::from_millis(TIME_UPDATE_THROTTLE_MS);
 
-        if force_emit || structural_change || time_changed {
+        if force_emit || completed_seek_id != 0 || structural_change || time_changed {
             self.has_sent_initial_update = true;
             self.last_reported_video_image_id = video_image_id;
             self.last_reported_ready_state = snap.ready_state;
@@ -402,6 +428,7 @@ impl TrackedPlayer {
                 ended: snap.ended,
                 has_video: snap.has_video,
                 has_audio: snap.has_audio,
+                completed_seek_id,
                 frame_sequence: snap.frame_sequence,
                 video_image_id,
                 buffered,
@@ -598,12 +625,17 @@ fn handle_worker_command(
                         force_emit = true;
                     }
                     MediaControlAction::Reset => {
+                        player.pending_seek = None;
                         player.session.reset();
                         player.last_uploaded_frame_seq = 0;
                         player.last_reported_video_image_id = 0;
                         force_emit = true;
                     }
-                    MediaControlAction::Seek { seconds } => {
+                    MediaControlAction::Seek {
+                        request_id,
+                        seconds,
+                    } => {
+                        player.pending_seek = Some(request_id);
                         player.session.seek(seconds);
                         force_emit = true;
                     }
@@ -686,6 +718,53 @@ mod tests {
     fn broker_timing_constants_match_high_fps_and_ipc_throttle_contract() {
         assert_eq!(MEDIA_TICK_INTERVAL, Duration::from_millis(8));
         assert_eq!(TIME_UPDATE_THROTTLE_MS, 250);
+    }
+
+    #[test]
+    fn seek_reply_is_once_only_and_reset_cancels_pending_work() {
+        let mut player = TrackedPlayer::new(1);
+        let mut output = MediaBrokerOutput::default();
+        player.tick_and_collect(1, true, &mut output);
+        player.pending_seek = NonZeroU64::new(11);
+        output.messages.clear();
+        player.tick_and_collect(1, false, &mut output);
+        player.tick_and_collect(1, true, &mut output);
+        assert!(matches!(
+            output.messages.as_slice(),
+            [
+                HostToEngine::MediaStateUpdate {
+                    completed_seek_id: 11,
+                    ..
+                },
+                HostToEngine::MediaStateUpdate {
+                    completed_seek_id: 0,
+                    ..
+                },
+            ]
+        ));
+
+        player.pending_seek = NonZeroU64::new(12);
+        let mut players = BTreeMap::from([(1, player)]);
+        let (tx, mut rx) = tokio_mpsc::unbounded_channel();
+        assert!(handle_worker_command(
+            MediaWorkerCommand::Control {
+                player_id: 1,
+                action: MediaControlAction::Reset,
+            },
+            &mut players,
+            &tx
+        ));
+        let MediaBrokerEvent::Output(batch) = rx.try_recv().expect("reset reply") else {
+            panic!("expected state update");
+        };
+        assert!(matches!(
+            batch.messages.as_slice(),
+            [HostToEngine::MediaStateUpdate {
+                completed_seek_id: 0,
+                ..
+            }]
+        ));
+        assert!(players[&1].pending_seek.is_none());
     }
 
     #[test]
