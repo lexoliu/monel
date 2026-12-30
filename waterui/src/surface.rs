@@ -222,6 +222,7 @@ type DetachCallback = Arc<dyn Fn() + Send + Sync>;
 #[derive(Default)]
 struct VsyncState {
     active: bool,
+    resuming: bool,
     callback: Option<VsyncCallback>,
     detach_callback: Option<DetachCallback>,
 }
@@ -575,7 +576,14 @@ impl SceneReplaySink {
             };
             let was_active = inner.vsync.active;
             inner.vsync.active = active;
+            trace!(
+                active,
+                was_active,
+                attached = inner.redraw.is_some(),
+                "display demand changed"
+            );
             if active && !was_active {
+                inner.vsync.resuming = true;
                 inner.redraw.clone()
             } else {
                 None
@@ -586,17 +594,14 @@ impl SceneReplaySink {
         }
     }
 
-    fn take_vsync_state(&self) -> (bool, Option<VsyncCallback>) {
-        self.inner.lock().map_or((false, None), |inner| {
-            (
-                inner.vsync.active,
-                if inner.vsync.active {
-                    inner.vsync.callback.clone()
-                } else {
-                    None
-                },
-            )
-        })
+    fn next_vsync_callback(&self) -> Option<(VsyncCallback, bool)> {
+        let mut inner = self.inner.lock().ok()?;
+        let vsync = &mut inner.vsync;
+        if !vsync.active {
+            return None;
+        }
+        let callback = vsync.callback.clone()?;
+        Some((callback, std::mem::take(&mut vsync.resuming)))
     }
 
     /// Submits a completed Cherenkov flat scene for zero-copy GPU rendering,
@@ -1323,9 +1328,12 @@ impl SceneReplaySink {
         }
     }
 
-    fn store_scroll_current(&self, current: [f32; 2]) {
+    fn finish_frame(&self, current: [f32; 2]) -> bool {
         if let Ok(mut inner) = self.inner.lock() {
             inner.scroll_current = current;
+            inner.vsync.active
+        } else {
+            false
         }
     }
 }
@@ -1560,6 +1568,27 @@ impl MonelGpuSurface {
             last_presentation: None,
             last_nominal_fps: DEFAULT_PRESENTATION_FPS,
         }
+    }
+
+    // Forward the display timestamp before taking the drain lock. WebCore can
+    // prepare its next commit while the GPU consumes the current one.
+    fn begin_frame(
+        &mut self,
+        presentation: Option<std::time::Instant>,
+        delta: std::time::Duration,
+    ) {
+        if let Some((callback, resuming)) = self.sink.next_vsync_callback() {
+            // Intervals spanning idle time say nothing about display cadence,
+            // even when the pause is shorter than MAX_PRESENTATION_GAP.
+            if !resuming
+                && let Some(fps) = presentation_fps(self.last_presentation, presentation, delta)
+            {
+                self.last_nominal_fps = fps;
+            }
+            trace!(fps = self.last_nominal_fps, "forwarding display tick");
+            callback(self.last_nominal_fps);
+        }
+        self.last_presentation = presentation;
     }
 
     fn ensure_offscreen_target(
@@ -1859,6 +1888,7 @@ impl GpuContent for MonelGpuSurface {
             return;
         };
 
+        self.begin_frame(frame.presentation_time(), frame.delta());
         let (scroll_current, scroll_target, retained_animating) = {
             let _drain_guard = self
                 .sink
@@ -1869,7 +1899,7 @@ impl GpuContent for MonelGpuSurface {
                 .sink
                 .take_pending_updates(self.last_rendered_generation, (width, height));
 
-            if let Some(submission) = work.submission.clone() {
+            if let Some(submission) = work.submission.take() {
                 self.last_submission = Some(submission);
             }
 
@@ -1946,25 +1976,10 @@ impl GpuContent for MonelGpuSurface {
         // Smooth 120Hz scroll interpolation and native display-link compositor animations.
         let dt = frame.delta().as_secs_f32();
         let (next_scroll, animating) = step_smooth_scroll(scroll_current, scroll_target, dt);
-        self.sink.store_scroll_current(next_scroll);
+        let vsync_active = self.sink.finish_frame(next_scroll);
 
         self.blit_to_frame(frame, next_scroll);
 
-        let (vsync_active, vsync_cb) = self.sink.take_vsync_state();
-        if let Some(cb) = vsync_cb {
-            // Consecutive display presentation times give the true cadence;
-            // frames without a trustworthy one keep the last valid rate so a
-            // gap or missing timestamp never yields a bogus 240 or 1 fps.
-            if let Some(fps) = presentation_fps(
-                self.last_presentation,
-                frame.presentation_time(),
-                frame.delta(),
-            ) {
-                self.last_nominal_fps = fps;
-            }
-            cb(self.last_nominal_fps);
-        }
-        self.last_presentation = frame.presentation_time();
         if animating || retained_animating || vsync_active {
             frame.request_redraw();
         }
@@ -3629,6 +3644,57 @@ mod tests {
             "explicit detach_runtime must fire the detach callback"
         );
         assert!(!sink.has_attached_runtime());
+    }
+
+    #[test]
+    fn display_demand_can_stop_during_a_frame_and_restart_after_idle() {
+        use std::time::{Duration, Instant};
+        let sink = SceneReplaySink::new();
+        let mut surface = MonelGpuSurface::new(sink.clone());
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mailbox = Arc::downgrade(&sink.inner);
+        let drain = Arc::clone(&sink.drain_lock);
+        sink.set_vsync_callback(Arc::new(move |fps| {
+            let _guard = drain
+                .try_lock()
+                .expect("tick must precede the resource drain");
+            mailbox.upgrade().unwrap().try_lock().unwrap().vsync.active = false;
+            tx.send(fps).unwrap();
+        }));
+        let start = Instant::now();
+        let interval = Duration::from_secs_f64(1.0 / 60.0);
+        surface.begin_frame(Some(start), interval);
+        assert!(rx.try_recv().is_err());
+        for elapsed in [interval, Duration::from_millis(300), Duration::from_secs(4)] {
+            sink.set_vsync_active(true);
+            surface.begin_frame(Some(start + elapsed), elapsed);
+            assert_eq!(rx.try_recv().unwrap(), 60);
+            assert!(!sink.finish_frame([0.0, 0.0]));
+            surface.begin_frame(Some(start + elapsed + interval), interval);
+            assert!(rx.try_recv().is_err());
+        }
+    }
+
+    #[test]
+    fn display_cadence_tracks_continuous_frames_but_excludes_idle_time() {
+        use std::time::{Duration, Instant};
+        let sink = SceneReplaySink::new();
+        let mut surface = MonelGpuSurface::new(sink.clone());
+        let (tx, rx) = std::sync::mpsc::channel();
+        sink.set_vsync_callback(Arc::new(move |fps| tx.send(fps).unwrap()));
+        let start = Instant::now();
+        let interval = Duration::from_secs_f64(1.0 / 120.0);
+        sink.set_vsync_active(true);
+        surface.begin_frame(Some(start), Duration::ZERO);
+        assert_eq!(rx.try_recv().unwrap(), DEFAULT_PRESENTATION_FPS);
+        sink.set_vsync_active(true);
+        surface.begin_frame(Some(start + interval), interval);
+        assert_eq!(rx.try_recv().unwrap(), 120);
+        sink.set_vsync_active(false);
+        sink.set_vsync_active(true);
+        let idle = Duration::from_millis(300);
+        surface.begin_frame(Some(start + interval + idle), idle);
+        assert_eq!(rx.try_recv().unwrap(), 120);
     }
 
     #[test]
