@@ -3404,7 +3404,6 @@ const SESSION_BFRAME_REORDER_DEPTH: usize = 4;
 const SESSION_MAX_DECODE_SAMPLES_PER_TICK: usize = 2;
 const SESSION_MAX_DECODED_BGRA_FRAMES: usize = 16;
 const SESSION_MAX_PROGRESSIVE_BYTES: usize = 64 * 1024 * 1024;
-const WORKER_DECODE_INPUT_CAPACITY: usize = 8;
 
 fn av1_available() -> bool {
     static AV1: OnceLock<bool> = OnceLock::new();
@@ -4256,8 +4255,9 @@ impl VideoDecodeWorker {
         height: u32,
         picture_start: Duration,
     ) -> Result<Self, StreamingError> {
+        // Reserve one slot for Drain after the last bounded decode batch.
         let (cmd_tx, cmd_rx) =
-            mpsc::sync_channel::<VideoDecodeCommand>(WORKER_DECODE_INPUT_CAPACITY + 2);
+            mpsc::sync_channel::<VideoDecodeCommand>(SESSION_MAX_DECODED_BGRA_FRAMES + 1);
         let (output_tx, output_rx) =
             mpsc::sync_channel::<VideoDecodeOutput>(SESSION_MAX_DECODED_BGRA_FRAMES);
         let (init_tx, init_rx) = mpsc::sync_channel::<Result<(), StreamingError>>(1);
@@ -4321,35 +4321,28 @@ impl VideoDecodeWorker {
         self.in_flight_packets.load(Ordering::Acquire)
     }
 
-    fn can_submit(&self) -> bool {
-        self.cmd_tx.is_some() && self.in_flight() < WORKER_DECODE_INPUT_CAPACITY
-    }
-
     fn try_submit(
         &self,
-        sample: EncodedSample,
-        pts: Duration,
+        sample: &BufferedSample,
         fallback_color: VideoColorInfo,
-    ) -> bool {
-        let Some(tx) = &self.cmd_tx else {
-            return false;
-        };
-        if self.in_flight() >= WORKER_DECODE_INPUT_CAPACITY {
-            return false;
-        }
+    ) -> Result<bool, StreamingError> {
+        let tx = self
+            .cmd_tx
+            .as_ref()
+            .ok_or(StreamingError::DecoderNotInitialized)?;
         self.in_flight_packets.fetch_add(1, Ordering::AcqRel);
-        if tx
-            .try_send(VideoDecodeCommand::Decode {
-                sample,
-                pts,
-                fallback_color,
-            })
-            .is_err()
-        {
+        if let Err(error) = tx.try_send(VideoDecodeCommand::Decode {
+            sample: sample.sample.clone(),
+            pts: sample.pts,
+            fallback_color,
+        }) {
             self.in_flight_packets.fetch_sub(1, Ordering::AcqRel);
-            return false;
+            return match error {
+                TrySendError::Full(_) => Ok(false),
+                TrySendError::Disconnected(_) => Err(StreamingError::DecoderNotInitialized),
+            };
         }
-        true
+        Ok(true)
     }
 
     fn submit_drain(&mut self, fallback_color: VideoColorInfo) -> bool {
@@ -5460,34 +5453,35 @@ impl MediaPlayerSession {
         })
     }
 
-    fn decode_ahead_worker(&mut self, video_key: u32, target_queue: usize, max_samples: usize) {
-        let mut submitted_samples = 0_usize;
-        while submitted_samples < max_samples {
-            let Some(worker) = self.video_worker.as_ref() else {
-                break;
-            };
-            if !worker.can_submit()
-                || self.decoded_frames.len().saturating_add(worker.in_flight()) >= target_queue
-            {
+    fn decode_ahead_worker(
+        &mut self,
+        video_key: u32,
+        target_queue: usize,
+        max_samples: usize,
+    ) -> Result<(), StreamingError> {
+        let worker = self
+            .video_worker
+            .as_ref()
+            .ok_or(StreamingError::DecoderNotInitialized)?;
+        let buffer = &mut self
+            .tracks
+            .get_mut(&video_key)
+            .ok_or(StreamingError::DecoderNotInitialized)?
+            .mse;
+        // Pre-roll packets consume the seek budget, not a second, smaller
+        // input budget. Advance only after the worker takes the sample.
+        let available = target_queue.saturating_sub(self.decoded_frames.len() + worker.in_flight());
+        for sample in buffer.video_samples[buffer.video_cursor..]
+            .iter()
+            .take(max_samples.min(available))
+        {
+            if !worker.try_submit(sample, self.video_color)? {
                 break;
             }
-            let next_sample = self
-                .tracks
-                .get_mut(&video_key)
-                .and_then(|buf| buf.mse.next_video_sample_with_pts());
-            let Some((sample, effective_pts)) = next_sample else {
-                break;
-            };
-            if let Some(worker) = self.video_worker.as_ref()
-                && worker.try_submit(sample, effective_pts, self.video_color)
-            {
-                submitted_samples = submitted_samples.saturating_add(1);
-            } else {
-                break;
-            }
+            buffer.video_cursor += 1;
         }
-
         self.drain_video_worker_outputs();
+        Ok(())
     }
 
     fn decode_ahead(
@@ -5543,7 +5537,7 @@ impl MediaPlayerSession {
             }
         }
         if self.video_worker.is_some() {
-            self.decode_ahead_worker(video_key, target_queue, batch);
+            self.decode_ahead_worker(video_key, target_queue, batch)?;
         } else {
             self.decode_ahead_inline(video_key, target_queue, batch)?;
         }
@@ -6792,6 +6786,67 @@ mod tests {
                 .repeats_video_fragment(&fragment[..1])
                 .expect("sequence")
         );
+    }
+
+    // A stalled consumer makes queue depth and backpressure deterministic.
+    fn stalled_video_worker(capacity: usize) -> (MediaPlayerSession, Receiver<VideoDecodeCommand>) {
+        let mut session = session_with_pending_video(Codec::H264);
+        let (tx, rx) = mpsc::sync_channel(capacity);
+        let (_output, replies) = mpsc::sync_channel(capacity);
+        session.video_worker = Some(VideoDecodeWorker {
+            cmd_tx: Some(tx),
+            output_rx: Some(replies),
+            in_flight_packets: Arc::new(AtomicUsize::new(0)),
+            drain_pending: false,
+            cancel: Arc::new(AtomicBool::new(false)),
+            worker: None,
+        });
+        (session, rx)
+    }
+
+    #[test]
+    fn seek_preroll_uses_the_available_picture_budget_without_losing_samples() {
+        let budget = SESSION_MAX_DECODED_BGRA_FRAMES;
+        let (mut session, rx) = stalled_video_worker(budget);
+        for _ in 0..budget {
+            session
+                .tracks
+                .get_mut(&1)
+                .expect("track")
+                .mse
+                .push_video_sample(pending_video_sample())
+                .expect("sample");
+        }
+        session
+            .decode_ahead_worker(1, SESSION_DECODE_AHEAD_FRAMES, budget)
+            .expect("play");
+        assert_eq!(
+            session.tracks[&1].mse.video_cursor,
+            SESSION_DECODE_AHEAD_FRAMES
+        );
+        session
+            .decode_ahead_worker(1, budget, budget)
+            .expect("seek");
+        assert_eq!(session.tracks[&1].mse.video_cursor, budget);
+        session
+            .decode_ahead_worker(1, budget, budget)
+            .expect("full");
+        assert_eq!(session.remaining_video_samples(), 1);
+        assert_eq!(rx.try_iter().count(), budget);
+    }
+
+    #[test]
+    fn seek_preroll_keeps_the_sample_when_the_worker_disconnects() {
+        let (mut session, rx) = stalled_video_worker(0);
+        session.decode_ahead_worker(1, 1, 1).expect("backpressure");
+        assert_eq!(session.remaining_video_samples(), 1);
+        drop(rx);
+        assert!(matches!(
+            session.decode_ahead_worker(1, 1, 1),
+            Err(StreamingError::DecoderNotInitialized)
+        ));
+        assert_eq!(session.remaining_video_samples(), 1);
+        assert!(!session.video_has_pending_work());
     }
 
     #[test]
