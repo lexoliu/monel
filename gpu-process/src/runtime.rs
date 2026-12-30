@@ -2270,6 +2270,10 @@ struct CachedImageBlit {
 }
 
 impl CachedImageBlit {
+    fn matches(&self, width: u32, height: u32, format: wgpu::TextureFormat) -> bool {
+        self.width == width && self.height == height && self.texture.format() == format
+    }
+
     fn update_pixels(&self, queue: &wgpu::Queue, rgba_bytes: &[u8]) {
         queue.write_texture(
             wgpu::TexelCopyTextureInfo {
@@ -2302,26 +2306,6 @@ enum CachedImageBacking {
         texture: wgpu::Texture,
         source_kind: u32,
     },
-}
-
-impl CachedImageBacking {
-    fn cpu_image(
-        engine: &Engine<Gpu>,
-        width: u32,
-        height: u32,
-        pixel_bytes: Vec<u8>,
-        color_space: ImageColorSpace,
-        premultiplied: bool,
-    ) -> Result<Option<Self>, RenderRuntimeError> {
-        let transparent_black = pixel_bytes.iter().all(|&byte| byte == 0);
-        let mut data = ImageData::<CherenkovRgba8>::new(width, height, pixel_bytes)?;
-        data.color_space = color_space;
-        data.premultiplied = premultiplied;
-        Ok(engine.image(data).ok().map(|image| Self::CpuImage {
-            image,
-            transparent_black,
-        }))
-    }
 }
 
 struct CachedImageEntry {
@@ -2546,19 +2530,17 @@ impl CachedImageCache {
         pixel_bytes: &[u8],
         texture_format: wgpu::TextureFormat,
     ) {
-        if let Some(existing) = self.entries.get_mut(&image_id)
-            && existing.blit.as_ref().is_some_and(|b| {
-                b.width == width && b.height == height && b.texture.format() == texture_format
-            })
+        if let Some(CachedImageEntry {
+            blit: Some(blit),
+            backing,
+            ..
+        }) = self.entries.get_mut(&image_id)
+            && blit.matches(width, height, texture_format)
         {
-            let (texture, source_kind) = {
-                let blit = existing.blit.as_ref().expect("checked blit present");
-                blit.update_pixels(queue, pixel_bytes);
-                (blit.texture.clone(), blit.source_kind)
-            };
-            existing.backing = CachedImageBacking::GpuTexture {
-                texture,
-                source_kind,
+            blit.update_pixels(queue, pixel_bytes);
+            *backing = CachedImageBacking::GpuTexture {
+                texture: blit.texture.clone(),
+                source_kind: blit.source_kind,
             };
             self.clear_evicted(image_id);
             self.touch(image_id);
@@ -2578,6 +2560,16 @@ impl CachedImageCache {
             texture: blit.texture.clone(),
             source_kind: blit.source_kind,
         };
+        self.insert_evictable(image_id, byte_len, backing, Some(blit));
+    }
+
+    fn insert_evictable(
+        &mut self,
+        image_id: u64,
+        byte_len: usize,
+        backing: CachedImageBacking,
+        blit: Option<CachedImageBlit>,
+    ) {
         self.evict_for_budget(byte_len);
         self.clear_evicted(image_id);
         self.entries.insert(
@@ -2585,7 +2577,7 @@ impl CachedImageCache {
             CachedImageEntry {
                 backing,
                 bytes: byte_len,
-                blit: Some(blit),
+                blit,
                 pinned: false,
             },
         );
@@ -2594,56 +2586,6 @@ impl CachedImageCache {
         if let Ok(mut guard) = self.shared_ids.lock() {
             guard.insert(image_id);
         }
-    }
-
-    fn has_matching_blit(
-        &self,
-        image_id: u64,
-        width: u32,
-        height: u32,
-        texture_format: wgpu::TextureFormat,
-    ) -> bool {
-        self.entries.get(&image_id).is_some_and(|existing| {
-            existing.blit.as_ref().is_some_and(|b| {
-                b.width == width && b.height == height && b.texture.format() == texture_format
-            })
-        })
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn try_replace_cpu_in_place(
-        &mut self,
-        engine: &Engine<Gpu>,
-        queue: &wgpu::Queue,
-        image_id: u64,
-        width: u32,
-        height: u32,
-        pixel_bytes: Vec<u8>,
-        color_space: ImageColorSpace,
-        premultiplied: bool,
-    ) -> Result<bool, RenderRuntimeError> {
-        let existing = self.entries.get_mut(&image_id).expect("checked entry");
-        existing
-            .blit
-            .as_ref()
-            .expect("checked blit")
-            .update_pixels(queue, &pixel_bytes);
-        let Some(backing) = CachedImageBacking::cpu_image(
-            engine,
-            width,
-            height,
-            pixel_bytes,
-            color_space,
-            premultiplied,
-        )?
-        else {
-            self.remove(image_id);
-            return Ok(false);
-        };
-        existing.backing = backing;
-        self.clear_evicted(image_id);
-        self.touch(image_id);
-        Ok(true)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2687,78 +2629,73 @@ impl CachedImageCache {
         let eligible_for_blit = premultiplied
             && matches!(color_space, ImageColorSpace::Srgb)
             && byte_len == (width as usize) * (height as usize) * 4;
-        if replace && eligible_for_blit {
-            if (image_id & VIDEO_IMAGE_ID_MASK) != 0 {
-                self.insert_video_gpu_texture(
-                    device,
-                    queue,
-                    blitter,
-                    image_id,
-                    width,
-                    height,
-                    &pixel_bytes,
-                    texture_format,
-                );
-                return Ok(true);
+        if replace && eligible_for_blit && (image_id & VIDEO_IMAGE_ID_MASK) != 0 {
+            self.insert_video_gpu_texture(
+                device,
+                queue,
+                blitter,
+                image_id,
+                width,
+                height,
+                &pixel_bytes,
+                texture_format,
+            );
+            return Ok(true);
+        }
+        let transparent_black = pixel_bytes.iter().all(|&byte| byte == 0);
+        let mut data = ImageData::<CherenkovRgba8>::new(width, height, pixel_bytes)?;
+        data.color_space = color_space;
+        data.premultiplied = premultiplied;
+        if replace
+            && eligible_for_blit
+            && let Some(CachedImageEntry {
+                backing:
+                    CachedImageBacking::CpuImage {
+                        image,
+                        transparent_black: previous,
+                    },
+                blit: Some(blit),
+                ..
+            }) = self.entries.get_mut(&image_id)
+            && blit.matches(width, height, texture_format)
+        {
+            // Preserve both texture views and the paint ID. Cherenkov invalidates
+            // pictures sampling the old revision when the pixels change.
+            let pixels = Arc::clone(data.data());
+            if image.replace(data).is_err() {
+                self.remove(image_id);
+                return Ok(false);
             }
-            if self.has_matching_blit(image_id, width, height, texture_format) {
-                return self.try_replace_cpu_in_place(
-                    engine,
-                    queue,
-                    image_id,
-                    width,
-                    height,
-                    pixel_bytes,
-                    color_space,
-                    premultiplied,
-                );
-            }
+            blit.update_pixels(queue, &pixels);
+            *previous = transparent_black;
+            self.clear_evicted(image_id);
+            self.touch(image_id);
+            return Ok(true);
         }
         if replace {
             self.remove(image_id);
         }
-        let blit = if eligible_for_blit {
-            Some(blitter.create_cached_blit_resource(
+        let blit = eligible_for_blit.then(|| {
+            blitter.create_cached_blit_resource(
                 device,
                 queue,
                 width,
                 height,
                 texture_format,
-                &pixel_bytes,
-            ))
-        } else {
-            None
-        };
-        let Some(backing) = CachedImageBacking::cpu_image(
-            engine,
-            width,
-            height,
-            pixel_bytes,
-            color_space,
-            premultiplied,
-        )?
-        else {
+                data.data(),
+            )
+        });
+        let Ok(image) = engine.image(data) else {
             if let Ok(mut guard) = self.shared_ids.lock() {
                 guard.remove(&image_id);
             }
             return Ok(false);
         };
-        self.evict_for_budget(byte_len);
-        self.clear_evicted(image_id);
-        self.entries.insert(
-            image_id,
-            CachedImageEntry {
-                backing,
-                bytes: byte_len,
-                blit,
-                pinned: false,
-            },
-        );
-        self.order.push_back(image_id);
-        self.total_bytes += byte_len;
-        if let Ok(mut guard) = self.shared_ids.lock() {
-            guard.insert(image_id);
-        }
+        let backing = CachedImageBacking::CpuImage {
+            image,
+            transparent_black,
+        };
+        self.insert_evictable(image_id, byte_len, backing, blit);
         Ok(true)
     }
 }
@@ -25053,6 +24990,82 @@ mod tests {
             is_opaque: true,
         });
         scene.finish_submission()
+    }
+
+    #[test]
+    fn replacing_cached_pixels_preserves_paint_and_updates_visible_content() {
+        use std::sync::Arc;
+        let shared = super::create_shared_device().unwrap();
+        let mut worker = super::RenderWorker::new(
+            shared.clone(),
+            Arc::default(),
+            Arc::default(),
+            Arc::default(),
+            #[cfg(target_os = "macos")]
+            Arc::default(),
+            #[cfg(target_os = "macos")]
+            Arc::default(),
+        )
+        .unwrap();
+        let size = RenderSize {
+            width: NonZeroU32::new(16).unwrap(),
+            height: NonZeroU32::new(16).unwrap(),
+        };
+        let target = PageTexture::new(&shared.device, size, Some("cached image revision"));
+        let id = 1;
+        let scene = mixed_16x16_cached_image_scene(id);
+        let mut update = |dim: u32, rgba: [u8; 4], expected: [u8; 4]| {
+            assert!(
+                worker
+                    .cached_images
+                    .insert(
+                        &worker.engine,
+                        &shared.device,
+                        &shared.queue,
+                        &worker.external_blitter,
+                        id,
+                        dim,
+                        dim,
+                        rgba.repeat((dim * dim) as usize),
+                        wgpu::TextureFormat::Rgba8Unorm,
+                        super::ImageColorSpace::Srgb,
+                        true,
+                        true,
+                    )
+                    .unwrap()
+            );
+            assert_eq!(worker.cached_images.total_bytes, (dim * dim * 4) as usize);
+            worker
+                .render_submission(
+                    &scene,
+                    target.texture(),
+                    size,
+                    PixelFormat::Rgba8,
+                    ColorSpace::Srgb,
+                    1.0,
+                    false,
+                    true,
+                )
+                .unwrap();
+            let pixels = readback_rgba8(&shared.device, &shared.queue, &target);
+            assert!(
+                pixels
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .all(|px| px.iter().zip(expected).all(|(a, b)| a.abs_diff(b) <= 1)),
+                "first pixel {:?}",
+                &pixels[..4]
+            );
+            worker.cached_images.paint_id(id, super::BlendMode::Normal)
+        };
+        let red = [255, 0, 0, 255];
+        let green = [0, 255, 0, 255];
+        let initial = update(16, red, red).unwrap();
+        assert_eq!(update(16, green, green), Some(initial));
+        assert_eq!(update(16, [0; 4], [16, 16, 16, 255]), None);
+        assert_eq!(update(16, red, red), Some(initial));
+        assert_ne!(update(32, green, green).unwrap(), initial);
     }
 
     #[test]
