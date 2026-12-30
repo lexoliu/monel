@@ -3210,6 +3210,7 @@ struct RenderWorker {
     rejected_fonts: HashSet<u64>,
     cached_images: CachedImageCache,
     canvas_slots: HashMap<u64, Canvas2DSlot>,
+    canvas_readback_staging: Option<wgpu::Buffer>,
     retained_layers: RetainedLayerTree,
     retained_rasterize_count: u64,
     #[cfg(test)]
@@ -3346,6 +3347,7 @@ impl RenderWorker {
             rejected_fonts: HashSet::new(),
             cached_images: CachedImageCache::new(cached_image_ids),
             canvas_slots: HashMap::new(),
+            canvas_readback_staging: None,
             retained_layers: RetainedLayerTree::default(),
             retained_rasterize_count: 0,
             #[cfg(test)]
@@ -4494,6 +4496,7 @@ impl RenderWorker {
         self.fonts.clear();
         self.cached_images.clear();
         self.canvas_slots.clear();
+        self.canvas_readback_staging = None;
         self.retained_layers.clear();
         self.blur_filters.clear();
         self.external_blitter.clear_cache();
@@ -4743,12 +4746,20 @@ impl RenderWorker {
         let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
         let padded_bpr = unpadded_bpr.div_ceil(align) * align;
         let buffer_size = u64::from(padded_bpr) * u64::from(height);
-        let staging = self.shared.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("Monel Canvas2D readback staging"),
-            size: buffer_size,
-            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-            mapped_at_creation: false,
-        });
+        // Readbacks run serially on this worker. Only a successfully unmapped
+        // buffer can be reused, and every visible byte is copied anew.
+        let staging = self
+            .canvas_readback_staging
+            .take()
+            .filter(|buffer| buffer.size() == buffer_size)
+            .unwrap_or_else(|| {
+                self.shared.device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("Monel Canvas2D readback staging"),
+                    size: buffer_size,
+                    usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                    mapped_at_creation: false,
+                })
+            });
         let mut encoder =
             self.shared
                 .device
@@ -4802,6 +4813,7 @@ impl RenderWorker {
         }
         drop(mapped);
         staging.unmap();
+        self.canvas_readback_staging = Some(staging);
 
         convert_from_premul_rgba8_in_place(&mut out, format, unpremultiplied)?;
         Ok(out)
@@ -4813,6 +4825,9 @@ impl RenderWorker {
         } else {
             canvas_2d_image_id(canvas_id)
         };
+        if self.canvas_slots.is_empty() {
+            self.canvas_readback_staging = None;
+        }
         // Retired pictures may need to rasterize again after a resize or eviction.
         // Bind the last texture to their draws before the live ID can be reused.
         if let Some((texture, source_kind)) = self.cached_images.get_gpu_texture(image_id) {
@@ -4925,66 +4940,46 @@ impl RenderWorker {
         } else {
             Err("forced_cherenkov")
         };
-        if let Ok(draw_ops) = direct_result {
-            #[cfg(test)]
-            {
-                self.retained_direct_blit_count = self.retained_direct_blit_count.saturating_add(1);
+        let (result, draw_ops, bailout) = match direct_result {
+            Ok(draw_ops) => {
+                #[cfg(test)]
+                {
+                    self.retained_direct_blit_count =
+                        self.retained_direct_blit_count.saturating_add(1);
+                }
+                self.shared.device.poll(wgpu::PollType::Poll)?;
+                (Ok(()), draw_ops, "none")
             }
-            self.shared.device.poll(wgpu::PollType::Poll)?;
-            let phase2_us = t1.elapsed().as_micros();
-            let external_slots = self
+            Err(reason) => {
+                let result = self.render_retained_layers_cherenkov(
+                    target,
+                    target_size,
+                    target_format,
+                    output_space,
+                    storage_space,
+                    effective_scale,
+                );
+                (result, 0, reason)
+            }
+        };
+        tracing::trace!(
+            phase2_us = t1.elapsed().as_micros(),
+            nodes = self.retained_layers.nodes.len(),
+            dirty_layers,
+            external_slots = self
                 .retained_layers
                 .nodes
                 .values()
                 .filter(|n| matches!(n.content, RetainedLayerContent::ExternalSlot { .. }))
-                .count();
-            tracing::trace!(
-                nodes = self.retained_layers.nodes.len(),
-                dirty_layers,
-                external_slots,
-                animating = any_animating,
-                direct = true,
-                bailout = "none",
-                draw_ops,
-                phase1_us,
-                phase2_us,
-                "retained layer frame profile"
-            );
-            return Ok(());
-        }
-        let bailout = direct_result.unwrap_err();
-
-        // Phase 2b: full Cherenkov Surface<Gpu> compositor fallback (blur, backdrop blur,
-        // nested/rotated rounded clip, rotated masks_to_bounds, non-Normal blend, nested
-        // opacity isolation, or unsupported format/color space).
-        let res = self.render_retained_layers_cherenkov(
-            target,
-            target_size,
-            target_format,
-            output_space,
-            storage_space,
-            effective_scale,
-        );
-        let phase2_us = t1.elapsed().as_micros();
-        let external_slots = self
-            .retained_layers
-            .nodes
-            .values()
-            .filter(|n| matches!(n.content, RetainedLayerContent::ExternalSlot { .. }))
-            .count();
-        tracing::trace!(
-            nodes = self.retained_layers.nodes.len(),
-            dirty_layers,
-            external_slots,
+                .count(),
             animating = any_animating,
-            direct = false,
+            direct = direct_result.is_ok(),
             bailout,
-            draw_ops = 0usize,
+            draw_ops,
             phase1_us,
-            phase2_us,
             "retained layer frame profile"
         );
-        res
+        result
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -25350,6 +25345,42 @@ mod tests {
 
         runtime.destroy_canvas_2d(canvas_id);
         assert!(!runtime.has_cached_image(canvas_image_id));
+    }
+
+    #[test]
+    fn canvas_readback_reuse_preserves_pixels_across_row_alignment_changes() {
+        let runtime = RenderRuntime::new().expect("create render runtime");
+        let aligned = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT / 4;
+        let canvas = 1;
+        runtime
+            .create_canvas_2d(canvas, aligned + 1, 2, PixelFormat::Rgba8, ColorSpace::Srgb)
+            .expect("create canvas");
+        for (width, value) in [
+            (aligned - 1, 21),
+            (aligned, 42),
+            (aligned + 1, 63),
+            (aligned + 1, 84),
+        ] {
+            let mut pixels = [value, 0, 0, 255].repeat(width as usize);
+            pixels.extend([0, value, 0, 255].repeat(width as usize));
+            runtime
+                .put_canvas_2d_pixels_async(
+                    canvas,
+                    0,
+                    0,
+                    width,
+                    2,
+                    pixels.clone(),
+                    PixelFormat::Rgba8,
+                    true,
+                )
+                .expect("upload two distinct rows");
+            let actual = runtime
+                .readback_canvas_2d(canvas, 0, 0, width, 2, PixelFormat::Rgba8, false)
+                .expect("read the latest upload");
+            assert_eq!(actual, pixels);
+        }
+        runtime.destroy_canvas_2d(canvas);
     }
 
     #[test]
