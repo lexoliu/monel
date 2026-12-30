@@ -346,6 +346,17 @@ impl TrackedPlayer {
         }
     }
 
+    fn should_report_time(&self, time_ms: i64, previous_frame: u64) -> bool {
+        // WebCore reads currentTime from the last state message. A newly
+        // uploaded picture advances that clock even when the image ID is stable.
+        let advanced_picture =
+            self.pending_seek.is_none() && self.last_uploaded_frame_seq != previous_frame;
+        time_ms != self.last_reported_time_ms
+            && (advanced_picture
+                || self.last_update_sent_at.elapsed()
+                    >= Duration::from_millis(TIME_UPDATE_THROTTLE_MS))
+    }
+
     fn tick_and_collect(&mut self, player_id: u64, force_emit: bool, out: &mut MediaBrokerOutput) {
         let mut snap = self.session.tick_and_state();
         let previous_frame = self.last_uploaded_frame_seq;
@@ -397,8 +408,7 @@ impl TrackedPlayer {
             || duration_ms != self.last_reported_duration_ms
             || snap.error_message != self.last_reported_error_message;
 
-        let time_changed = time_ms != self.last_reported_time_ms
-            && self.last_update_sent_at.elapsed() >= Duration::from_millis(TIME_UPDATE_THROTTLE_MS);
+        let time_changed = self.should_report_time(time_ms, previous_frame);
 
         if force_emit || completed_seek_id != 0 || structural_change || time_changed {
             self.has_sent_initial_update = true;
@@ -765,6 +775,21 @@ mod tests {
             }]
         ));
         assert!(players[&1].pending_seek.is_none());
+    }
+
+    #[test]
+    fn uploaded_frames_report_progress_without_repeating_ticks_or_pending_seeks() {
+        let mut player = TrackedPlayer::new(1);
+        player.last_reported_time_ms = 0;
+        player.last_uploaded_frame_seq = 2;
+        player.last_update_sent_at = Instant::now();
+        assert!(player.should_report_time(33, 1));
+        assert!(!player.should_report_time(33, 2));
+        player.last_reported_time_ms = 33;
+        assert!(!player.should_report_time(33, 1));
+        assert!(player.should_report_time(66, 1));
+        player.pending_seek = NonZeroU64::new(9);
+        assert!(!player.should_report_time(66, 1));
     }
 
     #[test]
