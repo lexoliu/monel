@@ -4941,6 +4941,11 @@ impl MediaPlayerSession {
         }
     }
 
+    /// Whether the decoder still owes the picture for the current seek.
+    pub const fn is_seeking(&self) -> bool {
+        self.pending_seek.is_some()
+    }
+
     /// Seeks cleanly to `seconds`, rewinding track cursors to the nearest
     /// preceding keyframe and reopening the video decoder.
     pub fn seek(&mut self, seconds: f64) {
@@ -5761,8 +5766,12 @@ impl MediaPlayerSession {
         {
             self.set_current_frame(frame);
             self.finish_seek();
-        } else if drained && self.decoded_frames.is_empty() {
-            self.finish_seek();
+        } else if drained {
+            self.pending_seek = None;
+            self.clock.pause();
+            if self.error_message.is_empty() {
+                self.error_message = "Video ended without a picture for the seek target".into();
+            }
         }
     }
 
@@ -6888,6 +6897,21 @@ mod tests {
         session.apply_seek_frame();
         assert_eq!(session.current_frame.as_ref().expect("target").bgra[0], 10);
         assert_eq!(session.decoded_frames.front().expect("next").bgra[0], 20);
+    }
+
+    #[test]
+    fn exhausted_seek_does_not_claim_the_old_picture() {
+        let mut session = MediaPlayerSession::with_clock_mode(ClockMode::Manual);
+        session.set_current_frame(synthetic_bgra_frame(0, 10));
+        session.end_of_stream_signaled = true;
+        session.pending_seek = Some(VideoSeek {
+            position: Duration::from_secs(1),
+            picture_start: None,
+        });
+        session.apply_seek_frame();
+        assert!(!session.is_seeking());
+        assert_ne!(session.error_message, "");
+        assert_eq!(session.frame_sequence, 1);
     }
 
     #[test]
