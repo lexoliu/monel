@@ -3988,11 +3988,7 @@ impl RenderWorker {
                 && !reads_queued_target
                 && item.submission.filtered_images.is_empty()
                 && supports_partial_present
-                && has_direct_eligible_work(
-                    &item.submission.program.ops,
-                    item.output_space,
-                    &self.cached_images,
-                )
+                && has_direct_eligible_work(&item.submission.program.ops, &self.cached_images)
             {
                 match self.try_render_direct_srgb_chunked(
                     &item.submission.program.ops,
@@ -5483,7 +5479,7 @@ impl RenderWorker {
             );
 
         if can_direct_chunked
-            && has_direct_eligible_work(&submission.program.ops, output_space, &self.cached_images)
+            && has_direct_eligible_work(&submission.program.ops, &self.cached_images)
             && self.try_render_direct_srgb_chunked(
                 &submission.program.ops,
                 target,
@@ -19855,16 +19851,12 @@ fn submission_eligible_for_sdr_direct(
     cached_images: &CachedImageCache,
 ) -> bool {
     submission.filtered_images.is_empty()
-        && has_direct_eligible_work(&submission.program.ops, ColorSpace::Srgb, cached_images)
+        && has_direct_eligible_work(&submission.program.ops, cached_images)
         && !ops_require_wide_or_hdr(&submission.program.ops, cached_images)
 }
 
 #[allow(clippy::too_many_lines, clippy::items_after_statements)]
-fn has_direct_eligible_work(
-    ops: &[SceneOp],
-    output_space: ColorSpace,
-    cached_images: &CachedImageCache,
-) -> bool {
+fn has_direct_eligible_work(ops: &[SceneOp], cached_images: &CachedImageCache) -> bool {
     let mut external_blits = 0usize;
     let mut analytic_ops = 0usize;
     let mut path_mask_ops = 0usize;
@@ -20006,7 +19998,6 @@ fn has_direct_eligible_work(
         }
     }
 
-    let _ = output_space;
     scan(
         ops,
         cached_images,
@@ -20062,9 +20053,7 @@ fn extract_direct_srgb_plan<'a>(
     analytic_scratch: &mut Vec<AnalyticPrimInstance>,
     path_mask_scratch: &mut Vec<PendingPathMaskDraw<'a>>,
 ) -> Option<DirectSrgbPlan<'a>> {
-    if !has_direct_eligible_work(ops, output_space, cached_images) {
-        return None;
-    }
+    // The caller checks eligibility before allocating a render target.
     let target_rect = Rect::new(
         0.0,
         0.0,
@@ -23821,6 +23810,10 @@ mod tests {
         )));
         let mut scratch = Vec::new();
         let mut path_mask_scratch = Vec::new();
+        assert!(super::has_direct_eligible_work(
+            &sub.program.ops,
+            &empty_cache
+        ));
         let plan = extract_direct_srgb_plan(
             &sub.program.ops,
             size,
@@ -24146,6 +24139,10 @@ mod tests {
         )));
         let mut analytic = Vec::new();
         let mut path_masks = Vec::new();
+        assert!(super::has_direct_eligible_work(
+            &sub.program.ops,
+            &empty_cache
+        ));
         let plan = extract_direct_srgb_plan(
             &sub.program.ops,
             size,
@@ -24249,6 +24246,10 @@ mod tests {
         let sub = scene.finish_submission();
         let mut analytic = Vec::new();
         let mut path_masks = Vec::new();
+        assert!(super::has_direct_eligible_work(
+            &sub.program.ops,
+            &empty_cache
+        ));
         let plan = extract_direct_srgb_plan(
             &sub.program.ops,
             size,
