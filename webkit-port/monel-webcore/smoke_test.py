@@ -856,6 +856,27 @@ def main():
     print("[PASS] Idle page 2 releases display demand (SetVsyncActive=false)")
     client.send({"type": "ClosePage", "page_id": 2})
 
+    # Page finalization must propagate changes inside local subframes.
+    fixture = Path(__file__).parent / "fixtures" / "subframe-transform.html"
+    client.send({"type": "LoadHtml", "page_id": 1, "html": fixture.read_text(encoding="ascii"),
+                 "base_url": "https://example.test/subframe"})
+
+    def translated_layers(msg, offset):
+        if msg["type"] != "CommitLayerTree" or msg["page_id"] != 1:
+            return []
+        return [
+            mutation["layer_id"] for mutation in msg["mutations"]
+            if mutation.get("properties", {}).get("transform", {}).get("e") == offset
+        ]
+
+    initial = client.wait_for(lambda m: translated_layers(m, 17))
+    child_layer, = translated_layers(initial, 17)
+    client.send({"type": "EvalJs", "page_id": 1, "request_id": 107,
+                 "script": "frames[0].document.getElementById('box').style.transform = 'translateX(53px)'"})
+    moved = client.wait_for(lambda m: child_layer in translated_layers(m, 53))
+    assert moved["generation"] > initial["generation"]
+    client.wait_for(lambda m: m["type"] == "SetVsyncActive" and m["page_id"] == 1 and not m["active"])
+
     # Only standalone open arcs and sectors can omit the general path.
     arcs = """<canvas id="surface" width="320" height="240"></canvas>
     <script>
