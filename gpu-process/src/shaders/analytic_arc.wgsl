@@ -25,11 +25,15 @@ struct PrimInstance {
 struct VsOut {
     @builtin(position) pos: vec4<f32>,
     @location(0) rel: vec2<f32>,
-    @location(1) geom: vec4<f32>,
-    @location(2) color: vec4<f32>,
+    @location(1) @interpolate(flat) geom: vec4<f32>,
+    @location(2) @interpolate(flat) color: vec4<f32>,
     @location(3) @interpolate(flat) kind: u32,
-    @location(4) extra: vec4<f32>,
+    @location(4) @interpolate(flat) extra: vec4<f32>,
 }
+
+// Keep the full-turn tolerance used by the canvas distance field.
+const FULL_TURN = 6.2831;
+const EDGE_PAD = 1.5;
 
 @vertex
 fn vs_main(@builtin(vertex_index) vid: u32, inst: PrimInstance) -> VsOut {
@@ -44,10 +48,29 @@ fn vs_main(@builtin(vertex_index) vid: u32, inst: PrimInstance) -> VsOut {
     let corner = corners[vid];
     var rel: vec2<f32>;
     var px: vec2<f32>;
+    var extra = vec4<f32>(0.0);
     if inst.kind <= 1u {
-        let extent = inst.geom.x + inst.geom.y + 1.5;
-        rel = corner * extent;
-        px = inst.center + rel;
+        let half_width = select(inst.geom.y, 0.0, inst.kind == 1u);
+        let outer = inst.geom.x + half_width;
+        let sweep = inst.geom.w;
+        if abs(sweep) < FULL_TURN {
+            // In bisector space the sweep is symmetric around +x. For a
+            // reflex sweep the outer rim reaches furthest behind the center.
+            let mid = inst.geom.z + 0.5 * sweep;
+            let axis = vec2<f32>(cos(mid), sin(mid));
+            let half_sweep = 0.5 * abs(sweep);
+            let edge = vec2<f32>(cos(half_sweep), sin(half_sweep));
+            let inner = select(max(inst.geom.x - half_width, 0.0), 0.0, inst.kind == 1u);
+            let left = edge.x * select(inner, outer, edge.x < 0.0);
+            let top = outer * select(edge.y, 1.0, edge.x < 0.0);
+            rel = vec2<f32>(select(left, outer, corner.x > 0.0), corner.y * top)
+                + corner * EDGE_PAD;
+            px = inst.center + axis * rel.x + vec2<f32>(-axis.y, axis.x) * rel.y;
+            extra = vec4<f32>(edge, 0.0, 0.0);
+        } else {
+            rel = corner * (outer + EDGE_PAD);
+            px = inst.center + rel;
+        }
     } else if inst.kind == 5u {
         let p1 = inst.geom.xy;
         let p2 = inst.geom.zw;
@@ -77,10 +100,13 @@ fn vs_main(@builtin(vertex_index) vid: u32, inst: PrimInstance) -> VsOut {
     out.geom = inst.geom;
     out.color = inst.color;
     out.kind = inst.kind;
-    out.extra = vec4<f32>(
-        unpack2x16float(inst.extra_packed.x),
-        unpack2x16float(inst.extra_packed.y),
-    );
+    if inst.kind == 6u {
+        extra = vec4<f32>(
+            unpack2x16float(inst.extra_packed.x),
+            unpack2x16float(inst.extra_packed.y),
+        );
+    }
+    out.extra = extra;
     return out;
 }
 
@@ -90,9 +116,6 @@ fn fs_premul(in: VsOut) -> @location(0) vec4<f32> {
     if in.kind <= 1u {
         let radius = in.geom.x;
         let half_width = in.geom.y;
-        let start_angle = in.geom.z;
-        let sweep = in.geom.w;
-        let abs_sweep = abs(sweep);
         let dist = length(in.rel);
 
         if in.kind == 0u {
@@ -101,20 +124,15 @@ fn fs_premul(in: VsOut) -> @location(0) vec4<f32> {
             sdf = dist - radius;
         }
 
-        if abs_sweep < 6.2831 {
-            let mid = start_angle + 0.5 * sweep;
-            let half_sweep = 0.5 * abs_sweep;
-            let c = cos(mid);
-            let s = sin(mid);
-            let lx = in.rel.x * c + in.rel.y * s;
-            let ly = abs(-in.rel.x * s + in.rel.y * c);
-            let u = vec2<f32>(lx, ly);
-            let e = vec2<f32>(cos(half_sweep), sin(half_sweep));
-            let proj = u - e * max(dot(u, e), 0.0);
-            let ray_dist = length(proj);
-            let ang = atan2(ly, lx);
-            let ang_sdf = select(-ray_dist, ray_dist, ang > half_sweep);
-            sdf = max(sdf, ang_sdf);
+        if abs(in.geom.w) < FULL_TURN {
+            let u = vec2<f32>(in.rel.x, abs(in.rel.y));
+            let e = in.extra.xy;
+            // Both angles are in [0, pi]. The cross product signs the
+            // distance to the ray, whose closest point may be its origin.
+            let cross = e.x * u.y - e.y * u.x;
+            let signed_ray = select(-dist, dist, cross > 0.0);
+            let edge_distance = select(signed_ray, cross, dot(u, e) >= 0.0);
+            sdf = max(sdf, edge_distance);
         }
     } else if in.kind == 5u {
         let p0 = vec2<f32>(0.0, 0.0);
