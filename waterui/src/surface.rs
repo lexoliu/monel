@@ -221,6 +221,7 @@ type DetachCallback = Arc<dyn Fn() + Send + Sync>;
 
 #[derive(Default)]
 struct VsyncState {
+    demand: Option<async_channel::Sender<bool>>,
     active: bool,
     resuming: bool,
     callback: Option<VsyncCallback>,
@@ -570,28 +571,36 @@ impl SceneReplaySink {
 
     /// Enables or disables hardware display-link `VSync` delivery to the engine.
     pub fn set_vsync_active(&self, active: bool) {
-        let redraw = {
-            let Ok(mut inner) = self.inner.lock() else {
-                return;
-            };
-            let was_active = inner.vsync.active;
-            inner.vsync.active = active;
-            trace!(
-                active,
-                was_active,
-                attached = inner.redraw.is_some(),
-                "display demand changed"
-            );
-            if active && !was_active {
-                inner.vsync.resuming = true;
-                inner.redraw.clone()
-            } else {
-                None
-            }
+        let Ok(mut inner) = self.inner.lock() else {
+            error!("scene replay mailbox mutex poisoned during display demand change");
+            return;
         };
-        if let Some(handle) = redraw {
-            handle.request_redraw();
+        let vsync = &mut inner.vsync;
+        if vsync.active == active {
+            return;
         }
+        vsync.active = active;
+        vsync.resuming = active;
+        // The view needs only the latest state. A dropped view closes its
+        // receiver and the next mount reads the current demand below.
+        if let Some(demand) = &vsync.demand
+            && demand.force_send(active).is_err()
+        {
+            vsync.demand = None;
+        }
+        trace!(active, "display demand changed");
+    }
+
+    pub(crate) fn subscribe_display(
+        &self,
+    ) -> Result<(bool, async_channel::Receiver<bool>), &'static str> {
+        let mut inner = self
+            .inner
+            .lock()
+            .map_err(|_| "Cannot subscribe to the display clock: scene mailbox poisoned")?;
+        let (tx, rx) = async_channel::bounded(1);
+        inner.vsync.demand = Some(tx);
+        Ok((inner.vsync.active, rx))
     }
 
     fn next_vsync_callback(&self) -> Option<(VsyncCallback, bool)> {
@@ -1263,8 +1272,7 @@ impl SceneReplaySink {
                 || !inner.canvas_2d.is_empty()
                 || !inner.retained_commits.is_empty()
                 || inner.pending_scroll_set.is_some()
-                || inner.has_retained_state
-                || inner.vsync.active;
+                || inner.has_retained_state;
             inner.redraw = Some(redraw.clone());
             pending
         };
@@ -1328,12 +1336,9 @@ impl SceneReplaySink {
         }
     }
 
-    fn finish_frame(&self, current: [f32; 2]) -> bool {
+    fn finish_frame(&self, current: [f32; 2]) {
         if let Ok(mut inner) = self.inner.lock() {
             inner.scroll_current = current;
-            inner.vsync.active
-        } else {
-            false
         }
     }
 }
@@ -1510,6 +1515,46 @@ impl BlitPipeline {
     }
 }
 
+/// The mounted view owns the clock, independently of the GPU worker.
+pub(crate) struct DisplayClock {
+    sink: SceneReplaySink,
+    last_presentation: Option<std::time::Instant>,
+    /// Last valid nominal display rate; kept across frames that provide no
+    /// trustworthy cadence (missing, non-increasing, or idle-gapped
+    /// timestamps, zero delta) and starts at [`DEFAULT_PRESENTATION_FPS`].
+    last_nominal_fps: u32,
+}
+
+impl DisplayClock {
+    pub(crate) const fn new(sink: SceneReplaySink) -> Self {
+        Self {
+            sink,
+            last_presentation: None,
+            last_nominal_fps: DEFAULT_PRESENTATION_FPS,
+        }
+    }
+
+    pub(crate) fn tick(
+        &mut self,
+        presentation: Option<std::time::Instant>,
+        delta: std::time::Duration,
+    ) {
+        if let Some((callback, resuming)) = self.sink.next_vsync_callback() {
+            // Intervals spanning idle time say nothing about display cadence,
+            // even when the pause is shorter than MAX_PRESENTATION_GAP.
+            if !resuming
+                && !delta.is_zero()
+                && let Some(fps) = presentation_fps(self.last_presentation, presentation, delta)
+            {
+                self.last_nominal_fps = fps;
+            }
+            trace!(fps = self.last_nominal_fps, "forwarding display tick");
+            callback(self.last_nominal_fps);
+        }
+        self.last_presentation = presentation;
+    }
+}
+
 /// `WaterUI` [`GpuContent`] implementation that renders committed Monel
 /// [`SceneSubmission`]s and retained compositing layer trees via Cherenkov
 /// on `WaterUI`'s shared `wgpu::Device` and blits them into the `WaterUI`
@@ -1524,11 +1569,6 @@ pub struct MonelGpuSurface {
     last_rendered_generation: u64,
     last_size: Option<(u32, u32)>,
     setup_error: Option<String>,
-    last_presentation: Option<std::time::Instant>,
-    /// Last valid nominal display rate; kept across frames that provide no
-    /// trustworthy cadence (missing, non-increasing, or idle-gapped
-    /// timestamps, zero delta) and starts at [`DEFAULT_PRESENTATION_FPS`].
-    last_nominal_fps: u32,
 }
 
 impl Drop for MonelGpuSurface {
@@ -1565,30 +1605,7 @@ impl MonelGpuSurface {
             last_rendered_generation: 0,
             last_size: None,
             setup_error: None,
-            last_presentation: None,
-            last_nominal_fps: DEFAULT_PRESENTATION_FPS,
         }
-    }
-
-    // Forward the display timestamp before taking the drain lock. WebCore can
-    // prepare its next commit while the GPU consumes the current one.
-    fn begin_frame(
-        &mut self,
-        presentation: Option<std::time::Instant>,
-        delta: std::time::Duration,
-    ) {
-        if let Some((callback, resuming)) = self.sink.next_vsync_callback() {
-            // Intervals spanning idle time say nothing about display cadence,
-            // even when the pause is shorter than MAX_PRESENTATION_GAP.
-            if !resuming
-                && let Some(fps) = presentation_fps(self.last_presentation, presentation, delta)
-            {
-                self.last_nominal_fps = fps;
-            }
-            trace!(fps = self.last_nominal_fps, "forwarding display tick");
-            callback(self.last_nominal_fps);
-        }
-        self.last_presentation = presentation;
     }
 
     fn ensure_offscreen_target(
@@ -1840,8 +1857,6 @@ impl GpuContent for MonelGpuSurface {
         self.blit_bind_group = None;
         self.last_size = None;
         self.setup_error = None;
-        self.last_presentation = None;
-        self.last_nominal_fps = DEFAULT_PRESENTATION_FPS;
 
         let shared = SharedDevice {
             instance: gpu.instance().clone(),
@@ -1888,7 +1903,6 @@ impl GpuContent for MonelGpuSurface {
             return;
         };
 
-        self.begin_frame(frame.presentation_time(), frame.delta());
         let (scroll_current, scroll_target, retained_animating) = {
             let _drain_guard = self
                 .sink
@@ -1976,11 +1990,11 @@ impl GpuContent for MonelGpuSurface {
         // Smooth 120Hz scroll interpolation and native display-link compositor animations.
         let dt = frame.delta().as_secs_f32();
         let (next_scroll, animating) = step_smooth_scroll(scroll_current, scroll_target, dt);
-        let vsync_active = self.sink.finish_frame(next_scroll);
+        self.sink.finish_frame(next_scroll);
 
         self.blit_to_frame(frame, next_scroll);
 
-        if animating || retained_animating || vsync_active {
+        if animating || retained_animating {
             frame.request_redraw();
         }
     }
@@ -3647,10 +3661,52 @@ mod tests {
     }
 
     #[test]
+    fn display_subscription_reports_a_poisoned_mailbox() {
+        let sink = SceneReplaySink::new();
+        let mailbox = Arc::clone(&sink.inner);
+        let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = mailbox.lock().unwrap();
+            panic!("poison the scene mailbox");
+        }));
+        assert!(failed.is_err());
+        assert!(sink.subscribe_display().is_err());
+    }
+
+    #[test]
+    fn display_subscription_tracks_the_latest_demand_across_remounts() {
+        let sink = SceneReplaySink::new();
+        sink.set_vsync_active(true);
+        let (active, rx) = sink.subscribe_display().unwrap();
+        assert!(active);
+        sink.set_vsync_active(false);
+        sink.set_vsync_active(true);
+        assert!(rx.try_recv().unwrap());
+        assert!(rx.is_empty());
+        drop(rx);
+        sink.set_vsync_active(false);
+        let (active, rx) = sink.subscribe_display().unwrap();
+        assert!(!active);
+        sink.set_vsync_active(true);
+        assert!(rx.try_recv().unwrap());
+    }
+
+    #[test]
+    fn display_tick_does_not_wait_for_gpu_resource_drain() {
+        let sink = SceneReplaySink::new();
+        let mut clock = DisplayClock::new(sink.clone());
+        let (tx, rx) = std::sync::mpsc::channel();
+        sink.set_vsync_callback(Arc::new(move |fps| tx.send(fps).unwrap()));
+        sink.set_vsync_active(true);
+        let _draining = sink.drain_lock.lock().unwrap();
+        clock.tick(None, std::time::Duration::ZERO);
+        assert_eq!(rx.try_recv().unwrap(), DEFAULT_PRESENTATION_FPS);
+    }
+
+    #[test]
     fn display_demand_can_stop_during_a_frame_and_restart_after_idle() {
         use std::time::{Duration, Instant};
         let sink = SceneReplaySink::new();
-        let mut surface = MonelGpuSurface::new(sink.clone());
+        let mut clock = DisplayClock::new(sink.clone());
         let (tx, rx) = std::sync::mpsc::channel();
         let mailbox = Arc::downgrade(&sink.inner);
         let drain = Arc::clone(&sink.drain_lock);
@@ -3663,14 +3719,13 @@ mod tests {
         }));
         let start = Instant::now();
         let interval = Duration::from_secs_f64(1.0 / 60.0);
-        surface.begin_frame(Some(start), interval);
+        clock.tick(Some(start), interval);
         assert!(rx.try_recv().is_err());
         for elapsed in [interval, Duration::from_millis(300), Duration::from_secs(4)] {
             sink.set_vsync_active(true);
-            surface.begin_frame(Some(start + elapsed), elapsed);
+            clock.tick(Some(start + elapsed), elapsed);
             assert_eq!(rx.try_recv().unwrap(), 60);
-            assert!(!sink.finish_frame([0.0, 0.0]));
-            surface.begin_frame(Some(start + elapsed + interval), interval);
+            clock.tick(Some(start + elapsed + interval), interval);
             assert!(rx.try_recv().is_err());
         }
     }
@@ -3679,21 +3734,23 @@ mod tests {
     fn display_cadence_tracks_continuous_frames_but_excludes_idle_time() {
         use std::time::{Duration, Instant};
         let sink = SceneReplaySink::new();
-        let mut surface = MonelGpuSurface::new(sink.clone());
+        let mut clock = DisplayClock::new(sink.clone());
         let (tx, rx) = std::sync::mpsc::channel();
         sink.set_vsync_callback(Arc::new(move |fps| tx.send(fps).unwrap()));
         let start = Instant::now();
         let interval = Duration::from_secs_f64(1.0 / 120.0);
         sink.set_vsync_active(true);
-        surface.begin_frame(Some(start), Duration::ZERO);
+        clock.tick(Some(start), Duration::ZERO);
         assert_eq!(rx.try_recv().unwrap(), DEFAULT_PRESENTATION_FPS);
         sink.set_vsync_active(true);
-        surface.begin_frame(Some(start + interval), interval);
+        clock.tick(Some(start + interval), interval);
         assert_eq!(rx.try_recv().unwrap(), 120);
         sink.set_vsync_active(false);
         sink.set_vsync_active(true);
         let idle = Duration::from_millis(300);
-        surface.begin_frame(Some(start + interval + idle), idle);
+        clock.tick(Some(start + interval + idle), idle);
+        assert_eq!(rx.try_recv().unwrap(), 120);
+        clock.tick(Some(start + interval + idle + idle), Duration::ZERO);
         assert_eq!(rx.try_recv().unwrap(), 120);
     }
 
