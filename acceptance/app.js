@@ -157,6 +157,15 @@ async function runCss() {
 }
 
 async function runCanvas2d() {
+  const initial = document.createElement("canvas");
+  initial.width = 400;
+  initial.height = 220;
+  const drawing = initial.getContext("2d");
+  drawing.fillStyle = "white";
+  drawing.fillRect(0, 0, initial.width, initial.height);
+  const first = drawing.getImageData(0, 0, initial.width, initial.height).data;
+  assert(first.every(channel => channel === 255), "First canvas readback lost pending pixels");
+
   const canvas = document.querySelector("#canvas-2d");
   const context = canvas.getContext("2d", { alpha: true });
   assert(context, "Canvas 2D context creation failed");
@@ -323,13 +332,14 @@ async function runPlatformSurface() {
 }
 
 const tests = [
+  // Read immediately, before unrelated work can hide GPU startup latency.
+  ["Canvas 2D", runCanvas2d],
   ["Network", runStreamingFetch],
   ["Modules and WebAssembly", runModulesAndWasm],
   ["Service Worker and Cache", runServiceWorkerAndCache],
   ["IndexedDB", runIndexedDb],
   ["WebSocket", runWebSocket],
   ["CSS", runCss],
-  ["Canvas 2D", runCanvas2d],
   ["WebGL2", runWebGl2],
   ["WebGPU", runWebGpu],
   ["Media Source", runMediaSource],
