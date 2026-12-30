@@ -18,6 +18,7 @@
 #include "MonelMediaPlayer.h"
 
 #include "MonelIpcGraphicsContext.h"
+#include "MonelRemoteCanvasBackend.h"
 
 #if ENABLE(VIDEO)
 
@@ -951,7 +952,10 @@ private:
             return;
 
         if (m_videoImageId != 0 && m_videoWidth > 0 && m_videoHeight > 0) {
-            if (auto* ipcCtx = activeMonelIpcGraphicsContext(); ipcCtx && &context == ipcCtx) {
+            auto* ipcCtx = activeMonelIpcGraphicsContext();
+            if (&context != ipcCtx)
+                ipcCtx = MonelRemoteCanvasRegistry::drawingContext(m_pageId, context);
+            if (ipcCtx) {
                 ipcCtx->drawExternalImage(m_videoImageId, m_videoWidth, m_videoHeight, rect);
                 return;
             }

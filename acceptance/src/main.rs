@@ -9,7 +9,7 @@ use axum::{
         Path,
         ws::{Message, WebSocket, WebSocketUpgrade},
     },
-    http::{StatusCode, header},
+    http::{HeaderMap, StatusCode, header},
     response::{Html, IntoResponse, Response},
     routing::{get, post},
 };
@@ -102,6 +102,7 @@ fn application() -> Router {
         .route("/composite", get(composite))
         .route("/controls", get(controls))
         .route("/svg-filters", get(svg_filters))
+        .route("/motion.mp4", get(motion_video))
         .route("/orientation", get(orientation))
         .route("/glyph-coordinates", get(glyph_coordinates))
         .route("/partial-repaint", get(partial_repaint))
@@ -232,6 +233,43 @@ async fn orientation_javascript() -> Response {
     (
         [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
         ORIENTATION_JS,
+    )
+        .into_response()
+}
+
+async fn motion_video(headers: HeaderMap) -> Response {
+    let clip = include_bytes!("../../WebKit/LayoutTests/media/content/test.mp4");
+    let common = [
+        (header::CONTENT_TYPE, "video/mp4"),
+        (header::ACCEPT_RANGES, "bytes"),
+    ];
+    let Some(value) = headers.get(header::RANGE) else {
+        return (common, clip.as_slice()).into_response();
+    };
+    let length = clip.len() as u64;
+    let ranges = value.to_str().ok().and_then(|text| {
+        http_range_header::parse_range_header(text)
+            .and_then(|ranges| ranges.validate(length))
+            .ok()
+    });
+    let Some([range]) = ranges.as_deref() else {
+        return (
+            StatusCode::RANGE_NOT_SATISFIABLE,
+            [(header::CONTENT_RANGE, format!("bytes */{length}"))],
+        )
+            .into_response();
+    };
+    let (start, end) = (*range.start(), *range.end());
+    let bytes = &clip[usize::try_from(start).expect("validated start")
+        ..=usize::try_from(end).expect("validated end")];
+    (
+        StatusCode::PARTIAL_CONTENT,
+        common,
+        [(
+            header::CONTENT_RANGE,
+            format!("bytes {start}-{end}/{length}"),
+        )],
+        bytes,
     )
         .into_response()
 }

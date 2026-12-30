@@ -34,7 +34,7 @@
 
 namespace Monel::Ipc {
 
-inline constexpr uint32_t kProtocolVersion = 3u;
+inline constexpr uint32_t kProtocolVersion = 4u;
 inline constexpr uint32_t kMaxMessageBytes = MsgPack::kMaxMessageBytes;
 inline constexpr uint32_t kMaxUrlBytes = 256u * 1024u;
 inline constexpr uint32_t kMaxHeaders = 1024u;

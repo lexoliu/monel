@@ -250,6 +250,49 @@ pub enum FillRule {
     EvenOdd,
 }
 
+/// A circular arc in user space. Positive sweeps turn clockwise in a
+/// canvas with a downward Y axis. A full turn is distinct from an empty arc.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct CircularArc {
+    /// Horizontal center coordinate.
+    pub center_x: f64,
+    /// Vertical center coordinate.
+    pub center_y: f64,
+    /// Positive radius, bounded by the viewport limit for path subdivision.
+    pub radius: f64,
+    /// Start angle in radians, normalized to one turn.
+    pub start_angle: f64,
+    /// Signed sweep in radians, at most one turn.
+    pub sweep_angle: f64,
+}
+
+impl CircularArc {
+    fn validate(self) -> Result<(), ValidationError> {
+        use std::f64::consts::TAU;
+        check_finite_f64(self.center_x, "arc.center_x")?;
+        check_finite_f64(self.center_y, "arc.center_y")?;
+        if !(0.0 < self.radius && self.radius <= f64::from(MAX_VIEWPORT_DIM)) {
+            return Err(ValidationError::InvalidFloat {
+                field: "arc.radius",
+                value: self.radius,
+            });
+        }
+        if !(0.0..TAU).contains(&self.start_angle) {
+            return Err(ValidationError::InvalidFloat {
+                field: "arc.start_angle",
+                value: self.start_angle,
+            });
+        }
+        if self.sweep_angle == 0.0 || !(-TAU..=TAU).contains(&self.sweep_angle) {
+            return Err(ValidationError::InvalidFloat {
+                field: "arc.sweep_angle",
+                value: self.sweep_angle,
+            });
+        }
+        Ok(())
+    }
+}
+
 /// One typed Bezier path segment.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type")]
@@ -880,6 +923,16 @@ pub enum DrawOp {
         /// Ordered gradient stops (`2..=MAX_GRADIENT_STOPS`).
         stops: Vec<GradientStop>,
     },
+    /// Strokes an open circular arc using the current stroke state.
+    StrokeCircularArc {
+        /// Original circle geometry and directed sweep.
+        arc: CircularArc,
+    },
+    /// Fills a circular sector closed by two radii.
+    FillCircularPie {
+        /// Original circle geometry and directed sweep.
+        arc: CircularArc,
+    },
 }
 
 impl DrawOp {
@@ -902,6 +955,7 @@ impl DrawOp {
                 rect.validate("rect")?;
                 radii.validate()
             }
+            Self::StrokeCircularArc { arc } | Self::FillCircularPie { arc } => arc.validate(),
             Self::ClipPath { elements, .. }
             | Self::FillPath { elements, .. }
             | Self::StrokePath { elements } => validate_path_elements(elements),
@@ -997,6 +1051,8 @@ impl DrawOp {
                 | Self::FillRoundedRect { .. }
                 | Self::FillPath { .. }
                 | Self::StrokePath { .. }
+                | Self::StrokeCircularArc { .. }
+                | Self::FillCircularPie { .. }
                 | Self::DrawGlyphs { .. }
                 | Self::DrawImage { .. }
                 | Self::DrawVideoPlane { .. }

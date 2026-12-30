@@ -12,6 +12,7 @@ publish = false
 axum.workspace = true
 clap.workspace = true
 futures-util.workspace = true
+http-range-header.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
