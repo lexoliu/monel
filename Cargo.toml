@@ -204,6 +204,9 @@ lto = "thin"
 strip = "none"
 
 [patch.crates-io]
+waterkit-audio = { git = "https://github.com/water-rs/waterkit", branch = "main" }
+waterkit-build = { git = "https://github.com/water-rs/waterkit", branch = "main" }
+waterkit-core = { git = "https://github.com/water-rs/waterkit", branch = "main" }
 hyper-util = { path = "third_party/hyper-util" }
 cherenkov = { git = "https://github.com/water-rs/waterui", branch = "main" }
 cherenkov-cpu = { git = "https://github.com/water-rs/waterui", branch = "main" }

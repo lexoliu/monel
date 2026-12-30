@@ -8375,8 +8375,7 @@ dependencies = [
 [[package]]
 name = "waterkit-audio"
 version = "0.4.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8aea5e05a100f3aff1286a0fa839503d83f7008171dda3d9258fa07ca07dde79"
+source = "git+https://github.com/water-rs/waterkit?branch=main#04ead0e90e926b1e5ba926c4733a383ed67c028c"
 dependencies = [
  "async-channel",
  "block2",
@@ -8419,8 +8418,7 @@ dependencies = [
 [[package]]
 name = "waterkit-build"
 version = "0.4.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0d59ed866766ed9f4c702da526adebc754f94dd1af62b39d0ad92849e923baf6"
+source = "git+https://github.com/water-rs/waterkit?branch=main#04ead0e90e926b1e5ba926c4733a383ed67c028c"
 dependencies = [
  "futures-channel",
  "jni 0.22.4",
@@ -8504,8 +8502,7 @@ dependencies = [
 [[package]]
 name = "waterkit-core"
 version = "0.4.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6793a7595734131ffb7b15001b6b1d64bce44c0513502c08e09dd047f1a63006"
+source = "git+https://github.com/water-rs/waterkit?branch=main#04ead0e90e926b1e5ba926c4733a383ed67c028c"
 dependencies = [
  "dispatch2",
  "executor-core",
