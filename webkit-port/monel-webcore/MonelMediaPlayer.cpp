@@ -763,6 +763,9 @@ private:
 
         void dataReceived(WebCore::PlatformMediaResource&, const WebCore::SharedBuffer& buffer) final
         {
+            if (buffer.isEmpty())
+                return;
+            m_receivedData = true;
             if (RefPtr owner = m_owner.get())
                 owner->handleProgressiveData(buffer);
         }
@@ -775,11 +778,17 @@ private:
 
         void loadFinished(WebCore::PlatformMediaResource&, const WebCore::NetworkLoadMetrics&) final
         {
-            if (RefPtr owner = m_owner.get())
+            if (RefPtr owner = m_owner.get()) {
+                if (!m_receivedData) {
+                    owner->handleProgressiveFailed("Media resource contained no data"_s);
+                    return;
+                }
                 owner->handleProgressiveFinished();
+            }
         }
 
         ThreadSafeWeakPtr<MonelIpcMediaPlayerPrivate> m_owner;
+        bool m_receivedData { false };
     };
 
     MonelIpcMediaPlayerPrivate(WebCore::MediaPlayer& player, bool isMediaSource)
@@ -1063,8 +1072,6 @@ private:
 
     void handleProgressiveData(const WebCore::SharedBuffer& buffer)
     {
-        if (buffer.isEmpty())
-            return;
         m_didLoadingProgress = true;
         auto contiguous = buffer.makeContiguous();
         sendAppendChunked(0, contiguous->span(), 0);
