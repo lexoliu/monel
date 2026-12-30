@@ -53,7 +53,6 @@ const DEFAULT_VIEWPORT_HEIGHT: u32 = 800;
 const DEFAULT_VIEWPORT_SCALE: f32 = 1.0;
 const DEFAULT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
 const CANVAS_2D_READBACK_TIMEOUT: Duration = Duration::from_secs(5);
-const CANVAS_2D_HEADLESS_READBACK_TIMEOUT: Duration = Duration::from_millis(250);
 const PRIMARY_PAGE_ID: u64 = 1;
 const PRIMARY_TAB_ID: TabId = TabId::new(NonZeroU64::MIN);
 
@@ -2473,11 +2472,10 @@ impl HostActor {
             }));
         }
 
-        let timeout = if scene_sink.has_attached_runtime() || scene_sink.has_redraw_handle() {
-            CANVAS_2D_READBACK_TIMEOUT
-        } else {
-            CANVAS_2D_HEADLESS_READBACK_TIMEOUT
-        };
+        // Script can request pixels before the window installs its redraw
+        // handle. Setup wakes the pending FIFO, while a rendererless runner
+        // explicitly rejects readbacks in discard_pending_resources().
+        let timeout = CANVAS_2D_READBACK_TIMEOUT;
 
         let expected_len = (width as usize)
             .saturating_mul(height as usize)
