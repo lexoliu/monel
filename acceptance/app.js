@@ -219,6 +219,32 @@ async function runVideoCanvas(phase) {
     assert(data.some((v, i) => i % 4 !== 3 && v > 0), "Empty video frame");
     return data;
   }
+  function seekFrame(target, replacement) {
+    return new Promise((resolve, reject) => {
+      const controller = new AbortController();
+      const options = { signal: controller.signal };
+      video.addEventListener("error", () => {
+        controller.abort();
+        reject(new Error(video.error.message));
+      }, options);
+      video.addEventListener("seeked", () => {
+        controller.abort();
+        try {
+          assert(!video.seeking, "Seek completed while another request was pending");
+          assert(Math.abs(video.currentTime - (replacement ?? target)) < 0.01, "Wrong seek completed");
+          resolve(pixels());
+        } catch (error) {
+          reject(error);
+        }
+      }, options);
+      if (replacement !== undefined) {
+        video.addEventListener("seeking", () => {
+          video.currentTime = replacement;
+        }, { once: true, signal: controller.signal });
+      }
+      video.currentTime = target;
+    });
+  }
   function playUntil(time) {
     return new Promise((resolve, reject) => {
       const controller = new AbortController();
@@ -246,7 +272,20 @@ async function runVideoCanvas(phase) {
     await playUntil(2.3);
     video.pause();
     assert(pixels().some((v, i) => v !== first[i]), "Video frame did not advance");
-    return "Video canvas captured distinct nonempty frames during playback.";
+    phase("reading the paused frame in seeked");
+    const before = pixels();
+    const back = await seekFrame(0.5);
+    assert(back.some((v, i) => v !== before[i]), "Seek returned the old picture");
+    phase("replacing a pending seek");
+    const forward = await seekFrame(1, 2.3);
+    assert(forward.some((v, i) => v !== back[i]), "Replacement seek kept the old picture");
+    await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+    assert(pixels().every((v, i) => v === forward[i]), "Paused video frame changed");
+    phase("resuming playback after the seek");
+    await video.play();
+    await playUntil(3);
+    assert(pixels().some((v, i) => v !== forward[i]), "Playback did not resume");
+    return "Canvas video frames advanced, held on pause and matched completed seeks.";
   } finally {
     video.pause();
     video.removeAttribute("src");

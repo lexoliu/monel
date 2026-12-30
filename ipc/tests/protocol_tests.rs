@@ -17,6 +17,25 @@ use monel_ipc::{
     validate_draw_ops, write_frame, write_frame_async,
 };
 
+#[test]
+fn media_seek_requires_a_representable_target_and_preserves_the_request_id() {
+    let seek = |seconds| EngineToHost::MediaControl {
+        player_id: 1,
+        action: monel_ipc::MediaControlAction::Seek {
+            request_id: std::num::NonZeroU64::new(42).expect("nonzero"),
+            seconds,
+        },
+    };
+    for invalid in [-1.0, f64::INFINITY, f64::NAN, f64::MAX] {
+        assert!(seek(invalid).validate().is_err());
+    }
+    let request = IpcEnvelope::new(1, seek(2.3));
+    let wire = encode_envelope_with_limit(&request, MAX_MESSAGE_BYTES).expect("encode seek");
+    let copy: IpcEnvelope<EngineToHost> =
+        decode_envelope_with_limit(&wire, MAX_MESSAGE_BYTES).expect("decode seek");
+    assert_eq!(request, copy);
+}
+
 fn sample_state_and_clip_ops() -> Vec<DrawOp> {
     vec![
         DrawOp::Save,
@@ -2208,4 +2227,34 @@ fn fetch_request_accepts_64kib_url_and_large_headers_but_rejects_oversized() {
             max: MAX_HEADER_VALUE_BYTES,
         }) if len == MAX_HEADER_VALUE_BYTES + 1
     ));
+}
+
+#[test]
+fn video_seek_success_requires_an_uploaded_frame_but_failure_does_not() {
+    let reply = |seq, image, error: &str| HostToEngine::MediaStateUpdate {
+        player_id: 7,
+        current_time_s: 2.3,
+        duration_s: 4.0,
+        width: 96,
+        height: 54,
+        ready_state: 2,
+        paused: true,
+        ended: false,
+        has_video: true,
+        has_audio: false,
+        completed_seek_id: 11,
+        frame_sequence: seq,
+        video_image_id: image,
+        buffered: vec![(0.0, 4.0)],
+        error_message: error.to_owned(),
+    };
+    assert!(reply(0, 1, "").validate().is_err());
+    assert!(reply(1, 0, "").validate().is_err());
+    for update in [reply(1, 1, ""), reply(0, 0, "decoder failed")] {
+        let envelope = IpcEnvelope::new(1, update);
+        let wire = encode_envelope_with_limit(&envelope, MAX_MESSAGE_BYTES).expect("encode reply");
+        let copy: IpcEnvelope<HostToEngine> =
+            decode_envelope_with_limit(&wire, MAX_MESSAGE_BYTES).expect("decode reply");
+        assert_eq!(envelope, copy);
+    }
 }

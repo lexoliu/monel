@@ -215,6 +215,8 @@ pub enum MediaControlAction {
     Reset,
     /// Seeks to `seconds` on the media timeline.
     Seek {
+        /// Player-local request identifier, never reused by the sender.
+        request_id: std::num::NonZeroU64,
         /// Target timeline timestamp in seconds (`>= 0.0`, finite).
         seconds: f64,
     },
@@ -244,9 +246,9 @@ impl MediaControlAction {
     pub fn validate(&self) -> Result<(), ValidationError> {
         match *self {
             Self::Play | Self::Pause | Self::Reset | Self::SetMuted { .. } => Ok(()),
-            Self::Seek { seconds } => {
+            Self::Seek { seconds, .. } => {
                 check_finite_f64(seconds, "media.seek.seconds")?;
-                if seconds < 0.0 {
+                if std::time::Duration::try_from_secs_f64(seconds).is_err() {
                     return Err(ValidationError::InvalidFloat {
                         field: "media.seek.seconds",
                         value: seconds,
@@ -589,6 +591,9 @@ pub enum HostToEngine {
         has_video: bool,
         /// `true` if an audio track is present.
         has_audio: bool,
+        /// Terminal seek reply, or zero on an ordinary state update.
+        /// A nonempty error message rejects the matching request.
+        completed_seek_id: u64,
         /// Monotonic decoded video frame sequence number.
         frame_sequence: u64,
         /// Pre-registered Process-1 Cherenkov image ID (`0` before first frame).
@@ -791,10 +796,10 @@ impl Validate for HostToEngine {
             | Self::FetchResponseComplete { .. }
             | Self::FetchResponseFailed { .. }
             | Self::CanvasReadbackReply { .. }
-            | Self::Canvas2DReadbackReply { .. }
-            | Self::MediaCapabilities { .. }
+            | Self::Canvas2DReadbackReply { .. } => self.validate_host_reply(),
+            Self::MediaCapabilities { .. }
             | Self::MediaAppendAck { .. }
-            | Self::MediaStateUpdate { .. } => self.validate_host_reply(),
+            | Self::MediaStateUpdate { .. } => self.validate_media_reply(),
             Self::ReleaseLease { lease_id } => check_non_zero_id(*lease_id, "lease_id"),
             Self::Phase2 { payload } => {
                 crate::phase2::Phase2Validate::validate(payload.as_ref()).map_err(Into::into)
@@ -934,6 +939,12 @@ impl HostToEngine {
                 pixels,
                 error,
             ),
+            _ => unreachable!("validate_host_reply only called for reply variants"),
+        }
+    }
+
+    fn validate_media_reply(&self) -> Result<(), ValidationError> {
+        match self {
             Self::MediaCapabilities { .. } => Ok(()),
             Self::MediaAppendAck {
                 player_id,
@@ -952,6 +963,12 @@ impl HostToEngine {
                 error_message,
             ),
             Self::MediaStateUpdate {
+                completed_seek_id,
+                has_video,
+                frame_sequence,
+                video_image_id,
+                width,
+                height,
                 player_id,
                 current_time_s,
                 duration_s,
@@ -959,15 +976,23 @@ impl HostToEngine {
                 buffered,
                 error_message,
                 ..
-            } => validate_media_state_update(
-                *player_id,
-                *current_time_s,
-                *duration_s,
-                *ready_state,
-                buffered,
-                error_message,
-            ),
-            _ => unreachable!("validate_host_reply only called for reply variants"),
+            } => {
+                if *completed_seek_id != 0 && *has_video && error_message.is_empty() {
+                    check_non_zero_id(*frame_sequence, "frame_sequence")?;
+                    check_non_zero_id(*video_image_id, "video_image_id")?;
+                    check_non_zero_id(u64::from(*width), "width")?;
+                    check_non_zero_id(u64::from(*height), "height")?;
+                }
+                validate_media_state_update(
+                    *player_id,
+                    *current_time_s,
+                    *duration_s,
+                    *ready_state,
+                    buffered,
+                    error_message,
+                )
+            }
+            _ => unreachable!("validate_media_reply only called for media replies"),
         }
     }
 
