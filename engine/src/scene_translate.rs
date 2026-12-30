@@ -16,7 +16,7 @@ use monel_gpu_process::scene::{
     VariationSetting as GpuVariationSetting,
 };
 use monel_ipc::draw::{
-    BlendMode, ColorF32, ColorSpace, CompositeOperator, CornerRadii, DrawOp, FillRule,
+    BlendMode, CircularArc, ColorF32, ColorSpace, CompositeOperator, CornerRadii, DrawOp, FillRule,
     GradientSpread, GradientStop, ImageSampling, PathElement, RectF64, SceneReplaySummary,
     StrokeCap, StrokeJoin, Transform2d, VideoPlaneFormat, validate_draw_ops,
 };
@@ -631,6 +631,8 @@ fn translate_op(
         | DrawOp::FillRoundedRect { .. }
         | DrawOp::FillPath { .. }
         | DrawOp::StrokePath { .. }
+        | DrawOp::StrokeCircularArc { .. }
+        | DrawOp::FillCircularPie { .. }
         | DrawOp::DrawGlyphs { .. }
         | DrawOp::DrawImage { .. }
         | DrawOp::DrawVideoPlane { .. }
@@ -793,6 +795,9 @@ fn translate_draw_call_op(
         } => {
             record_path(scene, elements);
             scene.fill_path(*fill_rule == FillRule::EvenOdd);
+        }
+        DrawOp::StrokeCircularArc { arc } | DrawOp::FillCircularPie { arc } => {
+            record_circular_arc(scene, *arc, matches!(op, DrawOp::FillCircularPie { .. }));
         }
         DrawOp::StrokePath { elements } => {
             record_path(scene, elements);
@@ -1034,6 +1039,45 @@ fn compute_image_transform(
         e: offset_x,
         f: offset_y,
     })
+}
+
+fn record_circular_arc(scene: &mut CherenkovScene, arc: CircularArc, filled: bool) {
+    let center = Point::new(arc.center_x, arc.center_y);
+    let handled = if filled {
+        scene.try_fill_circular_pie(center, arc.radius, arc.start_angle, arc.sweep_angle)
+    } else {
+        scene.try_stroke_circular_arc(center, arc.radius, arc.start_angle, arc.sweep_angle)
+    };
+    if handled {
+        return;
+    }
+
+    // General paints, caps, shadows and non-similarity transforms need the
+    // regular path renderer. Build the directed curve in user space so the
+    // graphics state is applied exactly once.
+    let curve = kurbo::Arc::new(
+        center,
+        (arc.radius, arc.radius),
+        arc.start_angle,
+        arc.sweep_angle,
+        0.0,
+    );
+    let start = center + kurbo::Vec2::from_angle(arc.start_angle) * arc.radius;
+    scene.begin_path();
+    if filled {
+        scene.path_move_to(center);
+        scene.path_line_to(start);
+    } else {
+        scene.path_move_to(start);
+    }
+    // Same curve tolerance as the GPU recorder's circular path conversion.
+    curve.to_cubic_beziers(0.1, |a, b, end| scene.path_curve_to(a, b, end));
+    if filled {
+        scene.path_close();
+        scene.fill_path(false);
+    } else {
+        scene.stroke_path();
+    }
 }
 
 fn record_path(scene: &mut CherenkovScene, elements: &[PathElement]) {
@@ -1495,7 +1539,7 @@ mod tests {
     }
 
     #[test]
-    fn translates_all_24_draw_op_variants_losslessly() {
+    fn translates_all_draw_op_variants_losslessly() {
         let mut resources = SceneResourceTable::new();
         resources.register_font(1, 0xDEAD_BEEF, 0);
         resources.register_image(2, 64, 64, ImagePixelFormat::Rgba8, true);
@@ -1506,11 +1550,20 @@ mod tests {
         ops.extend(sample_layer_and_media_ops());
         ops.extend(sample_gradient_and_close_ops());
 
-        assert_eq!(ops.len(), 24);
+        let arc = CircularArc {
+            center_x: 20.0,
+            center_y: 15.0,
+            radius: 8.0,
+            start_angle: 6.0,
+            sweep_angle: -2.0,
+        };
+        ops.push(DrawOp::StrokeCircularArc { arc });
+        ops.push(DrawOp::FillCircularPie { arc });
+        assert_eq!(ops.len(), 26);
         let translated =
-            translate_frame(640, 480, 2.0, &ops, &resources).expect("all 24 ops translate cleanly");
-        assert_eq!(translated.summary.op_count, 24);
-        assert_eq!(translated.summary.draw_call_count, 9);
+            translate_frame(640, 480, 2.0, &ops, &resources).expect("all ops translate cleanly");
+        assert_eq!(translated.summary.op_count, 26);
+        assert_eq!(translated.summary.draw_call_count, 11);
         assert_eq!(translated.summary.max_stack_depth, 2);
         assert!(translated.summary.referenced_fonts.contains(&1));
         assert!(translated.summary.referenced_images.contains(&2));

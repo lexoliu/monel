@@ -8,7 +8,7 @@
 use std::collections::BTreeSet;
 
 use crate::draw::{
-    BlendMode, ColorF32, ColorSpace, CompositeOperator, CornerRadii, DrawOp, FillRule,
+    BlendMode, CircularArc, ColorF32, ColorSpace, CompositeOperator, CornerRadii, DrawOp, FillRule,
     GradientSpread, GradientStop, ImageSampling, PathElement, PositionedGlyph, RectF64,
     SceneReplay, SceneReplaySummary, StrokeCap, StrokeJoin, StrokeStyle, Transform2d,
     VariationSetting, VideoPlaneFormat, validate_draw_ops,
@@ -43,6 +43,8 @@ const OP_DRAW_IMAGE: u8 = 20;
 const OP_DRAW_VIDEO_PLANE: u8 = 21;
 const OP_FILL_LINEAR_GRADIENT: u8 = 22;
 const OP_FILL_RADIAL_GRADIENT: u8 = 23;
+const OP_STROKE_CIRCULAR_ARC: u8 = 24;
+const OP_FILL_CIRCULAR_PIE: u8 = 25;
 
 const PATH_MOVE_TO: u8 = 0;
 const PATH_LINE_TO: u8 = 1;
@@ -365,6 +367,20 @@ fn decode_op_with_scratch(
                 elements,
             })
         }
+        OP_STROKE_CIRCULAR_ARC | OP_FILL_CIRCULAR_PIE => {
+            let arc = CircularArc {
+                center_x: cursor.read_f64("arc.center_x")?,
+                center_y: cursor.read_f64("arc.center_y")?,
+                radius: cursor.read_f64("arc.radius")?,
+                start_angle: cursor.read_f64("arc.start_angle")?,
+                sweep_angle: cursor.read_f64("arc.sweep_angle")?,
+            };
+            Ok(if tag == OP_STROKE_CIRCULAR_ARC {
+                DrawOp::StrokeCircularArc { arc }
+            } else {
+                DrawOp::FillCircularPie { arc }
+            })
+        }
         OP_STROKE_PATH => {
             let mut elements = std::mem::take(&mut scratch.path_elements);
             cursor.read_path_elements_into(&mut elements)?;
@@ -519,6 +535,8 @@ fn encode_op(out: &mut Vec<u8>, op: &DrawOp) {
         | DrawOp::FillRoundedRect { .. }
         | DrawOp::FillPath { .. }
         | DrawOp::StrokePath { .. }
+        | DrawOp::StrokeCircularArc { .. }
+        | DrawOp::FillCircularPie { .. }
         | DrawOp::DrawGlyphs { .. }
         | DrawOp::DrawImage { .. }
         | DrawOp::DrawVideoPlane { .. } => encode_primitive_op(out, op),
@@ -650,6 +668,22 @@ fn encode_primitive_op(out: &mut Vec<u8>, op: &DrawOp) {
             out.push(OP_FILL_PATH);
             out.push(encode_fill_rule(*fill_rule));
             write_path_elements(out, elements);
+        }
+        DrawOp::StrokeCircularArc { arc } | DrawOp::FillCircularPie { arc } => {
+            out.push(if matches!(op, DrawOp::StrokeCircularArc { .. }) {
+                OP_STROKE_CIRCULAR_ARC
+            } else {
+                OP_FILL_CIRCULAR_PIE
+            });
+            for value in [
+                arc.center_x,
+                arc.center_y,
+                arc.radius,
+                arc.start_angle,
+                arc.sweep_angle,
+            ] {
+                write_f64(out, value);
+            }
         }
         DrawOp::StrokePath { elements } => {
             out.push(OP_STROKE_PATH);
