@@ -32,7 +32,7 @@ use cherenkov_gpu::interop::{
 use thiserror::Error;
 use tracing::{debug, info, trace, warn};
 use waterkit_audio::{
-    AacDecoderConfig, AacPacketDecoder, EncodedAudioPacket, PacketAudioDecoder,
+    AacDecoderConfig, AacPacketDecoder, DecodedAudioFrame, EncodedAudioPacket, PacketAudioDecoder,
     StreamingAudioControl, StreamingAudioPlayer,
 };
 use waterkit_codec::{
@@ -947,13 +947,16 @@ impl MseSourceBuffer {
         // abort can discard a fragment split across append calls.
         self.playback_position_hint = target;
 
-        let audio_index = self
+        self.seek_audio(target);
+        self.seek_video(target)
+    }
+
+    fn seek_audio(&mut self, target: Duration) {
+        self.audio_cursor = self
             .audio_samples
             .iter()
             .position(|sample| sample.end_time() > target)
             .unwrap_or(self.audio_samples.len());
-        self.audio_cursor = audio_index;
-        self.seek_video(target)
     }
 
     fn seek_video(&mut self, target: Duration) -> Option<Duration> {
@@ -4679,6 +4682,33 @@ impl std::fmt::Debug for MediaPlayerSession {
     }
 }
 
+// The first AAC packet after a seek or unmute can straddle the new
+// output clock. Trim whole interleaved sample frames, never a channel.
+fn pcm_from_position(frame: DecodedAudioFrame, position: Duration) -> Option<DecodedAudioFrame> {
+    let start = frame.presentation_time();
+    if start >= position {
+        return Some(frame);
+    }
+    let rate = frame.sample_rate();
+    let channels = frame.channels();
+    let skip = (position.checked_sub(start).unwrap().as_nanos() * u128::from(rate.get()))
+        .div_ceil(1_000_000_000);
+    if skip >= frame.sample_frames() as u128 {
+        return None;
+    }
+    let first = usize::try_from(skip).expect("bounded by the sample count");
+    let pts = start
+        + Duration::from_nanos(
+            u64::try_from(skip * 1_000_000_000 / u128::from(rate.get())).expect("one AAC packet"),
+        );
+    let mut samples = frame.into_samples().into_vec();
+    samples.drain(..first * usize::from(channels.get()));
+    Some(
+        DecodedAudioFrame::from_interleaved_pcm(pts, channels, rate, samples)
+            .expect("trimming whole sample frames preserves channel alignment"),
+    )
+}
+
 impl MediaPlayerSession {
     /// Creates an idle [`MediaPlayerSession`] anchored in wall-clock mode.
     pub fn new() -> Self {
@@ -4839,10 +4869,13 @@ impl MediaPlayerSession {
         self.ensure_initial_frame();
     }
 
-    /// Resets the entire session cleanly back to an empty initial state.
+    /// Drops the old resource. Mute and volume belong to the media element.
     pub fn reset(&mut self) {
-        let mode = self.clock.mode();
-        *self = Self::with_clock_mode(mode);
+        *self = Self {
+            muted: self.muted,
+            volume: self.volume,
+            ..Self::with_clock_mode(self.clock.mode())
+        };
     }
 
     /// Starts or resumes playback.
@@ -5605,6 +5638,7 @@ impl MediaPlayerSession {
         let Some(buffer) = self.tracks.get_mut(&audio_key) else {
             return;
         };
+        let position = player.position();
         while player.buffered_duration() < Duration::from_millis(500) {
             let Some((sample, pts)) = buffer.mse.next_audio_sample_with_pts() else {
                 break;
@@ -5614,6 +5648,9 @@ impl MediaPlayerSession {
             match decoder.decode(packet) {
                 Ok(frames) => {
                     for pcm in frames {
+                        let Some(pcm) = pcm_from_position(pcm, position) else {
+                            continue;
+                        };
                         if let Err(err) = player.enqueue(pcm) {
                             self.error_message =
                                 format!("WaterKit audio output enqueue failed: {err}");
@@ -5630,22 +5667,31 @@ impl MediaPlayerSession {
     }
 
     fn ensure_audio_player(&mut self) {
-        if self.audio_decoder.is_none() || self.audio_output_attempted {
+        if self.audio_decoder.is_none()
+            || self.audio_output_attempted
+            || self.muted
+            || self.volume == 0.0
+        {
             return;
         }
         self.audio_output_attempted = true;
         match StreamingAudioPlayer::new() {
             Ok(player) => {
-                // A seek armed before the player existed must anchor its
-                // output clock at the target instead of replaying from 0.
-                if !self.seek_target.is_zero()
-                    && let Err(error) = player.reset_to(self.seek_target)
+                // Playback may have advanced while muted or before AAC
+                // metadata arrived. Never rewind the video cursor here.
+                let position = self.clock.position();
+                if let Some(buffer) = self
+                    .audio_track_key
+                    .and_then(|key| self.tracks.get_mut(&key))
                 {
+                    buffer.mse.seek_audio(position);
+                }
+                if let Err(error) = player.reset_to(position) {
                     self.error_message = error.to_string();
                     return;
                 }
+                self.apply_audio_gain(&player);
                 self.audio_player = Some(Box::new(player));
-                self.sync_audio_gain();
                 self.pump_audio_ahead();
             }
             Err(err) => {
@@ -5655,11 +5701,19 @@ impl MediaPlayerSession {
         }
     }
 
-    #[allow(clippy::cast_possible_truncation)]
-    fn sync_audio_gain(&self) {
+    fn sync_audio_gain(&mut self) {
         if let Some(player) = &self.audio_player {
-            let gain = if self.muted { 0.0 } else { self.volume as f32 };
-            let _ = player.set_volume(gain);
+            self.apply_audio_gain(player);
+        } else if self.clock.is_playing() {
+            self.start_audio();
+        }
+    }
+
+    #[allow(clippy::cast_possible_truncation)]
+    fn apply_audio_gain(&self, player: &StreamingAudioPlayer) {
+        let gain = if self.muted { 0.0 } else { self.volume as f32 };
+        if let Err(error) = player.set_volume(gain) {
+            warn!(%error, "could not set audio gain");
         }
     }
 
@@ -6301,6 +6355,66 @@ mod tests {
         init.extend_from_slice(&ftyp);
         init.extend_from_slice(&moov);
         init
+    }
+
+    #[test]
+    fn unmute_keeps_complete_stereo_samples_at_or_after_the_playhead() {
+        let packet = || {
+            DecodedAudioFrame::from_interleaved_pcm(
+                Duration::from_secs(1),
+                NonZeroU16::new(2).unwrap(),
+                std::num::NonZeroU32::new(48_000).unwrap(),
+                vec![0.0, 0.1, 0.2, 0.3, 0.4, 0.5],
+            )
+            .unwrap()
+        };
+        let start = Duration::from_secs(1);
+        let cut = pcm_from_position(packet(), start + Duration::from_micros(21)).unwrap();
+        assert_eq!(cut.samples(), &[0.4, 0.5]);
+        assert_eq!(
+            cut.presentation_time(),
+            start + Duration::from_nanos(41_666)
+        );
+        assert!(pcm_from_position(packet(), start + Duration::from_micros(63)).is_none());
+        assert_eq!(
+            pcm_from_position(packet(), start).unwrap().sample_frames(),
+            3
+        );
+    }
+
+    #[test]
+    fn muted_load_keeps_element_gain_across_resource_reset() {
+        let mut session = MediaPlayerSession::with_clock_mode(ClockMode::Manual);
+        session.set_volume(0.25);
+        session.set_muted(true);
+        session.reset();
+        assert!(session.muted);
+        assert_eq!(session.volume, 0.25);
+    }
+
+    #[test]
+    fn muted_playback_defers_audio_output_when_metadata_arrives_late() {
+        let mut session = MediaPlayerSession::with_clock_mode(ClockMode::Manual);
+        session.set_muted(true);
+        session.play();
+        let init = build_cmaf_aac_init(48_000, 2);
+        assert!(session.append_bytes(1, &init).has_audio);
+        assert!(session.audio_decoder.is_some());
+        assert!(!session.audio_output_attempted);
+        session.advance_manual_clock(Duration::from_secs(1));
+        session.pause();
+        session.seek(2.3);
+        session.play();
+        session.advance_manual_clock(Duration::from_secs(1));
+        let state = session.tick_and_state();
+        assert_eq!(state.error_message, "");
+        assert!(!state.paused);
+        assert!(state.has_audio);
+        assert!((state.current_time_s - 3.3).abs() < 0.001);
+        assert!(!session.audio_output_attempted);
+        session.pause();
+        session.set_muted(false);
+        assert!(!session.audio_output_attempted);
     }
 
     #[test]
