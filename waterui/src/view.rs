@@ -15,7 +15,7 @@ use waterui::widget::condition::when;
 
 use crate::backend::{LocalSceneBackend, MonelEngineBackend};
 use crate::proxy::MonelProxy;
-use crate::surface::MonelGpuSurface;
+use crate::surface::{DisplayClock, MonelGpuSurface};
 use crate::types::{
     EngineStatus, MonelConfig, MonelEvent, is_host_shortcut_candidate, is_paste_shortcut,
     translate_surface_input,
@@ -177,7 +177,17 @@ impl MonelSurfaceView {
 impl View for MonelSurfaceView {
     fn body(self, _env: &Environment) -> impl View {
         let proxy = self.proxy;
-        let gpu_surface = MonelGpuSurface::new(proxy.scene_replay().clone());
+        let sink = proxy.scene_replay();
+        let gpu_surface = MonelGpuSurface::new(sink.clone());
+        let mut clock = DisplayClock::new(sink.clone());
+        let (active, demand) = match sink.subscribe_display() {
+            Ok(subscription) => subscription,
+            Err(message) => {
+                tracing::error!("{message}");
+                return Err(text(message));
+            }
+        };
+        let ticking = Binding::bool(active);
 
         let input_proxy = proxy.clone();
         let frame_proxy = proxy.clone();
@@ -232,6 +242,14 @@ impl View for MonelSurfaceView {
                     _ => SurfaceInputHandling::Ignored,
                 }
             })
+            .on_animation_frame(ticking.clone(), move |frame: AnimationFrame| {
+                clock.tick(frame.presentation_time(), frame.delta());
+            })
+            .task(move || async move {
+                while let Ok(active) = demand.recv().await {
+                    ticking.set(active);
+                }
+            })
             .a11y_id("monel.web_surface");
 
         let status_signal = proxy.engine_status();
@@ -246,7 +264,7 @@ impl View for MonelSurfaceView {
         let task_proxy = proxy.clone();
         let zoom_binding = proxy.zoom();
 
-        zstack((
+        Ok(zstack((
             gpu_view,
             when(is_crashed, move || crash_recovery_overlay(&crash_reason)).otherwise(|| ()),
         ))
@@ -254,7 +272,7 @@ impl View for MonelSurfaceView {
             p.set_zoom(next_zoom);
         })
         .task(move || async move { while task_proxy.wait_and_pump().await {} })
-        .state(&proxy)
+        .state(&proxy))
     }
 }
 

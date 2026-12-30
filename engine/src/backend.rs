@@ -495,7 +495,7 @@ impl MonelEngineBackend for SandboxedWebCoreBackend {
 
         let (command_tx, command_rx) = mpsc::unbounded_channel();
         // Presentation cadence flows through a watch channel, not the command
-        // queue: the render thread replaces the latest fps each frame and the
+        // queue: the view replaces the latest fps each window tick and the
         // actor consumes only the freshest tick, so frames can never flood it.
         let (presentation_tx, presentation_rx) = watch::channel(None::<u32>);
         {
