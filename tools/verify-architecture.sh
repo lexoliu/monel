@@ -25,107 +25,8 @@ if rg -n '\.\./water(kit|ui)' \
     exit 1
 fi
 
-verify_crates_io_pin() {
-    pin_name=$1
-    pin_file=$2
-    pkg_pattern=$3
-
-    if [ ! -f "$pin_file" ]; then
-        echo "Missing pin lock file: $pin_file" >&2
-        exit 1
-    fi
-
-    pin_repo=$(sed -n 's/^repository=//p' "$pin_file")
-    pin_source=$(sed -n 's/^source=//p' "$pin_file")
-
-    if [ "$pin_source" != "crates.io" ]; then
-        echo "$pin_name lock file source '$pin_source' does not match expected 'crates.io'" >&2
-        exit 1
-    fi
-
-    if [ -z "$pin_repo" ]; then
-        echo "$pin_name lock file $pin_file is missing repository=" >&2
-        exit 1
-    fi
-
-    if rg -q "git = \"$pin_repo\"" "$repository_root/Cargo.toml"; then
-        echo "$repository_root/Cargo.toml must consume $pin_name from crates.io, not git" >&2
-        exit 1
-    fi
-
-    bad_locks=$(
-        awk -v pat="$pkg_pattern" '
-            function check_pkg() {
-                if (name != "" && name ~ pat) {
-                    if (src != "registry+https://github.com/rust-lang/crates.io-index") {
-                        print name " -> " (src == "" ? "<no-registry-source>" : src)
-                    }
-                }
-            }
-            /^\[\[package\]\]/ { check_pkg(); name=""; src=""; next }
-            /^name = "/ {
-                line=$0; sub(/^name = "/, "", line); sub(/".*$/, "", line); name=line; next
-            }
-            /^source = "/ {
-                line=$0; sub(/^source = "/, "", line); sub(/".*$/, "", line); src=line; next
-            }
-            END { check_pkg() }
-        ' "$repository_root/Cargo.lock"
-    )
-    if [ -n "$bad_locks" ]; then
-        echo "$pin_name Cargo.lock entries must resolve from crates.io:" >&2
-        echo "$bad_locks" >&2
-        exit 1
-    fi
-
-    matched_locks=$(
-        awk -v pat="$pkg_pattern" '
-            /^name = "/ {
-                line=$0; sub(/^name = "/, "", line); sub(/".*$/, "", line);
-                if (line ~ pat) count++
-            }
-            END { print count+0 }
-        ' "$repository_root/Cargo.lock"
-    )
-    if [ "$matched_locks" -eq 0 ]; then
-        echo "$pin_name packages matching /$pkg_pattern/ are missing from Cargo.lock" >&2
-        exit 1
-    fi
-}
-
-verify_crates_io_pin "WaterKit" "$repository_root/pins/WaterKit.lock" "^waterkit-"
-
-python3 - "$repository_root" <<'PY'
-import hashlib
-import sys
-import tomllib
-from pathlib import Path
-root = Path(sys.argv[1])
-pin = dict(line.split('=', 1) for line in (root / 'pins/WaterUI.lock').read_text().splitlines())
-app = root / 'browser-app'
-framework = tomllib.loads((app / 'Water.toml').read_text())['framework']
-repo = 'https://github.com/water-rs/waterui'
-rev = pin['commit']
-if pin['repository'] != repo + '.git' or pin['source'] != 'git' or len(rev) != 40 or any(c not in '0123456789abcdef' for c in rev):
-    raise SystemExit('Invalid WaterUI source pin')
-if (framework['repository'], framework['channel'], framework['revision']) != (repo, 'dev', rev):
-    raise SystemExit('Water.toml disagrees with the WaterUI source pin')
-if hashlib.sha256((app / 'Water.lock').read_bytes()).hexdigest() != framework['lock_sha256']:
-    raise SystemExit('Water.lock digest mismatch')
-source = f'git+{repo}?branch=main#{rev}'
-packages = tomllib.loads((root / 'Cargo.lock').read_text())['package']
-members = {pkg['name'] for pkg in tomllib.loads((app / 'Water.lock').read_text())['package'] if 'source' not in pkg}
-required = {'waterui', 'waterui-text', 'waterui-icons-lucide', 'cherenkov', 'cherenkov-record', 'cherenkov-gpu', 'filtrate', 'filtrate-core'}
-missing = required.copy()
-for pkg in packages:
-    name = pkg['name']
-    if name in required or name.startswith(('cherenkov', 'filtrate')) or (name.startswith('waterui-') and name in members):
-        if pkg.get('source') != source or (name in pin and pkg['version'] != pin[name]):
-            raise SystemExit(f'{name} does not match the WaterUI pin')
-        missing.discard(name)
-if missing:
-    raise SystemExit(f'Missing WaterUI packages: {sorted(missing)}')
-PY
+python3 "$repository_root/tools/verify_source_pins.py"
+python3 -B "$repository_root/tools/test_verify_source_pins.py"
 
 if LC_ALL=C grep -n '[^ -~	]' "$repository_root/docs/research-and-roadmap.md"; then
     echo "The implementation plan contains non-ASCII text" >&2
@@ -156,7 +57,7 @@ fi
 
 metadata_file=$(mktemp)
 trap 'rm -f "$metadata_file"' EXIT HUP INT TERM
-cargo metadata --format-version 1 --no-deps >"$metadata_file"
+cargo metadata --locked --format-version 1 --no-deps >"$metadata_file"
 
 if jq -e '
     [
@@ -214,7 +115,7 @@ check_gpu_tree() {
     tree_label=$2
     shift 2
 
-    gpu_tree=$(cargo tree --offline -p monel-gpu-process "$@" --target "$tree_target" --prefix none)
+    gpu_tree=$(cargo tree --locked --offline -p monel-gpu-process "$@" --target "$tree_target" --prefix none)
     if echo "$gpu_tree" | grep -E "$forbidden_tree_pattern"; then
         echo "GPUProcess ($tree_label) contains a forbidden HTTP, TLS, or renderer crate on $tree_target" >&2
         exit 1
@@ -233,7 +134,7 @@ check_target_trees() {
     check_gpu_tree "$target" "media" --no-default-features --features media
     check_gpu_tree "$target" "all-features" --all-features
 
-    isolated_tree=$(cargo tree --offline -p monel -p monel-browser -p monel-ipc -p monel-network -p monel-sandbox -p monel-ui-process --all-features --target "$target" --prefix none)
+    isolated_tree=$(cargo tree --locked --offline -p monel -p monel-browser -p monel-ipc -p monel-network -p monel-sandbox -p monel-ui-process --all-features --target "$target" --prefix none)
     if echo "$isolated_tree" | grep -E "$forbidden_tree_pattern"; then
         echo "Isolated embedder/network/UI crates contain a forbidden crate on $target" >&2
         exit 1
@@ -247,7 +148,7 @@ check_target_trees() {
         exit 1
     fi
 
-    waterui_tree=$(cargo tree --offline -p monel-engine -p monel-waterui -p monel-browser-app --all-features --target "$target" --prefix none)
+    waterui_tree=$(cargo tree --locked --offline -p monel-engine -p monel-waterui -p monel-browser-app --all-features --target "$target" --prefix none)
     if echo "$waterui_tree" | grep -E "$forbidden_tree_pattern"; then
         echo "WaterUI embedder crates contain a forbidden crate on $target" >&2
         exit 1
@@ -275,7 +176,7 @@ done
 # C/C++/WebKit/Vello/Skia/Cairo/Soup/Curl symbols.
 build_messages=$(mktemp)
 trap 'rm -f "$metadata_file" "$build_messages"' EXIT HUP INT TERM
-cargo build \
+cargo build --locked \
     -p monel \
     -p monel-engine \
     -p monel-ipc \

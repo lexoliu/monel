@@ -104,6 +104,17 @@ void abortOnOutOfBoundsFilterOutput()
 } // namespace
 #endif
 
+static bool hasGitPin(const std::string& pin)
+{
+    if (pin.find("source=git\n") == std::string::npos)
+        return false;
+    const auto commit = pin.find("commit=");
+    if (commit == std::string::npos)
+        return false;
+    const auto start = commit + 7;
+    return pin.find_first_not_of("0123456789abcdef", start) == start + 40 && pin[start + 40] == '\n';
+}
+
 int main()
 {
 #if defined(__linux__)
@@ -131,17 +142,11 @@ int main()
         return 3;
     if (waterkit.find("repository=https://github.com/water-rs/waterkit.git") == std::string::npos)
         return 4;
-    if (waterkit.find("source=crates.io") == std::string::npos || waterkit.find("version=") == std::string::npos)
+    if (!hasGitPin(waterkit) || waterkit.find("version=") == std::string::npos)
         return 5;
     if (waterui.find("repository=https://github.com/water-rs/waterui.git") == std::string::npos)
         return 6;
-    if (waterui.find("source=git") == std::string::npos)
-        return 7;
-    const auto commit = waterui.find("commit=");
-    if (commit == std::string::npos)
-        return 7;
-    const auto start = commit + 7;
-    if (waterui.find_first_not_of("0123456789abcdef", start) != start + 40)
+    if (!hasGitPin(waterui))
         return 7;
 
     auto session = monel::new_network_session_bridge("");
