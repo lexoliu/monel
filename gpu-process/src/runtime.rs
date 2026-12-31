@@ -361,14 +361,7 @@ enum RenderCommand {
         reply: Option<mpsc::Sender<Result<(), RenderRuntimeError>>>,
     },
     PutCanvas2DPixels {
-        canvas_id: u64,
-        x: u32,
-        y: u32,
-        width: u32,
-        height: u32,
-        pixels: Vec<u8>,
-        format: PixelFormat,
-        premultiplied: bool,
+        upload: CanvasUpload,
         reply: Option<mpsc::Sender<Result<(), RenderRuntimeError>>>,
     },
     ReadbackCanvas2D {
@@ -1100,14 +1093,16 @@ impl RenderRuntime {
     ) -> Result<(), RenderRuntimeError> {
         let (reply_tx, reply_rx) = mpsc::channel();
         self.send_command(RenderCommand::PutCanvas2DPixels {
-            canvas_id,
-            x,
-            y,
-            width,
-            height,
-            pixels,
-            format,
-            premultiplied,
+            upload: CanvasUpload {
+                canvas_id,
+                x,
+                y,
+                width,
+                height,
+                pixels,
+                format,
+                premultiplied,
+            },
             reply: Some(reply_tx),
         })?;
         reply_rx
@@ -1135,14 +1130,16 @@ impl RenderRuntime {
         premultiplied: bool,
     ) -> Result<(), RenderRuntimeError> {
         self.send_command(RenderCommand::PutCanvas2DPixels {
-            canvas_id,
-            x,
-            y,
-            width,
-            height,
-            pixels,
-            format,
-            premultiplied,
+            upload: CanvasUpload {
+                canvas_id,
+                x,
+                y,
+                width,
+                height,
+                pixels,
+                format,
+                premultiplied,
+            },
             reply: None,
         })
     }
@@ -2837,6 +2834,30 @@ struct BatchedCherenkovItem {
     pure_vector: bool,
 }
 
+// Share the command limit with the existing render batches. A belt chunk
+// holds sixteen 64 x 64 RGBA tiles. Larger writes stay out of the pool.
+const RENDER_BATCH_LIMIT: usize = 32;
+const CANVAS_STAGING_BYTES: u64 = 16 * 64 * 64 * 4;
+
+struct CanvasUpload {
+    canvas_id: u64,
+    x: u32,
+    y: u32,
+    width: u32,
+    height: u32,
+    pixels: Vec<u8>,
+    format: PixelFormat,
+    premultiplied: bool,
+}
+
+impl CanvasUpload {
+    fn fits_staging_chunk(&self) -> bool {
+        let stride = (u64::from(self.width) * 4)
+            .next_multiple_of(u64::from(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT));
+        stride.saturating_mul(u64::from(self.height)) <= CANVAS_STAGING_BYTES
+    }
+}
+
 struct Canvas2DSlot {
     image_id: u64,
     texture: PageTexture,
@@ -3192,6 +3213,7 @@ struct RenderWorker {
     rejected_fonts: HashSet<u64>,
     cached_images: CachedImageCache,
     canvas_slots: HashMap<u64, Canvas2DSlot>,
+    canvas_uploads: wgpu::util::StagingBelt,
     canvas_readback_staging: Option<wgpu::Buffer>,
     retained_layers: RetainedLayerTree,
     #[cfg(test)]
@@ -3325,6 +3347,7 @@ impl RenderWorker {
                 wgpu::BufferUsages::UNIFORM,
                 include_str!("shaders/filter_bounds.wgsl"),
             ),
+            canvas_uploads: wgpu::util::StagingBelt::new(device.clone(), CANVAS_STAGING_BYTES),
             shared,
             engine,
             presenter,
@@ -3576,7 +3599,7 @@ impl RenderWorker {
                         reply,
                     }];
                     let mut wait_submitted_replies = Vec::new();
-                    while batch.len() < 32 {
+                    while batch.len() < RENDER_BATCH_LIMIT {
                         match rx.try_recv() {
                             Ok(RenderCommand::Render {
                                 submission,
@@ -3626,7 +3649,7 @@ impl RenderWorker {
                 }
                 RenderCommand::RenderBatch { mut items } => {
                     let mut wait_submitted_replies = Vec::new();
-                    while items.len() < 32 {
+                    while items.len() < RENDER_BATCH_LIMIT {
                         match rx.try_recv() {
                             Ok(RenderCommand::Render {
                                 submission,
@@ -3742,35 +3765,16 @@ impl RenderWorker {
                     }
                 }
                 RenderCommand::PutCanvas2DPixels {
-                    canvas_id,
-                    x,
-                    y,
-                    width,
-                    height,
-                    pixels,
-                    format,
-                    premultiplied,
-                    reply,
+                    upload,
+                    reply: Some(reply),
                 } => {
-                    let result = self.handle_put_canvas_2d_pixels(
-                        canvas_id,
-                        x,
-                        y,
-                        width,
-                        height,
-                        pixels,
-                        format,
-                        premultiplied,
-                    );
-                    if let Some(tx) = reply {
-                        let _ = tx.send(result);
-                    } else if let Err(err) = result {
-                        tracing::warn!(
-                            canvas_id,
-                            error = %err,
-                            "async put_canvas_2d_pixels failed"
-                        );
-                    }
+                    let _ = reply.send(self.handle_put_canvas_2d_pixels(upload, None));
+                }
+                RenderCommand::PutCanvas2DPixels {
+                    upload,
+                    reply: None,
+                } => {
+                    pending = self.upload_canvas_batch(upload, rx);
                 }
                 RenderCommand::ReadbackCanvas2D {
                     canvas_id,
@@ -4628,18 +4632,66 @@ impl RenderWorker {
         Ok(())
     }
 
-    #[allow(clippy::too_many_arguments)]
+    // Never wait to form a batch or consume a barrier. The first different
+    // command is dispatched by the outer loop after these copies are submitted.
+    fn upload_canvas_batch(
+        &mut self,
+        first: CanvasUpload,
+        rx: &mpsc::Receiver<RenderCommand>,
+    ) -> Option<RenderCommand> {
+        let mut next = rx.try_recv().ok();
+        let mut encoder = (first.fits_staging_chunk()
+            && matches!(&next, Some(RenderCommand::PutCanvas2DPixels { upload, reply: None }) if upload.fits_staging_chunk()))
+        .then(|| self.shared.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("Monel Canvas2D pixel uploads"),
+        }));
+        self.enqueue_canvas_upload(first, encoder.as_mut());
+        if let Some(mut encoder) = encoder {
+            for _ in 1..RENDER_BATCH_LIMIT {
+                match next {
+                    Some(RenderCommand::PutCanvas2DPixels {
+                        upload,
+                        reply: None,
+                    }) if upload.fits_staging_chunk() => {
+                        self.enqueue_canvas_upload(upload, Some(&mut encoder));
+                    }
+                    _ => break,
+                }
+                next = rx.try_recv().ok();
+            }
+            self.canvas_uploads.finish_and_recall_on_submit(&encoder);
+            self.shared.queue.submit([encoder.finish()]);
+            self.canvas_uploads.discard_free_chunks();
+        }
+        next
+    }
+
+    fn enqueue_canvas_upload(
+        &mut self,
+        upload: CanvasUpload,
+        encoder: Option<&mut wgpu::CommandEncoder>,
+    ) {
+        let canvas_id = upload.canvas_id;
+        if let Err(err) = self.handle_put_canvas_2d_pixels(upload, encoder) {
+            tracing::warn!(canvas_id, error = %err, "async put_canvas_2d_pixels failed");
+        }
+    }
+
     fn handle_put_canvas_2d_pixels(
         &mut self,
-        canvas_id: u64,
-        x: u32,
-        y: u32,
-        width: u32,
-        height: u32,
-        mut pixels: Vec<u8>,
-        format: PixelFormat,
-        premultiplied: bool,
+        upload: CanvasUpload,
+        encoder: Option<&mut wgpu::CommandEncoder>,
     ) -> Result<(), RenderRuntimeError> {
+        let CanvasUpload {
+            canvas_id,
+            x,
+            y,
+            width,
+            height,
+            mut pixels,
+            format,
+            premultiplied,
+        } = upload;
         let slot = self.canvas_slots.get_mut(&canvas_id).ok_or_else(|| {
             RenderRuntimeError::ExternalImage(format!("unknown Canvas2D id {canvas_id}"))
         })?;
@@ -4670,25 +4722,56 @@ impl RenderWorker {
             )));
         }
         convert_to_premul_rgba8_in_place(&mut pixels, format, premultiplied)?;
-        self.shared.queue.write_texture(
-            wgpu::TexelCopyTextureInfo {
-                texture: slot.texture.texture(),
-                mip_level: 0,
-                origin: wgpu::Origin3d { x, y, z: 0 },
-                aspect: wgpu::TextureAspect::All,
-            },
-            &pixels,
-            wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(width * 4),
-                rows_per_image: Some(height),
-            },
-            wgpu::Extent3d {
-                width,
-                height,
-                depth_or_array_layers: 1,
-            },
-        );
+        let destination = wgpu::TexelCopyTextureInfo {
+            texture: slot.texture.texture(),
+            mip_level: 0,
+            origin: wgpu::Origin3d { x, y, z: 0 },
+            aspect: wgpu::TextureAspect::All,
+        };
+        let extent = wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        };
+        let row = width * 4;
+        let mut layout = wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(row),
+            rows_per_image: Some(height),
+        };
+        if let Some(encoder) = encoder {
+            let stride = row.next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
+            let size = wgpu::BufferSize::new(u64::from(stride) * u64::from(height))
+                .expect("validated canvas upload is non-empty");
+            let staging = self.canvas_uploads.allocate(size, wgpu::BufferSize::MIN);
+            {
+                let mut mapped = staging
+                    .get_mapped_range_mut()
+                    .map_err(|error| RenderRuntimeError::ExternalImage(error.to_string()))?;
+                if stride == row {
+                    mapped.copy_from_slice(&pixels);
+                } else {
+                    for (y, src) in pixels.chunks_exact(row as usize).enumerate() {
+                        let start = y * stride as usize;
+                        mapped.slice(start..start + src.len()).copy_from_slice(src);
+                    }
+                }
+            }
+            layout.offset = staging.offset();
+            layout.bytes_per_row = Some(stride);
+            encoder.copy_buffer_to_texture(
+                wgpu::TexelCopyBufferInfo {
+                    buffer: staging.buffer(),
+                    layout,
+                },
+                destination,
+                extent,
+            );
+        } else {
+            self.shared
+                .queue
+                .write_texture(destination, &pixels, layout, extent);
+        }
         slot.has_rendered = true;
         let image_id = slot.image_id;
         self.retained_layers
@@ -25170,11 +25253,9 @@ mod tests {
         scene.finish_submission()
     }
 
-    #[test]
-    fn replacing_cached_pixels_preserves_paint_and_updates_visible_content() {
+    fn test_render_worker(shared: &super::SharedDevice) -> super::RenderWorker {
         use std::sync::Arc;
-        let shared = super::create_shared_device().unwrap();
-        let mut worker = super::RenderWorker::new(
+        super::RenderWorker::new(
             shared.clone(),
             Arc::default(),
             Arc::default(),
@@ -25184,7 +25265,13 @@ mod tests {
             #[cfg(target_os = "macos")]
             Arc::default(),
         )
-        .unwrap();
+        .unwrap()
+    }
+
+    #[test]
+    fn replacing_cached_pixels_preserves_paint_and_updates_visible_content() {
+        let shared = super::create_shared_device().unwrap();
+        let mut worker = test_render_worker(&shared);
         let size = RenderSize {
             width: NonZeroU32::new(16).unwrap(),
             height: NonZeroU32::new(16).unwrap(),
@@ -25637,6 +25724,87 @@ mod tests {
             assert_eq!(actual, pixels);
         }
         runtime.destroy_canvas_2d(canvas);
+    }
+
+    #[test]
+    fn async_canvas_uploads_preserve_rows_and_readback_boundaries() {
+        use super::{CanvasUpload, RENDER_BATCH_LIMIT, RenderCommand};
+        let shared = super::create_shared_device().unwrap();
+        let mut worker = test_render_worker(&shared);
+        for id in [7, 8] {
+            worker
+                .handle_create_canvas_2d(id, 65, 4, PixelFormat::Rgba8, ColorSpace::Srgb)
+                .unwrap();
+        }
+        let pixels = |step, id| {
+            (0..4_u8)
+                .flat_map(|row| [step, id, row, 255].repeat(65))
+                .collect::<Vec<_>>()
+        };
+        let upload = |step: u8| {
+            let id = 7 + step % 2;
+            CanvasUpload {
+                canvas_id: u64::from(id),
+                x: 0,
+                y: 0,
+                width: 65,
+                height: 4,
+                pixels: if step == 2 { vec![0] } else { pixels(step, id) },
+                format: PixelFormat::Rgba8,
+                premultiplied: true,
+            }
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        let limit = u8::try_from(RENDER_BATCH_LIMIT).unwrap();
+        for step in 1..=limit {
+            tx.send(RenderCommand::PutCanvas2DPixels {
+                upload: upload(step),
+                reply: None,
+            })
+            .unwrap();
+        }
+        let (reply, _receive) = std::sync::mpsc::channel();
+        tx.send(RenderCommand::ReadbackCanvas2D {
+            canvas_id: 7,
+            x: 0,
+            y: 0,
+            width: 65,
+            height: 4,
+            format: PixelFormat::Rgba8,
+            unpremultiplied: false,
+            reply,
+        })
+        .unwrap();
+        tx.send(RenderCommand::DestroyCanvas2D { canvas_id: 7 })
+            .unwrap();
+        let Some(RenderCommand::PutCanvas2DPixels {
+            upload: next,
+            reply: None,
+        }) = worker.upload_canvas_batch(upload(0), &rx)
+        else {
+            panic!("batch crossed the command limit")
+        };
+        assert_eq!(next.pixels, pixels(limit, 7));
+        for (id, step) in [(7_u8, limit - 2), (8, limit - 1)] {
+            let data = worker
+                .handle_readback_canvas_2d(u64::from(id), 0, 0, 65, 4, PixelFormat::Rgba8, false)
+                .unwrap();
+            assert_eq!(data, pixels(step, id));
+        }
+        assert!(matches!(
+            worker.upload_canvas_batch(next, &rx),
+            Some(RenderCommand::ReadbackCanvas2D { canvas_id: 7, .. })
+        ));
+        assert_eq!(
+            worker
+                .handle_readback_canvas_2d(7, 0, 0, 65, 4, PixelFormat::Rgba8, false)
+                .unwrap(),
+            pixels(limit, 7)
+        );
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(RenderCommand::DestroyCanvas2D { canvas_id: 7 })
+        ));
     }
 
     #[test]
