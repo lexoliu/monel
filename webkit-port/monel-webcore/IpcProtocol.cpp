@@ -42,6 +42,10 @@ constexpr uint32_t kErrUnsupportedVersion = 1002u;
 constexpr uint32_t kErrInvalidField = 1003u;
 constexpr uint32_t kErrUnknownType = 1004u;
 
+// Let a burst drain to half the IPC queue budget before resuming producers.
+constexpr size_t kMaxQueuedBytes = 64u * 1024u * 1024u;
+constexpr size_t kResumeQueuedBytes = kMaxQueuedBytes / 2u;
+
 std::string_view colorSpaceName(ColorSpace space)
 {
     switch (space) {
@@ -1838,9 +1842,18 @@ void IpcWriter::flush()
     });
 }
 
+void IpcWriter::updateQueuedBytes(size_t removed, size_t added)
+{
+    // The queue mutex protects the transition, including in-place replacements.
+    const size_t previous = m_queuedBytes;
+    m_queuedBytes = previous - removed + added;
+    if (previous >= kResumeQueuedBytes && m_queuedBytes < kResumeQueuedBytes)
+        m_flushCv.notify_all();
+}
+
 bool IpcWriter::enqueuePayload(QueuedPayload&& item)
 {
-    constexpr size_t kMaxQueuedBytes = 64u * 1024u * 1024u;
+    bool wakeWriter;
     const size_t itemBytes = item.payloadBytes.size() + item.rawTail.size;
     {
         std::unique_lock<std::mutex> lock(m_queueMutex);
@@ -1848,7 +1861,7 @@ bool IpcWriter::enqueuePayload(QueuedPayload&& item)
         // cannot grow Process 2 RSS without limit and trigger OS OOM/Jetsam kills.
         if (m_queuedBytes >= kMaxQueuedBytes && std::this_thread::get_id() != m_writerThread.get_id()) {
             m_flushCv.wait(lock, [this]() {
-                return m_stopping || m_broken || m_queuedBytes < kMaxQueuedBytes / 2u;
+                return m_stopping || m_broken || m_queuedBytes < kResumeQueuedBytes;
             });
         }
         if (m_stopping || m_broken)
@@ -1859,18 +1872,19 @@ bool IpcWriter::enqueuePayload(QueuedPayload&& item)
             for (auto& queued : m_queue) {
                 if (queued.replaceImageId == item.replaceImageId) {
                     const size_t prevBytes = queued.payloadBytes.size() + queued.rawTail.size;
-                    m_queuedBytes = m_queuedBytes >= prevBytes ? (m_queuedBytes - prevBytes) : 0;
                     queued = std::move(item);
-                    m_queuedBytes += itemBytes;
-                    m_queueCv.notify_one();
+                    updateQueuedBytes(prevBytes, itemBytes);
                     return true;
                 }
             }
         }
+        // A busy writer checks the queue before sleeping. A nonempty queue
+        // already has a wakeup, even if this commit replaces its last item.
+        wakeWriter = m_queue.empty() && !m_writing;
+        size_t removedBytes = 0;
         if (item.isCommitFrame && item.commitPageId != 0) {
             // Coalesce stale unsent frames for the same page while preserving
             // strict FIFO order for all preceding resource/control messages.
-            size_t removedBytes = 0;
             m_queue.erase(
                 std::remove_if(m_queue.begin(), m_queue.end(), [&](const QueuedPayload& queued) {
                     if (queued.isCommitFrame && queued.commitPageId == item.commitPageId) {
@@ -1880,12 +1894,12 @@ bool IpcWriter::enqueuePayload(QueuedPayload&& item)
                     return false;
                 }),
                 m_queue.end());
-            m_queuedBytes = m_queuedBytes >= removedBytes ? (m_queuedBytes - removedBytes) : 0;
         }
         m_queue.push_back(std::move(item));
-        m_queuedBytes += itemBytes;
+        updateQueuedBytes(removedBytes, itemBytes);
     }
-    m_queueCv.notify_one();
+    if (wakeWriter)
+        m_queueCv.notify_one();
     return true;
 }
 
@@ -1905,10 +1919,8 @@ void IpcWriter::writerThreadMain()
             item = std::move(m_queue.front());
             m_queue.pop_front();
             const size_t poppedBytes = item.payloadBytes.size() + item.rawTail.size;
-            m_queuedBytes = m_queuedBytes >= poppedBytes ? (m_queuedBytes - poppedBytes) : 0;
+            updateQueuedBytes(poppedBytes, 0);
             m_writing = true;
-            if (m_queuedBytes < 32u * 1024u * 1024u)
-                m_flushCv.notify_all();
         }
 
         // Build only the small (~32-byte) envelope header and scatter-write

@@ -1183,6 +1183,7 @@ private:
         uint64_t commitPageId = 0,
         size_t reserveHint = 512);
     bool enqueuePayload(QueuedPayload&& item);
+    void updateQueuedBytes(size_t removed, size_t added);
     void writerThreadMain();
 
     int m_outFd { -1 };
