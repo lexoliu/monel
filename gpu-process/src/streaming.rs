@@ -4139,6 +4139,7 @@ enum VideoDecodeCommand {
     Decode {
         sample: EncodedSample,
         pts: Duration,
+        picture_start: Option<Duration>,
         fallback_color: VideoColorInfo,
     },
     Drain {
@@ -4197,8 +4198,8 @@ fn run_video_decode_loop(
     output_tx: &SyncSender<VideoDecodeOutput>,
     in_flight_worker: &AtomicUsize,
     cancel_worker: &AtomicBool,
-    picture_start: Duration,
 ) {
+    let mut picture_start = Duration::ZERO;
     let mut biplanar_scratch = Vec::new();
     while let Ok(cmd) = cmd_rx.recv() {
         if cancel_worker.load(Ordering::Acquire) {
@@ -4208,8 +4209,14 @@ fn run_video_decode_loop(
             VideoDecodeCommand::Decode {
                 sample,
                 pts,
+                picture_start: target,
                 fallback_color,
             } => {
+                // A retained decoder can move its output window forward.
+                // Already submitted packets keep their original ordering.
+                if let Some(target) = target {
+                    picture_start = target;
+                }
                 let packet = DecodePacket::new(sample.data().as_ref(), pts);
                 (decoder.decode(packet), Some(pts), fallback_color)
             }
@@ -4253,7 +4260,6 @@ impl VideoDecodeWorker {
         codec_config: Vec<u8>,
         width: u32,
         height: u32,
-        picture_start: Duration,
     ) -> Result<Self, StreamingError> {
         // Reserve one slot for Drain after the last bounded decode batch.
         let (cmd_tx, cmd_rx) =
@@ -4290,7 +4296,6 @@ impl VideoDecodeWorker {
                     &output_tx,
                     &in_flight_worker,
                     &cancel_worker,
-                    picture_start,
                 );
             })
             .map_err(|_| {
@@ -4325,6 +4330,7 @@ impl VideoDecodeWorker {
         &self,
         sample: &BufferedSample,
         fallback_color: VideoColorInfo,
+        picture_start: Option<Duration>,
     ) -> Result<bool, StreamingError> {
         let tx = self
             .cmd_tx
@@ -4334,6 +4340,7 @@ impl VideoDecodeWorker {
         if let Err(error) = tx.try_send(VideoDecodeCommand::Decode {
             sample: sample.sample.clone(),
             pts: sample.pts,
+            picture_start,
             fallback_color,
         }) {
             self.in_flight_packets.fetch_sub(1, Ordering::AcqRel);
@@ -4472,6 +4479,23 @@ impl SessionTrackBuffer {
             .get(self.mse.video_cursor)
             .and_then(|sample| sample.video_description.as_ref())
             .or(self.mse.video_description.as_ref())
+    }
+
+    // A progressive track has one immutable sample table after extraction.
+    // An MSE append can replace a group at the same timestamps.
+    fn can_continue_group(&self, cursor: usize, current: Duration, target: Duration) -> bool {
+        if !self.progressive_extracted || current >= target {
+            return false;
+        }
+        let Some(submitted) = self.mse.video_samples.get(self.mse.video_cursor..cursor) else {
+            return false;
+        };
+        let Some((first, rest)) = submitted.split_first() else {
+            return false;
+        };
+        first.is_keyframe
+            && !rest.iter().any(|sample| sample.is_keyframe)
+            && submitted.iter().any(|sample| sample.pts == current)
     }
 
     fn sync_cmaf_tracks(&mut self) {
@@ -4939,8 +4963,8 @@ impl MediaPlayerSession {
         self.pending_seek.is_some()
     }
 
-    /// Seeks cleanly to `seconds`, rewinding track cursors to the nearest
-    /// preceding keyframe and reopening the video decoder.
+    /// Seeks to `seconds`, retaining decoder references for a forward
+    /// seek inside the active progressive group of pictures.
     pub fn seek(&mut self, seconds: f64) {
         if !seconds.is_finite() {
             return;
@@ -4962,6 +4986,16 @@ impl MediaPlayerSession {
             return;
         };
 
+        let current_picture = self
+            .current_frame
+            .as_ref()
+            .filter(|_| {
+                self.pending_seek.is_none()
+                    && self.video_worker.is_some()
+                    && !self.video_drain_submitted
+                    && self.error_message.is_empty()
+            })
+            .map(|frame| frame.pts);
         self.ended = false;
         // Sample intervals are half-open. At the movie end, select the
         // final picture while anchoring the clock at the requested time.
@@ -4985,27 +5019,8 @@ impl MediaPlayerSession {
             return;
         }
 
-        for (&track, buffer) in &mut self.tracks {
-            buffer.mse.seek_to(target);
-            if let Some(seek) = &mut self.pending_seek
-                && self.video_track_key == Some(track)
-            {
-                seek.picture_start = buffer.mse.seek_picture_start(seek.position);
-            }
-        }
-        self.decoded_frames.clear();
-        self.video_drain_submitted = false;
-        // Drop any active background decode worker first so stale pre-seek
-        // frames are cancelled and its thread is joined before reopening.
-        self.video_worker = None;
-        self.video_decoder = None;
-
-        if let Some(key) = self.video_track_key
-            && let Some(buffer) = self.tracks.get(&key)
-            && let Some(track) = buffer.next_video_description().cloned()
-            && let Err(err) = self.activate_video_track(&track, buffer.progressive_color)
-        {
-            self.error_message = err.to_string();
+        if let Err(error) = self.seek_tracks(target, current_picture) {
+            self.error_message = error.to_string();
             return;
         }
 
@@ -5027,6 +5042,45 @@ impl MediaPlayerSession {
             // No video to gate on (audio-only): resume output immediately.
             self.start_audio();
         }
+    }
+
+    fn seek_tracks(
+        &mut self,
+        target: Duration,
+        current: Option<Duration>,
+    ) -> Result<(), StreamingError> {
+        let mut continue_from = None;
+        for (&track, buffer) in &mut self.tracks {
+            let cursor = buffer.mse.video_cursor;
+            buffer.mse.seek_to(target);
+            if let Some(seek) = &mut self.pending_seek
+                && self.video_track_key == Some(track)
+            {
+                seek.picture_start = buffer.mse.seek_picture_start(seek.position);
+                if let (Some(current), Some(start)) = (current, seek.picture_start)
+                    && buffer.can_continue_group(cursor, current, start)
+                {
+                    buffer.mse.video_cursor = cursor;
+                    continue_from = Some(start);
+                }
+            }
+        }
+        if let Some(start) = continue_from {
+            self.decoded_frames.retain(|frame| frame.pts >= start);
+            return Ok(());
+        }
+
+        self.decoded_frames.clear();
+        self.video_drain_submitted = false;
+        self.video_worker = None;
+        self.video_decoder = None;
+        if let Some(key) = self.video_track_key
+            && let Some(buffer) = self.tracks.get(&key)
+            && let Some(track) = buffer.next_video_description().cloned()
+        {
+            self.activate_video_track(&track, buffer.progressive_color)?;
+        }
+        Ok(())
     }
 
     /// Updates output audio volume in `[0.0, 1.0]`.
@@ -5381,17 +5435,11 @@ impl MediaPlayerSession {
         self.video_worker = None;
         self.video_decoder = None;
         if self.clock.mode() == ClockMode::MonotonicWallClock {
-            let picture_start = self
-                .pending_seek
-                .as_ref()
-                .and_then(|seek| seek.picture_start)
-                .unwrap_or_default();
             self.video_worker = Some(VideoDecodeWorker::spawn(
                 codec,
                 codec_config.to_vec(),
                 width,
                 height,
-                picture_start,
             )?);
         } else {
             let cfg = if codec_config.is_empty() {
@@ -5470,12 +5518,16 @@ impl MediaPlayerSession {
             .mse;
         // Pre-roll packets consume the seek budget, not a second, smaller
         // input budget. Advance only after the worker takes the sample.
+        let picture_start = self
+            .pending_seek
+            .as_ref()
+            .and_then(|seek| seek.picture_start);
         let available = target_queue.saturating_sub(self.decoded_frames.len() + worker.in_flight());
         for sample in buffer.video_samples[buffer.video_cursor..]
             .iter()
             .take(max_samples.min(available))
         {
-            if !worker.try_submit(sample, self.video_color)? {
+            if !worker.try_submit(sample, self.video_color, picture_start)? {
                 break;
             }
             buffer.video_cursor += 1;
@@ -6802,6 +6854,84 @@ mod tests {
             worker: None,
         });
         (session, rx)
+    }
+
+    fn progressive_seek_session() -> (MediaPlayerSession, Receiver<VideoDecodeCommand>) {
+        let (mut session, commands) = stalled_video_worker(SESSION_MAX_DECODED_BGRA_FRAMES);
+        let track = session.tracks.get_mut(&1).expect("track");
+        track.mode = TrackIngestMode::Progressive;
+        track.progressive_extracted = true;
+        track.mse.video_samples.clear();
+        // Reference pictures precede their B-frames in decode order.
+        for pts in [0, 99, 33, 66, 198, 132, 165, 231] {
+            track
+                .mse
+                .push_video_sample(pending_video_sample())
+                .expect("sample");
+            let sample = track.mse.video_samples.last_mut().expect("sample");
+            sample.pts = Duration::from_millis(pts);
+            sample.is_keyframe = matches!(pts, 0 | 231);
+        }
+        track.mse.video_cursor = 4;
+        session.set_current_frame(synthetic_bgra_frame(33, 1));
+        session.insert_decoded_frame(synthetic_bgra_frame(66, 2));
+        session.insert_decoded_frame(synthetic_bgra_frame(99, 3));
+        (session, commands)
+    }
+
+    #[test]
+    fn forward_seek_in_a_progressive_group_keeps_unread_packets_in_decode_order() {
+        let (mut session, commands) = progressive_seek_session();
+        let opens = session.video_decoder_open_count;
+        session.seek(0.150);
+        assert_eq!(session.video_decoder_open_count, opens);
+        assert!(session.is_seeking());
+        assert!(session.decoded_frames.is_empty());
+        let submitted: Vec<_> = commands
+            .try_iter()
+            .map(|cmd| match cmd {
+                VideoDecodeCommand::Decode { pts, .. } => pts.as_millis(),
+                VideoDecodeCommand::Drain { .. } => panic!("early drain"),
+            })
+            .collect();
+        assert_eq!(submitted, [198, 132, 165, 231]);
+        session.insert_decoded_frame(synthetic_bgra_frame(198, 6));
+        session.apply_seek_frame();
+        assert!(session.is_seeking());
+        session.insert_decoded_frame(synthetic_bgra_frame(132, 4));
+        session.apply_seek_frame();
+        assert!(!session.is_seeking());
+        assert_eq!(session.current_frame.as_ref().expect("picture").bgra[0], 4);
+        assert_eq!(session.decoded_frames[0].pts, Duration::from_millis(198));
+    }
+
+    #[test]
+    fn forward_seek_presents_an_already_queued_picture_once() {
+        let (mut session, _commands) = progressive_seek_session();
+        let sequence = session.frame_sequence;
+        session.seek(0.080);
+        assert!(!session.is_seeking());
+        assert_eq!(session.frame_sequence, sequence + 1);
+        assert_eq!(session.current_frame.as_ref().expect("picture").bgra[0], 2);
+        assert_eq!(session.decoded_frames[0].pts, Duration::from_millis(99));
+    }
+
+    #[test]
+    fn backward_cross_group_and_superseded_seeks_restart_the_decoder() {
+        for target in [0.0, 0.235, 1.0] {
+            let (mut session, _commands) = progressive_seek_session();
+            let opens = session.video_decoder_open_count;
+            session.seek(target);
+            assert_eq!(session.video_decoder_open_count, opens + 1);
+            assert!(session.decoded_frames.is_empty());
+        }
+        let (mut session, _commands) = progressive_seek_session();
+        session.seek(0.150);
+        assert!(session.is_seeking());
+        let opens = session.video_decoder_open_count;
+        session.seek(0.08);
+        assert_eq!(session.video_decoder_open_count, opens + 1);
+        assert!(session.decoded_frames.is_empty());
     }
 
     #[test]
