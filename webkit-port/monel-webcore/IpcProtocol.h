@@ -935,7 +935,7 @@ public:
         uint32_t height,
         ImagePixelFormat format,
         bool premultiplied,
-        std::span<const uint8_t> pixels);
+        std::vector<uint8_t>&& pixels);
     bool sendCanvas2DReadbackRequest(
         uint64_t pageId,
         uint64_t requestId,

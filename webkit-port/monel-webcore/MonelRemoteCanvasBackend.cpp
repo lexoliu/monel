@@ -646,10 +646,9 @@ public:
             invalidateShadow();
         }
 
-        std::vector<uint8_t> packed;
         for (int rowBase = 0; rowBase < copyH; rowBase += maxRowsPerChunk) {
             const int chunkH = std::min(maxRowsPerChunk, copyH - rowBase);
-            packed.resize(chunkRowBytes * static_cast<size_t>(chunkH));
+            std::vector<uint8_t> packed(chunkRowBytes * static_cast<size_t>(chunkH));
             for (int y = 0; y < chunkH; ++y) {
                 const size_t srcRowOffset = static_cast<size_t>(srcY0 + rowBase + y) * srcRowBytes;
                 uint8_t* dstRow = packed.data() + static_cast<size_t>(y) * chunkRowBytes;
@@ -732,7 +731,7 @@ public:
                 static_cast<uint32_t>(chunkH),
                 wireFormat,
                 storePremul,
-                packed);
+                std::move(packed));
         }
 
         if (updateShadow) {

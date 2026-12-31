@@ -916,6 +916,21 @@ def main():
         assert first == moved, images
         assert len({first[0], spaced[0], colored[0], shadowed[0]}) == 4, images
 
+    fixture = Path(__file__).parent / "fixtures" / "canvas-uploads.html"
+    start = len(client.events)
+    client.send({"type": "LoadHtml", "page_id": 1, "html": fixture.read_text(encoding="ascii"),
+                 "base_url": "https://example.test/"})
+    result = client.wait_for(lambda m: m["type"] == "TitleChanged" and m["title"].startswith("uploads "))
+    writes = [m for m in client.events[start:] if m["type"] == "Canvas2DPutPixels" and m["page_id"] == 1]
+    assert len(writes) == 2, [(m["x"], m["y"], m["width"], m["height"]) for m in writes]
+    assert writes[0]["canvas_id"] == writes[1]["canvas_id"]
+    assert [(m["x"], m["y"], m["width"], m["height"]) for m in writes] == [(0, 0, 3, 2), (1, 1, 2, 1)]
+    assert all(m["premultiplied"] for m in writes), [m["format"] for m in writes]
+    assert bytes(writes[0]["pixels"]) == bytes([255, 0, 0, 255] * 6)
+    assert bytes(writes[1]["pixels"]) == bytes([0, 128, 0, 128, 0, 0, 255, 255])
+    assert result["title"] == "uploads 255,0,0,255,0,255,0,128,0,0,255,255", result
+    print("[PASS] Canvas pixel uploads preserve source bytes, clipping and alpha")
+
     # 11. ClosePage + Shutdown
     # Stop the pacer before ClosePage so no tick races the page teardown.
     vsync_stop.set()
