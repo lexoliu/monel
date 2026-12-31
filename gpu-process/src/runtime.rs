@@ -23629,6 +23629,80 @@ mod tests {
     }
 
     #[test]
+    fn circular_sweeps_preserve_coverage_across_rotations_and_wraparound() {
+        use std::f64::consts::{PI, TAU};
+
+        let runtime = RenderRuntime::new().expect("real Monel render runtime");
+        let dimension = NonZeroU32::new(64).unwrap();
+        let size = RenderSize {
+            width: dimension,
+            height: dimension,
+        };
+        let target = PageTexture::new(runtime.device(), size, Some("sweep coverage"));
+        let center = Point::new(31.25, 32.125);
+        let radius = 24.0;
+        let width = 3.5;
+        let ink = Rgba8 {
+            red: 255,
+            green: 0,
+            blue: 0,
+            alpha: 128,
+        };
+        for (start, sweep) in [
+            (TAU - 0.05, 0.09),
+            (0.2, -0.8),
+            (1.1, PI),
+            (-1.0, -1.6 * PI),
+            (2.3, TAU),
+        ] {
+            for filled in [false, true] {
+                let mut scene = CherenkovScene::new(PageExtent::new(64.0, 64.0).unwrap());
+                scene.clear_rect(Rect::new(0.0, 0.0, 64.0, 64.0));
+                if filled {
+                    scene.set_fill_color(ink);
+                    assert!(scene.try_fill_circular_pie(center, radius, start, sweep));
+                } else {
+                    scene.set_stroke_color(ink);
+                    scene.set_stroke_width(width);
+                    assert!(scene.try_stroke_circular_arc(center, radius, start, sweep));
+                }
+                runtime
+                    .render(
+                        &scene.finish_submission(),
+                        &target,
+                        PixelFormat::Rgba8,
+                        false,
+                    )
+                    .unwrap();
+                let pixels = readback_rgba8(runtime.device(), runtime.queue(), &target);
+                for (index, pixel) in pixels.as_chunks::<4>().0.iter().enumerate() {
+                    let x = f64::from(u32::try_from(index % 64).unwrap()) + 0.5 - center.x;
+                    let y = f64::from(u32::try_from(index / 64).unwrap()) + 0.5 - center.y;
+                    let distance = x.hypot(y);
+                    let mut sdf = if filled {
+                        distance - radius
+                    } else {
+                        (distance - radius).abs() - width * 0.5
+                    };
+                    if sweep.abs() < TAU {
+                        // Evaluate the directed angle independently of the GPU quad.
+                        let angle =
+                            ((y.atan2(x) - start - sweep * 0.5 + PI).rem_euclid(TAU) - PI).abs();
+                        let edge = (angle - sweep.abs() * 0.5).clamp(-PI * 0.5, PI * 0.5);
+                        sdf = sdf.max(distance * edge.sin());
+                    }
+                    let alpha = (0.5 - sdf).clamp(0.0, 1.0) * f64::from(ink.alpha);
+                    // Allow one quantization step for GPU arithmetic and UNORM conversion.
+                    assert!(
+                        (f64::from(pixel[3]) - alpha).abs() <= 1.0,
+                        "pixel {index}: {pixel:?} expected alpha {alpha}, start {start}, sweep {sweep}, filled {filled}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn analytic_primitive_blitter_renders_arcs_pies_and_lines() {
         let runtime = RenderRuntime::new().expect("real Monel render runtime");
         let size = RenderSize {

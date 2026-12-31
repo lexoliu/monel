@@ -1,5 +1,5 @@
 repository=https://github.com/water-rs/waterui.git
 source=git
-commit=811ee23ba550aa4cc95828c162c5f8e1b4cbf4b5
+commit=3306859c7824490e78a8553237e63c84a00da831
 cherenkov=0.1.0
 filtrate=0.3.0
