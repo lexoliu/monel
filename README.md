@@ -38,11 +38,9 @@ cargo run -- https://example.com --size 1280x800 --out-dir /tmp/monel-frames \
 Exact dependency versions are recorded in `pins/` and pinned directly in
 `Cargo.toml` and `Cargo.lock`:
 
-WaterKit crates are consumed as pinned crates.io releases matching
-`pins/WaterKit.lock`. Monel does not contain a WaterKit wrapper crate.
-
-Cherenkov and Filtrate (published from WaterUI) are consumed as pinned
-crates.io releases matching `pins/WaterUI.lock`.
+WaterKit crates share the Git commit in `pins/WaterKit.lock`. Monel uses
+them directly. WaterUI, Cherenkov and Filtrate share the Git commit in
+`pins/WaterUI.lock`.
 
 H.264 and H.265 decoding is hardware-only. This is a deliberate licensing
 boundary. The WaterKit desktop software codec feature is used for AV1 only.

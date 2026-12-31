@@ -204,9 +204,22 @@ lto = "thin"
 strip = "none"
 
 [patch.crates-io]
+# WaterUI also links camera and deeplink in the managed app backend.
 waterkit-audio = { git = "https://github.com/water-rs/waterkit", branch = "main" }
-waterkit-build = { git = "https://github.com/water-rs/waterkit", branch = "main" }
-waterkit-core = { git = "https://github.com/water-rs/waterkit", branch = "main" }
+waterkit-camera = { git = "https://github.com/water-rs/waterkit", branch = "main" }
+waterkit-clipboard = { git = "https://github.com/water-rs/waterkit", branch = "main" }
+waterkit-codec = { git = "https://github.com/water-rs/waterkit", branch = "main" }
+waterkit-deeplink = { git = "https://github.com/water-rs/waterkit", branch = "main" }
+waterkit-dialog = { git = "https://github.com/water-rs/waterkit", branch = "main" }
+waterkit-fs = { git = "https://github.com/water-rs/waterkit", branch = "main" }
+waterkit-location = { git = "https://github.com/water-rs/waterkit", branch = "main" }
+waterkit-notification = { git = "https://github.com/water-rs/waterkit", branch = "main" }
+waterkit-passkey = { git = "https://github.com/water-rs/waterkit", branch = "main" }
+waterkit-permission = { git = "https://github.com/water-rs/waterkit", branch = "main" }
+waterkit-regional = { git = "https://github.com/water-rs/waterkit", branch = "main" }
+waterkit-share = { git = "https://github.com/water-rs/waterkit", branch = "main" }
+waterkit-system = { git = "https://github.com/water-rs/waterkit", branch = "main" }
+waterkit-video = { git = "https://github.com/water-rs/waterkit", branch = "main" }
 hyper-util = { path = "third_party/hyper-util" }
 cherenkov = { git = "https://github.com/water-rs/waterui", branch = "main" }
 cherenkov-cpu = { git = "https://github.com/water-rs/waterui", branch = "main" }
