@@ -445,6 +445,39 @@ def is_commit_frame(msg):
     return msg["type"] in ("CommitFrame", "CommitFramePacked", "CommitLayerTree")
 
 
+def check_canvas_readbacks(client, page_id):
+    fixture = Path(__file__).parent / "fixtures" / "canvas-readback.html"
+    client.send({"type": "LoadHtml", "page_id": page_id, "html": fixture.read_text(encoding="ascii"), "base_url": "https://example.test/"})
+    start = len(client.events)
+    reads = []
+    while True:
+        event = client.wait_for(lambda m: m.get("page_id") == page_id and (
+            m["type"] == "Canvas2DReadbackRequest" or
+            (m["type"] == "TitleChanged" and m["title"].startswith("readbacks "))))
+        if event["type"] == "TitleChanged":
+            break
+        reads.append(event["canvas_id"])
+        # Fail the first read. Each subsequent reply has a distinct red
+        # channel so the page can report which successful result it received.
+        ok = len(reads) != 1
+        width, height = (event["width"], event["height"]) if ok else (0, 0)
+        client.send({
+            "type": "Canvas2DReadbackReply", "page_id": page_id, "request_id": event["request_id"],
+            "ok": ok, "width": width, "height": height,
+            "pixels": bytes([len(reads), 0, 0, 255]) * (width * height),
+            "error": "" if ok else "readback failed",
+        })
+    commits = [m for m in client.events[start:] if m["type"] == "Canvas2DCommitOps" and m["page_id"] == page_id]
+    assert len(commits) == 12, len(commits)
+    # The same image ID and draw commands refer to different source pixels.
+    images = []
+    for commit in commits[-4:]:
+        decode_packed_op_types(commit["packed_ops"], images=images)
+    assert len(images) == 2 and images[0] == images[1], images
+    assert event["title"] == "readbacks 0,2,3,4,5,6,3,3,7,8", (event, reads)
+    assert len(reads) == 8 and reads[0] == reads[1] and reads[2] == reads[3], reads
+
+
 def main():
     binary = sys.argv[1] if len(sys.argv) > 1 else "/home/ubuntu/repos/monel/build-webkit-linux/bin/MonelWebCore"
     client = DaemonClient(binary)
@@ -915,6 +948,11 @@ def main():
         first, moved, spaced, colored, shadowed = images[:5]
         assert first == moved, images
         assert len({first[0], spaced[0], colored[0], shadowed[0]}) == 4, images
+
+    # A second document in the same page cannot reuse the first one's draws.
+    check_canvas_readbacks(client, 1)
+    check_canvas_readbacks(client, 1)
+    print("[PASS] Canvas readback reuse, mutation, failure and navigation")
 
     # 11. ClosePage + Shutdown
     # Stop the pacer before ClosePage so no tick races the page teardown.
