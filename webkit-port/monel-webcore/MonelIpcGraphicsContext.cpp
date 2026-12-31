@@ -303,11 +303,15 @@ std::optional<CircularArc> circularArc(const WebCore::PathArc& arc)
     const bool clockwise = arc.direction == WebCore::RotationDirection::Clockwise;
     const double direction = clockwise ? 1 : -1;
     double sweep = direction * (static_cast<double>(arc.endAngle) - arc.startAngle);
-    // CanvasPath normalizes full turns in float precision. Leave ambiguous
-    // multi-turn inputs to the platform path rather than rounding a short arc.
+    // CanvasPath clamps full turns in the drawing direction in float precision.
     if (arc.endAngle == arc.startAngle + static_cast<float>(direction * turn))
         sweep = turn;
-    else if (sweep < 0 && sweep > -turn)
+    else if (sweep <= -turn) {
+        // Opposite-direction endpoints can be many turns apart. Reduce each
+        // angle first so a large end angle cannot swallow the start angle.
+        sweep = direction * (std::remainder(arc.endAngle, turn) - std::remainder(arc.startAngle, turn));
+    }
+    if (sweep < 0)
         sweep += turn;
     if (!(sweep > 0 && sweep <= turn))
         return std::nullopt;
