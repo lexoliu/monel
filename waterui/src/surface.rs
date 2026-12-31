@@ -195,12 +195,30 @@ enum Canvas2DCommand {
     },
 }
 
-/// Only writes since the last readback or lifetime boundary can be
-/// overwritten. A pixel upload also stops at the most recent draw.
+/// Unobserved writes to one canvas. A pixel upload can only replace
+/// earlier uploads after the most recent draw.
 #[derive(Default)]
 struct CanvasWrites {
     draws: Vec<usize>,
     pixels: Vec<usize>,
+}
+
+impl CanvasWrites {
+    fn protect_samples(&mut self, last_draw: Option<usize>) {
+        // A draw can sample any other canvas. If our latest write predates
+        // it, keep those commands in the FIFO but forget their index. Doing
+        // this lazily avoids visiting every canvas when a draw arrives.
+        if self.pixels.last().or(self.draws.last()) < last_draw.as_ref() {
+            self.draws.clear();
+            self.pixels.clear();
+        }
+    }
+
+    fn discard(&mut self, commands: &mut BTreeMap<usize, Canvas2DCommand>) {
+        for key in self.draws.drain(..).chain(self.pixels.drain(..)) {
+            commands.remove(&key);
+        }
+    }
 }
 
 /// Sequence keys preserve global FIFO order even when a later write
@@ -209,14 +227,14 @@ struct CanvasWrites {
 struct CanvasQueue {
     commands: BTreeMap<usize, Canvas2DCommand>,
     writes: HashMap<u64, CanvasWrites>,
+    last_draw: Option<usize>,
 }
 
 impl CanvasQueue {
     fn discard_writes(&mut self, canvas_id: u64) {
-        if let Some(writes) = self.writes.remove(&canvas_id) {
-            for key in writes.draws.into_iter().chain(writes.pixels) {
-                self.commands.remove(&key);
-            }
+        if let Some(mut writes) = self.writes.remove(&canvas_id) {
+            writes.protect_samples(self.last_draw);
+            writes.discard(&mut self.commands);
         }
     }
 
@@ -234,12 +252,14 @@ impl CanvasQueue {
             Canvas2DCommand::CommitOps {
                 canvas_id, reset, ..
             } => {
-                if *reset {
-                    self.discard_writes(*canvas_id);
-                }
                 let writes = self.writes.entry(*canvas_id).or_default();
+                writes.protect_samples(self.last_draw);
+                if *reset {
+                    writes.discard(&mut self.commands);
+                }
                 writes.draws.append(&mut writes.pixels);
                 writes.draws.push(key);
+                self.last_draw = Some(key);
             }
             Canvas2DCommand::PutPixels {
                 canvas_id,
@@ -250,6 +270,7 @@ impl CanvasQueue {
                 ..
             } => {
                 let writes = self.writes.entry(*canvas_id).or_default();
+                writes.protect_samples(self.last_draw);
                 writes.pixels.retain(|&prior| {
                     if let Canvas2DCommand::PutPixels {
                         x: old_x,
@@ -279,6 +300,7 @@ impl CanvasQueue {
 
     fn drain(&mut self) -> impl Iterator<Item = Canvas2DCommand> + use<> {
         self.writes.clear();
+        self.last_draw = None;
         std::mem::take(&mut self.commands).into_values()
     }
 }
@@ -756,10 +778,8 @@ impl SceneReplaySink {
     /// Enqueues an incremental (`reset == false`) or full-clear (`reset == true`)
     /// Cherenkov draw submission onto a persistent Remote 2D Canvas.
     ///
-    /// When `reset == true`, earlier queued `CommitOps` and `PutPixels` for the
-    /// same `canvas_id` after its most recent `Create`/`Readback`/`Destroy`
-    /// barrier are coalesced away while preserving all other canvases and
-    /// barriers in exact FIFO order.
+    /// A reset replaces writes to this canvas since its last readback,
+    /// lifetime boundary or potential use as the source of another draw.
     pub fn commit_canvas_2d_ops(&self, canvas_id: u64, submission: SceneSubmission, reset: bool) {
         let redraw = {
             let Ok(mut inner) = self.inner.lock() else {
@@ -861,7 +881,7 @@ impl SceneReplaySink {
     }
 
     /// Enqueues destruction after any retained pictures that can still sample
-    /// the canvas. Without a retained tree only readbacks need the last writes.
+    /// the canvas. Readbacks and earlier draws can also observe the last writes.
     pub fn destroy_canvas_2d(&self, canvas_id: u64) {
         let redraw = {
             let Ok(mut inner) = self.inner.lock() else {
@@ -2861,6 +2881,66 @@ mod tests {
             "shifted layer must paint green at (40,32), got {:?}",
             &px2[at2..at2 + 4]
         );
+    }
+
+    #[test]
+    fn a_canvas_draw_samples_the_source_before_replacement_or_destruction() {
+        use monel_gpu_process::runtime::RenderRuntimeError;
+
+        let sink = SceneReplaySink::new();
+        let source = 1;
+        let target = 2;
+        // Remote Canvas2D images use the high nibble of the IPC image ID.
+        let source_image = 0x2000_0000_0000_0000 | source;
+        for id in [source, target] {
+            sink.create_canvas_2d(id, 4, 4, PixelFormat::Rgba8, ColorSpace::Srgb);
+        }
+        let upload = |color: [u8; 4]| {
+            sink.put_canvas_2d_pixels(
+                source,
+                0,
+                0,
+                4,
+                4,
+                color.repeat(16),
+                PixelFormat::Rgba8,
+                true,
+            );
+        };
+        let sample = || {
+            sink.commit_canvas_2d_ops(target, make_cached_image_scene(source_image, 4, 4), true);
+            sink.request_canvas_2d_readback(target, 1, 1, 1, 1, PixelFormat::Rgba8, false)
+        };
+        let red = [255, 0, 0, 255];
+        let blue = [0, 0, 255, 255];
+        upload(red);
+        let before_upload = sample();
+        upload(blue);
+        let before_reset = sample();
+        sink.commit_canvas_2d_ops(
+            source,
+            make_cached_image_scene(0x2000_0000_0000_0000 | target, 4, 4),
+            true,
+        );
+        let before_destroy = sample();
+        sink.destroy_canvas_2d(source);
+
+        let mut work = sink.take_pending_updates(0, (4, 4));
+        assert_eq!(work.canvas_2d.len(), 12);
+        let runtime = match RenderRuntime::new() {
+            Ok(runtime) => runtime,
+            Err(RenderRuntimeError::Adapter(wgpu::RequestAdapterError::NotFound { .. })) => return,
+            Err(error) => panic!("create GPU runtime: {error}"),
+        };
+        MonelGpuSurface::process_resources(&runtime, &mut work);
+        for (reply, color) in [
+            (before_upload, red),
+            (before_reset, blue),
+            (before_destroy, blue),
+        ] {
+            let pixel = reply.try_recv().expect("canvas reply").expect("readback");
+            assert_eq!(pixel, color);
+        }
     }
 
     #[test]
