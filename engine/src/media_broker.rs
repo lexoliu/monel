@@ -347,12 +347,17 @@ impl TrackedPlayer {
     }
 
     fn should_report_time(&self, time_ms: i64, previous_frame: u64) -> bool {
-        // WebCore reads currentTime from the last state message. A newly
-        // uploaded picture advances that clock even when the image ID is stable.
-        let advanced_picture =
-            self.pending_seek.is_none() && self.last_uploaded_frame_seq != previous_frame;
+        // WebCore reads currentTime from the last snapshot. The clock can
+        // start while the first picture is still on screen. Report that
+        // transition once, then follow the cadence of uploaded pictures.
+        let started = self.last_reported_video_image_id != 0
+            && !self.last_reported_paused
+            && self.last_reported_time_ms == 0
+            && time_ms > 0;
+        let video_progress = self.pending_seek.is_none()
+            && (started || self.last_uploaded_frame_seq != previous_frame);
         time_ms != self.last_reported_time_ms
-            && (advanced_picture
+            && (video_progress
                 || self.last_update_sent_at.elapsed()
                     >= Duration::from_millis(TIME_UPDATE_THROTTLE_MS))
     }
@@ -785,6 +790,22 @@ mod tests {
         player.last_update_sent_at = Instant::now();
         assert!(player.should_report_time(33, 1));
         assert!(!player.should_report_time(33, 2));
+        player.last_reported_video_image_id = video_image_id_for_player(1);
+        assert!(!player.should_report_time(8, 2), "still paused");
+        player.last_reported_paused = false;
+        assert!(!player.should_report_time(0, 2));
+        assert!(
+            player.should_report_time(8, 2),
+            "the first picture is still on screen"
+        );
+        player.pending_seek = NonZeroU64::new(8);
+        assert!(!player.should_report_time(8, 2));
+        player.pending_seek = None;
+        player.last_reported_time_ms = 8;
+        assert!(
+            !player.should_report_time(16, 2),
+            "steady time-only ticks stay throttled"
+        );
         player.last_reported_time_ms = 33;
         assert!(!player.should_report_time(33, 1));
         assert!(player.should_report_time(66, 1));
