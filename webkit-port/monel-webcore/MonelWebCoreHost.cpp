@@ -1009,6 +1009,8 @@ public:
     void dispatchDidCommitLoad(std::optional<WebCore::HasInsecureContent>, std::optional<WebCore::UsedLegacyTLS>, std::optional<WebCore::WasPrivateRelayed>) final
     {
         m_owner.schedulePaint();
+        if (m_frame->isMainFrame())
+            MonelRemoteCanvasRegistry::clearReadbacks(m_owner.pageId());
         if (!m_frame->isMainFrame() || m_owner.isPopup())
             return;
         WebCore::MemoryCache::singleton().pruneDeadResourcesToSize(0);
