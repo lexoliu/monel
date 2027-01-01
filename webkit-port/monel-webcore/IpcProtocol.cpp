@@ -24,12 +24,11 @@
  */
 
 #include "IpcProtocol.h"
+#include "PackedDraw.h"
 
 #include <algorithm>
-#include <bit>
 #include <cctype>
 #include <cmath>
-#include <cstring>
 #include <limits>
 #include <variant>
 
@@ -1438,226 +1437,6 @@ EnvelopeDecodeResult decodeHostEnvelope(std::span<const uint8_t> frameBytes)
     return fail(kErrUnknownType, "unknown HostToEngine message type: " + std::string(type));
 }
 
-namespace {
-
-static_assert(std::endian::native == std::endian::little, "Monel packed DrawOp encoder assumes little-endian host");
-
-void appendLE32(std::vector<uint8_t>& out, uint32_t v)
-{
-    const size_t pos = out.size();
-    out.resize(pos + 4);
-    std::memcpy(out.data() + pos, &v, 4);
-}
-
-void appendLE64(std::vector<uint8_t>& out, uint64_t v)
-{
-    const size_t pos = out.size();
-    out.resize(pos + 8);
-    std::memcpy(out.data() + pos, &v, 8);
-}
-
-void appendF32(std::vector<uint8_t>& out, float v)
-{
-    uint32_t bits = 0;
-    std::memcpy(&bits, &v, 4);
-    appendLE32(out, bits);
-}
-
-void appendF64(std::vector<uint8_t>& out, double v)
-{
-    uint64_t bits = 0;
-    std::memcpy(&bits, &v, 8);
-    appendLE64(out, bits);
-}
-
-uint8_t encodePackedColorSpace(ColorSpace space)
-{
-    switch (space) {
-    case ColorSpace::Srgb: return 0;
-    case ColorSpace::LinearSrgb: return 1;
-    case ColorSpace::DisplayP3: return 2;
-    case ColorSpace::LinearDisplayP3: return 3;
-    case ColorSpace::Rec2020: return 4;
-    case ColorSpace::ExtendedSrgb: return 5;
-    case ColorSpace::ExtendedLinearSrgb: return 6;
-    }
-    return 0;
-}
-
-uint8_t encodePackedCompositeOperator(CompositeOperator op)
-{
-    switch (op) {
-    case CompositeOperator::Clear: return 0;
-    case CompositeOperator::Copy: return 1;
-    case CompositeOperator::SourceOver: return 2;
-    case CompositeOperator::SourceIn: return 3;
-    case CompositeOperator::SourceOut: return 4;
-    case CompositeOperator::SourceAtop: return 5;
-    case CompositeOperator::DestinationOver: return 6;
-    case CompositeOperator::DestinationIn: return 7;
-    case CompositeOperator::DestinationOut: return 8;
-    case CompositeOperator::DestinationAtop: return 9;
-    case CompositeOperator::Xor: return 10;
-    case CompositeOperator::PlusDarker: return 11;
-    case CompositeOperator::PlusLighter: return 12;
-    case CompositeOperator::Difference: return 13;
-    }
-    return 2;
-}
-
-uint8_t encodePackedBlendMode(BlendMode mode)
-{
-    switch (mode) {
-    case BlendMode::Normal: return 0;
-    case BlendMode::Multiply: return 1;
-    case BlendMode::Screen: return 2;
-    case BlendMode::Darken: return 3;
-    case BlendMode::Lighten: return 4;
-    case BlendMode::Overlay: return 5;
-    case BlendMode::ColorDodge: return 6;
-    case BlendMode::ColorBurn: return 7;
-    case BlendMode::HardLight: return 8;
-    case BlendMode::SoftLight: return 9;
-    case BlendMode::Difference: return 10;
-    case BlendMode::Exclusion: return 11;
-    case BlendMode::Hue: return 12;
-    case BlendMode::Saturation: return 13;
-    case BlendMode::Color: return 14;
-    case BlendMode::Luminosity: return 15;
-    case BlendMode::PlusDarker: return 16;
-    case BlendMode::PlusLighter: return 17;
-    }
-    return 0;
-}
-
-uint8_t encodePackedFillRule(FillRule rule)
-{
-    return rule == FillRule::EvenOdd ? 1 : 0;
-}
-
-uint8_t encodePackedStrokeCap(StrokeCap cap)
-{
-    switch (cap) {
-    case StrokeCap::Butt: return 0;
-    case StrokeCap::Round: return 1;
-    case StrokeCap::Square: return 2;
-    }
-    return 0;
-}
-
-uint8_t encodePackedStrokeJoin(StrokeJoin join)
-{
-    switch (join) {
-    case StrokeJoin::Miter: return 0;
-    case StrokeJoin::Round: return 1;
-    case StrokeJoin::Bevel: return 2;
-    }
-    return 0;
-}
-
-uint8_t encodePackedImageSampling(ImageSampling sampling)
-{
-    switch (sampling) {
-    case ImageSampling::Nearest: return 0;
-    case ImageSampling::Linear: return 1;
-    case ImageSampling::Cubic: return 2;
-    }
-    return 1;
-}
-
-uint8_t encodePackedVideoPlaneFormat(VideoPlaneFormat format)
-{
-    switch (format) {
-    case VideoPlaneFormat::Nv12: return 0;
-    case VideoPlaneFormat::I420: return 1;
-    case VideoPlaneFormat::P010: return 2;
-    case VideoPlaneFormat::Rgba8: return 3;
-    case VideoPlaneFormat::Bgra8: return 4;
-    }
-    return 3;
-}
-
-uint8_t encodePackedGradientSpread(GradientSpread spread)
-{
-    switch (spread) {
-    case GradientSpread::Pad: return 0;
-    case GradientSpread::Reflect: return 1;
-    case GradientSpread::Repeat: return 2;
-    }
-    return 0;
-}
-
-void appendPackedRect(std::vector<uint8_t>& out, const RectF64& r)
-{
-    appendF64(out, r.x);
-    appendF64(out, r.y);
-    appendF64(out, r.width);
-    appendF64(out, r.height);
-}
-
-void appendPackedRadii(std::vector<uint8_t>& out, const CornerRadii& r)
-{
-    appendF64(out, r.topLeft);
-    appendF64(out, r.topRight);
-    appendF64(out, r.bottomRight);
-    appendF64(out, r.bottomLeft);
-}
-
-void appendPackedColor(std::vector<uint8_t>& out, const ColorF32& c)
-{
-    appendF32(out, c.r);
-    appendF32(out, c.g);
-    appendF32(out, c.b);
-    appendF32(out, c.a);
-    out.push_back(encodePackedColorSpace(c.space));
-}
-
-void appendPackedPathElements(std::vector<uint8_t>& out, const std::vector<PathElement>& elements)
-{
-    appendLE32(out, static_cast<uint32_t>(elements.size()));
-    for (const auto& el : elements) {
-        std::visit([&](const auto& e) {
-            using E = std::decay_t<decltype(e)>;
-            if constexpr (std::is_same_v<E, PathMoveTo>) {
-                out.push_back(0);
-                appendF64(out, e.x);
-                appendF64(out, e.y);
-            } else if constexpr (std::is_same_v<E, PathLineTo>) {
-                out.push_back(1);
-                appendF64(out, e.x);
-                appendF64(out, e.y);
-            } else if constexpr (std::is_same_v<E, PathQuadTo>) {
-                out.push_back(2);
-                appendF64(out, e.cx);
-                appendF64(out, e.cy);
-                appendF64(out, e.x);
-                appendF64(out, e.y);
-            } else if constexpr (std::is_same_v<E, PathCubicTo>) {
-                out.push_back(3);
-                appendF64(out, e.c1x);
-                appendF64(out, e.c1y);
-                appendF64(out, e.c2x);
-                appendF64(out, e.c2y);
-                appendF64(out, e.x);
-                appendF64(out, e.y);
-            } else if constexpr (std::is_same_v<E, PathClose>) {
-                out.push_back(4);
-            }
-        }, el);
-    }
-}
-
-void appendPackedGradientStops(std::vector<uint8_t>& out, const std::vector<GradientStop>& stops)
-{
-    appendLE32(out, static_cast<uint32_t>(stops.size()));
-    for (const auto& s : stops) {
-        appendF32(out, s.offset);
-        appendPackedColor(out, s.color);
-    }
-}
-
-} // namespace
-
 std::vector<uint8_t> encodePackedDrawOps(const std::vector<DrawOp>& ops)
 {
     std::vector<uint8_t> out;
@@ -1673,12 +1452,7 @@ std::vector<uint8_t> encodePackedDrawOps(const std::vector<DrawOp>& ops)
                 out.push_back(1);
             } else if constexpr (std::is_same_v<T, OpConcatTransform>) {
                 out.push_back(2);
-                appendF64(out, cmd.transform.a);
-                appendF64(out, cmd.transform.b);
-                appendF64(out, cmd.transform.c);
-                appendF64(out, cmd.transform.d);
-                appendF64(out, cmd.transform.e);
-                appendF64(out, cmd.transform.f);
+                appendPackedTransform(out, cmd.transform);
             } else if constexpr (std::is_same_v<T, OpClipRect>) {
                 out.push_back(3);
                 appendPackedRect(out, cmd.rect);
@@ -1715,9 +1489,7 @@ std::vector<uint8_t> encodePackedDrawOps(const std::vector<DrawOp>& ops)
                 out.push_back(encodePackedBlendMode(cmd.blendMode));
             } else if constexpr (std::is_same_v<T, OpSetDropShadow>) {
                 out.push_back(11);
-                appendF64(out, cmd.offsetX);
-                appendF64(out, cmd.offsetY);
-                appendF64(out, cmd.blurRadius);
+                appendPackedFields(out, std::array { cmd.offsetX, cmd.offsetY, cmd.blurRadius });
                 appendPackedColor(out, cmd.color);
                 appendF32(out, cmd.opacity);
             } else if constexpr (std::is_same_v<T, OpClearDropShadow>) {
@@ -1752,20 +1524,13 @@ std::vector<uint8_t> encodePackedDrawOps(const std::vector<DrawOp>& ops)
             } else if constexpr (std::is_same_v<T, OpDrawGlyphs>) {
                 out.push_back(19);
                 appendLE64(out, cmd.fontId);
-                appendF32(out, cmd.fontSize);
-                appendF32(out, cmd.syntheticObliqueSkew);
-                appendF32(out, cmd.syntheticBoldPx);
+                appendPackedFields(out, std::array { cmd.fontSize, cmd.syntheticObliqueSkew, cmd.syntheticBoldPx });
                 appendLE32(out, static_cast<uint32_t>(cmd.glyphs.size()));
-                for (const auto& g : cmd.glyphs) {
-                    appendLE32(out, g.glyphId);
-                    appendF32(out, g.x);
-                    appendF32(out, g.y);
-                }
+                for (const auto& g : cmd.glyphs)
+                    appendPackedGlyph(out, g.glyphId, g.x, g.y);
                 appendLE32(out, static_cast<uint32_t>(cmd.variations.size()));
-                for (const auto& v : cmd.variations) {
-                    appendLE32(out, v.tag);
-                    appendF32(out, v.value);
-                }
+                for (const auto& v : cmd.variations)
+                    appendPackedVariation(out, v);
             } else if constexpr (std::is_same_v<T, OpDrawImage>) {
                 out.push_back(20);
                 appendLE64(out, cmd.imageId);
@@ -1785,22 +1550,16 @@ std::vector<uint8_t> encodePackedDrawOps(const std::vector<DrawOp>& ops)
             } else if constexpr (std::is_same_v<T, OpFillLinearGradient>) {
                 out.push_back(22);
                 appendPackedRect(out, cmd.rect);
-                appendF64(out, cmd.startX);
-                appendF64(out, cmd.startY);
-                appendF64(out, cmd.endX);
-                appendF64(out, cmd.endY);
+                appendPackedFields(out, std::array { cmd.startX, cmd.startY, cmd.endX, cmd.endY });
                 out.push_back(encodePackedGradientSpread(cmd.spread));
                 appendPackedGradientStops(out, cmd.stops);
             } else if constexpr (std::is_same_v<T, OpFillRadialGradient>) {
                 out.push_back(23);
                 appendPackedRect(out, cmd.rect);
-                appendF64(out, cmd.startX);
-                appendF64(out, cmd.startY);
+                appendPackedFields(out, std::array { cmd.startX, cmd.startY });
                 appendF32(out, cmd.startRadius);
-                appendF64(out, cmd.endX);
-                appendF64(out, cmd.endY);
-                appendF32(out, cmd.endRadius);
-                appendF32(out, cmd.aspectRatio);
+                appendPackedFields(out, std::array { cmd.endX, cmd.endY });
+                appendPackedFields(out, std::array { cmd.endRadius, cmd.aspectRatio });
                 out.push_back(encodePackedGradientSpread(cmd.spread));
                 appendPackedGradientStops(out, cmd.stops);
             }
