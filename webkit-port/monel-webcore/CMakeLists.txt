@@ -24,6 +24,7 @@ endif ()
 
 set(MonelWebCore_PRIVATE_INCLUDE_DIRECTORIES
     "${CMAKE_CURRENT_SOURCE_DIR}"
+    "${THIRDPARTY_DIR}/ANGLE/src/common/third_party/xxhash/src"
     "${WEBCORE_DIR}"
     "${WEBCORE_DIR}/bindings/js"
     "${WEBCORE_DIR}/dom"

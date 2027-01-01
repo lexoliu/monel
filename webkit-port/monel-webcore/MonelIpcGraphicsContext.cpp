@@ -45,6 +45,11 @@
 #include <numbers>
 #include <wtf/TZoneMallocInlines.h>
 
+// Use the xxHash header bundled with WebKit without linking ANGLE's private symbols.
+#define XXH_INLINE_ALL
+#include <xxhash.h>
+#undef XXH_INLINE_ALL
+
 #if OS(LINUX) && USE(FREETYPE)
 #include <WebCore/FontPlatformDataMonel.h>
 #include <WebCore/PlatformImageMonel.h>
@@ -498,14 +503,10 @@ bool extractCgImagePixels(
 }
 #endif
 
-uint64_t fnv1aHash64(std::span<const uint8_t> bytes)
+uint64_t fontContentHash(std::span<const uint8_t> bytes, uint32_t faceIndex)
 {
-    uint64_t hash = 14695981039346656037ULL;
-    for (uint8_t b : bytes) {
-        hash ^= b;
-        hash *= 1099511628211ULL;
-    }
-    return hash;
+    // Faces in a collection share the same bytes.
+    return XXH3_64bits_withSeed(bytes.data(), bytes.size(), faceIndex);
 }
 
 uint64_t fastPixelHash64(std::span<const uint8_t> bytes, uint32_t width, uint32_t height, uint8_t formatTag)
@@ -2326,7 +2327,7 @@ bool MonelIpcGraphicsContext::ensureFontRegistered(const WebCore::FontBase& font
         return false;
     }
 
-    const uint64_t contentHash = fnv1aHash64(bytes) ^ (static_cast<uint64_t>(monelFace->faceIndex()) * 0x9E3779B97F4A7C15ULL);
+    const uint64_t contentHash = fontContentHash(bytes, monelFace->faceIndex());
     if (auto it = m_fontCache.contentHashToFontId.find(contentHash); it != m_fontCache.contentHashToFontId.end()) {
         auto [inserted, _] = m_fontCache.resourceCache.emplace(
             resourceId,
@@ -2520,7 +2521,7 @@ bool MonelIpcGraphicsContext::ensureFontRegistered(const WebCore::FontBase& font
         dataOffset += paddedLen;
     }
 
-    const uint64_t contentHash = fnv1aHash64(sfnt) ^ (static_cast<uint64_t>(sfnt.size()) * 0xBF58476D1CE4E5B9ULL);
+    const uint64_t contentHash = fontContentHash(sfnt, 0);
     if (auto it = m_fontCache.contentHashToFontId.find(contentHash); it != m_fontCache.contentHashToFontId.end()) {
         if (!canonicalKey.empty())
             m_fontCache.canonicalKeyToFontId.emplace(canonicalKey, it->second);
@@ -2581,7 +2582,7 @@ bool MonelIpcGraphicsContext::ensureFontRegistered(const WebCore::FontBase& font
         m_fontCache.resourceCache.emplace(resourceId, CachedFontEntry {});
         return false;
     }
-    const uint64_t contentHash = fnv1aHash64(sfnt) ^ (static_cast<uint64_t>(faceIndex) * 0x9E3779B97F4A7C15ULL);
+    const uint64_t contentHash = fontContentHash(sfnt, faceIndex);
     if (auto it = m_fontCache.contentHashToFontId.find(contentHash); it != m_fontCache.contentHashToFontId.end()) {
         auto [inserted, _] = m_fontCache.resourceCache.emplace(
             resourceId,
