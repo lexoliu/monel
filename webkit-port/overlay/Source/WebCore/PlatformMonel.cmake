@@ -1,13 +1,22 @@
+list(APPEND WebCore_PRIVATE_FRAMEWORK_HEADERS platform/graphics/monel/FontMonel.h)
+list(APPEND WebCore_SOURCES platform/graphics/monel/FontMonel.cpp)
+
 if (APPLE)
     include(PlatformCocoa.cmake)
+    # Both targets set their own system install names independently of OptionsCocoa.
+    foreach (dependency IN ITEMS ANGLE-shared webrtc)
+        if (TARGET ${dependency})
+            set_target_properties(${dependency} PROPERTIES MACOSX_RPATH ON BUILD_WITH_INSTALL_NAME_DIR OFF)
+        endif ()
+    endforeach ()
     list(APPEND WebCore_UNIFIED_SOURCE_EXCLUDES "(^|/)ios/")
     list(FILTER WebCore_SOURCES EXCLUDE REGEX "(^|/)ios/")
-    if (ENABLE_API_TESTS)
-        list(APPEND WebCore_SOURCES
-            platform/ios/PlaybackSessionInterfaceAVKitLegacy.mm
-            platform/ios/PlaybackSessionInterfaceIOS.mm
-            platform/ios/WebAVPlayerController.mm
-        )
+    list(APPEND WebCore_SOURCES platform/ios/wak/FloatingPointEnvironment.cpp)
+    list(APPEND WebCore_EXTRA_LINK_OPTIONS "LINKER:-allowable_client,MonelWebCore")
+    if (SWIFT_REQUIRED AND TARGET WebGPU)
+        # Resolve the interop symbols from the toolchain before Swift module
+        # autolinking can bind them to the system WebGPU framework.
+        target_link_libraries(WebGPU PRIVATE swiftCxx swiftCxxStdlib)
     endif ()
 elseif (WIN32)
     include(PlatformWin.cmake)
@@ -61,6 +70,7 @@ elseif (CMAKE_SYSTEM_NAME STREQUAL "Linux")
 
         platform/graphics/monel/FontPlatformDataMonel.h
         platform/graphics/monel/GraphicsContextMonel.h
+        platform/graphics/monel/ImageBufferMonelBackend.h
         platform/graphics/monel/PathMonel.h
         platform/graphics/monel/PlatformImageMonel.h
 
@@ -86,18 +96,16 @@ elseif (CMAKE_SYSTEM_NAME STREQUAL "Linux")
         platform/graphics/gbm/DRMDeviceManager.cpp
         platform/graphics/gbm/GBMDevice.cpp
 
-        platform/graphics/harfbuzz/FontDescriptionHarfBuzz.cpp
 
-        platform/graphics/monel/ComplexTextControllerMonel.cpp
+        platform/graphics/monel/TextShaperMonel.cpp
         platform/graphics/monel/FontCacheMonel.cpp
-        platform/graphics/monel/FontCascadeMonel.cpp
         platform/graphics/monel/FontCustomPlatformDataMonel.cpp
-        platform/graphics/monel/FontMonel.cpp
         platform/graphics/monel/FontPlatformDataMonel.cpp
         platform/graphics/monel/GlyphPageMonel.cpp
         platform/graphics/monel/GradientMonel.cpp
         platform/graphics/monel/GraphicsContextMonel.cpp
         platform/graphics/monel/ImageBackingStoreMonel.cpp
+        platform/graphics/monel/ImageBufferMonelBackend.cpp
         platform/graphics/monel/ImageUtilitiesMonel.cpp
         platform/graphics/monel/NativeImageMonel.cpp
         platform/graphics/monel/PathMonel.cpp
@@ -175,11 +183,3 @@ elseif (CMAKE_SYSTEM_NAME STREQUAL "Linux")
 else ()
     message(FATAL_ERROR "Monel WebCore platform sources are not configured for ${CMAKE_SYSTEM_NAME}")
 endif ()
-
-list(APPEND WebCore_SOURCES
-    platform/graphics/displaylists/DisplayListCherenkov.cpp
-)
-
-list(APPEND WebCore_PRIVATE_FRAMEWORK_HEADERS
-    platform/graphics/displaylists/DisplayListCherenkov.h
-)

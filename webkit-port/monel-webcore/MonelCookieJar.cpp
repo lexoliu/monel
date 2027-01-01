@@ -45,13 +45,12 @@ public:
         return adoptRef(*new EmptyStorageSessionProvider());
     }
 
-    WebCore::NetworkStorageSession* storageSession() const final { return nullptr; }
+    WebCore::CookieStorageSession* storageSession() const final { return nullptr; }
 };
 
 std::string toStdUtf8(const String& s)
 {
-    auto utf8 = s.utf8();
-    return std::string(utf8.data(), utf8.length());
+    return makeUTF8CString(s).toStdString();
 }
 
 std::string asciiLower(std::string_view sv)
@@ -633,8 +632,6 @@ std::pair<String, WebCore::SecureCookiesAccessed> MonelCookieJar::cookieRequestH
     const WTF::URL&,
     const WebCore::SameSiteInfo&,
     const WTF::URL& url,
-    std::optional<WebCore::FrameIdentifier>,
-    std::optional<WebCore::PageIdentifier>,
     WebCore::IncludeSecureCookies includeSecureCookies) const
 {
     std::lock_guard lock(m_mutex);
@@ -683,7 +680,7 @@ bool MonelCookieJar::getRawCookies(WebCore::Document&, const WTF::URL& url, Vect
     return true;
 }
 
-void MonelCookieJar::setRawCookie(const WebCore::Document&, const WebCore::Cookie& cookie, WebCore::ShouldPartitionCookie)
+void MonelCookieJar::setRawCookie(const WebCore::Document&, const WTF::URL&, const WebCore::Cookie& cookie, WebCore::ShouldPartitionCookie)
 {
     std::lock_guard lock(m_mutex);
     const double nowSeconds = WallTime::now().secondsSinceEpoch().value();
@@ -775,8 +772,7 @@ void MonelCookieJar::setCookieAsync(
     const WebCore::Cookie& cookie,
     CompletionHandler<void(bool)>&& completionHandler) const
 {
-    const_cast<MonelCookieJar*>(this)->setRawCookie(document, cookie, static_cast<WebCore::ShouldPartitionCookie>(false));
-    (void)url;
+    const_cast<MonelCookieJar*>(this)->setRawCookie(document, url, cookie, static_cast<WebCore::ShouldPartitionCookie>(false));
     completionHandler(true);
 }
 

@@ -49,8 +49,7 @@ constexpr size_t kMaxWsReasonBytes = 1024u;
 
 std::string toStdUtf8(const String& s)
 {
-    auto utf8 = s.utf8();
-    return std::string(utf8.data(), utf8.length());
+    return makeUTF8CString(s).toStdString();
 }
 
 String fromStdUtf8(const std::string& s)
@@ -175,7 +174,7 @@ public:
     String subprotocol() final { return m_subprotocol; }
     String extensions() final { return m_extensions; }
 
-    void send(CString&& message) final
+    void send(UTF8CString&& message) final
     {
         if (m_closed || m_disconnected || m_wsId == 0)
             return;
@@ -186,15 +185,13 @@ public:
         Ipc::IpcWriter* writer = currentWriter();
         if (!writer)
             return;
-        auto bytes = std::span<const uint8_t>(
-            reinterpret_cast<const uint8_t*>(message.data()),
-            message.length());
+        auto bytes = byteCast<uint8_t>(message.span());
         writer->sendWsSend(m_wsId, false, bytes);
         if (RefPtr client = m_client.get())
             client->didUpdateBufferedAmount(0);
     }
 
-    void send(const JSC::ArrayBuffer& binaryData, unsigned byteOffset, unsigned byteLength) final
+    void send(const JSC::ArrayBuffer& binaryData, size_t byteOffset, size_t byteLength) final
     {
         if (m_closed || m_disconnected || m_wsId == 0)
             return;
@@ -523,9 +520,9 @@ Ref<MonelSocketProvider> MonelSocketProvider::create(uint64_t hostPageId)
 }
 
 RefPtr<WebCore::ThreadableWebSocketChannel> MonelSocketProvider::createWebSocketChannel(
-    WebCore::Document&,
+    WebCore::ScriptExecutionContext&,
     WebCore::WebSocketChannelClient& client,
-    WebCore::IsInitiatedByDedicatedWorker)
+    WebCore::IsInitiatedByWorker)
 {
     return MonelSandboxedWebSocketChannel::create(m_hostPageId, client);
 }

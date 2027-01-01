@@ -109,11 +109,16 @@ FontPlatformData FontCustomPlatformData::fontPlatformData(const FontDescription&
 
     auto size = description.adjustedSizeForFontFace(fontCreationContext.sizeAdjust());
     auto features = FontCache::computeFeatures(description, fontCreationContext);
-    bool syntheticBold = computeSyntheticBold(hasWeightVariationAxis, description, fontCreationContext);
-    bool syntheticOblique = computeSyntheticItalic(hasSlopeVariationAxis, description, fontCreationContext);
-
-    FontPlatformData platformData(WTF::move(face), nullptr, size, false, syntheticBold, syntheticOblique, description.orientation(), description.widthVariant(), description.textRenderingMode(), WTF::move(features), this);
-    platformData.updateSizeWithFontSizeAdjust(description.fontSizeAdjust(), description.computedSize());
+    FontMetadata metadata {
+        size,
+        description.orientation(),
+        description.widthVariant(),
+        shouldSynthesize(fontCreationContext.synthesisValues().bold, hasWeightVariationAxis),
+        shouldSynthesize(fontCreationContext.synthesisValues().italic, hasSlopeVariationAxis),
+        fontCreationContext.metricsOverrides()
+    };
+    FontPlatformData platformData(WTF::move(face), nullptr, metadata, false, WTF::move(features), this);
+    platformData.updateSizeWithFontSizeAdjust(description.fontSizeAdjust(), description.usedSize());
     return platformData;
 }
 
