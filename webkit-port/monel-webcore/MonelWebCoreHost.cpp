@@ -566,13 +566,11 @@ public:
     void setNeedsOneShotDrawingSynchronization() final { m_owner.markDirtyAndSchedulePaint(); }
     void triggerRenderingUpdate() final { m_owner.scheduleRenderingUpdate(); }
     bool allowsAcceleratedCompositing() const final { return !m_owner.isPopup() && m_owner.retainedLayersEnabled(); }
-    // Route the main frame's flow content into a real page backing so the
-    // scrolled content rasterizes into an independently movable retained
-    // layer. TiledBacking itself stays null; the resident-grid subdivision is
-    // serialized by MonelGraphicsLayer, not platform CA tiles.
-    bool shouldUseTiledBackingForFrameView(const WebCore::LocalFrameView& view) const final
+    // The port subdivides page backings into resident pictures for each
+    // local frame. The platform does not create a separate tile cache.
+    bool shouldUseTiledBackingForFrameView(const WebCore::LocalFrameView&) const final
     {
-        return allowsAcceleratedCompositing() && view.frame().isMainFrame();
+        return allowsAcceleratedCompositing();
     }
     CompositingTriggerFlags allowedCompositingTriggers() const final
     {
@@ -2089,6 +2087,7 @@ MonelWebCorePage::MonelWebCorePage(MonelWebCoreHost& host, uint64_t pageId, uint
     settings.setVP9DecoderEnabled(true);
 #endif
     settings.setAcceleratedCompositingEnabled(!isPopup() && retainedLayersEnabled());
+    settings.setAsyncFrameScrollingEnabled(!isPopup() && retainedLayersEnabled());
     // Ordinary simple documents must still produce a real composited scroll
     // layer so the host can scroll it asynchronously between commits.
     settings.setForceCompositingMode(!isPopup() && retainedLayersEnabled());
@@ -3120,13 +3119,10 @@ void MonelWebCorePage::paintNow()
         std::vector<uint64_t> rootIds;
         std::vector<Ipc::LayerMutation> mutations;
         m_suppressPaintScheduling = true;
-        const WebCore::IntRect documentViewport(
-            view->scrollOffset(),
-            WebCore::IntSize(static_cast<int>(m_width), static_cast<int>(m_height)));
         const bool collected = collectRetainedLayerTreeCommit(
             roots,
             m_rootWindowLayerId,
-            documentViewport,
+            *frame,
             m_width,
             m_height,
             m_scale,
