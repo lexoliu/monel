@@ -2366,7 +2366,7 @@ bool IpcWriter::sendCanvas2DPutPixels(
     uint32_t height,
     ImagePixelFormat format,
     bool premultiplied,
-    std::span<const uint8_t> pixels)
+    std::vector<uint8_t>&& pixels)
 {
     if (pageId == 0 || canvasId == 0 || (canvasId & 0xF000000000000000ULL) != 0)
         return false;
@@ -2374,8 +2374,7 @@ bool IpcWriter::sendCanvas2DPutPixels(
         return false;
     if (pixels.empty() || pixels.size() + 256u > kMaxMessageBytes)
         return false;
-    std::vector<uint8_t> ownedPixels(pixels.begin(), pixels.end());
-    auto pixelTail = TailBuffer::fromVector(std::move(ownedPixels));
+    auto pixelTail = TailBuffer::fromVector(std::move(pixels));
 
     MsgPack::Encoder prefixEnc(224u);
     prefixEnc.writeMapHeader(10);
