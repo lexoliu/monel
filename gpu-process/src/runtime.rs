@@ -9327,6 +9327,43 @@ fn polygon_has_only_isolated_tips(shape: &SceneShape, transform: Affine, interio
     previous_inside || first_inside
 }
 
+fn rounded_clip_contains_viewport(
+    clip: kurbo::RoundedRect,
+    transform: Affine,
+    mut children: &[SceneOp],
+) -> bool {
+    let inverse = transform.inverse();
+    if !inverse.is_finite() {
+        return false;
+    }
+    // Each nested rectangular viewport bounds all subsequent drawing.
+    // A rounded rectangle is convex, so checking the four extreme pixel
+    // corners also proves containment between them. Expand before mapping
+    // back to local space to keep antialiased edge pixels clipped.
+    while let [
+        SceneOp::Clip {
+            shape: SceneShape::Rect(viewport),
+            children: inner,
+        },
+    ] = children
+    {
+        let pixels = transform.transform_rect_bbox(*viewport).expand();
+        if [
+            Point::new(pixels.x0, pixels.y0),
+            Point::new(pixels.x1, pixels.y0),
+            Point::new(pixels.x1, pixels.y1),
+            Point::new(pixels.x0, pixels.y1),
+        ]
+        .into_iter()
+        .all(|corner| clip.contains(inverse * corner))
+        {
+            return !contains_unisolated_blend(inner);
+        }
+        children = inner;
+    }
+    false
+}
+
 fn clip_contains_draws(clip: Rect, transform: Affine, children: &[SceneOp]) -> bool {
     let [_, b, c, _, _, _] = transform.as_coeffs();
     if b != 0.0 || c != 0.0 || clip.is_zero_area() {
@@ -9784,6 +9821,21 @@ fn record_vector_op(
                         });
                     }
                 }
+                return;
+            }
+            if let SceneShape::RoundedRect(rounded) = shape
+                && rounded_clip_contains_viewport(*rounded, active_transform, children)
+            {
+                record_vector_op_slice(
+                    r,
+                    children,
+                    in_curved_clip,
+                    surface_bounds,
+                    active_transform,
+                    fonts,
+                    cached_images,
+                    blur_map,
+                );
                 return;
             }
             if let Some(bounds) = surface_bounds
@@ -24667,6 +24719,110 @@ mod tests {
         assert_eq!(alpha(&plain, 41), 255);
         assert_eq!(alpha(&crossing, 41), 0);
         assert!((126..=129).contains(&alpha(&crossing, 40)));
+    }
+
+    #[test]
+    fn rounded_clip_only_elides_fully_covered_viewport_pixels() {
+        use super::{
+            BlendMode, Paint, SceneOp, SceneShape, WorkingColor, rounded_clip_contains_viewport,
+        };
+        use kurbo::{Affine, RoundedRect};
+
+        let outer = Rect::new(0.0, 0.0, 64.0, 40.0);
+        let rounded = RoundedRect::from_rect(outer, (8.0, 2.0, 4.0, 6.0));
+        let contents = |blend| SceneOp::Fill {
+            shape: SceneShape::Rect(outer),
+            transform: Affine::IDENTITY,
+            paint: Paint::Solid(WorkingColor::WHITE),
+            blend,
+        };
+        let viewport = |rect, children| SceneOp::Clip {
+            shape: SceneShape::Rect(rect),
+            children,
+        };
+        let middle = Rect::new(12.5, 5.0, 50.0, 28.0);
+        let nested = viewport(
+            outer,
+            vec![viewport(middle, vec![contents(BlendMode::Normal)])],
+        );
+        let transform = Affine::translate((0.5, 0.25)) * Affine::scale_non_uniform(-1.5, 2.0);
+        assert!(rounded_clip_contains_viewport(
+            rounded,
+            transform,
+            std::slice::from_ref(&nested)
+        ));
+        assert!(!rounded_clip_contains_viewport(
+            rounded,
+            Affine::scale(0.0),
+            std::slice::from_ref(&nested)
+        ));
+        assert!(rounded_clip_contains_viewport(
+            rounded,
+            Affine::rotate(std::f64::consts::FRAC_PI_2),
+            std::slice::from_ref(&nested)
+        ));
+        let check =
+            |ops: &[SceneOp]| rounded_clip_contains_viewport(rounded, Affine::IDENTITY, ops);
+        assert!(!check(&[nested, contents(BlendMode::Normal)]));
+        assert!(!check(&[viewport(
+            middle,
+            vec![contents(BlendMode::DestOut)]
+        )]));
+        // (2.5, 2.5) is inside the corner arc, but (2, 2) falls outside.
+        let partial = Rect::new(2.5, 2.5, 16.0, 16.0);
+        assert!(!check(&[viewport(
+            partial,
+            vec![contents(BlendMode::Normal)]
+        )]));
+        assert!(check(&[viewport(
+            Rect::new(46.0, 2.5, 61.5, 16.0),
+            vec![contents(BlendMode::Normal)]
+        )]));
+    }
+
+    #[test]
+    fn rounded_clip_preserves_corner_and_fractional_viewport_coverage() {
+        let runtime = RenderRuntime::new().expect("GPU runtime");
+        let dimension = NonZeroU32::new(64).unwrap();
+        let target = PageTexture::new(
+            runtime.device(),
+            RenderSize {
+                width: dimension,
+                height: dimension,
+            },
+            Some("nested viewport"),
+        );
+        let render = |round, viewport| {
+            let mut scene = CherenkovScene::new(PageExtent::new(64.0, 64.0).unwrap());
+            let outer = Rect::new(0.0, 0.0, 64.0, 64.0);
+            scene.save();
+            if round {
+                scene.clip_rounded_rect(outer, RoundedRectRadii::from_single_radius(12.0));
+            }
+            scene.clip_rect(outer);
+            scene.clip_rect(viewport);
+            scene.fill_rect(outer);
+            scene.restore();
+            runtime
+                .render(
+                    &scene.finish_submission(),
+                    &target,
+                    PixelFormat::Rgba8,
+                    false,
+                )
+                .unwrap();
+            readback_rgba8(runtime.device(), runtime.queue(), &target)
+        };
+        let inner = Rect::new(13.5, 8.0, 52.0, 42.0);
+        let pixels = render(true, inner);
+        assert_eq!(pixels, render(false, inner));
+        let alpha = |data: &[u8], x: usize, y: usize| data[(y * 64 + x) * 4 + 3];
+        assert!((126..=129).contains(&alpha(&pixels, 13, 20)));
+        assert_eq!(alpha(&pixels, 32, 20), 255);
+        let corner = render(true, Rect::new(0.0, 0.0, 24.0, 24.0));
+        assert_eq!(alpha(&corner, 1, 1), 0);
+        assert_eq!(alpha(&corner, 14, 14), 255);
+        assert_eq!(alpha(&corner, 25, 14), 0);
     }
 
     #[test]
