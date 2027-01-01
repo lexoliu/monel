@@ -30,6 +30,7 @@
 #include <WebCore/FloatQuad.h>
 #include <WebCore/FloatRoundedRect.h>
 #include <WebCore/Font.h>
+#include <WebCore/FontMonel.h>
 #include <WebCore/Gradient.h>
 #include <WebCore/ImageBuffer.h>
 #include <WebCore/NativeImage.h>
@@ -316,19 +317,6 @@ std::optional<CircularArc> circularArc(const WebCore::PathArc& arc)
     if (start < 0)
         start += turn;
     return CircularArc { arc.center, arc.radius, start == turn ? 0 : start, direction * sweep };
-}
-
-std::optional<CircularArc> circularPie(const WebCore::Path& path)
-{
-    const auto* segments = path.segmentsIfExists();
-    if (!segments || segments->size() != 3)
-        return std::nullopt;
-    const auto* from = std::get_if<WebCore::PathMoveTo>(&(*segments)[0].data());
-    const auto* arc = std::get_if<WebCore::PathArc>(&(*segments)[1].data());
-    const auto* to = std::get_if<WebCore::PathLineTo>(&(*segments)[2].data());
-    if (!from || !arc || !to || from->point != arc->center || to->point != arc->center)
-        return std::nullopt;
-    return circularArc(*arc);
 }
 
 void toIpcPathElements(const WebCore::Path& path, std::vector<Ipc::PathElement>& elements)
@@ -2227,7 +2215,7 @@ void MonelIpcGraphicsContext::fillPath(const WebCore::Path& path)
     if (!m_tracked.fillGradient && m_tracked.compositeOperator == Ipc::CompositeOperator::SourceOver && m_tracked.fillColor.a <= 0.0f)
         return;
     if (!m_tracked.fillGradient) {
-        if (auto pie = circularPie(path)) {
+        if (auto pie = path.pieWedgeArc().and_then(circularArc)) {
             if (syncStateForDraw(kStateNeedFill | kStateNeedCommon)) {
                 ++m_opCount;
                 m_packedOps.push_back(25); // FillCircularPie
@@ -3123,14 +3111,8 @@ void MonelIpcGraphicsContext::drawGlyphsImmediate(const WebCore::FontBase& font,
     Ref outlineFont = WebCore::Font::create(font.platformData(), font.origin());
     WebCore::FloatPoint pen = localAnchor;
     for (size_t i = 0; i < glyphs.size(); ++i) {
-        auto path = outlineFont->pathForGlyph(glyphs[i]);
+        auto path = WebCore::positionedMonelGlyphOutline(outlineFont.get(), glyphs[i], pen);
         if (!path.isEmpty()) {
-#if USE(CG)
-            // CoreText CTFontCreatePathForGlyph returns outlines in Y-up coordinates; flip Y to match WebCore Y-down.
-            path.transform(WebCore::AffineTransform(1.0, 0.0, 0.0, -1.0, pen.x(), pen.y()));
-#else
-            path.transform(WebCore::AffineTransform::makeTranslation(WebCore::toFloatSize(pen)));
-#endif
             toIpcPathElements(path, m_pathScratch);
             if (!m_pathScratch.empty()) {
                 if (wantsFill)

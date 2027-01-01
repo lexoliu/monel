@@ -15,14 +15,17 @@
  */
 
 #include "config.h"
+#include "FontMonel.h"
+
+#include "FloatPoint.h"
 #include "Font.h"
+#include "Path.h"
 
 #if USE(CHERENKOV) && USE(FREETYPE)
 
 #include "FloatConversion.h"
 #include "FontPlatformDataMonel.h"
 #include "GraphicsContext.h"
-#include "Path.h"
 #include <cmath>
 #include <ft2build.h>
 #include FT_FREETYPE_H
@@ -238,3 +241,15 @@ bool Font::platformSupportsCodePoint(char32_t character, std::optional<char32_t>
 } // namespace WebCore
 
 #endif // USE(CHERENKOV) && USE(FREETYPE)
+
+namespace WebCore {
+
+Path positionedMonelGlyphOutline(const Font& font, Glyph glyph, const FloatPoint& pen)
+{
+    auto path = font.pathForGlyph(glyph);
+    // WebCore already returns Y-down outlines on both ports.
+    path.translate(toFloatSize(pen));
+    return path;
+}
+
+} // namespace WebCore

@@ -353,22 +353,23 @@ def decode_packed_op_types(data, circles=None, images=None, strokes=None):
         pos += 4
         return v
 
-    def skip_path():
+    def read_path(points=None):
         count = read_u32()
+        coordinates = (1, 1, 2, 3, 0)  # Move, line, quadratic, cubic, close.
         for _ in range(count):
             tag = read_u8()
-            if tag in (0, 1):
-                skip(16)
-            elif tag == 2:
-                skip(32)
-            elif tag == 3:
-                skip(48)
-            elif tag == 4:
-                pass
-            else:
+            if tag >= len(coordinates):
                 raise ValueError(f"unknown path tag {tag}")
+            start = pos
+            skip(16 * coordinates[tag])
+            if points is not None:
+                points.extend(struct.iter_unpack("<dd", data[start:pos]))
         return count
 
+    # Keep each saved scope's transforms so tests can inspect stroke
+    # geometry in canvas coordinates, including cached text display lists.
+    transforms = []
+    saved = []
     op_count = read_u32()
     types = []
     for _ in range(op_count):
@@ -376,9 +377,12 @@ def decode_packed_op_types(data, circles=None, images=None, strokes=None):
         if tag not in PACKED_OP_NAMES:
             raise ValueError(f"unknown packed op tag {tag}")
         types.append(PACKED_OP_NAMES[tag])
-        if tag in (0, 1, 12, 14):
-            pass
+        if tag == 0:
+            saved.append(len(transforms))
+        elif tag == 1:
+            del transforms[saved.pop():]
         elif tag == 2:
+            transforms.append(struct.unpack_from("<6d", data, pos))
             skip(48)
         elif tag in (3, 15):
             skip(32)
@@ -386,7 +390,7 @@ def decode_packed_op_types(data, circles=None, images=None, strokes=None):
             skip(64)
         elif tag in (5, 17):
             read_u8()
-            skip_path()
+            read_path()
         elif tag in (6, 7):
             skip(17)
         elif tag == 8:
@@ -407,9 +411,12 @@ def decode_packed_op_types(data, circles=None, images=None, strokes=None):
             elif has_blur != 0:
                 raise ValueError(f"bad has_blur {has_blur}")
         elif tag == 18:
-            count = skip_path()
+            points = [] if strokes is not None else None
+            count = read_path(points)
             if strokes is not None:
-                strokes.append(count)
+                for a, b, c, d, e, f in reversed(transforms):
+                    points = [(a*x + c*y + e, b*x + d*y + f) for x, y in points]
+                strokes.append((count, points))
         elif tag == 19:
             skip(8 + 12)
             gn = read_u32()
@@ -484,6 +491,23 @@ def check_webgpu(client, page_id):
         {"op": "ResizeSurface", "width": 32, "height": 12},
         {"op": "DestroyBuffer", "buffer_id": buffer_id},
     ], commands
+
+
+def check_glyph_outlines(client, page_id):
+    fixture = Path(__file__).parent / "fixtures" / "glyph-outlines.html"
+    client.send({"type": "LoadHtml", "page_id": page_id, "html": fixture.read_text(encoding="ascii"), "base_url": "https://example.test/"})
+    canvas = client.wait_for(lambda m: m["type"] == "Canvas2DCommitOps" and m["page_id"] == page_id)
+    strokes = []
+    decode_packed_op_types(canvas["packed_ops"], strokes=strokes)
+    (_, first), (_, second), (_, moved) = strokes
+    # Capital H has no descender. Its outline must rise above the baseline.
+    x, y = zip(*first)
+    assert min(x) >= 32 and min(y) < 36 and max(y) <= 49, first
+    assert min(px for px, _ in second) > max(x), second
+    assert tuple(py for _, py in second) == y, second
+    assert len(moved) == len(first)
+    for (x, y), (mx, my) in zip(first, moved):
+        assert math.isclose(mx - x, 8, abs_tol=0.01) and math.isclose(my - y, 48, abs_tol=0.01), moved
 
 
 def check_canvas_copies(client, page_id):
@@ -950,11 +974,20 @@ def main():
             if mutation.get("properties", {}).get("transform", {}).get("e") == offset
         ]
 
-    initial = client.wait_for(lambda m: translated_layers(m, 17))
+    # The first layer can be visible before the subframe has finished loading.
+    initial, _ = client.wait_for_all(
+        lambda m: translated_layers(m, 17),
+        lambda m: m["type"] == "NavigationFinished" and m["page_id"] == 1
+        and m["url"] == "https://example.test/subframe",
+    )
     child_layer, = translated_layers(initial, 17)
     client.send({"type": "EvalJs", "page_id": 1, "request_id": 107,
                  "script": "frames[0].document.getElementById('box').style.transform = 'translateX(53px)'"})
-    moved = client.wait_for(lambda m: child_layer in translated_layers(m, 53))
+    result, moved = client.wait_for_all(
+        lambda m: m["type"] == "JsResult" and m["request_id"] == 107,
+        lambda m: child_layer in translated_layers(m, 53),
+    )
+    assert result["ok"] and json.loads(result["value"]) == "translateX(53px)", result
     assert moved["generation"] > initial["generation"]
     client.wait_for(lambda m: m["type"] == "SetVsyncActive" and m["page_id"] == 1 and not m["active"])
 
@@ -983,8 +1016,11 @@ def main():
         "StrokeCircularArc", "StrokeCircularArc", "FillCircularPie", "FillCircularPie", "StrokePath",
     ], geometry
     # The equal-angle arc on an empty path only establishes its current point.
-    assert strokes[-1] == 1, strokes
+    assert strokes[-1][0] == 1, strokes
     print("[PASS] Canvas circular arcs, sector, chord and connected stroke")
+
+    check_glyph_outlines(client, 1)
+    print("[PASS] Canvas glyph outline baseline, advance and translation")
 
     if sys.platform == "darwin":
         # PingFang uses CoreText bitmap runs. Translation can reuse a run,

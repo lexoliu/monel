@@ -105,19 +105,6 @@ index c1755dc53..a40c63908 100644
  
 -#endif // USE(COORDINATED_GRAPHICS)
 +#endif // USE(COORDINATED_GRAPHICS) || (OS(LINUX) && USE(CHERENKOV))
-diff --git a/Source/WebCore/platform/graphics/Font.h b/Source/WebCore/platform/graphics/Font.h
-index fd908ac22..2e02c3ae6 100644
---- a/Source/WebCore/platform/graphics/Font.h
-+++ b/Source/WebCore/platform/graphics/Font.h
-@@ -110,7 +110,7 @@ public:
- 
-     float widthForGlyph(Glyph) const;
- 
--    Path pathForGlyph(Glyph) const;
-+    WEBCORE_EXPORT Path pathForGlyph(Glyph) const;
- 
-     Glyph spaceGlyph() const { return m_spaceGlyph; }
-     Glyph zeroWidthSpaceGlyph() const { return m_zeroWidthSpaceGlyph; }
 diff --git a/Source/WebCore/platform/graphics/FontCache.h b/Source/WebCore/platform/graphics/FontCache.h
 index 2a37446ad..702eace59 100644
 --- a/Source/WebCore/platform/graphics/FontCache.h
@@ -362,19 +349,6 @@ index dc73d2c30..1b1abe006 100644
      Remote
  };
 
-diff --git a/Source/WebCore/platform/graphics/Path.h b/Source/WebCore/platform/graphics/Path.h
-index 1fbfb5ce1..d84076044 100644
---- a/Source/WebCore/platform/graphics/Path.h
-+++ b/Source/WebCore/platform/graphics/Path.h
-@@ -84,7 +84,7 @@ public:
-     void clear();
- 
-     void translate(const FloatSize& delta);
--    void transform(const AffineTransform&);
-+    WEBCORE_EXPORT void transform(const AffineTransform&);
- 
-     static constexpr float circleControlPoint() { return PathImpl::circleControlPoint(); }
- 
 diff --git a/Source/WebCore/platform/graphics/Pattern.h b/Source/WebCore/platform/graphics/Pattern.h
 index 2dc7ac6c1..75bcc7d7c 100644
 --- a/Source/WebCore/platform/graphics/Pattern.h
@@ -631,32 +605,6 @@ index d08e15cf6..a0380ec66 100644
      String appNameSuffix = applicationName.isEmpty() ? emptyString() : makeString(' ', applicationName);
  
      return makeString("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko)"_s, appNameSuffix);
-diff --git a/Source/WebCore/platform/network/FormData.h b/Source/WebCore/platform/network/FormData.h
-index b010587d1..a91b84635 100644
---- a/Source/WebCore/platform/network/FormData.h
-+++ b/Source/WebCore/platform/network/FormData.h
-@@ -101,7 +101,7 @@ class FormData;
- struct FormDataForUpload {
- public:
-     FormDataForUpload(FormDataForUpload&&) = default;
--    ~FormDataForUpload();
-+    WEBCORE_EXPORT ~FormDataForUpload();
- 
-     FormData& data() LIFETIME_BOUND { return m_data.get(); }
- private:
-diff --git a/Source/WebCore/platform/network/PendingStreamState.h b/Source/WebCore/platform/network/PendingStreamState.h
-index 3d0b15467..e34eda6fe 100644
---- a/Source/WebCore/platform/network/PendingStreamState.h
-+++ b/Source/WebCore/platform/network/PendingStreamState.h
-@@ -64,7 +64,7 @@ public:
-     WEBCORE_EXPORT void setDataAvailableHandler(Function<void()>&&);
-     WEBCORE_EXPORT void clearDataAvailableHandler();
-     using ReadResult = std::expected<std::pair<size_t, bool>, int>;
--    ReadResult readInto(std::span<uint8_t>);
-+    WEBCORE_EXPORT ReadResult readInto(std::span<uint8_t>);
-     using TakeResult = std::expected<std::pair<Deque<Ref<SharedBuffer>>, bool>, int>;
-     WEBCORE_EXPORT TakeResult takeAvailableChunks();
-     NODELETE bool hasReadyData();
 diff --git a/Source/WebCore/platform/network/ResourceHandle.cpp b/Source/WebCore/platform/network/ResourceHandle.cpp
 index 6946632d0..d04d3a67e 100644
 --- a/Source/WebCore/platform/network/ResourceHandle.cpp

@@ -1,3 +1,6 @@
+list(APPEND WebCore_PRIVATE_FRAMEWORK_HEADERS platform/graphics/monel/FontMonel.h)
+list(APPEND WebCore_SOURCES platform/graphics/monel/FontMonel.cpp)
+
 if (APPLE)
     include(PlatformCocoa.cmake)
     # Both targets set their own system install names independently of OptionsCocoa.
@@ -97,7 +100,6 @@ elseif (CMAKE_SYSTEM_NAME STREQUAL "Linux")
         platform/graphics/monel/TextShaperMonel.cpp
         platform/graphics/monel/FontCacheMonel.cpp
         platform/graphics/monel/FontCustomPlatformDataMonel.cpp
-        platform/graphics/monel/FontMonel.cpp
         platform/graphics/monel/FontPlatformDataMonel.cpp
         platform/graphics/monel/GlyphPageMonel.cpp
         platform/graphics/monel/GradientMonel.cpp
