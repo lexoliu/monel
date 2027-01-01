@@ -1112,6 +1112,41 @@ fn seek_waits_for_a_missing_fragment_between_buffered_ranges() {
 }
 
 #[test]
+fn paused_seek_reselects_a_removed_fragment_after_the_stream_reopens() {
+    let mut session = MediaPlayerSession::with_clock_mode(ClockMode::Manual);
+    session.set_duration(1.0);
+    // First two pictures, the third picture, and the rest of the stream.
+    let (opening, tail) = AV1_CMAF_6_FRAMES.split_at(1130);
+    let (target, future) = tail.split_at(1298 - 1130);
+    assert!(session.append_bytes(1, opening).ok);
+    let initial = session.tick_and_state();
+    session.seek(0.08);
+    assert!(session.append_bytes(1, target).ok);
+    // Removing even the last part of the coded frame discards the picture.
+    session.remove_range(1, 0.085, 0.09);
+    assert!(session.append_bytes(1, future).ok);
+    session.end_of_stream();
+    let waiting = session.tick_and_state();
+    assert!(session.is_seeking() && waiting.paused);
+    assert_eq!(waiting.frame_sequence, initial.frame_sequence);
+    assert_eq!(waiting.error_message, "");
+
+    session.set_timestamp_offset(1, 0.005);
+    assert!(session.append_bytes(1, target).ok);
+    let sought = session.tick_and_state();
+    assert!(!session.is_seeking() && sought.paused, "{sought:?}");
+    assert_eq!(sought.frame_sequence, initial.frame_sequence + 1);
+    let mut bgra = vec![0; 64 * 64 * 4];
+    assert!(session.copy_current_frame_bgra(&mut bgra).copied);
+    assert_expected_bgra_frame(&bgra, 2);
+    session.play();
+    let _ = session.advance_manual_clock(Duration::from_millis(34));
+    session.tick_and_state();
+    assert!(session.copy_current_frame_bgra(&mut bgra).copied);
+    assert_expected_bgra_frame(&bgra, 3);
+}
+
+#[test]
 fn paused_seek_respects_adjacent_sample_boundaries_and_movie_end() {
     let mut session = MediaPlayerSession::with_clock_mode(ClockMode::Manual);
     session.set_duration(0.2);

@@ -9024,26 +9024,15 @@ fn record_simple_op_untransformed(
             let Some(font) = fonts.get(font_id) else {
                 return;
             };
-            let run = build_glyph_run(
+            record_glyph_run(
                 font.id(),
                 *size,
                 glyphs,
                 variations,
                 *oblique_skew,
-                GlyphStyle::Fill,
-            );
-            r.glyphs(run, paint.clone());
-            if *bold_px > 0.0 {
-                let bold_run = build_glyph_run(
-                    font.id(),
-                    *size,
-                    glyphs,
-                    variations,
-                    *oblique_skew,
-                    GlyphStyle::Stroke(kurbo::Stroke::new(f64::from(*bold_px))),
-                );
-                r.glyphs(bold_run, paint.clone());
-            }
+                *bold_px,
+                paint.clone(),
+            )(r);
         }
         _ => unreachable!("record_simple_op_untransformed only handles simple_op_transform ops"),
     }
@@ -9495,14 +9484,15 @@ fn apply_layer_clip(edit: &mut cherenkov::LayerEdit<Gpu>, shape: &SceneShape) {
     clippy::cast_possible_truncation,
     reason = "normalized variation coordinates are clamped to -1.0..=1.0 before F2Dot14 scaling"
 )]
-fn build_glyph_run(
-    font_id: cherenkov::FontId,
+fn record_glyph_run(
+    font: cherenkov::FontId,
     size: f32,
     glyphs: &[PositionedGlyph],
     variations: &[VariationSetting],
     oblique_skew: f32,
-    style: GlyphStyle,
-) -> GlyphRun {
+    bold_px: f32,
+    paint: Paint,
+) -> impl FnOnce(&mut StaticRecorder) {
     let glyph_transform =
         (oblique_skew.abs() > f32::EPSILON).then(|| Affine::skew(f64::from(oblique_skew), 0.0));
     let packed_glyphs: Arc<[Glyph]> = glyphs
@@ -9513,19 +9503,28 @@ fn build_glyph_run(
             y: g.y,
             transform: glyph_transform,
         })
-        .collect::<Vec<_>>()
-        .into();
-    let coords: Arc<[i16]> = variations
-        .iter()
-        .map(|v| (v.value.clamp(-1.0, 1.0) * 16_384.0).round() as i16)
-        .collect::<Vec<_>>()
-        .into();
-    GlyphRun {
-        font: font_id,
+        .collect();
+    let coords: Arc<[i16]> = if variations.is_empty() {
+        Arc::default()
+    } else {
+        variations
+            .iter()
+            .map(|v| (v.value.clamp(-1.0, 1.0) * 16_384.0).round() as i16)
+            .collect()
+    };
+    let mut run = GlyphRun {
+        font,
         size,
         coords,
         glyphs: packed_glyphs,
-        style,
+        style: GlyphStyle::Fill,
+    };
+    move |r| {
+        if bold_px > 0.0 {
+            r.glyphs(run.clone(), paint.clone());
+            run.style = GlyphStyle::Stroke(Stroke::new(f64::from(bold_px)));
+        }
+        r.glyphs(run, paint);
     }
 }
 
@@ -9683,28 +9682,15 @@ fn record_vector_op(
                 return;
             };
             let draw = |r: &mut StaticRecorder| {
-                let emit_glyphs = |r: &mut StaticRecorder| {
-                    let run = build_glyph_run(
-                        font.id(),
-                        *size,
-                        glyphs,
-                        variations,
-                        *oblique_skew,
-                        GlyphStyle::Fill,
-                    );
-                    r.glyphs(run, paint.clone());
-                    if *bold_px > 0.0 {
-                        let bold_run = build_glyph_run(
-                            font.id(),
-                            *size,
-                            glyphs,
-                            variations,
-                            *oblique_skew,
-                            GlyphStyle::Stroke(kurbo::Stroke::new(f64::from(*bold_px))),
-                        );
-                        r.glyphs(bold_run, paint.clone());
-                    }
-                };
+                let emit_glyphs = record_glyph_run(
+                    font.id(),
+                    *size,
+                    glyphs,
+                    variations,
+                    *oblique_skew,
+                    *bold_px,
+                    paint.clone(),
+                );
                 if *transform == Affine::IDENTITY {
                     emit_glyphs(r);
                 } else {
@@ -10527,28 +10513,15 @@ fn lower_ops_into_layer(
                     continue;
                 };
                 let picture = Picture::record(|r| {
-                    let emit_glyphs = |r: &mut StaticRecorder| {
-                        let run = build_glyph_run(
-                            font.id(),
-                            *size,
-                            glyphs,
-                            variations,
-                            *oblique_skew,
-                            GlyphStyle::Fill,
-                        );
-                        r.glyphs(run, paint.clone());
-                        if *bold_px > 0.0 {
-                            let bold_run = build_glyph_run(
-                                font.id(),
-                                *size,
-                                glyphs,
-                                variations,
-                                *oblique_skew,
-                                GlyphStyle::Stroke(kurbo::Stroke::new(f64::from(*bold_px))),
-                            );
-                            r.glyphs(bold_run, paint.clone());
-                        }
-                    };
+                    let emit_glyphs = record_glyph_run(
+                        font.id(),
+                        *size,
+                        glyphs,
+                        variations,
+                        *oblique_skew,
+                        *bold_px,
+                        paint.clone(),
+                    );
                     if total_transform == Affine::IDENTITY {
                         emit_glyphs(r);
                     } else {
@@ -20767,6 +20740,92 @@ mod tests {
         renderer::{PageTexture, RenderSize, readback_rgb10a2, readback_rgba8, readback_rgba16f},
         scene::{CherenkovScene, ColorF32, ColorSpace, PageExtent, PixelFormat, Rgba8},
     };
+
+    #[test]
+    fn regular_text_records_one_untransformed_fill() {
+        use cherenkov::{FontId, GlyphStyle, Paint, Picture, WorkingColor};
+        use cherenkov_record::Command;
+        let glyphs = [crate::scene::PositionedGlyph {
+            glyph_id: 36,
+            x: 0.0,
+            y: 12.0,
+        }];
+        let picture = Picture::record(super::record_glyph_run(
+            FontId::new(7),
+            18.0,
+            &glyphs,
+            &[],
+            0.0,
+            0.0,
+            Paint::Solid(WorkingColor::WHITE),
+        ));
+        let [Command::Glyphs { run, .. }] = picture.display_list().commands() else {
+            panic!("regular text must record a single fill");
+        };
+        assert_eq!(run.style, GlyphStyle::Fill);
+        assert!(run.coords.is_empty());
+        assert_eq!(run.glyphs[0].transform, None);
+    }
+
+    #[test]
+    fn synthetic_bold_shares_positioned_glyphs_and_variations() {
+        use crate::scene::{PositionedGlyph, VariationSetting};
+        use cherenkov::{FontId, Glyph, GlyphStyle, Paint, Picture, WorkingColor};
+        use cherenkov_record::Command;
+        use std::sync::Arc;
+
+        let font = FontId::new(7);
+        let glyphs = [PositionedGlyph {
+            glyph_id: 36,
+            x: 3.5,
+            y: 9.25,
+        }];
+        let variations = [VariationSetting {
+            tag: u32::from_be_bytes(*b"wght"),
+            value: -0.5,
+        }];
+        let paint = Paint::Solid(WorkingColor::WHITE);
+        let picture = Picture::record(super::record_glyph_run(
+            font,
+            18.0,
+            &glyphs,
+            &variations,
+            -0.25,
+            1.5,
+            paint.clone(),
+        ));
+        let [
+            Command::Glyphs {
+                run: fill,
+                paint: fill_paint,
+            },
+            Command::Glyphs {
+                run: stroke,
+                paint: stroke_paint,
+            },
+        ] = picture.display_list().commands()
+        else {
+            panic!("synthetic bold must record a fill followed by a stroke");
+        };
+        assert_eq!(fill_paint, &paint);
+        assert_eq!(stroke_paint, &paint);
+        assert_eq!(fill.font, font);
+        assert_eq!(fill.size, 18.0);
+        assert_eq!(fill.style, GlyphStyle::Fill);
+        assert_eq!(
+            &*fill.glyphs,
+            &[Glyph {
+                id: 36,
+                x: 3.5,
+                y: 9.25,
+                transform: Some(kurbo::Affine::skew(-0.25, 0.0))
+            }]
+        );
+        assert_eq!(&*fill.coords, &[-8192]);
+        assert_eq!(stroke.style, GlyphStyle::Stroke(kurbo::Stroke::new(1.5)));
+        assert!(Arc::ptr_eq(&fill.glyphs, &stroke.glyphs));
+        assert!(Arc::ptr_eq(&fill.coords, &stroke.coords));
+    }
 
     #[test]
     fn morphology_dilation_preserves_premultiplied_source_color() {
