@@ -507,49 +507,6 @@ def is_commit_frame(msg):
     return msg["type"] in ("CommitFrame", "CommitFramePacked", "CommitLayerTree")
 
 
-def check_navigation_cache(client, page_id):
-    base = "https://cache.test/"
-    resources = Path(__file__).parent / "fixtures"
-    page = (resources / "navigation-cache.html").read_bytes()
-    image = (resources / "navigation-cache.svg").read_bytes()
-    requests = []
-
-    for route in ("first", "between", "second"):
-        url = base + route
-        client.send({"type": "Navigate", "page_id": page_id, "url": url})
-        deadline = time.monotonic() + 10
-        while True:
-            event = client.recv(timeout=deadline - time.monotonic())
-            if event["type"] == "NavigationFinished" and event["url"] == url:
-                break
-            if event["type"] != "FetchRequest" or not event["url"].startswith(base):
-                continue
-            path = event["url"][len(base):]
-            if path == "favicon.ico":
-                continue
-            if event["url"] == url:
-                mime = "text/html"
-                data = b"<!doctype html><title>Between</title>" if route == "between" else page
-            else:
-                assert path in ("fresh.svg", "private.svg"), event
-                requests.append((route, path))
-                mime, data = "image/svg+xml", image
-            policy = "max-age=3600" if path == "fresh.svg" else "no-store"
-            rid = event["request_id"]
-            client.send({"type": "FetchResponseHead", "request_id": rid, "status": 200,
-                         "final_url": event["url"], "headers": [["content-type", mime], ["cache-control", policy]],
-                         "mime_type": mime})
-            client.send({"type": "FetchResponseChunk", "request_id": rid, "data": data})
-            client.send({"type": "FetchResponseComplete", "request_id": rid})
-
-        if route != "between":
-            client.send({"type": "EvalJs", "page_id": page_id, "request_id": 121, "script": "document.title"})
-            title = client.wait_for(lambda m: m["type"] == "JsResult" and m["request_id"] == 121)
-            assert title["ok"] and json.loads(title["value"]) == "32,32", title
-
-    assert sorted(requests) == [("first", "fresh.svg"), ("first", "private.svg"), ("second", "private.svg")], requests
-
-
 def check_webgpu(client, page_id):
     fixture = Path(__file__).parent / "fixtures" / "webgpu-commands.html"
     start = len(client.events)
@@ -593,6 +550,26 @@ def check_glyph_outlines(client, page_id):
         assert math.isclose(mx - x, 8, abs_tol=0.01) and math.isclose(my - y, 48, abs_tol=0.01), moved
 
 
+def check_overflow_tiles(client, page_id):
+    fixture = Path(__file__).parent / "fixtures" / "overflow-tiles.html"
+    client.send({"type": "LoadHtml", "page_id": page_id, "html": fixture.read_text(encoding="ascii"),
+                 "base_url": "https://example.test/overflow"})
+
+    def scrolling_layers(msg, top):
+        if msg["type"] != "CommitLayerTree" or msg["page_id"] != page_id:
+            return []
+        return [m["layer_id"] for m in msg["mutations"]
+                if m.get("properties", {}).get("scroll_offset") == [384, top]]
+
+    initial = client.wait_for(lambda m: scrolling_layers(m, 17140))
+    container, = scrolling_layers(initial, 17140)
+    # A short scroll stays inside the same resident rows and columns.
+    client.send({"type": "EvalJs", "page_id": page_id, "request_id": 108,
+                 "script": "inner.scrollTop += 12"})
+    moved = client.wait_for(lambda m: container in scrolling_layers(m, 17152))
+    assert not any(m["type"] == "UpdateContent" for m in moved["mutations"]), "scroll repainted resident tiles"
+
+
 def check_canvas_copies(client, page_id):
     fixture = Path(__file__).parent / "fixtures" / "canvas-copies.html"
     start = len(client.events)
@@ -611,6 +588,49 @@ def check_canvas_copies(client, page_id):
         ("Canvas2DPutPixels", source), (commit, first), (commit, source),
         (commit, second), ("DestroyCanvas2D", source),
     ], operations
+
+
+def check_navigation_cache(client, page_id):
+    base = "https://cache.test/"
+    resources = Path(__file__).parent / "fixtures"
+    page = (resources / "navigation-cache.html").read_bytes()
+    image = (resources / "navigation-cache.svg").read_bytes()
+    requests = []
+
+    for route in ("first", "between", "second"):
+        url = base + route
+        client.send({"type": "Navigate", "page_id": page_id, "url": url})
+        deadline = time.monotonic() + 10
+        while True:
+            event = client.recv(timeout=deadline - time.monotonic())
+            if event["type"] == "NavigationFinished" and event["url"] == url:
+                break
+            if event["type"] != "FetchRequest" or not event["url"].startswith(base):
+                continue
+            path = event["url"][len(base):]
+            if path == "favicon.ico":
+                continue
+            if event["url"] == url:
+                mime = "text/html"
+                data = b"<!doctype html><title>Between</title>" if route == "between" else page
+            else:
+                assert path in ("fresh.svg", "private.svg"), event
+                requests.append((route, path))
+                mime, data = "image/svg+xml", image
+            policy = "max-age=3600" if path == "fresh.svg" else "no-store"
+            rid = event["request_id"]
+            client.send({"type": "FetchResponseHead", "request_id": rid, "status": 200,
+                         "final_url": event["url"], "headers": [["content-type", mime], ["cache-control", policy]],
+                         "mime_type": mime})
+            client.send({"type": "FetchResponseChunk", "request_id": rid, "data": data})
+            client.send({"type": "FetchResponseComplete", "request_id": rid})
+
+        if route != "between":
+            client.send({"type": "EvalJs", "page_id": page_id, "request_id": 121, "script": "document.title"})
+            title = client.wait_for(lambda m: m["type"] == "JsResult" and m["request_id"] == 121)
+            assert title["ok"] and json.loads(title["value"]) == "32,32", title
+
+    assert sorted(requests) == [("first", "fresh.svg"), ("first", "private.svg"), ("second", "private.svg")], requests
 
 
 def check_canvas_readbacks(client, page_id):
@@ -1143,6 +1163,8 @@ def main():
     assert result["ok"] and json.loads(result["value"]) == "translateX(53px)", result
     assert moved["generation"] > initial["generation"]
     client.wait_for(lambda m: m["type"] == "SetVsyncActive" and m["page_id"] == 1 and not m["active"])
+
+    check_overflow_tiles(client, 1)
 
     # Only standalone open arcs and sectors can omit the general path.
     arcs = (Path(__file__).parent / "fixtures" / "circular-paths.html").read_text(encoding="ascii")
