@@ -5,7 +5,7 @@
 use std::sync::atomic::AtomicU64;
 use std::{
     borrow::Cow,
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{BTreeSet, HashMap, HashSet, VecDeque},
     num::{NonZeroU32, NonZeroUsize},
     sync::{
         Arc, Mutex,
@@ -2913,12 +2913,32 @@ struct RetainedLayerNode {
     async_scroll_delta: [f64; 2],
 }
 
+impl RetainedLayerNode {
+    fn set_referenced_images(
+        &mut self,
+        layer_id: u64,
+        images: Vec<u64>,
+        users: &mut BTreeSet<(u64, u64)>,
+    ) {
+        if self.referenced_images == images {
+            return;
+        }
+        for &id in &self.referenced_images {
+            users.remove(&(id, layer_id));
+        }
+        users.extend(images.iter().map(|&id| (id, layer_id)));
+        self.referenced_images = images;
+    }
+}
+
 struct RetainedLayerTree {
     viewport_width: u32,
     viewport_height: u32,
     scale: f32,
     root_layers: Vec<u64>,
     nodes: HashMap<u64, RetainedLayerNode>,
+    /// Live (image, layer) pairs. Frozen canvas snapshots no longer follow the live ID.
+    image_users: BTreeSet<(u64, u64)>,
     frame_counter: u64,
     cached_bytes: usize,
     max_cache_bytes: usize,
@@ -2934,6 +2954,7 @@ impl Default for RetainedLayerTree {
             scale: 1.0,
             root_layers: Vec::new(),
             nodes: HashMap::new(),
+            image_users: BTreeSet::new(),
             frame_counter: 0,
             cached_bytes: 0,
             max_cache_bytes: RETAINED_LAYER_CACHE_MAX_BYTES,
@@ -2956,6 +2977,7 @@ impl RetainedLayerTree {
     fn clear(&mut self) {
         self.root_layers.clear();
         self.nodes.clear();
+        self.image_users.clear();
         self.cached_bytes = 0;
         self.async_scroll_layer = None;
     }
@@ -3036,10 +3058,39 @@ impl RetainedLayerTree {
         }
     }
 
+    fn retire_node(&mut self, layer_id: u64, mut node: RetainedLayerNode) {
+        self.cached_bytes = self.cached_bytes.saturating_sub(node.cached_bytes);
+        node.set_referenced_images(layer_id, Vec::new(), &mut self.image_users);
+    }
+
+    fn image_range(image_id: u64) -> std::ops::RangeInclusive<(u64, u64)> {
+        (image_id, u64::MIN)..=(image_id, u64::MAX)
+    }
+
     fn invalidate_layers_referencing_image(&mut self, image_id: u64) {
-        for node in self.nodes.values_mut() {
-            if node.referenced_images.binary_search(&image_id).is_ok() {
-                node.content_dirty = true;
+        for &(_, layer_id) in self.image_users.range(Self::image_range(image_id)) {
+            let node = self.nodes.get_mut(&layer_id).expect("indexed layer");
+            node.content_dirty = true;
+        }
+    }
+
+    fn freeze_canvas_users(&mut self, image_id: u64, snapshot: &CachedImageSource) {
+        for (_, layer_id) in self
+            .image_users
+            .extract_if(Self::image_range(image_id), |_| true)
+        {
+            let node = self.nodes.get_mut(&layer_id).expect("indexed layer");
+            let index = node
+                .referenced_images
+                .binary_search(&image_id)
+                .expect("indexed image");
+            node.referenced_images.remove(index);
+            if let RetainedLayerContent::Picture { submission, .. } = &mut node.content {
+                let picture = Arc::make_mut(submission);
+                freeze_canvas(&mut picture.program.ops, image_id, snapshot);
+                for filtered in &mut picture.filtered_images {
+                    freeze_canvas(&mut filtered.program.ops, image_id, snapshot);
+                }
             }
         }
     }
@@ -3106,7 +3157,7 @@ impl RetainedLayerTree {
                             async_scroll_delta: [0.0, 0.0],
                         },
                     ) {
-                        self.cached_bytes = self.cached_bytes.saturating_sub(previous.cached_bytes);
+                        self.retire_node(layer_id, previous);
                     }
                     if let Some(pid) = parent_id
                         && let Some(parent) = self.nodes.get_mut(&pid)
@@ -3148,7 +3199,11 @@ impl RetainedLayerTree {
                         };
                         let is_picture = matches!(content, RetainedLayerContent::Picture { .. });
                         node.content = content;
-                        node.referenced_images = referenced_images;
+                        node.set_referenced_images(
+                            layer_id,
+                            referenced_images,
+                            &mut self.image_users,
+                        );
                         node.content_dirty = is_picture;
                         if !is_picture {
                             self.cached_bytes = self.cached_bytes.saturating_sub(node.cached_bytes);
@@ -3162,7 +3217,7 @@ impl RetainedLayerTree {
                 }
                 RetainedLayerOp::Destroy { layer_id } => {
                     if let Some(removed) = self.nodes.remove(&layer_id) {
-                        self.cached_bytes = self.cached_bytes.saturating_sub(removed.cached_bytes);
+                        self.retire_node(layer_id, removed);
                     }
                     if self.async_scroll_layer == Some(layer_id) {
                         self.async_scroll_layer = None;
@@ -4819,18 +4874,8 @@ impl RenderWorker {
                 texture: texture.clone(),
                 source_kind,
             };
-            for node in self.retained_layers.nodes.values_mut() {
-                if let RetainedLayerContent::Picture { submission, .. } = &mut node.content
-                    && let Ok(index) = node.referenced_images.binary_search(&image_id)
-                {
-                    node.referenced_images.remove(index);
-                    let picture = Arc::make_mut(submission);
-                    freeze_canvas(&mut picture.program.ops, image_id, &snapshot);
-                    for filtered in &mut picture.filtered_images {
-                        freeze_canvas(&mut filtered.program.ops, image_id, &snapshot);
-                    }
-                }
-            }
+            self.retained_layers
+                .freeze_canvas_users(image_id, &snapshot);
         }
         self.cached_images.remove(image_id);
     }
@@ -26684,6 +26729,65 @@ mod tests {
             is_opaque: false,
         });
         scene.finish_submission()
+    }
+
+    #[test]
+    fn retained_image_users_follow_content_and_layer_lifetimes() {
+        use super::{
+            RetainedLayerCommit, RetainedLayerContent, RetainedLayerOp, RetainedLayerTree,
+        };
+        use std::sync::Arc;
+
+        let mut tree = RetainedLayerTree::default();
+        let commit = |mutations| RetainedLayerCommit {
+            viewport_width: 64,
+            viewport_height: 64,
+            scale: 1.0,
+            root_layers: vec![1, 2, u64::MAX],
+            mutations,
+        };
+        let create = |layer_id| RetainedLayerOp::Create {
+            layer_id,
+            parent_id: None,
+            properties: super::RetainedLayerProps::default(),
+        };
+        let update = |layer_id, image_id| RetainedLayerOp::UpdateContent {
+            layer_id,
+            content: RetainedLayerContent::Picture {
+                submission: Arc::new(mixed_fill_and_cached_image_scene(image_id)),
+                content_size: [64, 64],
+            },
+        };
+        tree.apply_commit(commit(vec![
+            create(1),
+            create(2),
+            create(u64::MAX),
+            update(1, 7),
+            update(2, 8),
+            update(u64::MAX, 7),
+        ]));
+        for node in tree.nodes.values_mut() {
+            node.content_dirty = false;
+        }
+        tree.invalidate_layers_referencing_image(7);
+        assert!(tree.nodes[&1].content_dirty);
+        assert!(tree.nodes[&u64::MAX].content_dirty);
+        assert!(!tree.nodes[&2].content_dirty);
+
+        tree.apply_commit(commit(vec![update(1, 8), update(2, 8), create(u64::MAX)]));
+        assert_eq!(tree.image_users, [(8, 1), (8, 2)].into());
+        tree.apply_commit(commit(vec![
+            RetainedLayerOp::UpdateContent {
+                layer_id: 1,
+                content: RetainedLayerContent::None,
+            },
+            RetainedLayerOp::Destroy { layer_id: 2 },
+        ]));
+        assert!(tree.image_users.is_empty());
+        tree.apply_commit(commit(vec![create(2), update(2, u64::MAX)]));
+        assert_eq!(tree.image_users, [(u64::MAX, 2)].into());
+        tree.clear();
+        assert!(tree.image_users.is_empty());
     }
 
     #[test]

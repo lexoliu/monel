@@ -74,6 +74,7 @@ public:
     static bool isEnabled();
     static MonelIpcGraphicsContext* drawingContext(uint64_t pageId, WebCore::GraphicsContext&);
     static void flushAllForPage(uint64_t pageId);
+    static void clearReadbacks(uint64_t pageId);
     static void revokePage(uint64_t pageId);
 
     // Called from the IPC reader thread to wake synchronous getImageData/toDataURL readbacks.

@@ -303,11 +303,15 @@ std::optional<CircularArc> circularArc(const WebCore::PathArc& arc)
     const bool clockwise = arc.direction == WebCore::RotationDirection::Clockwise;
     const double direction = clockwise ? 1 : -1;
     double sweep = direction * (static_cast<double>(arc.endAngle) - arc.startAngle);
-    // CanvasPath normalizes full turns in float precision. Leave ambiguous
-    // multi-turn inputs to the platform path rather than rounding a short arc.
+    // CanvasPath clamps full turns in the drawing direction in float precision.
     if (arc.endAngle == arc.startAngle + static_cast<float>(direction * turn))
         sweep = turn;
-    else if (sweep < 0 && sweep > -turn)
+    else if (sweep <= -turn) {
+        // Opposite-direction endpoints can be many turns apart. Reduce each
+        // angle first so a large end angle cannot swallow the start angle.
+        sweep = direction * (std::remainder(arc.endAngle, turn) - std::remainder(arc.startAngle, turn));
+    }
+    if (sweep < 0)
         sweep += turn;
     if (!(sweep > 0 && sweep <= turn))
         return std::nullopt;
@@ -1023,10 +1027,8 @@ std::span<const uint8_t> MonelIpcGraphicsContext::finishPackedOps()
     return m_packedOps;
 }
 
-std::vector<uint8_t> MonelIpcGraphicsContext::takeCommittedOps(uint32_t& outOpCount, bool& outReset)
+MonelIpcGraphicsContext::CanvasCommit MonelIpcGraphicsContext::takeCommittedOps()
 {
-    outOpCount = 0;
-    outReset = false;
     if (m_opCount == 0 && !m_pendingFullClear)
         return { };
 
@@ -1039,9 +1041,7 @@ std::vector<uint8_t> MonelIpcGraphicsContext::takeCommittedOps(uint32_t& outOpCo
     if (m_packedOps.size() >= 4)
         std::memcpy(m_packedOps.data(), &m_opCount, 4);
 
-    std::vector<uint8_t> committed = std::move(m_packedOps);
-    outOpCount = m_opCount;
-    outReset = m_pendingFullClear;
+    CanvasCommit committed { std::move(m_packedOps), m_opCount, m_pendingFullClear, m_referencesResources };
 
     m_packedOps.clear();
     if (m_packedOps.capacity() < 4096u)
@@ -1049,6 +1049,7 @@ std::vector<uint8_t> MonelIpcGraphicsContext::takeCommittedOps(uint32_t& outOpCo
     m_packedOps.resize(4, 0);
     m_opCount = 0;
     m_pendingFullClear = false;
+    m_referencesResources = false;
 
     m_emitted = EmittedState {};
     m_emittedStack.clear();
@@ -1313,6 +1314,7 @@ void MonelIpcGraphicsContext::emitDrawImage(uint64_t imageId, const Ipc::RectF64
         return;
     ++m_opCount;
     m_packedOps.push_back(20);
+    m_referencesResources = true;
     appendLE64(m_packedOps, imageId);
     appendPackedRect(m_packedOps, srcRect);
     appendPackedRect(m_packedOps, dstRect);
@@ -2885,6 +2887,7 @@ void MonelIpcGraphicsContext::drawGlyphsImmediate(const WebCore::Font& font, std
         const size_t opStart = m_packedOps.size();
         m_packedOps.reserve(opStart + 32u + glyphs.size() * 12u + fontEntry->variations.size() * 8u);
         m_packedOps.push_back(19);
+        m_referencesResources = true;
         appendLE64(m_packedOps, fontEntry->fontId);
         appendF32(m_packedOps, fontSize);
         appendF32(m_packedOps, obliqueSkew);
@@ -3234,6 +3237,7 @@ void MonelIpcGraphicsContext::clearRect(const WebCore::FloatRect& rect)
                 m_packedOps.resize(4);
                 m_opCount = 0;
                 m_pendingFullClear = true;
+                m_referencesResources = false;
                 m_emitted = EmittedState {};
                 m_emittedStack.clear();
                 m_emittedScopes.clear();

@@ -1,0 +1,32 @@
+<!doctype html>
+<body>
+<script>
+function canvas(width = 8) {
+    const element = document.body.appendChild(document.createElement("canvas"));
+    element.width = width;
+    element.height = 8;
+    return element.getContext("2d");
+}
+function read(context, color = "red") {
+    context.fillStyle = color;
+    context.fillRect(0, 0, 8, 8);
+    return context.getImageData(0, 0, 1, 1).data[0];
+}
+const first = canvas();
+const shared = canvas();
+const samples = [read(first), read(first), read(shared)];
+const pixel = new ImageData(new Uint8ClampedArray([0, 255, 0, 255]), 1, 1);
+shared.putImageData(pixel, 1, 1);
+samples.push(read(shared), read(canvas(9)), read(canvas(), "blue"));
+shared.clearRect(0, 0, 8, 8);
+samples.push(read(shared), read(canvas()));
+const source = canvas();
+for (const color of ["red", "blue"]) {
+    source.fillStyle = color;
+    source.fillRect(0, 0, 8, 8);
+    const target = canvas();
+    target.drawImage(source.canvas, 0, 0);
+    samples.push(target.getImageData(0, 0, 1, 1).data[0]);
+}
+document.title = "readbacks " + samples.join(",");
+</script>

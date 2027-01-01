@@ -315,7 +315,7 @@ PACKED_OP_NAMES = {
 }
 
 
-def decode_packed_op_types(data, circles=None, images=None):
+def decode_packed_op_types(data, circles=None, images=None, strokes=None):
     pos = 0
     n = len(data)
 
@@ -355,6 +355,7 @@ def decode_packed_op_types(data, circles=None, images=None):
                 pass
             else:
                 raise ValueError(f"unknown path tag {tag}")
+        return count
 
     op_count = read_u32()
     types = []
@@ -394,7 +395,9 @@ def decode_packed_op_types(data, circles=None, images=None):
             elif has_blur != 0:
                 raise ValueError(f"bad has_blur {has_blur}")
         elif tag == 18:
-            skip_path()
+            count = skip_path()
+            if strokes is not None:
+                strokes.append(count)
         elif tag == 19:
             skip(8 + 12)
             gn = read_u32()
@@ -443,6 +446,39 @@ def frame_op_types(msg):
 
 def is_commit_frame(msg):
     return msg["type"] in ("CommitFrame", "CommitFramePacked", "CommitLayerTree")
+
+
+def check_canvas_readbacks(client, page_id):
+    fixture = Path(__file__).parent / "fixtures" / "canvas-readback.html"
+    client.send({"type": "LoadHtml", "page_id": page_id, "html": fixture.read_text(encoding="ascii"), "base_url": "https://example.test/"})
+    start = len(client.events)
+    reads = []
+    while True:
+        event = client.wait_for(lambda m: m.get("page_id") == page_id and (
+            m["type"] == "Canvas2DReadbackRequest" or
+            (m["type"] == "TitleChanged" and m["title"].startswith("readbacks "))))
+        if event["type"] == "TitleChanged":
+            break
+        reads.append(event["canvas_id"])
+        # Fail the first read. Each subsequent reply has a distinct red
+        # channel so the page can report which successful result it received.
+        ok = len(reads) != 1
+        width, height = (event["width"], event["height"]) if ok else (0, 0)
+        client.send({
+            "type": "Canvas2DReadbackReply", "page_id": page_id, "request_id": event["request_id"],
+            "ok": ok, "width": width, "height": height,
+            "pixels": bytes([len(reads), 0, 0, 255]) * (width * height),
+            "error": "" if ok else "readback failed",
+        })
+    commits = [m for m in client.events[start:] if m["type"] == "Canvas2DCommitOps" and m["page_id"] == page_id]
+    assert len(commits) == 12, len(commits)
+    # The same image ID and draw commands refer to different source pixels.
+    images = []
+    for commit in commits[-4:]:
+        decode_packed_op_types(commit["packed_ops"], images=images)
+    assert len(images) == 2 and images[0] == images[1], images
+    assert event["title"] == "readbacks 0,2,3,4,5,6,3,3,7,8", (event, reads)
+    assert len(reads) == 8 and reads[0] == reads[1] and reads[2] == reads[3], reads
 
 
 def main():
@@ -878,27 +914,31 @@ def main():
     client.wait_for(lambda m: m["type"] == "SetVsyncActive" and m["page_id"] == 1 and not m["active"])
 
     # Only standalone open arcs and sectors can omit the general path.
-    arcs = """<canvas id="surface" width="320" height="240"></canvas>
-    <script>
-    const c = document.getElementById("surface").getContext("2d");
-    c.beginPath(); c.arc(70, 60, 32, 5, 1); c.stroke();
-    c.beginPath(); c.arc(90, 90, 12, 0, -2 * Math.PI, true); c.stroke();
-    c.beginPath(); c.lineTo(140, 80); c.arc(140, 80, 30, 1, 5, true);
-    c.lineTo(140, 80); c.fill();
-    c.beginPath(); c.arc(230, 90, 25, 0, 2); c.fill();
-    c.beginPath(); c.moveTo(15, 15); c.arc(100, 120, 10, 1, 2); c.stroke();
-    </script>"""
+    arcs = (Path(__file__).parent / "fixtures" / "circular-paths.html").read_text(encoding="ascii")
     client.send({"type": "LoadHtml", "page_id": 1, "html": arcs, "base_url": "https://example.test/"})
     canvas = client.wait_for(lambda m: m["type"] == "Canvas2DCommitOps" and m["page_id"] == 1)
     circles = []
-    types = decode_packed_op_types(canvas["packed_ops"], circles)
-    assert circles == [
+    strokes = []
+    types = decode_packed_op_types(canvas["packed_ops"], circles, strokes=strokes)
+    expected = [
         (70, 60, 32, 5, math.tau - 4),
         (90, 90, 12, 0, -math.tau),
         (140, 80, 30, 1, 4 - math.tau),
-    ], circles
+        (65, 165, 24, 1, 3 * math.tau - 14),
+        (125, 165, 24, 1, 13 - 3 * math.tau),
+        (185, 165, 24, 1, 2 * math.tau - 12),
+        (245, 165, 24, 1, 18 - 3 * math.tau),
+    ]
+    assert len(circles) == len(expected), circles
+    for actual, target in zip(circles, expected):
+        assert actual[:4] == target[:4] and math.isclose(actual[4], target[4]), actual
     geometry = [op for op in types if op in ("StrokeCircularArc", "FillCircularPie", "StrokePath", "FillPath")]
-    assert geometry == ["StrokeCircularArc", "StrokeCircularArc", "FillCircularPie", "FillPath", "StrokePath"], geometry
+    assert geometry == [
+        "StrokeCircularArc", "StrokeCircularArc", "FillCircularPie", "FillPath", "StrokePath",
+        "StrokeCircularArc", "StrokeCircularArc", "FillCircularPie", "FillCircularPie", "StrokePath",
+    ], geometry
+    # The equal-angle arc on an empty path only establishes its current point.
+    assert strokes[-1] == 1, strokes
     print("[PASS] Canvas circular arcs, sector, chord and connected stroke")
 
     if sys.platform == "darwin":
@@ -915,6 +955,11 @@ def main():
         first, moved, spaced, colored, shadowed = images[:5]
         assert first == moved, images
         assert len({first[0], spaced[0], colored[0], shadowed[0]}) == 4, images
+
+    # A second document in the same page cannot reuse the first one's draws.
+    check_canvas_readbacks(client, 1)
+    check_canvas_readbacks(client, 1)
+    print("[PASS] Canvas readback reuse, mutation, failure and navigation")
 
     # 11. ClosePage + Shutdown
     # Stop the pacer before ClosePage so no tick races the page teardown.
