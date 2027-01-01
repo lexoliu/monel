@@ -51,7 +51,7 @@ public:
     void setCookieJar(MonelCookieJar* cookieJar) { m_cookieJar = cookieJar; }
 
     void handleFetchResponseHead(const Ipc::MsgFetchResponseHead& msg);
-    void handleFetchResponseChunk(const Ipc::MsgFetchResponseChunk& msg);
+    void handleFetchResponseChunk(Ipc::MsgFetchResponseChunk&&);
     void handleFetchResponseComplete(const Ipc::MsgFetchResponseComplete& msg);
     void handleFetchResponseFailed(const Ipc::MsgFetchResponseFailed& msg);
     bool tryHandleSyncFetch(const Ipc::HostMessage& message);

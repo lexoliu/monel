@@ -4986,16 +4986,20 @@ impl MediaPlayerSession {
             return;
         };
 
-        let current_picture = self
-            .current_frame
-            .as_ref()
-            .filter(|_| {
-                self.pending_seek.is_none()
-                    && self.video_worker.is_some()
-                    && !self.video_drain_submitted
-                    && self.error_message.is_empty()
-            })
-            .map(|frame| frame.pts);
+        // A pending seek may already have submitted its picture. Its
+        // output floor supersedes the displayed frame, which can belong
+        // to a different group or precede discarded decoder output.
+        let reference_picture = if self.video_worker.is_some()
+            && !self.video_drain_submitted
+            && self.error_message.is_empty()
+        {
+            match &self.pending_seek {
+                Some(seek) => seek.picture_start,
+                None => self.current_frame.as_ref().map(|frame| frame.pts),
+            }
+        } else {
+            None
+        };
         self.ended = false;
         // Sample intervals are half-open. At the movie end, select the
         // final picture while anchoring the clock at the requested time.
@@ -5019,7 +5023,7 @@ impl MediaPlayerSession {
             return;
         }
 
-        if let Err(error) = self.seek_tracks(target, current_picture) {
+        if let Err(error) = self.seek_tracks(target, reference_picture) {
             self.error_message = error.to_string();
             return;
         }
@@ -6914,6 +6918,39 @@ mod tests {
         assert_eq!(session.frame_sequence, sequence + 1);
         assert_eq!(session.current_frame.as_ref().expect("picture").bgra[0], 2);
         assert_eq!(session.decoded_frames[0].pts, Duration::from_millis(99));
+    }
+
+    #[test]
+    fn consecutive_forward_seeks_keep_the_worker_and_present_only_the_last_target() {
+        let (mut session, commands) = progressive_seek_session();
+        // Keep the whole submitted window within the first group.
+        session
+            .tracks
+            .get_mut(&1)
+            .expect("track")
+            .mse
+            .video_samples
+            .pop();
+        let opens = session.video_decoder_open_count;
+        let sequence = session.frame_sequence;
+        session.seek(0.150);
+        assert!(session.is_seeking());
+        assert_eq!(commands.try_iter().count(), 3);
+
+        session.seek(0.175);
+        assert_eq!(session.video_decoder_open_count, opens);
+        assert_eq!(commands.try_iter().count(), 0);
+        session.insert_decoded_frame(synthetic_bgra_frame(198, 6));
+        session.insert_decoded_frame(synthetic_bgra_frame(132, 4));
+        session.apply_seek_frame();
+        assert!(session.is_seeking());
+        assert_eq!(session.frame_sequence, sequence);
+        session.insert_decoded_frame(synthetic_bgra_frame(165, 5));
+        session.apply_seek_frame();
+        assert!(!session.is_seeking());
+        assert_eq!(session.frame_sequence, sequence + 1);
+        assert_eq!(session.current_frame.as_ref().expect("picture").bgra[0], 5);
+        assert_eq!(session.decoded_frames[0].pts, Duration::from_millis(198));
     }
 
     #[test]

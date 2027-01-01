@@ -536,20 +536,46 @@ void MonelLoaderStrategy::handleFetchResponseHead(const Ipc::MsgFetchResponseHea
     deliverResponse(WTF::move(response));
 }
 
-void MonelLoaderStrategy::handleFetchResponseChunk(const Ipc::MsgFetchResponseChunk& msg)
+namespace {
+
+// The decoder owns a std::vector. Keep that allocation alive for as long
+// as WebCore retains the segment, including across subsequent IPC reads.
+class ResponseDataSegment final : public WebCore::DataSegment {
+public:
+    explicit ResponseDataSegment(std::vector<uint8_t>&& data)
+        : m_data(std::move(data))
+    {
+    }
+
+    std::span<const uint8_t> span() const LIFETIME_BOUND final { return m_data; }
+
+private:
+    const std::vector<uint8_t> m_data;
+};
+
+void deliverResponseChunk(WebCore::ResourceLoader& loader, std::vector<uint8_t>&& data)
+{
+    if (data.empty())
+        return;
+    auto buffer = WebCore::SharedBuffer::create(adoptRef(*new ResponseDataSegment(std::move(data))));
+    loader.didReceiveBuffer(buffer, static_cast<long long>(buffer->size()), WebCore::DataPayloadBytes);
+}
+
+} // namespace
+
+void MonelLoaderStrategy::handleFetchResponseChunk(Ipc::MsgFetchResponseChunk&& msg)
 {
     auto it = m_inFlightById.find(msg.requestId);
     if (it == m_inFlightById.end())
         return;
     auto& req = it->second;
     if (!req.policyComplete) {
-        req.pendingChunks.push_back(msg.data);
+        req.pendingChunks.push_back(std::move(msg.data));
         return;
     }
-    if (!msg.data.empty() && !req.loader->reachedTerminalState()) {
-        auto buffer = WebCore::SharedBuffer::create(std::span<const uint8_t>(msg.data.data(), msg.data.size()));
-        req.loader->didReceiveBuffer(buffer, static_cast<long long>(msg.data.size()), WebCore::DataPayloadBytes);
-    }
+    Ref loader = req.loader;
+    if (!loader->reachedTerminalState())
+        deliverResponseChunk(loader.get(), std::move(msg.data));
 }
 
 void MonelLoaderStrategy::handleFetchResponseComplete(const Ipc::MsgFetchResponseComplete& msg)
@@ -584,13 +610,10 @@ void MonelLoaderStrategy::drainPendingEvents(uint64_t requestId)
     bool completed = it->second.completed;
     auto failedError = it->second.failedError;
 
-    for (const auto& chunk : chunks) {
+    for (auto& chunk : chunks) {
         if (loader->reachedTerminalState())
             break;
-        if (!chunk.empty()) {
-            auto buffer = WebCore::SharedBuffer::create(std::span<const uint8_t>(chunk.data(), chunk.size()));
-            loader->didReceiveBuffer(buffer, static_cast<long long>(chunk.size()), WebCore::DataPayloadBytes);
-        }
+        deliverResponseChunk(loader.get(), std::move(chunk));
     }
 
     if (failedError) {
