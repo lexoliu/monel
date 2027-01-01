@@ -21,18 +21,16 @@
 
 #include "MonelRemoteCanvasBackend.h"
 #include "MonelWebCoreHost.h"
-#if USE(CHERENKOV) && !USE(CG) && !USE(SKIA)
-#include "MonelSoftwareImageBufferBackend.h"
-#endif
 
 #include <WebCore/Color.h>
 #include <WebCore/ColorTypes.h>
 #include <WebCore/ControlPart.h>
-#include <WebCore/DestinationColorSpace.h>
-#include <WebCore/DisplayListCherenkov.h>
+#include <WebCore/ColorSpace.h>
+#include "SampledGradientBuilder.h"
 #include <WebCore/FloatQuad.h>
 #include <WebCore/FloatRoundedRect.h>
 #include <WebCore/Font.h>
+#include <WebCore/FontMonel.h>
 #include <WebCore/Gradient.h>
 #include <WebCore/ImageBuffer.h>
 #include <WebCore/NativeImage.h>
@@ -133,23 +131,23 @@ Ipc::ColorF32 toIpcColor(const WebCore::Color& color)
     };
 
     switch (color.colorSpace()) {
-    case WebCore::ColorSpace::SRGB: {
+    case WebCore::ColorSpaceName::SRGB: {
         auto [r, g, b, a] = color.toColorTypeLossy<WebCore::SRGBA<float>>().resolved();
         return { sanitizeChannel(r), sanitizeChannel(g), sanitizeChannel(b), clampAlpha(a), Ipc::ColorSpace::Srgb };
     }
-    case WebCore::ColorSpace::LinearSRGB: {
+    case WebCore::ColorSpaceName::LinearSRGB: {
         auto [r, g, b, a] = color.toColorTypeLossy<WebCore::LinearSRGBA<float>>().resolved();
         return { sanitizeChannel(r), sanitizeChannel(g), sanitizeChannel(b), clampAlpha(a), Ipc::ColorSpace::LinearSrgb };
     }
-    case WebCore::ColorSpace::DisplayP3: {
+    case WebCore::ColorSpaceName::DisplayP3: {
         auto [r, g, b, a] = color.toColorTypeLossy<WebCore::DisplayP3<float>>().resolved();
         return { sanitizeChannel(r), sanitizeChannel(g), sanitizeChannel(b), clampAlpha(a), Ipc::ColorSpace::DisplayP3 };
     }
-    case WebCore::ColorSpace::ExtendedLinearSRGB: {
+    case WebCore::ColorSpaceName::ExtendedLinearSRGB: {
         auto [r, g, b, a] = color.toColorTypeLossy<WebCore::ExtendedLinearSRGBA<float>>().resolved();
         return { sanitizeChannel(r), sanitizeChannel(g), sanitizeChannel(b), clampAlpha(a), Ipc::ColorSpace::ExtendedLinearSrgb };
     }
-    case WebCore::ColorSpace::Rec2020: {
+    case WebCore::ColorSpaceName::Rec2020: {
         auto [r, g, b, a] = color.toColorTypeLossy<WebCore::Rec2020<float>>().resolved();
         return { sanitizeChannel(r), sanitizeChannel(g), sanitizeChannel(b), clampAlpha(a), Ipc::ColorSpace::Rec2020 };
     }
@@ -319,19 +317,6 @@ std::optional<CircularArc> circularArc(const WebCore::PathArc& arc)
     if (start < 0)
         start += turn;
     return CircularArc { arc.center, arc.radius, start == turn ? 0 : start, direction * sweep };
-}
-
-std::optional<CircularArc> circularPie(const WebCore::Path& path)
-{
-    const auto* segments = path.segmentsIfExists();
-    if (!segments || segments->size() != 3)
-        return std::nullopt;
-    const auto* from = std::get_if<WebCore::PathMoveTo>(&(*segments)[0].data());
-    const auto* arc = std::get_if<WebCore::PathArc>(&(*segments)[1].data());
-    const auto* to = std::get_if<WebCore::PathLineTo>(&(*segments)[2].data());
-    if (!from || !arc || !to || from->point != arc->center || to->point != arc->center)
-        return std::nullopt;
-    return circularArc(*arc);
 }
 
 void toIpcPathElements(const WebCore::Path& path, std::vector<Ipc::PathElement>& elements)
@@ -821,7 +806,7 @@ MonelIpcGraphicsContext::MonelIpcGraphicsContext(
         WebCore::GraphicsContextState {},
         viewportRect,
         WebCore::AffineTransform {},
-        WebCore::DestinationColorSpace::SRGB(),
+        WebCore::ColorSpace::SRGB(),
         DrawGlyphsMode::Normal)
     , m_viewportRect(viewportRect)
     , m_pageId(pageId)
@@ -843,6 +828,11 @@ MonelIpcGraphicsContext::MonelIpcGraphicsContext(
 }
 
 MonelIpcGraphicsContext::~MonelIpcGraphicsContext() = default;
+
+void MonelIpcGraphicsContext::setCanvasTarget(MonelRemoteCanvasSharing& canvas)
+{
+    m_canvasTarget = &canvas;
+}
 
 void MonelIpcGraphicsContext::setOutputRootTransform(const WebCore::AffineTransform& transform)
 {
@@ -878,8 +868,8 @@ bool MonelIpcGraphicsContext::intersectsViewport(const WebCore::FloatRect& local
     if (!isFiniteRect(localRect))
         return true;
     const WebCore::AffineTransform ctm = m_outputRootTransform.isIdentity()
-        ? currentState().ctm
-        : (m_outputRootTransform * currentState().ctm);
+        ? m_state.ctm()
+        : (m_outputRootTransform * m_state.ctm());
     if (!isFiniteTransform(ctm))
         return true;
     WebCore::FloatRect mapped = ctm.mapQuad(localRect).boundingBox();
@@ -914,14 +904,13 @@ bool MonelIpcGraphicsContext::flushPendingScopesAndTransforms()
             if (!emitSaveRaw())
                 return false;
             scope.emitted = true;
-            if (m_pendingSaves > 0)
-                --m_pendingSaves;
             m_emittedStack.push_back(m_emitted);
         }
         if (!scope.pendingTransform.isIdentity()) {
             const auto ipcTransform = toIpcTransform(scope.pendingTransform);
             if (!emitConcatTransformRaw(ipcTransform))
                 return false;
+            scope.emittedTransform.multiply(scope.pendingTransform);
             scope.pendingTransform.makeIdentity();
         }
     }
@@ -1016,8 +1005,7 @@ std::span<const uint8_t> MonelIpcGraphicsContext::finishPackedOps()
             emitRestoreRaw();
     }
     m_layerDepth = 0;
-    m_saveDepth = 0;
-    m_pendingSaves = 0;
+    m_trackedStack.clear();
     m_scopes.clear();
     m_layerEmittedStack.clear();
     m_emittedStack.clear();
@@ -1058,37 +1046,21 @@ MonelIpcGraphicsContext::CanvasCommit MonelIpcGraphicsContext::takeCommittedOps(
     m_emittedLayerDepth = 0;
     std::fill(m_layerEmittedStack.begin(), m_layerEmittedStack.end(), false);
 
-    // Re-seed pending scopes from WebCore's active stateStack() so subsequent
-    // incremental draws re-establish the canvas's active CTM and save stack.
-    m_scopes.clear();
-    const auto& stack = stateStack();
-    if (stack.isEmpty()) {
-        m_scopes.push_back(PendingScope { true, false, m_outputRootTransform });
-        m_pendingSaves = 0;
-        m_flushedScopePrefix = m_outputRootTransform.isIdentity() ? 1 : 0;
-    } else {
-        m_scopes.reserve(stack.size());
-        WebCore::AffineTransform rootCtm = m_outputRootTransform.isIdentity()
-            ? stack[0].ctm
-            : (m_outputRootTransform * stack[0].ctm);
-        if (!isFiniteTransform(rootCtm))
-            rootCtm.makeIdentity();
-        m_scopes.push_back(PendingScope { true, false, rootCtm });
-        for (size_t i = 1; i < stack.size(); ++i) {
-            WebCore::AffineTransform delta;
-            if (auto inv = stack[i - 1].ctm.inverse())
-                delta = (*inv) * stack[i].ctm;
-            else
-                delta = stack[i].ctm;
-            if (!isFiniteTransform(delta))
-                delta.makeIdentity();
-            m_scopes.push_back(PendingScope { false, false, delta });
-        }
-        m_pendingSaves = stack.size() > 1 ? static_cast<uint32_t>(stack.size() - 1) : 0u;
-        m_flushedScopePrefix = 0;
-    }
-
+    resetScopeEmission();
     return committed;
+}
+
+void MonelIpcGraphicsContext::resetScopeEmission()
+{
+    // A canvas commit closes wire scopes, but the JS save stack survives.
+    // Keep relative transforms so singular matrices never need to be inverted.
+    for (auto& scope : m_scopes) {
+        scope.pendingTransform = scope.emittedTransform * scope.pendingTransform;
+        scope.emittedTransform.makeIdentity();
+        scope.emitted = false;
+    }
+    m_scopes.front().emitted = true;
+    m_flushedScopePrefix = m_scopes.front().pendingTransform.isIdentity() ? 1 : 0;
 }
 
 bool MonelIpcGraphicsContext::emitSaveRaw()
@@ -1359,23 +1331,16 @@ void MonelIpcGraphicsContext::save(WebCore::GraphicsContextState::Purpose purpos
 {
     updateStateForSave(purpose);
     m_trackedStack.push_back(m_tracked);
-    ++m_saveDepth;
-    ++m_pendingSaves;
     m_scopes.push_back(PendingScope { false, false, WebCore::AffineTransform {} });
     m_flushedScopePrefix = std::min(m_flushedScopePrefix, m_scopes.size() - 1);
 }
 
-void MonelIpcGraphicsContext::restore(WebCore::GraphicsContextState::Purpose purpose)
+bool MonelIpcGraphicsContext::restore(WebCore::GraphicsContextState::Purpose purpose)
 {
-    if (stateStack().size() <= 1 || m_saveDepth == 0)
-        return;
     if (!updateStateForRestore(purpose))
-        return;
-    --m_saveDepth;
-    if (!m_trackedStack.empty()) {
-        m_tracked = std::move(m_trackedStack.back());
-        m_trackedStack.pop_back();
-    }
+        return false;
+    m_tracked = std::move(m_trackedStack.back());
+    m_trackedStack.pop_back();
     if (m_scopes.size() > 1 && !m_scopes.back().isTransparencyLayer) {
         const bool wasEmitted = m_scopes.back().emitted;
         m_scopes.pop_back();
@@ -1386,10 +1351,24 @@ void MonelIpcGraphicsContext::restore(WebCore::GraphicsContextState::Purpose pur
                 m_emitted = std::move(m_emittedStack.back());
                 m_emittedStack.pop_back();
             }
-        } else if (m_pendingSaves > 0) {
-            --m_pendingSaves;
         }
     }
+    return true;
+}
+
+void MonelIpcGraphicsContext::saveTransform()
+{
+    updateStateForSaveTransform();
+}
+
+bool MonelIpcGraphicsContext::restoreTransform()
+{
+    auto previous = m_state.ctm();
+    if (!updateStateForRestoreTransform())
+        return false;
+    if (auto inverse = previous.inverse())
+        appendPendingTransform(*inverse * m_state.ctm());
+    return true;
 }
 
 void MonelIpcGraphicsContext::translate(float x, float y)
@@ -1434,7 +1413,7 @@ void MonelIpcGraphicsContext::setCTM(const WebCore::AffineTransform& transform)
 {
     if (!isFiniteTransform(transform))
         return;
-    auto prev = currentState().ctm;
+    auto prev = m_state.ctm();
     updateStateForSetCTM(transform);
     if (auto inv = prev.inverse()) {
         auto delta = (*inv) * transform;
@@ -1526,9 +1505,9 @@ void MonelIpcGraphicsContext::clipPath(const WebCore::Path& path, WebCore::WindR
         emitClipPath(m_pathScratch, toIpcFillRule(rule));
 }
 
-void MonelIpcGraphicsContext::clipToImageBuffer(WebCore::ImageBuffer&, const WebCore::FloatRect& destRect)
+void MonelIpcGraphicsContext::clipToNativeImage(const WebCore::NativeImage&, const WebCore::FloatRect& destRect)
 {
-    updateStateForClipToImageBuffer(destRect);
+    updateStateForClipToImage(destRect);
     m_tracked.hasClip = true;
     if (isFiniteRect(destRect))
         emitClipRect(toIpcRect(destRect));
@@ -1628,19 +1607,19 @@ void MonelIpcGraphicsContext::drawFilteredImageBuffer(WebCore::ImageBuffer* sour
     appendStateChangeItemIfNecessary();
     if (!sourceImage || sourceImageRect.isEmpty())
         return;
-    drawImageBuffer(*sourceImage, sourceImageRect, WebCore::FloatRect(WebCore::FloatPoint(), sourceImage->logicalSize()), WebCore::ImagePaintingOptions {});
+    drawImageBuffer(*sourceImage, sourceImageRect, WebCore::FloatRect(WebCore::FloatPoint(), sourceImage->logicalSize()), WebCore::RasterDrawingOptions {});
 }
 
 #if USE(CHERENKOV) && !USE(CG) && !USE(SKIA)
 RefPtr<WebCore::ImageBuffer> MonelIpcGraphicsContext::createImageBuffer(
     const WebCore::FloatSize& size,
     float resolutionScale,
-    const WebCore::DestinationColorSpace& colorSpace,
+    const WebCore::ColorSpace& colorSpace,
     std::optional<WebCore::RenderingMode> renderingMode,
     std::optional<WebCore::RenderingMethod>,
     WebCore::ImageBufferFormat pixelFormat) const
 {
-    return createSoftwareImageBuffer(
+    return WebCore::ImageBuffer::create(
         size,
         renderingMode.value_or(WebCore::RenderingMode::Unaccelerated),
         WebCore::RenderingPurpose::Unspecified,
@@ -1651,7 +1630,7 @@ RefPtr<WebCore::ImageBuffer> MonelIpcGraphicsContext::createImageBuffer(
 
 RefPtr<WebCore::ImageBuffer> MonelIpcGraphicsContext::createAlignedImageBuffer(
     const WebCore::FloatSize& size,
-    const WebCore::DestinationColorSpace& colorSpace,
+    const WebCore::ColorSpace& colorSpace,
     std::optional<WebCore::RenderingMethod> renderingMethod) const
 {
     return createScaledImageBuffer(size, scaleFactor(), colorSpace, WebCore::RenderingMode::Unaccelerated, renderingMethod);
@@ -1659,14 +1638,14 @@ RefPtr<WebCore::ImageBuffer> MonelIpcGraphicsContext::createAlignedImageBuffer(
 
 RefPtr<WebCore::ImageBuffer> MonelIpcGraphicsContext::createAlignedImageBuffer(
     const WebCore::FloatRect& rect,
-    const WebCore::DestinationColorSpace& colorSpace,
+    const WebCore::ColorSpace& colorSpace,
     std::optional<WebCore::RenderingMethod> renderingMethod) const
 {
     return createScaledImageBuffer(rect, scaleFactor(), colorSpace, WebCore::RenderingMode::Unaccelerated, renderingMethod);
 }
 #endif
 
-void MonelIpcGraphicsContext::drawImageBuffer(WebCore::ImageBuffer& imageBuffer, const WebCore::FloatRect& destRect, const WebCore::FloatRect& srcRect, WebCore::ImagePaintingOptions options)
+void MonelIpcGraphicsContext::drawImageBuffer(WebCore::ImageBuffer& imageBuffer, const WebCore::FloatRect& destRect, const WebCore::FloatRect& srcRect, WebCore::RasterDrawingOptions options)
 {
     appendStateChangeItemIfNecessary();
     if (!isFiniteRect(destRect) || !isFiniteRect(srcRect))
@@ -1708,6 +1687,8 @@ void MonelIpcGraphicsContext::drawImageBuffer(WebCore::ImageBuffer& imageBuffer,
             m_tracked.compositeOperator = toIpcCompositeOperator(options.compositeOperator());
             m_tracked.blendMode = toIpcBlendMode(options.blendMode());
         }
+        if (m_canvasTarget)
+            remoteCanvas->addReader(*m_canvasTarget);
         emitDrawImage(remoteCanvas->gpuImageId(), src, dst, sampling, 1.0f);
         if (hasCustomComposite) {
             m_tracked.compositeOperator = prevOp;
@@ -1754,7 +1735,8 @@ void MonelIpcGraphicsContext::drawImageBuffer(WebCore::ImageBuffer& imageBuffer,
     format = toIpcImagePixelFormat(platformImage->pixelFormat(), premultiplied);
     pixelSpan = platformImage->bytes();
 #elif USE(CG)
-    CGImageRef cgImage = nativeImage->platformImage().get();
+    auto platformImage = nativeImage->platformImage();
+    CGImageRef cgImage = platformImage.get();
     if (!extractCgImagePixels(cgImage, width, height, format, premultiplied, pixelSpan, ownedPixels, retainedCgData))
         return;
 #elif USE(SKIA)
@@ -1854,6 +1836,16 @@ void MonelIpcGraphicsContext::drawExternalImage(uint64_t imageId, uint32_t width
 
 bool MonelIpcGraphicsContext::ensureImageRegistered(const WebCore::NativeImage& image, uint64_t& outImageId, WebCore::IntSize& outSize)
 {
+    if (auto it = m_imageCache.canvasSnapshots.find(&image); it != m_imageCache.canvasSnapshots.end()) {
+        auto& source = *it->second;
+        if (source.pageId() == m_pageId && m_canvasTarget.get() != &source) {
+            if (m_canvasTarget)
+                source.addReader(*m_canvasTarget);
+            outSize = source.size();
+            outImageId = source.gpuImageId();
+            return true;
+        }
+    }
 #if OS(LINUX) && USE(FREETYPE)
     auto platformImage = image.platformImage();
     if (!platformImage)
@@ -1884,7 +1876,8 @@ bool MonelIpcGraphicsContext::ensureImageRegistered(const WebCore::NativeImage& 
     }
     return false;
 #elif USE(CG)
-    CGImageRef cgImage = image.platformImage().get();
+    auto platformImage = image.platformImage();
+    CGImageRef cgImage = platformImage.get();
     if (!cgImage)
         return false;
     const size_t width = CGImageGetWidth(cgImage);
@@ -2011,7 +2004,7 @@ bool MonelIpcGraphicsContext::ensureImageRegistered(const WebCore::NativeImage& 
 #endif
 }
 
-void MonelIpcGraphicsContext::drawNativeImage(const WebCore::NativeImage& image, const WebCore::FloatRect& destRect, const WebCore::FloatRect& srcRect, WebCore::ImagePaintingOptions options)
+void MonelIpcGraphicsContext::drawNativeImage(const WebCore::NativeImage& image, const WebCore::FloatRect& destRect, const WebCore::FloatRect& srcRect, WebCore::RasterDrawingOptions options)
 {
     appendStateChangeItemIfNecessary();
     if (!isFiniteRect(destRect) || !isFiniteRect(srcRect))
@@ -2062,7 +2055,7 @@ void MonelIpcGraphicsContext::drawRect(const WebCore::FloatRect& rect, float bor
         return;
     if (m_tracked.fillColor.a > 0.0f || m_tracked.compositeOperator != Ipc::CompositeOperator::SourceOver)
         emitFillRect(ipcRect);
-    if (currentState().state.strokeStyle() != WebCore::StrokeStyle::NoStroke
+    if (m_state.strokeStyle() != WebCore::StrokeStyle::NoStroke
         && borderThickness > 0.0f
         && std::isfinite(borderThickness)
         && m_tracked.strokeColor.a > 0.0f)
@@ -2072,7 +2065,7 @@ void MonelIpcGraphicsContext::drawRect(const WebCore::FloatRect& rect, float bor
 void MonelIpcGraphicsContext::drawLine(const WebCore::FloatPoint& p1, const WebCore::FloatPoint& p2)
 {
     appendStateChangeItemIfNecessary();
-    if (currentState().state.strokeStyle() == WebCore::StrokeStyle::NoStroke)
+    if (m_state.strokeStyle() == WebCore::StrokeStyle::NoStroke)
         return;
     if (!std::isfinite(p1.x()) || !std::isfinite(p1.y()) || !std::isfinite(p2.x()) || !std::isfinite(p2.y()))
         return;
@@ -2131,7 +2124,7 @@ void MonelIpcGraphicsContext::drawEllipse(const WebCore::FloatRect& rect)
         }
     } else if (m_tracked.fillColor.a > 0.0f || m_tracked.compositeOperator != Ipc::CompositeOperator::SourceOver)
         emitFillPath(m_pathScratch, Ipc::FillRule::NonZero);
-    if (currentState().state.strokeStyle() != WebCore::StrokeStyle::NoStroke && m_tracked.strokeColor.a > 0.0f)
+    if (m_state.strokeStyle() != WebCore::StrokeStyle::NoStroke && m_tracked.strokeColor.a > 0.0f)
         emitStrokePath(m_pathScratch);
 }
 
@@ -2150,7 +2143,7 @@ void MonelIpcGraphicsContext::drawPath(const WebCore::Path& path)
         }
     } else if (m_tracked.fillColor.a > 0.0f)
         emitFillPath(m_pathScratch, toIpcFillRule(m_tracked.fillRule));
-    if (currentState().state.strokeStyle() != WebCore::StrokeStyle::NoStroke && m_tracked.strokeColor.a > 0.0f)
+    if (m_state.strokeStyle() != WebCore::StrokeStyle::NoStroke && m_tracked.strokeColor.a > 0.0f)
         emitStrokePath(m_pathScratch);
 }
 
@@ -2178,12 +2171,12 @@ void MonelIpcGraphicsContext::drawFocusRing(const Vector<WebCore::FloatRect>& re
     drawFocusRing(path, outlineWidth, color, zoomFactor);
 }
 
-void MonelIpcGraphicsContext::drawPattern(const WebCore::NativeImage& image, const WebCore::FloatRect& destRect, const WebCore::FloatRect& tileRect, const WebCore::AffineTransform&, const WebCore::FloatPoint&, const WebCore::FloatSize&, WebCore::ImagePaintingOptions options)
+void MonelIpcGraphicsContext::drawPattern(const WebCore::NativeImage& image, const WebCore::FloatRect& destRect, const WebCore::FloatRect& tileRect, const WebCore::AffineTransform&, const WebCore::FloatPoint&, const WebCore::FloatSize&, WebCore::RasterDrawingOptions options)
 {
     drawNativeImage(image, destRect, tileRect, options);
 }
 
-void MonelIpcGraphicsContext::drawPattern(WebCore::ImageBuffer&, const WebCore::FloatRect&, const WebCore::FloatRect&, const WebCore::AffineTransform&, const WebCore::FloatPoint&, const WebCore::FloatSize&, WebCore::ImagePaintingOptions)
+void MonelIpcGraphicsContext::drawPattern(WebCore::ImageBuffer&, const WebCore::FloatRect&, const WebCore::FloatRect&, const WebCore::AffineTransform&, const WebCore::FloatPoint&, const WebCore::FloatSize&, WebCore::RasterDrawingOptions)
 {
     appendStateChangeItemIfNecessary();
 }
@@ -2222,7 +2215,7 @@ void MonelIpcGraphicsContext::fillPath(const WebCore::Path& path)
     if (!m_tracked.fillGradient && m_tracked.compositeOperator == Ipc::CompositeOperator::SourceOver && m_tracked.fillColor.a <= 0.0f)
         return;
     if (!m_tracked.fillGradient) {
-        if (auto pie = circularPie(path)) {
+        if (auto pie = path.pieWedgeArc().and_then(circularArc)) {
             if (syncStateForDraw(kStateNeedFill | kStateNeedCommon)) {
                 ++m_opCount;
                 m_packedOps.push_back(25); // FillCircularPie
@@ -2246,37 +2239,35 @@ void MonelIpcGraphicsContext::fillPath(const WebCore::Path& path)
     emitFillPath(m_pathScratch, toIpcFillRule(m_tracked.fillRule));
 }
 
-void MonelIpcGraphicsContext::emitGradientFill(const WebCore::FloatRect& rect, WebCore::Gradient& gradient, const WebCore::AffineTransform& gradientSpaceTransform)
+void MonelIpcGraphicsContext::emitGradientFill(const WebCore::FloatRect& rect, const WebCore::Gradient& gradient, const WebCore::AffineTransform& gradientSpaceTransform)
 {
     if (!isFiniteRect(rect))
         return;
     auto ipcRect = toIpcRect(rect);
     if (ipcRect.width <= 0.0 || ipcRect.height <= 0.0)
         return;
-    auto cherenkovGrad = WebCore::DisplayList::makeCherenkovGradient(gradient);
-    if (cherenkovGrad.stops.size() < 2)
+    auto samples = WebCore::sampleGradientStops<WebCore::ExtendedSRGBA<float>>(gradient.colorInterpolationMethod(), gradient.stops().stops());
+    if (samples.locations.size() < 2)
         return;
 
+    // WebCore emits four extended-sRGB components per stop, in stable offset order.
+    RELEASE_ASSERT(samples.colorComponents.size() == samples.locations.size() * 4);
     m_stopScratch.clear();
-    m_stopScratch.reserve(cherenkovGrad.stops.size());
-    for (const auto& s : cherenkovGrad.stops) {
-        float off = std::isfinite(s.offset) ? std::clamp(s.offset, 0.0f, 1.0f) : 0.0f;
-        float a = std::isfinite(s.alpha) ? std::clamp(s.alpha, 0.0f, 1.0f) : 1.0f;
-        m_stopScratch.push_back(Ipc::GradientStop {
-            off,
-            Ipc::ColorF32 {
-                std::isfinite(s.red) ? s.red : 0.0f,
-                std::isfinite(s.green) ? s.green : 0.0f,
-                std::isfinite(s.blue) ? s.blue : 0.0f,
-                a,
-                Ipc::ColorSpace::ExtendedSrgb
-            }
-        });
+    m_stopScratch.reserve(samples.locations.size());
+    auto finiteChannel = [](float value) { return std::isfinite(value) ? value : 0.0f; };
+    for (size_t index = 0; index < samples.locations.size(); ++index) {
+        auto rgba = samples.colorComponents.span().subspan(index * 4, 4);
+        float offset = std::clamp(finiteChannel(samples.locations[index]), 0.0f, 1.0f);
+        float alpha = std::isfinite(rgba[3]) ? std::clamp(rgba[3], 0.0f, 1.0f) : 1.0f;
+        m_stopScratch.push_back({ offset, {
+            finiteChannel(rgba[0]), finiteChannel(rgba[1]), finiteChannel(rgba[2]), alpha,
+            Ipc::ColorSpace::ExtendedSrgb
+        } });
     }
 
-    auto spread = toIpcGradientSpread(cherenkovGrad.spreadMethod);
+    auto spread = toIpcGradientSpread(gradient.spreadMethod());
 
-    WTF::switchOn(cherenkovGrad.data,
+    WTF::switchOn(gradient.data(),
         [&](const WebCore::Gradient::LinearData& data) {
             auto p0 = gradientSpaceTransform.mapPoint(data.point0);
             auto p1 = gradientSpaceTransform.mapPoint(data.point1);
@@ -2342,7 +2333,7 @@ void MonelIpcGraphicsContext::fillRect(const WebCore::FloatRect& rect, const Web
     m_tracked.fillColor = prevFill;
 }
 
-void MonelIpcGraphicsContext::fillRect(const WebCore::FloatRect& rect, WebCore::Gradient& gradient)
+void MonelIpcGraphicsContext::fillRect(const WebCore::FloatRect& rect, const WebCore::Gradient& gradient)
 {
     appendStateChangeItemIfNecessary();
     if (!intersectsViewport(rect))
@@ -2350,7 +2341,7 @@ void MonelIpcGraphicsContext::fillRect(const WebCore::FloatRect& rect, WebCore::
     emitGradientFill(rect, gradient, WebCore::AffineTransform {});
 }
 
-void MonelIpcGraphicsContext::fillRect(const WebCore::FloatRect& rect, WebCore::Gradient& gradient, const WebCore::AffineTransform& gradientSpaceTransform, RequiresClipToRect)
+void MonelIpcGraphicsContext::fillRect(const WebCore::FloatRect& rect, const WebCore::Gradient& gradient, const WebCore::AffineTransform& gradientSpaceTransform, RequiresClipToRect)
 {
     appendStateChangeItemIfNecessary();
     if (!intersectsViewport(rect))
@@ -2506,7 +2497,7 @@ void MonelIpcGraphicsContext::fillRectWithRoundedHole(const WebCore::FloatRect& 
     return hasHead && hasOutline;
 }
 
-bool MonelIpcGraphicsContext::ensureFontRegistered(const WebCore::Font& font, const CachedFontEntry*& outEntry)
+bool MonelIpcGraphicsContext::ensureFontRegistered(const WebCore::FontBase& font, const CachedFontEntry*& outEntry)
 {
     outEntry = nullptr;
 #if OS(LINUX) && USE(FREETYPE)
@@ -2608,11 +2599,11 @@ bool MonelIpcGraphicsContext::ensureFontRegistered(const WebCore::Font& font, co
         auto urlRef = adoptCF(static_cast<CFURLRef>(CTFontCopyAttribute(ctFont, kCTFontURLAttribute)));
         if (psName && urlRef) {
             if (CFStringRef urlString = CFURLGetString(urlRef.get())) {
-                auto psUtf8 = String(psName.get()).utf8();
-                auto urlUtf8 = String(urlString).utf8();
-                canonicalKey.assign(urlUtf8.data(), urlUtf8.length());
+                auto psUtf8 = makeUTF8CString(String(psName.get()));
+                auto urlUtf8 = makeUTF8CString(String(urlString));
+                canonicalKey = urlUtf8.toStdString();
                 canonicalKey.push_back('|');
-                canonicalKey.append(psUtf8.data(), psUtf8.length());
+                canonicalKey.append(byteCast<char>(psUtf8.span()).data(), psUtf8.length());
                 if (auto it = m_fontCache.canonicalKeyToFontId.find(canonicalKey); it != m_fontCache.canonicalKeyToFontId.end()) {
                     auto [inserted, _] = m_fontCache.resourceCache.emplace(
                         resourceId,
@@ -2834,7 +2825,7 @@ void MonelIpcGraphicsContext::drawGlyphs(const WebCore::Font& font, std::span<co
     drawGlyphsImmediate(font, glyphs, advances, localAnchor, smoothingMode);
 }
 
-void MonelIpcGraphicsContext::drawGlyphsImmediate(const WebCore::Font& font, std::span<const WebCore::GlyphBufferGlyph> glyphs, std::span<const WebCore::GlyphBufferAdvance> advances, const WebCore::FloatPoint& localAnchor, WebCore::FontSmoothingMode)
+void MonelIpcGraphicsContext::drawGlyphsImmediate(const WebCore::FontBase& font, std::span<const WebCore::GlyphBufferGlyph> glyphs, std::span<const WebCore::GlyphBufferAdvance> advances, const WebCore::FloatPoint& localAnchor, WebCore::FontSmoothingMode)
 {
     appendStateChangeItemIfNecessary();
     if (glyphs.empty())
@@ -2935,7 +2926,7 @@ void MonelIpcGraphicsContext::drawGlyphsImmediate(const WebCore::Font& font, std
         CTFontRef ctFont = font.platformData().ctFont();
         if (ctFont && CGAffineTransformIsIdentity(CTFontGetMatrix(ctFont))) {
             const size_t count = glyphs.size();
-            const auto& ctm = currentState().ctm;
+            const auto& ctm = m_state.ctm();
             const double ctmScale = std::max(
                 std::hypot(ctm.a(), ctm.b()),
                 std::hypot(ctm.c(), ctm.d()));
@@ -3117,16 +3108,11 @@ void MonelIpcGraphicsContext::drawGlyphsImmediate(const WebCore::Font& font, std
 #endif
 
     // Fallback to vector glyph outlines when stroking text or when raw SFNT is unavailable.
+    Ref outlineFont = WebCore::Font::create(font.platformData(), font.origin());
     WebCore::FloatPoint pen = localAnchor;
     for (size_t i = 0; i < glyphs.size(); ++i) {
-        auto path = font.pathForGlyph(glyphs[i]);
+        auto path = WebCore::positionedMonelGlyphOutline(outlineFont.get(), glyphs[i], pen);
         if (!path.isEmpty()) {
-#if USE(CG)
-            // CoreText CTFontCreatePathForGlyph returns outlines in Y-up coordinates; flip Y to match WebCore Y-down.
-            path.transform(WebCore::AffineTransform(1.0, 0.0, 0.0, -1.0, pen.x(), pen.y()));
-#else
-            path.transform(WebCore::AffineTransform::makeTranslation(WebCore::toFloatSize(pen)));
-#endif
             toIpcPathElements(path, m_pathScratch);
             if (!m_pathScratch.empty()) {
                 if (wantsFill)
@@ -3147,7 +3133,7 @@ void MonelIpcGraphicsContext::drawDisplayList(const WebCore::DisplayList::Displa
 }
 
 #if ENABLE(VIDEO)
-void MonelIpcGraphicsContext::drawVideoFrame(const WebCore::VideoFrame&, const WebCore::FloatRect&, WebCore::ImageOrientation, bool)
+void MonelIpcGraphicsContext::drawVideoFrame(const WebCore::VideoFrame&, const WebCore::FloatRect&, WebCore::ShouldDiscardAlpha, WebCore::RasterDrawingOptions)
 {
     appendStateChangeItemIfNecessary();
 }
@@ -3224,13 +3210,13 @@ void MonelIpcGraphicsContext::clearRect(const WebCore::FloatRect& rect)
     if (!intersectsViewport(rect))
         return;
 
-    if (m_allowFullClearReset
+    if (m_canvasTarget
         && m_layerDepth == 0
         && !m_tracked.hasClip
         && !m_viewportRect.isEmpty()) {
         const WebCore::AffineTransform ctm = m_outputRootTransform.isIdentity()
-            ? currentState().ctm
-            : (m_outputRootTransform * currentState().ctm);
+            ? m_state.ctm()
+            : (m_outputRootTransform * m_state.ctm());
         if (isFiniteTransform(ctm) && ctm.b() == 0.0 && ctm.c() == 0.0) {
             const WebCore::FloatRect mapped = ctm.mapQuad(rect).boundingBox();
             if (isFiniteRect(mapped) && mapped.contains(m_viewportRect)) {
@@ -3243,33 +3229,7 @@ void MonelIpcGraphicsContext::clearRect(const WebCore::FloatRect& rect)
                 m_emittedScopes.clear();
                 m_emittedSaveDepth = 0;
                 m_emittedLayerDepth = 0;
-                m_scopes.clear();
-                const auto& stack = stateStack();
-                if (stack.isEmpty()) {
-                    m_scopes.push_back(PendingScope { true, false, m_outputRootTransform });
-                    m_pendingSaves = 0;
-                    m_flushedScopePrefix = m_outputRootTransform.isIdentity() ? 1 : 0;
-                } else {
-                    m_scopes.reserve(stack.size());
-                    WebCore::AffineTransform rootCtm = m_outputRootTransform.isIdentity()
-                        ? stack[0].ctm
-                        : (m_outputRootTransform * stack[0].ctm);
-                    if (!isFiniteTransform(rootCtm))
-                        rootCtm.makeIdentity();
-                    m_scopes.push_back(PendingScope { true, false, rootCtm });
-                    for (size_t i = 1; i < stack.size(); ++i) {
-                        WebCore::AffineTransform delta;
-                        if (auto inv = stack[i - 1].ctm.inverse())
-                            delta = (*inv) * stack[i].ctm;
-                        else
-                            delta = stack[i].ctm;
-                        if (!isFiniteTransform(delta))
-                            delta.makeIdentity();
-                        m_scopes.push_back(PendingScope { false, false, delta });
-                    }
-                    m_pendingSaves = stack.size() > 1 ? static_cast<uint32_t>(stack.size() - 1) : 0u;
-                    m_flushedScopePrefix = 0;
-                }
+                resetScopeEmission();
                 return;
             }
         }
@@ -3316,18 +3276,6 @@ void MonelIpcGraphicsContext::drawControlPart(WebCore::ControlPart& part, const 
 #endif
 }
 
-#if USE(CG)
-void MonelIpcGraphicsContext::applyStrokePattern()
-{
-    appendStateChangeItemIfNecessary();
-}
-
-void MonelIpcGraphicsContext::applyFillPattern()
-{
-    appendStateChangeItemIfNecessary();
-}
-#endif
-
 void MonelIpcGraphicsContext::applyDeviceScaleFactor(float scaleFactor)
 {
     if (!std::isfinite(scaleFactor) || scaleFactor <= 0.0f)
@@ -3354,8 +3302,8 @@ void MonelIpcGraphicsContext::setURLForRect(const WTF::URL&, const WebCore::Floa
 
 void MonelIpcGraphicsContext::appendStateChangeItemIfNecessary()
 {
-    auto& state = currentState().state;
-    auto changes = state.changes();
+    const auto& state = m_state;
+    auto changes = computeStateChanges();
     if (!changes) {
         if (auto* grad = state.fillBrush().gradient()) {
             m_tracked.fillGradient = grad;
@@ -3427,8 +3375,7 @@ void MonelIpcGraphicsContext::appendStateChangeItemIfNecessary()
         }
     }
 
-    state.didApplyChanges();
-    currentState().lastDrawingState = state;
+    commitStateChanges(changes);
 }
 
 } // namespace Monel

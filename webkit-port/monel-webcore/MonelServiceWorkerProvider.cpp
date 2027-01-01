@@ -54,8 +54,7 @@ std::string toStdString(const String& value)
 {
     if (value.isEmpty())
         return { };
-    auto utf8 = value.utf8();
-    return std::string(utf8.data(), utf8.length());
+    return makeUTF8CString(value).toStdString();
 }
 
 String fromStdString(const std::string& value)
@@ -181,7 +180,7 @@ WebCore::ServiceWorkerData MonelSWClientConnection::toWorkerData(const StoredWor
     return WebCore::ServiceWorkerData {
         worker.identifier,
         worker.registrationIdentifier,
-        worker.scriptURL.isolatedCopy(),
+        worker.scriptURL,
         worker.state,
         worker.type
     };
@@ -199,9 +198,9 @@ WebCore::ServiceWorkerRegistrationData MonelSWClientConnection::toRegistrationDa
     if (registration.activeWorker)
         active = toWorkerData(*registration.activeWorker);
     return WebCore::ServiceWorkerRegistrationData {
-        registration.key.isolatedCopy(),
+        registration.key,
         registration.identifier,
-        registration.scopeURL.isolatedCopy(),
+        registration.scopeURL,
         registration.updateViaCache,
         registration.lastUpdateTime,
         WTF::move(installing),
@@ -441,12 +440,12 @@ bool MonelSWClientConnection::unregisterRegistrationById(WebCore::ServiceWorkerR
 
 uint64_t MonelSWClientConnection::hydrateRegistration(const MonelSwRegistrationRecord& record)
 {
-    URL scopeURL { fromStdString(record.scopeUrl) };
-    URL scriptURL { fromStdString(record.scriptUrl) };
+    URL scopeURL { fromStdString(record.scopeUrl).releaseImpl() };
+    URL scriptURL { fromStdString(record.scriptUrl).releaseImpl() };
     if (!isSupportedServiceWorkerScheme(scopeURL) || !isSupportedServiceWorkerScheme(scriptURL))
         return 0;
 
-    URL topOriginURL { fromStdString(record.topOrigin) };
+    URL topOriginURL { fromStdString(record.topOrigin).releaseImpl() };
     auto topOrigin = topOriginURL.isValid()
         ? WebCore::SecurityOriginData::fromURL(topOriginURL)
         : WebCore::SecurityOriginData::fromURL(scopeURL);
@@ -457,15 +456,15 @@ uint64_t MonelSWClientConnection::hydrateRegistration(const MonelSwRegistrationR
 
     auto registration = makeUnique<StoredRegistration>(
         registrationId,
-        key.isolatedCopy(),
-        scopeURL.isolatedCopy(),
+        key,
+        scopeURL,
         record.updateViaCache,
         WallTime::now());
 
     StoredWorker worker {
         workerId,
         registrationId,
-        scriptURL.isolatedCopy(),
+        scriptURL,
         WebCore::ServiceWorkerState::Activated,
         record.workerType,
         { }
@@ -475,7 +474,7 @@ uint64_t MonelSWClientConnection::hydrateRegistration(const MonelSwRegistrationR
     if (auto existingIt = m_registrationIdByKey.find(key); existingIt != m_registrationIdByKey.end())
         unregisterRegistrationById(existingIt->value);
 
-    m_registrationIdByKey.set(key.isolatedCopy(), registrationId);
+    m_registrationIdByKey.set(key, registrationId);
     m_registrationIdByWorkerId.set(workerId, registrationId);
     m_registrationsById.set(registrationId, WTF::move(registration));
     rebuildOriginIndex();
@@ -527,7 +526,7 @@ bool MonelSWClientConnection::deliverMessageToClient(
 
     WebCore::MessageWithMessagePorts message;
     message.message = WebCore::SerializedScriptValue::createFromWireBytes(WTF::move(wtfBytes));
-    postMessageToServiceWorkerClient(destinationContextIdentifier, WTF::move(message), WTF::move(*sourceData), sourceOrigin);
+    dispatchMessageToServiceWorkerClient(destinationContextIdentifier, WTF::move(message), WTF::move(*sourceData), sourceOrigin, { });
     return true;
 }
 
@@ -682,20 +681,20 @@ void MonelSWClientConnection::scheduleJobInServer(const WebCore::ServiceWorkerJo
 
     auto pending = makeUnique<PendingJob>(PendingJob {
         jobId,
-        regKey.isolatedCopy(),
-        jobData.scriptURL.isolatedCopy(),
-        jobData.scopeURL.isolatedCopy(),
-        jobData.topOrigin.isolatedCopy(),
+        regKey,
+        jobData.scriptURL,
+        jobData.scopeURL,
+        jobData.topOrigin,
         jobData.sourceContext,
         jobData.workerType,
         jobData.type,
         updateViaCache
     });
 
-    auto keyCopy = regKey.isolatedCopy();
+    auto keyCopy = regKey;
     auto jobType = pending->type;
-    auto scriptURL = pending->scriptURL.isolatedCopy();
-    auto scopeURL = pending->scopeURL.isolatedCopy();
+    auto scriptURL = pending->scriptURL;
+    auto scopeURL = pending->scopeURL;
 
     m_pendingJobs.set(jobId, WTF::move(pending));
 
@@ -779,12 +778,12 @@ void MonelSWClientConnection::finishFetchingScriptInServer(
         auto regId = WebCore::ServiceWorkerRegistrationIdentifier::generate();
         auto newReg = makeUnique<StoredRegistration>(
             regId,
-            registrationKey.isolatedCopy(),
-            job.scopeURL.isolatedCopy(),
+            registrationKey,
+            job.scopeURL,
             job.updateViaCache,
             now);
         registration = newReg.get();
-        m_registrationIdByKey.set(registrationKey.isolatedCopy(), regId);
+        m_registrationIdByKey.set(registrationKey, regId);
         m_registrationsById.set(regId, WTF::move(newReg));
         rebuildOriginIndex();
     } else {
@@ -807,7 +806,7 @@ void MonelSWClientConnection::finishFetchingScriptInServer(
     StoredWorker worker {
         workerId,
         registration->identifier,
-        job.scriptURL.isolatedCopy(),
+        job.scriptURL,
         WebCore::ServiceWorkerState::Installing,
         job.workerType,
         scriptSource
@@ -871,7 +870,7 @@ void MonelSWClientConnection::whenRegistrationReady(const WebCore::SecurityOrigi
         return;
     }
 
-    m_readyWaiters.append(ReadyWaiter { topOrigin.isolatedCopy(), clientURL.isolatedCopy(), WTF::move(callback) });
+    m_readyWaiters.append(ReadyWaiter { topOrigin, clientURL, WTF::move(callback) });
 }
 
 void MonelSWClientConnection::addServiceWorkerRegistrationInServer(WebCore::ServiceWorkerRegistrationIdentifier registrationId)
@@ -968,8 +967,8 @@ void MonelSWClientConnection::registerServiceWorkerClient(
     if (m_shutdown)
         return;
     auto client = makeUnique<RegisteredClient>(RegisteredClient {
-        clientOrigin.isolatedCopy(),
-        clientData.url.isolatedCopy(),
+        clientOrigin,
+        clientData.url,
         controllingRegistration
     });
     m_clients.set(clientData.identifier, WTF::move(client));
@@ -1047,7 +1046,7 @@ void MonelSWClientConnection::getNavigationPreloadState(WebCore::ServiceWorkerRe
         callback(WebCore::Exception { WebCore::ExceptionCode::InvalidStateError, "ServiceWorker registration not found"_s });
         return;
     }
-    callback(registration->navigationPreloadState.isolatedCopy());
+    callback(WebCore::NavigationPreloadState { registration->navigationPreloadState });
 }
 
 void MonelSWClientConnection::startBackgroundFetch(WebCore::ServiceWorkerRegistrationIdentifier, const String&, Vector<WebCore::BackgroundFetchRequest>&&, WebCore::BackgroundFetchOptions&&, ExceptionOrBackgroundFetchInformationCallback&& callback)
@@ -1123,7 +1122,7 @@ void MonelSWClientConnection::cookieChangeSubscriptions(WebCore::ServiceWorkerRe
     Vector<WebCore::CookieChangeSubscription> result;
     result.reserveInitialCapacity(registration->cookieSubscriptions.size());
     for (const auto& sub : registration->cookieSubscriptions)
-        result.append(sub.isolatedCopy());
+        result.append(sub);
     callback(WTF::move(result));
 }
 
@@ -1223,14 +1222,14 @@ MonelSWClientConnection& MonelServiceWorkerProvider::monelConnection()
     return *m_connection;
 }
 
-WebCore::SWClientConnection& MonelServiceWorkerProvider::serviceWorkerConnection()
+Ref<WebCore::SWClientConnection> MonelServiceWorkerProvider::serviceWorkerConnection()
 {
-    return monelConnection();
+    return Ref { monelConnection() };
 }
 
-WebCore::SWClientConnection* MonelServiceWorkerProvider::existingServiceWorkerConnection()
+RefPtr<WebCore::SWClientConnection> MonelServiceWorkerProvider::existingServiceWorkerConnection()
 {
-    return m_connection.get();
+    return m_connection;
 }
 
 void MonelServiceWorkerProvider::terminateWorkerForTesting(WebCore::ServiceWorkerIdentifier workerId, CompletionHandler<void()>&& completionHandler)

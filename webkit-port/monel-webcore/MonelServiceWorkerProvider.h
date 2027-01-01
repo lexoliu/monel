@@ -260,8 +260,8 @@ private:
         WTF_DEPRECATED_MAKE_STRUCT_FAST_ALLOCATED(StoredRegistration);
         StoredRegistration(
             WebCore::ServiceWorkerRegistrationIdentifier id,
-            WebCore::ServiceWorkerRegistrationKey&& regKey,
-            URL&& scope,
+            WebCore::ServiceWorkerRegistrationKey regKey,
+            URL scope,
             WebCore::ServiceWorkerUpdateViaCache cacheMode,
             WallTime updateTime)
             : identifier(id)
@@ -356,8 +356,8 @@ public:
     MonelSWClientConnection& monelConnection();
 
     // WebCore::ServiceWorkerProvider
-    WebCore::SWClientConnection& serviceWorkerConnection() final;
-    WebCore::SWClientConnection* existingServiceWorkerConnection() final;
+    Ref<WebCore::SWClientConnection> serviceWorkerConnection() final;
+    RefPtr<WebCore::SWClientConnection> existingServiceWorkerConnection() final;
     void terminateWorkerForTesting(WebCore::ServiceWorkerIdentifier, CompletionHandler<void()>&&) final;
 
 private:

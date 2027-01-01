@@ -27,12 +27,27 @@ template<> struct CrossThreadCopier<WebCore::DOMCacheEngine::CacheIdentifierOper
     static constexpr bool IsNeeded = true;
     static Type copy(const Type& value) { return value; }
 };
+
+// Records own request and response objects that require isolation when the
+// cache promise crosses threads. Violation reports contain only values.
+template<> struct CrossThreadCopier<WebCore::DOMCacheEngine::RetrieveRecordsResult> {
+    using Type = WebCore::DOMCacheEngine::RetrieveRecordsResult;
+    static constexpr bool IsNeeded = true;
+
+    static Type copy(Type&& result)
+    {
+        if (result.records) {
+            for (auto& record : *result.records)
+                record = WTF::move(record).isolatedCopy();
+        }
+        return WTF::move(result);
+    }
+};
 } // namespace WTF
 
 #include "MonelStorageProvider.h"
 
 #include <WebCore/CacheQueryOptions.h>
-#include <WebCore/DOMCacheEngine.h>
 #include <WebCore/Document.h>
 #include <WebCore/DocumentPage.h>
 #include <WebCore/Exception.h>
@@ -67,7 +82,6 @@ template<> struct CrossThreadCopier<WebCore::DOMCacheEngine::CacheIdentifierOper
 #include <WebCore/UniqueIDBDatabaseConnection.h>
 #include <algorithm>
 #include <limits>
-#include <wtf/CrossThreadCopier.h>
 #include <wtf/MainThread.h>
 #include <wtf/threads/BinarySemaphore.h>
 
@@ -79,8 +93,7 @@ std::string toStdString(const String& value)
 {
     if (value.isEmpty())
         return { };
-    auto utf8 = value.utf8();
-    return std::string(utf8.data(), utf8.length());
+    return makeUTF8CString(value).toStdString();
 }
 
 String fromStdString(const std::string& value)
@@ -107,8 +120,8 @@ uint64_t estimateStorageMapBytes(const WebCore::StorageMap& map)
 uint64_t estimateCacheRecordBytes(const WebCore::DOMCacheEngine::Record& record)
 {
     uint64_t total = record.responseBodySize;
-    total += record.request.url().string().length();
-    total += record.response.url().string().length();
+    total += StringView(record.request.url().string()).length();
+    total += StringView(record.response.url().string()).length();
     return total;
 }
 
@@ -442,13 +455,13 @@ MonelInProcessIDBServer::MonelInProcessIDBServer(
     const String& databaseDirectoryPath,
     SpaceRequestCallback&& spaceRequestCallback,
     MutationCallback&& mutationCallback)
-    : m_databaseDirectoryPath(sessionID.isEphemeral() ? emptyString() : databaseDirectoryPath.isolatedCopy())
+    : m_databaseDirectoryPath(sessionID.isEphemeral() ? emptyString() : databaseDirectoryPath)
     , m_spaceRequestCallback(WTF::move(spaceRequestCallback))
     , m_mutationCallback(WTF::move(mutationCallback))
     , m_queue(WTF::WorkQueue::create("org.monel.IndexedDBServer"_s))
 {
     m_connectionToServer = WebCore::IDBClient::IDBConnectionToServer::create(*this, sessionID);
-    auto directory = m_databaseDirectoryPath.isolatedCopy();
+    auto directory = m_databaseDirectoryPath;
     dispatchTask([this, protectedThis = Ref { *this }, directory = WTF::move(directory)]() mutable {
         if (m_isClosed.load(std::memory_order_acquire))
             return;
@@ -464,7 +477,7 @@ MonelInProcessIDBServer::MonelInProcessIDBServer(
             return true;
         };
 
-        m_server = makeUnique<WebCore::IDBServer::IDBServer>(directory, WTF::move(spaceRequester));
+        m_server = makeUnique<WebCore::IDBServer::IDBServer>(m_queue.get(), directory, WTF::move(spaceRequester));
         m_server->registerConnection(connectionToClient);
     });
 }
@@ -507,7 +520,7 @@ void MonelInProcessIDBServer::closeAndDeleteDatabasesForOrigins(const Vector<Web
 {
     if (m_isClosed.load(std::memory_order_acquire))
         return;
-    dispatchTask([this, protectedThis = Ref { *this }, origins = crossThreadCopy(origins)] {
+    dispatchTask([this, protectedThis = Ref { *this }, origins] {
         if (!m_server)
             return;
         m_server->closeAndDeleteDatabasesForOrigins(origins);
@@ -566,7 +579,7 @@ void MonelInProcessIDBServer::deleteDatabase(const WebCore::IDBOpenRequestData& 
 {
     auto originStr = toStdString(requestData.databaseIdentifier().origin().clientOrigin.toString());
     auto dbNameStr = toStdString(requestData.databaseIdentifier().databaseName());
-    dispatchTask([this, requestData = requestData.isolatedCopy(), originStr = WTF::move(originStr), dbNameStr = WTF::move(dbNameStr)]() mutable {
+    dispatchTask([this, requestData, originStr = WTF::move(originStr), dbNameStr = WTF::move(dbNameStr)]() mutable {
         if (!m_server)
             return;
         m_server->deleteDatabase(requestData);
@@ -578,7 +591,7 @@ void MonelInProcessIDBServer::openDatabase(const WebCore::IDBOpenRequestData& re
 {
     auto originStr = toStdString(requestData.databaseIdentifier().origin().clientOrigin.toString());
     auto dbNameStr = toStdString(requestData.databaseIdentifier().databaseName());
-    dispatchTask([this, requestData = requestData.isolatedCopy(), originStr = WTF::move(originStr), dbNameStr = WTF::move(dbNameStr)]() mutable {
+    dispatchTask([this, requestData, originStr = WTF::move(originStr), dbNameStr = WTF::move(dbNameStr)]() mutable {
         if (!m_server)
             return;
         m_server->openDatabase(requestData);
@@ -588,7 +601,7 @@ void MonelInProcessIDBServer::openDatabase(const WebCore::IDBOpenRequestData& re
 
 void MonelInProcessIDBServer::abortTransaction(const WebCore::IDBResourceIdentifier& resourceIdentifier)
 {
-    dispatchTask([this, resourceIdentifier = resourceIdentifier.isolatedCopy()] {
+    dispatchTask([this, resourceIdentifier] {
         if (m_server)
             m_server->abortTransaction(resourceIdentifier);
     });
@@ -596,7 +609,7 @@ void MonelInProcessIDBServer::abortTransaction(const WebCore::IDBResourceIdentif
 
 void MonelInProcessIDBServer::commitTransaction(const WebCore::IDBResourceIdentifier& resourceIdentifier, uint64_t pendingCountRequest)
 {
-    dispatchTask([this, resourceIdentifier = resourceIdentifier.isolatedCopy(), pendingCountRequest] {
+    dispatchTask([this, resourceIdentifier, pendingCountRequest] {
         if (m_server)
             m_server->commitTransaction(resourceIdentifier, pendingCountRequest);
     });
@@ -604,7 +617,7 @@ void MonelInProcessIDBServer::commitTransaction(const WebCore::IDBResourceIdenti
 
 void MonelInProcessIDBServer::didFinishHandlingVersionChangeTransaction(WebCore::IDBDatabaseConnectionIdentifier databaseConnectionIdentifier, const WebCore::IDBResourceIdentifier& transactionIdentifier)
 {
-    dispatchTask([this, databaseConnectionIdentifier, transactionIdentifier = transactionIdentifier.isolatedCopy()] {
+    dispatchTask([this, databaseConnectionIdentifier, transactionIdentifier] {
         if (m_server)
             m_server->didFinishHandlingVersionChangeTransaction(databaseConnectionIdentifier, transactionIdentifier);
     });
@@ -612,7 +625,7 @@ void MonelInProcessIDBServer::didFinishHandlingVersionChangeTransaction(WebCore:
 
 void MonelInProcessIDBServer::createObjectStore(const WebCore::IDBRequestData& requestData, const WebCore::IDBObjectStoreInfo& info)
 {
-    dispatchTask([this, requestData = requestData.isolatedCopy(), info = info.isolatedCopy()] {
+    dispatchTask([this, requestData, info] {
         if (m_server)
             m_server->createObjectStore(requestData, info);
     });
@@ -620,7 +633,7 @@ void MonelInProcessIDBServer::createObjectStore(const WebCore::IDBRequestData& r
 
 void MonelInProcessIDBServer::deleteObjectStore(const WebCore::IDBRequestData& requestData, const String& objectStoreName)
 {
-    dispatchTask([this, requestData = requestData.isolatedCopy(), objectStoreName = objectStoreName.isolatedCopy()] {
+    dispatchTask([this, requestData, objectStoreName] {
         if (m_server)
             m_server->deleteObjectStore(requestData, objectStoreName);
     });
@@ -628,7 +641,7 @@ void MonelInProcessIDBServer::deleteObjectStore(const WebCore::IDBRequestData& r
 
 void MonelInProcessIDBServer::renameObjectStore(const WebCore::IDBRequestData& requestData, WebCore::IDBObjectStoreIdentifier objectStoreIdentifier, const String& newName)
 {
-    dispatchTask([this, requestData = requestData.isolatedCopy(), objectStoreIdentifier, newName = newName.isolatedCopy()] {
+    dispatchTask([this, requestData, objectStoreIdentifier, newName] {
         if (m_server)
             m_server->renameObjectStore(requestData, objectStoreIdentifier, newName);
     });
@@ -636,7 +649,7 @@ void MonelInProcessIDBServer::renameObjectStore(const WebCore::IDBRequestData& r
 
 void MonelInProcessIDBServer::clearObjectStore(const WebCore::IDBRequestData& requestData, WebCore::IDBObjectStoreIdentifier objectStoreIdentifier)
 {
-    dispatchTask([this, requestData = requestData.isolatedCopy(), objectStoreIdentifier] {
+    dispatchTask([this, requestData, objectStoreIdentifier] {
         if (m_server)
             m_server->clearObjectStore(requestData, objectStoreIdentifier);
     });
@@ -644,7 +657,7 @@ void MonelInProcessIDBServer::clearObjectStore(const WebCore::IDBRequestData& re
 
 void MonelInProcessIDBServer::createIndex(const WebCore::IDBRequestData& requestData, const WebCore::IDBIndexInfo& info)
 {
-    dispatchTask([this, requestData = requestData.isolatedCopy(), info = info.isolatedCopy()] {
+    dispatchTask([this, requestData, info] {
         if (m_server)
             m_server->createIndex(requestData, info);
     });
@@ -652,7 +665,7 @@ void MonelInProcessIDBServer::createIndex(const WebCore::IDBRequestData& request
 
 void MonelInProcessIDBServer::deleteIndex(const WebCore::IDBRequestData& requestData, WebCore::IDBObjectStoreIdentifier objectStoreIdentifier, const String& indexName)
 {
-    dispatchTask([this, requestData = requestData.isolatedCopy(), objectStoreIdentifier, indexName = indexName.isolatedCopy()] {
+    dispatchTask([this, requestData, objectStoreIdentifier, indexName] {
         if (m_server)
             m_server->deleteIndex(requestData, objectStoreIdentifier, indexName);
     });
@@ -660,7 +673,7 @@ void MonelInProcessIDBServer::deleteIndex(const WebCore::IDBRequestData& request
 
 void MonelInProcessIDBServer::renameIndex(const WebCore::IDBRequestData& requestData, WebCore::IDBObjectStoreIdentifier objectStoreIdentifier, WebCore::IDBIndexIdentifier indexIdentifier, const String& newName)
 {
-    dispatchTask([this, requestData = requestData.isolatedCopy(), objectStoreIdentifier, indexIdentifier, newName = newName.isolatedCopy()] {
+    dispatchTask([this, requestData, objectStoreIdentifier, indexIdentifier, newName] {
         if (m_server)
             m_server->renameIndex(requestData, objectStoreIdentifier, indexIdentifier, newName);
     });
@@ -668,7 +681,7 @@ void MonelInProcessIDBServer::renameIndex(const WebCore::IDBRequestData& request
 
 void MonelInProcessIDBServer::putOrAdd(const WebCore::IDBRequestData& requestData, const WebCore::IDBKeyData& keyData, const WebCore::IDBValue& value, const WebCore::IndexIDToIndexKeyMap& indexKeys, const WebCore::IndexedDB::ObjectStoreOverwriteMode overwriteMode)
 {
-    dispatchTask([this, requestData = requestData.isolatedCopy(), keyData = keyData.isolatedCopy(), value = value.isolatedCopy(), indexKeys = crossThreadCopy(indexKeys), overwriteMode] {
+    dispatchTask([this, requestData, keyData, value, indexKeys, overwriteMode] {
         if (m_server)
             m_server->putOrAdd(requestData, keyData, value, indexKeys, overwriteMode);
     });
@@ -676,7 +689,7 @@ void MonelInProcessIDBServer::putOrAdd(const WebCore::IDBRequestData& requestDat
 
 void MonelInProcessIDBServer::getRecord(const WebCore::IDBRequestData& requestData, const WebCore::IDBGetRecordData& getRecordData)
 {
-    dispatchTask([this, requestData = requestData.isolatedCopy(), getRecordData = getRecordData.isolatedCopy()] {
+    dispatchTask([this, requestData, getRecordData] {
         if (m_server)
             m_server->getRecord(requestData, getRecordData);
     });
@@ -684,7 +697,7 @@ void MonelInProcessIDBServer::getRecord(const WebCore::IDBRequestData& requestDa
 
 void MonelInProcessIDBServer::getAllRecords(const WebCore::IDBRequestData& requestData, const WebCore::IDBGetAllRecordsData& getAllRecordsData)
 {
-    dispatchTask([this, requestData = requestData.isolatedCopy(), getAllRecordsData = getAllRecordsData.isolatedCopy()] {
+    dispatchTask([this, requestData, getAllRecordsData] {
         if (m_server)
             m_server->getAllRecords(requestData, getAllRecordsData);
     });
@@ -692,7 +705,7 @@ void MonelInProcessIDBServer::getAllRecords(const WebCore::IDBRequestData& reque
 
 void MonelInProcessIDBServer::getCount(const WebCore::IDBRequestData& requestData, const WebCore::IDBKeyRangeData& keyRangeData)
 {
-    dispatchTask([this, requestData = requestData.isolatedCopy(), keyRangeData = keyRangeData.isolatedCopy()] {
+    dispatchTask([this, requestData, keyRangeData] {
         if (m_server)
             m_server->getCount(requestData, keyRangeData);
     });
@@ -700,7 +713,7 @@ void MonelInProcessIDBServer::getCount(const WebCore::IDBRequestData& requestDat
 
 void MonelInProcessIDBServer::deleteRecord(const WebCore::IDBRequestData& requestData, const WebCore::IDBKeyRangeData& keyRangeData)
 {
-    dispatchTask([this, requestData = requestData.isolatedCopy(), keyRangeData = keyRangeData.isolatedCopy()] {
+    dispatchTask([this, requestData, keyRangeData] {
         if (m_server)
             m_server->deleteRecord(requestData, keyRangeData);
     });
@@ -708,7 +721,7 @@ void MonelInProcessIDBServer::deleteRecord(const WebCore::IDBRequestData& reques
 
 void MonelInProcessIDBServer::openCursor(const WebCore::IDBRequestData& requestData, const WebCore::IDBCursorInfo& info)
 {
-    dispatchTask([this, requestData = requestData.isolatedCopy(), info = info.isolatedCopy()] {
+    dispatchTask([this, requestData, info] {
         if (m_server)
             m_server->openCursor(requestData, info);
     });
@@ -716,7 +729,7 @@ void MonelInProcessIDBServer::openCursor(const WebCore::IDBRequestData& requestD
 
 void MonelInProcessIDBServer::iterateCursor(const WebCore::IDBRequestData& requestData, const WebCore::IDBIterateCursorData& data)
 {
-    dispatchTask([this, requestData = requestData.isolatedCopy(), data = data.isolatedCopy()] {
+    dispatchTask([this, requestData, data] {
         if (m_server)
             m_server->iterateCursor(requestData, data);
     });
@@ -724,7 +737,7 @@ void MonelInProcessIDBServer::iterateCursor(const WebCore::IDBRequestData& reque
 
 void MonelInProcessIDBServer::establishTransaction(WebCore::IDBDatabaseConnectionIdentifier databaseConnectionIdentifier, const WebCore::IDBTransactionInfo& info)
 {
-    dispatchTask([this, databaseConnectionIdentifier, info = info.isolatedCopy()] {
+    dispatchTask([this, databaseConnectionIdentifier, info] {
         if (m_server)
             m_server->establishTransaction(databaseConnectionIdentifier, info);
     });
@@ -748,10 +761,7 @@ void MonelInProcessIDBServer::databaseConnectionClosed(WebCore::IDBDatabaseConne
 
 void MonelInProcessIDBServer::abortOpenAndUpgradeNeeded(WebCore::IDBDatabaseConnectionIdentifier databaseConnectionIdentifier, const std::optional<WebCore::IDBResourceIdentifier>& transactionIdentifier)
 {
-    std::optional<WebCore::IDBResourceIdentifier> transactionIdentifierCopy;
-    if (transactionIdentifier)
-        transactionIdentifierCopy = transactionIdentifier->isolatedCopy();
-    dispatchTask([this, databaseConnectionIdentifier, transactionIdentifier = WTF::move(transactionIdentifierCopy)] {
+    dispatchTask([this, databaseConnectionIdentifier, transactionIdentifier] {
         if (m_server)
             m_server->abortOpenAndUpgradeNeeded(databaseConnectionIdentifier, transactionIdentifier);
     });
@@ -759,7 +769,7 @@ void MonelInProcessIDBServer::abortOpenAndUpgradeNeeded(WebCore::IDBDatabaseConn
 
 void MonelInProcessIDBServer::didFireVersionChangeEvent(WebCore::IDBDatabaseConnectionIdentifier databaseConnectionIdentifier, const WebCore::IDBResourceIdentifier& requestIdentifier, const WebCore::IndexedDB::ConnectionClosedOnBehalfOfServer connectionClosed)
 {
-    dispatchTask([this, databaseConnectionIdentifier, requestIdentifier = requestIdentifier.isolatedCopy(), connectionClosed] {
+    dispatchTask([this, databaseConnectionIdentifier, requestIdentifier, connectionClosed] {
         if (m_server)
             m_server->didFireVersionChangeEvent(databaseConnectionIdentifier, requestIdentifier, connectionClosed);
     });
@@ -767,7 +777,7 @@ void MonelInProcessIDBServer::didFireVersionChangeEvent(WebCore::IDBDatabaseConn
 
 void MonelInProcessIDBServer::didGenerateIndexKeyForRecord(const WebCore::IDBResourceIdentifier& transactionIdentifier, const WebCore::IDBResourceIdentifier& requestIdentifier, const WebCore::IDBIndexInfo& indexInfo, const WebCore::IDBKeyData& key, const WebCore::IndexKey& indexKey, std::optional<int64_t> recordID)
 {
-    dispatchTask([this, transactionIdentifier = transactionIdentifier.isolatedCopy(), requestIdentifier = requestIdentifier.isolatedCopy(), indexInfo = indexInfo.isolatedCopy(), key = key.isolatedCopy(), indexKey = crossThreadCopy(indexKey), recordID] {
+    dispatchTask([this, transactionIdentifier, requestIdentifier, indexInfo, key, indexKey, recordID] {
         if (m_server)
             m_server->didGenerateIndexKeyForRecord(transactionIdentifier, requestIdentifier, indexInfo, key, indexKey, recordID);
     });
@@ -775,7 +785,7 @@ void MonelInProcessIDBServer::didGenerateIndexKeyForRecord(const WebCore::IDBRes
 
 void MonelInProcessIDBServer::openDBRequestCancelled(const WebCore::IDBOpenRequestData& requestData)
 {
-    dispatchTask([this, requestData = requestData.isolatedCopy()] {
+    dispatchTask([this, requestData] {
         if (m_server)
             m_server->openDBRequestCancelled(requestData);
     });
@@ -785,7 +795,7 @@ void MonelInProcessIDBServer::getAllDatabaseNamesAndVersions(const WebCore::IDBR
 {
     if (!m_connectionToServer)
         return;
-    dispatchTask([this, identifier = m_connectionToServer->identifier(), requestIdentifier = requestIdentifier.isolatedCopy(), origin = origin.isolatedCopy()] {
+    dispatchTask([this, identifier = m_connectionToServer->identifier(), requestIdentifier, origin] {
         if (m_server)
             m_server->getAllDatabaseNamesAndVersions(identifier, requestIdentifier, origin);
     });
@@ -795,21 +805,21 @@ void MonelInProcessIDBServer::getAllDatabaseNamesAndVersions(const WebCore::IDBR
 
 void MonelInProcessIDBServer::didDeleteDatabase(const WebCore::IDBResultData& resultData)
 {
-    dispatchTaskReply([this, resultData = resultData.isolatedCopy()] {
+    dispatchTaskReply([this, resultData] {
         m_connectionToServer->didDeleteDatabase(resultData);
     });
 }
 
 void MonelInProcessIDBServer::didOpenDatabase(const WebCore::IDBResultData& resultData)
 {
-    dispatchTaskReply([this, resultData = resultData.isolatedCopy()] {
+    dispatchTaskReply([this, resultData] {
         m_connectionToServer->didOpenDatabase(resultData);
     });
 }
 
 void MonelInProcessIDBServer::didAbortTransaction(const WebCore::IDBResourceIdentifier& transactionIdentifier, const WebCore::IDBError& error)
 {
-    dispatchTaskReply([this, transactionIdentifier = transactionIdentifier.isolatedCopy(), error = error.isolatedCopy()] {
+    dispatchTaskReply([this, transactionIdentifier, error] {
         m_connectionToServer->didAbortTransaction(transactionIdentifier, error);
     });
 }
@@ -817,7 +827,7 @@ void MonelInProcessIDBServer::didAbortTransaction(const WebCore::IDBResourceIden
 void MonelInProcessIDBServer::didCommitTransaction(const WebCore::IDBResourceIdentifier& transactionIdentifier, const WebCore::IDBError& error)
 {
     bool succeeded = error.isNull();
-    dispatchTaskReply([this, transactionIdentifier = transactionIdentifier.isolatedCopy(), error = error.isolatedCopy(), succeeded] {
+    dispatchTaskReply([this, transactionIdentifier, error, succeeded] {
         m_connectionToServer->didCommitTransaction(transactionIdentifier, error);
         if (succeeded && m_mutationCallback)
             m_mutationCallback({ }, { }, MonelIdbMutationKind::CommitTransaction);
@@ -826,140 +836,140 @@ void MonelInProcessIDBServer::didCommitTransaction(const WebCore::IDBResourceIde
 
 void MonelInProcessIDBServer::didCreateObjectStore(const WebCore::IDBResultData& resultData)
 {
-    dispatchTaskReply([this, resultData = resultData.isolatedCopy()] {
+    dispatchTaskReply([this, resultData] {
         m_connectionToServer->didCreateObjectStore(resultData);
     });
 }
 
 void MonelInProcessIDBServer::didDeleteObjectStore(const WebCore::IDBResultData& resultData)
 {
-    dispatchTaskReply([this, resultData = resultData.isolatedCopy()] {
+    dispatchTaskReply([this, resultData] {
         m_connectionToServer->didDeleteObjectStore(resultData);
     });
 }
 
 void MonelInProcessIDBServer::didRenameObjectStore(const WebCore::IDBResultData& resultData)
 {
-    dispatchTaskReply([this, resultData = resultData.isolatedCopy()] {
+    dispatchTaskReply([this, resultData] {
         m_connectionToServer->didRenameObjectStore(resultData);
     });
 }
 
 void MonelInProcessIDBServer::didClearObjectStore(const WebCore::IDBResultData& resultData)
 {
-    dispatchTaskReply([this, resultData = resultData.isolatedCopy()] {
+    dispatchTaskReply([this, resultData] {
         m_connectionToServer->didClearObjectStore(resultData);
     });
 }
 
 void MonelInProcessIDBServer::didCreateIndex(const WebCore::IDBResultData& resultData)
 {
-    dispatchTaskReply([this, resultData = resultData.isolatedCopy()] {
+    dispatchTaskReply([this, resultData] {
         m_connectionToServer->didCreateIndex(resultData);
     });
 }
 
 void MonelInProcessIDBServer::didDeleteIndex(const WebCore::IDBResultData& resultData)
 {
-    dispatchTaskReply([this, resultData = resultData.isolatedCopy()] {
+    dispatchTaskReply([this, resultData] {
         m_connectionToServer->didDeleteIndex(resultData);
     });
 }
 
 void MonelInProcessIDBServer::didRenameIndex(const WebCore::IDBResultData& resultData)
 {
-    dispatchTaskReply([this, resultData = resultData.isolatedCopy()] {
+    dispatchTaskReply([this, resultData] {
         m_connectionToServer->didRenameIndex(resultData);
     });
 }
 
 void MonelInProcessIDBServer::didPutOrAdd(const WebCore::IDBResultData& resultData)
 {
-    dispatchTaskReply([this, resultData = resultData.isolatedCopy()] {
+    dispatchTaskReply([this, resultData] {
         m_connectionToServer->didPutOrAdd(resultData);
     });
 }
 
 void MonelInProcessIDBServer::didGetRecord(const WebCore::IDBResultData& resultData)
 {
-    dispatchTaskReply([this, resultData = resultData.isolatedCopy()] {
+    dispatchTaskReply([this, resultData] {
         m_connectionToServer->didGetRecord(resultData);
     });
 }
 
 void MonelInProcessIDBServer::didGetAllRecords(const WebCore::IDBResultData& resultData)
 {
-    dispatchTaskReply([this, resultData = resultData.isolatedCopy()] {
+    dispatchTaskReply([this, resultData] {
         m_connectionToServer->didGetAllRecords(resultData);
     });
 }
 
 void MonelInProcessIDBServer::didGetCount(const WebCore::IDBResultData& resultData)
 {
-    dispatchTaskReply([this, resultData = resultData.isolatedCopy()] {
+    dispatchTaskReply([this, resultData] {
         m_connectionToServer->didGetCount(resultData);
     });
 }
 
 void MonelInProcessIDBServer::didDeleteRecord(const WebCore::IDBResultData& resultData)
 {
-    dispatchTaskReply([this, resultData = resultData.isolatedCopy()] {
+    dispatchTaskReply([this, resultData] {
         m_connectionToServer->didDeleteRecord(resultData);
     });
 }
 
 void MonelInProcessIDBServer::didOpenCursor(const WebCore::IDBResultData& resultData)
 {
-    dispatchTaskReply([this, resultData = resultData.isolatedCopy()] {
+    dispatchTaskReply([this, resultData] {
         m_connectionToServer->didOpenCursor(resultData);
     });
 }
 
 void MonelInProcessIDBServer::didIterateCursor(const WebCore::IDBResultData& resultData)
 {
-    dispatchTaskReply([this, resultData = resultData.isolatedCopy()] {
+    dispatchTaskReply([this, resultData] {
         m_connectionToServer->didIterateCursor(resultData);
     });
 }
 
 void MonelInProcessIDBServer::fireVersionChangeEvent(WebCore::IDBServer::UniqueIDBDatabaseConnection& connection, const WebCore::IDBResourceIdentifier& requestIdentifier, uint64_t requestedVersion)
 {
-    dispatchTaskReply([this, databaseConnectionIdentifier = connection.identifier(), requestIdentifier = requestIdentifier.isolatedCopy(), requestedVersion] {
+    dispatchTaskReply([this, databaseConnectionIdentifier = connection.identifier(), requestIdentifier, requestedVersion] {
         m_connectionToServer->fireVersionChangeEvent(databaseConnectionIdentifier, requestIdentifier, requestedVersion);
     });
 }
 
 void MonelInProcessIDBServer::generateIndexKeyForRecord(const WebCore::IDBResourceIdentifier& requestIdentifier, const WebCore::IDBIndexInfo& indexInfo, const std::optional<WebCore::IDBKeyPath>& keyPath, const WebCore::IDBKeyData& key, const WebCore::IDBValue& value, std::optional<int64_t> recordID)
 {
-    dispatchTaskReply([this, requestIdentifier = requestIdentifier.isolatedCopy(), indexInfo = indexInfo.isolatedCopy(), keyPath = crossThreadCopy(keyPath), key = key.isolatedCopy(), value = value.isolatedCopy(), recordID] {
+    dispatchTaskReply([this, requestIdentifier, indexInfo, keyPath, key, value, recordID] {
         m_connectionToServer->generateIndexKeyForRecord(requestIdentifier, indexInfo, keyPath, key, value, recordID);
     });
 }
 
 void MonelInProcessIDBServer::didStartTransaction(const WebCore::IDBResourceIdentifier& transactionIdentifier, const WebCore::IDBError& error)
 {
-    dispatchTaskReply([this, transactionIdentifier = transactionIdentifier.isolatedCopy(), error = error.isolatedCopy()] {
+    dispatchTaskReply([this, transactionIdentifier, error] {
         m_connectionToServer->didStartTransaction(transactionIdentifier, error);
     });
 }
 
 void MonelInProcessIDBServer::didCloseFromServer(WebCore::IDBServer::UniqueIDBDatabaseConnection& connection, const WebCore::IDBError& error)
 {
-    dispatchTaskReply([this, databaseConnectionIdentifier = connection.identifier(), error = error.isolatedCopy()] {
+    dispatchTaskReply([this, databaseConnectionIdentifier = connection.identifier(), error] {
         m_connectionToServer->didCloseFromServer(databaseConnectionIdentifier, error);
     });
 }
 
 void MonelInProcessIDBServer::notifyOpenDBRequestBlocked(const WebCore::IDBResourceIdentifier& requestIdentifier, uint64_t oldVersion, uint64_t newVersion)
 {
-    dispatchTaskReply([this, requestIdentifier = requestIdentifier.isolatedCopy(), oldVersion, newVersion] {
+    dispatchTaskReply([this, requestIdentifier, oldVersion, newVersion] {
         m_connectionToServer->notifyOpenDBRequestBlocked(requestIdentifier, oldVersion, newVersion);
     });
 }
 
 void MonelInProcessIDBServer::didGetAllDatabaseNamesAndVersions(const WebCore::IDBResourceIdentifier& requestIdentifier, Vector<WebCore::IDBDatabaseNameAndVersion>&& databases)
 {
-    dispatchTaskReply([this, requestIdentifier = requestIdentifier.isolatedCopy(), databases = crossThreadCopy(WTF::move(databases))]() mutable {
+    dispatchTaskReply([this, requestIdentifier, databases = WTF::move(databases)]() mutable {
         m_connectionToServer->didGetAllDatabaseNamesAndVersions(requestIdentifier, WTF::move(databases));
     });
 }
@@ -983,7 +993,7 @@ MonelDatabaseProvider::~MonelDatabaseProvider()
     shutdown();
 }
 
-WebCore::IDBClient::IDBConnectionToServer& MonelDatabaseProvider::idbConnectionToServerForSession(PAL::SessionID sessionID)
+Ref<WebCore::IDBClient::IDBConnectionToServer> MonelDatabaseProvider::idbConnectionToServerForSession(PAL::SessionID sessionID)
 {
     Locker locker { m_lock };
     auto addResult = m_servers.ensure(sessionID, [&] {
@@ -994,7 +1004,7 @@ WebCore::IDBClient::IDBConnectionToServer& MonelDatabaseProvider::idbConnectionT
         auto mutCb = m_callbacks ? m_callbacks->onIdbMutation : MonelInProcessIDBServer::MutationCallback { };
         return MonelInProcessIDBServer::create(sessionID, idbDir, WTF::move(spaceCb), WTF::move(mutCb));
     });
-    return addResult.iterator->value->connectionToServer();
+    return Ref { addResult.iterator->value->connectionToServer() };
 }
 
 void MonelDatabaseProvider::shutdown()
@@ -1144,7 +1154,7 @@ uint64_t MonelStorageNamespaceProvider::estimatedUsageBytes(const WebCore::Clien
 
 struct MonelCacheStorageConnection::CacheEntry {
     WTF_DEPRECATED_MAKE_STRUCT_FAST_ALLOCATED(CacheEntry);
-    CacheEntry(WebCore::DOMCacheIdentifier id, WebCore::ClientOrigin&& orig, String&& cacheName)
+    CacheEntry(WebCore::DOMCacheIdentifier id, WebCore::ClientOrigin orig, String cacheName)
         : identifier(id)
         , origin(WTF::move(orig))
         , name(WTF::move(cacheName))
@@ -1194,7 +1204,7 @@ Ref<MonelCacheStorageConnection::OpenPromise> MonelCacheStorageConnection::open(
                 return OpenPromise::createAndResolve(WebCore::DOMCacheEngine::CacheIdentifierOperationResult { existingId, false });
         }
 
-        auto entry = makeUnique<CacheEntry>(cacheId, origin.isolatedCopy(), cacheName.isolatedCopy());
+        auto entry = makeUnique<CacheEntry>(cacheId, origin, cacheName);
         m_cachesById.set(cacheId, WTF::move(entry));
         originEntry->activeCacheIds.append(cacheId);
         ++originEntry->updateCounter;
@@ -1263,7 +1273,7 @@ Ref<MonelCacheStorageConnection::RetrieveCachesPromise> MonelCacheStorageConnect
     for (const auto& cacheId : originEntry.activeCacheIds) {
         auto it = m_cachesById.find(cacheId);
         if (it != m_cachesById.end() && !it->value->removed)
-            infos.append(WebCore::DOMCacheEngine::CacheInfo { cacheId, it->value->name.isolatedCopy() });
+            infos.append(WebCore::DOMCacheEngine::CacheInfo { cacheId, it->value->name });
     }
     return RetrieveCachesPromise::createAndResolve(WebCore::DOMCacheEngine::CacheInfos { WTF::move(infos), originEntry.updateCounter });
 }
@@ -1273,7 +1283,7 @@ Ref<MonelCacheStorageConnection::RetrieveRecordsPromise> MonelCacheStorageConnec
     Locker locker { m_lock };
     auto it = m_cachesById.find(cacheId);
     if (it == m_cachesById.end())
-        return RetrieveRecordsPromise::createAndResolve(Vector<WebCore::DOMCacheEngine::CrossThreadRecord> { });
+        return RetrieveRecordsPromise::createAndResolve(WebCore::DOMCacheEngine::RetrieveRecordsResult { { }, { } });
 
     WebCore::CacheQueryOptions queryOptions { options.ignoreSearch, options.ignoreMethod, options.ignoreVary };
     bool matchAll = options.request.url().isEmpty();
@@ -1286,9 +1296,9 @@ Ref<MonelCacheStorageConnection::RetrieveRecordsPromise> MonelCacheStorageConnec
         auto copied = record.copy();
         if (!options.shouldProvideResponse)
             copied.responseBody = nullptr;
-        matched.append(WebCore::DOMCacheEngine::toCrossThreadRecord(WTF::move(copied)).isolatedCopy());
+        matched.append(WebCore::DOMCacheEngine::toCrossThreadRecord(WTF::move(copied)));
     }
-    return RetrieveRecordsPromise::createAndResolve(WTF::move(matched));
+    return RetrieveRecordsPromise::createAndResolve(WebCore::DOMCacheEngine::RetrieveRecordsResult { WTF::move(matched), { } });
 }
 
 Ref<MonelCacheStorageConnection::BatchPromise> MonelCacheStorageConnection::batchDeleteOperation(WebCore::DOMCacheIdentifier cacheId, const WebCore::ResourceRequest& request, WebCore::CacheQueryOptions&& options)
@@ -1539,7 +1549,7 @@ void MonelStorageConnection::persist(const WebCore::ClientOrigin& origin, Persis
 
     if (granted) {
         Locker locker { m_lock };
-        m_persistedOrigins.add(origin.isolatedCopy());
+        m_persistedOrigins.add(origin);
     }
     completionHandler(granted);
 }

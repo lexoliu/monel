@@ -1,0 +1,27 @@
+<!doctype html>
+<body><script>
+function canvas() {
+    const element = document.body.appendChild(document.createElement("canvas"));
+    element.width = element.height = 8;
+    return element.getContext("2d");
+}
+const source = canvas();
+const first = canvas();
+const second = canvas();
+const discarded = canvas();
+source.fillStyle = "red";
+source.fillRect(0, 0, 8, 8);
+first.drawImage(source.canvas, 0, 0);
+first.drawImage(source.canvas, 0, 0);
+second.drawImage(source.canvas, 0, 0);
+discarded.drawImage(source.canvas, 0, 0);
+discarded.canvas.width = 0;
+const pixel = new ImageData(new Uint8ClampedArray([0, 0, 255, 255]), 1, 1);
+source.putImageData(pixel, 0, 0);
+first.drawImage(source.canvas, 0, 0);
+source.fillStyle = "#00ff00";
+source.fillRect(0, 0, 8, 8);
+second.drawImage(source.canvas, 0, 0);
+source.canvas.width = 0;
+document.title = "canvas copies recorded";
+</script>

@@ -60,8 +60,8 @@ FT_Library MonelFontFace::sharedFreeTypeLibrary()
 
 static RefPtr<SharedBuffer> readFileBytes(const String& path)
 {
-    auto utf8 = path.utf8();
-    FILE* file = std::fopen(utf8.data(), "rb");
+    auto utf8 = makeUTF8CString(path);
+    FILE* file = std::fopen(byteCast<char>(utf8.span()).data(), "rb");
     if (!file)
         return nullptr;
 
@@ -258,11 +258,6 @@ RefPtr<MonelFontFace> MonelFontFace::cloneWithVariations(const Vector<MonelFontV
     return adoptRef(*new MonelFontFace(face, Ref { m_fontBytes }, m_filePath, m_faceIndex, WTF::move(copied)));
 }
 
-FontPlatformData::FontPlatformData(RefPtr<MonelFontFace>&& face, RefPtr<FcPattern>&& pattern, float size, bool fixedWidth, bool syntheticBold, bool syntheticOblique, FontOrientation orientation, FontWidthVariant widthVariant, TextRenderingMode textRenderingMode, Vector<hb_feature_t>&& features, const FontCustomPlatformData* customPlatformData)
-    : FontPlatformData(WTF::move(face), WTF::move(pattern), FontMetadata { size, orientation, widthVariant, textRenderingMode, syntheticBold, syntheticOblique }, fixedWidth, WTF::move(features), customPlatformData)
-{
-}
-
 FontPlatformData::FontPlatformData(RefPtr<MonelFontFace>&& face, RefPtr<FcPattern>&& pattern, const FontMetadata& metadata, bool fixedWidth, Vector<hb_feature_t>&& features, const FontCustomPlatformData* customPlatformData)
     : FontPlatformData(metadata, customPlatformData)
 {
@@ -332,10 +327,10 @@ unsigned FontPlatformData::hash() const
         m_metadata.pointSize,
         m_isHashTableDeletedValue,
         m_metadata.widthVariant,
-        m_metadata.textRenderingMode,
         m_metadata.orientation,
         m_metadata.isSyntheticBold,
-        m_metadata.isSyntheticOblique);
+        m_metadata.isSyntheticOblique,
+        m_metadata.metricsOverrides);
 }
 
 bool FontPlatformData::platformIsEqual(const FontPlatformData& other) const

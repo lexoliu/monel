@@ -158,7 +158,7 @@ bool validateDataChannelConfig(const MonelDataChannelConfig& config)
         return false;
     if (config.negotiated && !config.id)
         return false;
-    if (config.maxMessageSize == 0 || config.maxMessageSize > kMaxRtcDataChannelMessageBytes)
+    if (config.maxMessageSize == 0 || config.maxMessageSize > Ipc::kMaxRtcDataChannelMessageBytes)
         return false;
     return true;
 }
@@ -200,7 +200,7 @@ bool sendDataChannelMessageImpl(
     bool isBinary,
     std::span<const uint8_t> data)
 {
-    if (peerId == 0 || channelId == 0 || data.size() > kMaxRtcDataChannelMessageBytes)
+    if (peerId == 0 || channelId == 0 || data.size() > Ipc::kMaxRtcDataChannelMessageBytes)
         return false;
 
     std::function<bool(uint64_t, uint64_t, uint64_t, bool, std::span<const uint8_t>)> cb;
@@ -581,7 +581,7 @@ void MonelWebRTCProvider::handleDataChannelMessage(
     bool isBinary,
     std::span<const uint8_t> data)
 {
-    if (data.size() > kMaxRtcDataChannelMessageBytes)
+    if (data.size() > Ipc::kMaxRtcDataChannelMessageBytes)
         return;
 
     std::function<void(uint64_t, uint64_t, bool, std::span<const uint8_t>)> listener;

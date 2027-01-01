@@ -9,7 +9,6 @@ elseif (CMAKE_SYSTEM_NAME STREQUAL "Linux")
 
         glib/ActivityObserver.h
         glib/Application.h
-        glib/ChassisType.h
         glib/FilePathWatcher.h
         glib/GMallocString.h
         glib/GRefPtr.h
@@ -28,7 +27,6 @@ elseif (CMAKE_SYSTEM_NAME STREQUAL "Linux")
 
         linux/CurrentProcessMemoryStatus.h
         linux/ProcessMemoryFootprint.h
-        linux/RealTimeThreads.h
 
         posix/SocketPOSIX.h
 
@@ -36,7 +34,6 @@ elseif (CMAKE_SYSTEM_NAME STREQUAL "Linux")
     )
     list(APPEND WTF_SOURCES
         glib/Application.cpp
-        glib/ChassisType.cpp
         glib/FilePathWatcher.cpp
         glib/FileSystemGlib.cpp
         glib/GMallocString.cpp

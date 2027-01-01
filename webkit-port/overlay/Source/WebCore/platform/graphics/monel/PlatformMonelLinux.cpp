@@ -21,7 +21,7 @@
 #include "AXObjectCache.h"
 #include "AccessibilityObject.h"
 #include "Color.h"
-#include "DestinationColorSpace.h"
+#include "ColorSpace.h"
 #include "Editor.h"
 #include "FloatRect.h"
 #include "FontSelectionAlgorithm.h"
@@ -84,9 +84,9 @@ bool screenIsMonochrome(Widget*)
     return false;
 }
 
-DestinationColorSpace screenColorSpace(Widget*)
+ColorSpace screenColorSpace(Widget*)
 {
-    return DestinationColorSpace::SRGB();
+    return ColorSpace::SRGB();
 }
 
 bool screenHasInvertedColors()

@@ -28,7 +28,7 @@
 
 #if ENABLE(MEDIA_SOURCE) && PLATFORM(MONEL) && OS(LINUX)
 
-#include "ContentType.h"
+#include "MIMEType.h"
 #include "Logging.h"
 #include "MediaPlayerPrivateMonel.h"
 #include "MediaSourcePrivateClient.h"
@@ -73,7 +73,7 @@ void MediaSourcePrivateMonel::setPlayer(MediaPlayerPrivateInterface* player)
     m_player = dynamicDowncast<MediaPlayerPrivateMonel>(player);
 }
 
-MediaSourcePrivate::AddStatus MediaSourcePrivateMonel::addSourceBuffer(const ContentType& contentType, const MediaSourceConfiguration&, RefPtr<SourceBufferPrivate>& outPrivate)
+MediaSourcePrivate::AddStatus MediaSourcePrivateMonel::addSourceBuffer(const MIMEType& contentType, const MediaSourceConfiguration&, RefPtr<SourceBufferPrivate>& outPrivate)
 {
     MediaEngineSupportParameters parameters {
         .platformType = PlatformMediaDecodingType::MediaSource,
