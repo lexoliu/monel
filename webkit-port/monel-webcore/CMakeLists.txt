@@ -9,13 +9,18 @@ set(MonelWebCore_SOURCES
     MonelRemoteCanvasBackend.cpp
     MonelServiceWorkerProvider.cpp
     MonelSocketProvider.cpp
-    MonelSoftwareImageBufferBackend.cpp
     MonelStorageProvider.cpp
     MonelWebCoreHost.cpp
     MonelWebRTCProvider.cpp
     MsgPack.cpp
     main.cpp
 )
+
+# The header-only gradient sampler calls a private hue interpolation function.
+# Use its upstream implementation when the framework hides it from the host.
+if (WebCore_LIBRARY_TYPE STREQUAL "SHARED")
+    list(APPEND MonelWebCore_SOURCES "${WEBCORE_DIR}/platform/graphics/ColorInterpolation.cpp")
+endif ()
 
 set(MonelWebCore_PRIVATE_INCLUDE_DIRECTORIES
     "${CMAKE_CURRENT_SOURCE_DIR}"

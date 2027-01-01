@@ -28,8 +28,8 @@
 
 #if ENABLE(VIDEO) && PLATFORM(MONEL) && OS(LINUX)
 
-#include "ContentType.h"
-#include "DestinationColorSpace.h"
+#include "MIMEType.h"
+#include "ColorSpace.h"
 #include "GraphicsContext.h"
 #include "Logging.h"
 #include "MediaSourcePrivateMonel.h"
@@ -211,11 +211,11 @@ void MediaPlayerPrivateMonel::getSupportedTypes(HashSet<String>& types)
 
 MediaPlayer::SupportsType MediaPlayerPrivateMonel::supportsType(const MediaEngineSupportParameters& parameters)
 {
-    if (parameters.type.isEmpty())
+    if (!parameters.type)
         return MediaPlayer::SupportsType::IsNotSupported;
 
-    String container = parameters.type.containerType();
-    String codecsParam = parameters.type.parameter(ContentType::codecsParameter());
+    String container = parameters.type->essence();
+    String codecsParam = parameters.type->parameter("codecs"_s);
     auto containerUtf8 = container.utf8();
     auto codecsUtf8 = codecsParam.utf8();
     uint8_t supported = monel::media_supports_type(
@@ -497,7 +497,7 @@ RefPtr<NativeImage> MediaPlayerPrivateMonel::nativeImageForCurrentTime()
             frameSize,
             rowBytes,
             PixelFormat::BGRA8,
-            DestinationColorSpace::SRGB(),
+            ColorSpace::SRGB(),
             false,
             true);
         m_cachedFrameImage = NativeImage::create(RefPtr<MonelPlatformImage> { WTF::move(platformImage) });
@@ -519,9 +519,9 @@ void MediaPlayerPrivateMonel::paint(GraphicsContext& context, const FloatRect& r
     context.drawNativeImage(*image, rect, srcRect);
 }
 
-DestinationColorSpace MediaPlayerPrivateMonel::colorSpace()
+ColorSpace MediaPlayerPrivateMonel::colorSpace()
 {
-    return DestinationColorSpace::SRGB();
+    return ColorSpace::SRGB();
 }
 
 String MediaPlayerPrivateMonel::engineDescription() const

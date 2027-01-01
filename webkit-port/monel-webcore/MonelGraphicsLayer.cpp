@@ -645,7 +645,7 @@ bool MonelGraphicsLayer::addAnimation(
                 stderr,
                 "[perf] addAnimation REJECT id=%llu name=%s prop=%d reason=%s\n",
                 static_cast<unsigned long long>(m_layerId),
-                animationName.utf8().data(),
+                safePrintfType(makeUTF8CString(animationName)),
                 static_cast<int>(prop),
                 reason);
         }
@@ -763,7 +763,7 @@ bool MonelGraphicsLayer::addAnimation(
             stderr,
             "[perf] addAnimation ACCEPT id=%llu name=%s prop=%d dur=%.3f rate=%.3f offset=%.3f kfs=%zu paused=%d\n",
             static_cast<unsigned long long>(m_layerId),
-            animationName.utf8().data(),
+            safePrintfType(makeUTF8CString(animationName)),
             static_cast<int>(prop),
             effectiveDuration,
             playbackRate,
@@ -796,32 +796,6 @@ void MonelGraphicsLayer::removeAnimation(const String& animationName, std::optio
         return anim.name == animationName && (!prop || anim.property == *prop);
     });
     if (m_animations.size() != before)
-        markPropertiesDirty();
-}
-
-void MonelGraphicsLayer::suspendAnimations(MonotonicTime time)
-{
-    WebCore::GraphicsLayer::suspendAnimations(time);
-    if (m_animationsSuspended)
-        return;
-    m_animationsSuspended = true;
-    m_suspendedAt = time;
-    if (!m_animations.empty())
-        markPropertiesDirty();
-}
-
-void MonelGraphicsLayer::resumeAnimations()
-{
-    WebCore::GraphicsLayer::resumeAnimations();
-    if (!m_animationsSuspended)
-        return;
-    const Seconds delta = MonotonicTime::now() - m_suspendedAt;
-    m_animationsSuspended = false;
-    for (auto& anim : m_animations) {
-        if (!anim.paused)
-            anim.startTime += delta;
-    }
-    if (!m_animations.empty())
         markPropertiesDirty();
 }
 
@@ -884,7 +858,7 @@ Ipc::LayerProperties MonelGraphicsLayer::extractProperties() const
     props.zOrder = 0;
 
     if (!m_animations.empty()) {
-        const MonotonicTime now = m_animationsSuspended ? m_suspendedAt : MonotonicTime::now();
+        const MonotonicTime now = MonotonicTime::now();
         props.animations.reserve(m_animations.size());
         for (const auto& anim : m_animations) {
             Ipc::LayerAnimation out;
@@ -892,7 +866,7 @@ Ipc::LayerProperties MonelGraphicsLayer::extractProperties() const
             out.iterationCount = anim.iterationCount;
             out.direction = anim.direction;
             out.fillMode = anim.fillMode;
-            out.paused = anim.paused || m_animationsSuspended;
+            out.paused = anim.paused;
             out.elapsedSeconds = anim.paused
                 ? anim.pausedOffsetSeconds
                 : (now - anim.startTime).seconds();

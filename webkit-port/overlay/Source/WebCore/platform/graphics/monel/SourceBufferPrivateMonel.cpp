@@ -172,12 +172,12 @@ private:
 
 } // namespace
 
-Ref<SourceBufferPrivateMonel> SourceBufferPrivateMonel::create(MediaSourcePrivateMonel& parent, uint32_t trackId, const ContentType& contentType)
+Ref<SourceBufferPrivateMonel> SourceBufferPrivateMonel::create(MediaSourcePrivateMonel& parent, uint32_t trackId, const MIMEType& contentType)
 {
     return adoptRef(*new SourceBufferPrivateMonel(parent, trackId, contentType));
 }
 
-SourceBufferPrivateMonel::SourceBufferPrivateMonel(MediaSourcePrivateMonel& parent, uint32_t trackId, const ContentType& contentType)
+SourceBufferPrivateMonel::SourceBufferPrivateMonel(MediaSourcePrivateMonel& parent, uint32_t trackId, const MIMEType& contentType)
     : SourceBufferPrivate(parent)
     , m_trackId(trackId)
     , m_contentType(contentType)
@@ -230,7 +230,7 @@ Ref<MediaPromise> SourceBufferPrivateMonel::appendInternal(Ref<SharedBuffer>&& d
         m_hasVideoTrack = result.has_video;
         m_hasAudioTrack = result.has_audio;
         if (!m_hasVideoTrack && !m_hasAudioTrack) {
-            if (m_contentType.containerType().startsWithIgnoringASCIICase("audio/"_s))
+            if (m_contentType.essence().startsWithIgnoringASCIICase("audio/"_s))
                 m_hasAudioTrack = true;
             else
                 m_hasVideoTrack = true;
@@ -241,9 +241,9 @@ Ref<MediaPromise> SourceBufferPrivateMonel::appendInternal(Ref<SharedBuffer>&& d
             ? MediaTime::createWithDouble(result.duration_s)
             : MediaTime::positiveInfiniteTime();
 
-        String codec = m_contentType.parameter(ContentType::codecsParameter());
+        String codec = m_contentType.parameter("codecs"_s);
         if (codec.isEmpty())
-            codec = m_contentType.containerType();
+            codec = m_contentType.essence();
 
         TrackID baseTrackId = static_cast<TrackID>(m_trackId) * 2;
         if (m_hasVideoTrack) {
@@ -302,7 +302,7 @@ void SourceBufferPrivateMonel::resetParserStateInternal()
     }
 }
 
-bool SourceBufferPrivateMonel::canSwitchToType(const ContentType& contentType)
+bool SourceBufferPrivateMonel::canSwitchToType(const MIMEType& contentType)
 {
     MediaEngineSupportParameters parameters {
         .platformType = PlatformMediaDecodingType::MediaSource,

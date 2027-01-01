@@ -24,8 +24,6 @@
 #include "MsgPack.h"
 
 #include <JavaScriptCore/InitializeThreading.h>
-#include <JavaScriptCore/Options.h>
-#include <WebCore/CommonAtomStrings.h>
 #include <WebCore/ProcessIdentifier.h>
 #include <WebCore/WebCoreJITOperations.h>
 #include <atomic>
@@ -211,18 +209,10 @@ int main(int argc, char** argv)
     WTF::initializeMainThread();
     installDarwinThreadAltStackHook();
     JSC::initialize();
-    {
-        JSC::Options::AllowUnfinalizedAccessScope scope;
-        JSC::Options::priorityDeltaOfDFGCompilerThreads() = 0;
-        JSC::Options::priorityDeltaOfFTLCompilerThreads() = 0;
-        JSC::Options::priorityDeltaOfWasmCompilerThreads() = 0;
-        JSC::Options::notifyOptionsChanged();
-    }
 #else
     JSC::initialize();
     WTF::initializeMainThread();
 #endif
-    WebCore::initializeCommonAtomStrings();
     WebCore::Process::setIdentifier(WebCore::Process::generateIdentifier());
     WTF::RefCountDebuggerBase::enableThreadingChecksGlobally();
     WebCore::populateJITOperations();

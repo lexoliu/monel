@@ -143,8 +143,6 @@ public:
     bool addAnimation(const WebCore::GraphicsLayerKeyframeValueList&, const WebCore::GraphicsLayerAnimation*, const String& animationName, double timeOffset) final;
     void pauseAnimation(const String& animationName, double timeOffset) final;
     void removeAnimation(const String& animationName, std::optional<WebCore::AnimatedProperty>) final;
-    void suspendAnimations(MonotonicTime) final;
-    void resumeAnimations() final;
 
     void flushAnimationNotifications();
 
@@ -186,8 +184,6 @@ private:
     bool m_childrenDirty { true };
     bool m_contentDirty { true };
     bool m_hadCommittedContent { false };
-    bool m_animationsSuspended { false };
-    MonotonicTime m_suspendedAt;
     std::vector<ActiveAnimation> m_animations;
     std::vector<uint64_t> m_committedChildIds;
     std::vector<PageTile> m_pageTiles;

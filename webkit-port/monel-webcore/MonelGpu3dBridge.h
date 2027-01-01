@@ -63,16 +63,6 @@ enum class ColorFormat : uint8_t {
     Rgba16Float = 2,
 };
 
-enum class BufferUsage : uint32_t {
-    None = 0,
-    Vertex = 1u << 0,
-    Index = 1u << 1,
-    Uniform = 1u << 2,
-    Storage = 1u << 3,
-    CopySrc = 1u << 4,
-    CopyDst = 1u << 5,
-};
-
 enum class VertexFormat : uint8_t {
     Float32x2 = 0,
     Float32x3 = 1,
@@ -284,7 +274,13 @@ struct GlDrawElementsCmd {
     uint64_t byteOffset { 0 };
 };
 
+struct ResizeSurfaceCmd {
+    uint32_t width;
+    uint32_t height;
+};
+
 using CommandRecord = std::variant<
+    ResizeSurfaceCmd,
     CreateBufferCmd,
     WriteBufferCmd,
     DestroyBufferCmd,
@@ -464,7 +460,7 @@ public:
     uint64_t pageId() const { return m_pageId; }
 
     // Ready for ChromeClient::createGPUForWebGPU() hookup.
-    Ref<WebCore::WebGPU::GPU> createGPUForWebGPU() const;
+    Ref<WebCore::WebGPUIntegration> createGPUForWebGPU() const;
 
     // Creates a bounded WebGL2 command session routed over CommandSink.
     std::unique_ptr<MonelWebGL2Session> createWebGL2Session(
@@ -481,10 +477,10 @@ public:
 private:
     uint64_t m_pageId { 0 };
     std::shared_ptr<CommandSink> m_sink;
-    mutable std::atomic<uint64_t> m_nextContextId { 1 };
+    std::shared_ptr<std::atomic<uint64_t>> m_nextContextId { std::make_shared<std::atomic<uint64_t>>(1) };
 };
 
 // Convenience free factory for one-line hookup in ChromeClient::createGPUForWebGPU().
-Ref<WebCore::WebGPU::GPU> createMonelWebGPU(uint64_t pageId, std::shared_ptr<CommandSink> sink);
+Ref<WebCore::WebGPUIntegration> createMonelWebGPU(uint64_t pageId, std::shared_ptr<CommandSink> sink);
 
 } // namespace Monel::Gpu3d

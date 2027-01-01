@@ -154,7 +154,7 @@ bool FontCache::configurePatternForFontDescription(FcPattern* pattern, const Fon
         return false;
     if (!FcPatternAddInteger(pattern, FC_WEIGHT, fontWeightToFontconfigWeight(fontDescription.weight())))
         return false;
-    if (!FcPatternAddDouble(pattern, FC_PIXEL_SIZE, fontDescription.computedSize()))
+    if (!FcPatternAddDouble(pattern, FC_PIXEL_SIZE, fontDescription.usedSize()))
         return false;
     return true;
 }
@@ -184,26 +184,23 @@ static std::unique_ptr<FontPlatformData> createFontPlatformDataFromPattern(
     if (FcPatternGetInteger(matchedPattern.get(), FC_SPACING, 0, &spacing) == FcResultMatch && spacing == FC_MONO)
         fixedWidth = true;
 
-    bool allowSyntheticBold = fontDescription.hasAutoFontSynthesisWeight() && !options.contains(FontLookupOptions::DisallowBoldSynthesis);
+    bool allowSyntheticBold = fontDescription.allowsSyntheticBold() && !options.contains(FontLookupOptions::DisallowBoldSynthesis);
     bool syntheticBold = allowSyntheticBold && isFontWeightBold(fontDescription.weight()) && !face->isBold();
 
-    bool allowSyntheticOblique = fontDescription.allowsItalicOrObliqueFontSynthesisStyle() && !options.contains(FontLookupOptions::DisallowObliqueSynthesis);
+    bool allowSyntheticOblique = fontDescription.allowsSyntheticOblique() && !options.contains(FontLookupOptions::DisallowObliqueSynthesis);
     bool syntheticOblique = allowSyntheticOblique && isItalic(fontDescription.fontStyleSlope()) && !face->isItalic();
 
     auto features = FontCache::computeFeatures(fontDescription, fontCreationContext);
-    auto size = fontDescription.computedSize();
-    auto platformData = makeUnique<FontPlatformData>(
-        WTF::move(face),
-        WTF::move(matchedPattern),
-        size,
-        fixedWidth,
-        syntheticBold,
-        syntheticOblique,
+    FontMetadata metadata {
+        fontDescription.adjustedSizeForFontFace(fontCreationContext.sizeAdjust()),
         fontDescription.orientation(),
         fontDescription.widthVariant(),
-        fontDescription.textRenderingMode(),
-        WTF::move(features));
-    platformData->updateSizeWithFontSizeAdjust(fontDescription.fontSizeAdjust(), size);
+        syntheticBold,
+        syntheticOblique,
+        fontCreationContext.metricsOverrides()
+    };
+    auto platformData = makeUnique<FontPlatformData>(WTF::move(face), WTF::move(matchedPattern), metadata, fixedWidth, WTF::move(features));
+    platformData->updateSizeWithFontSizeAdjust(fontDescription.fontSizeAdjust(), fontDescription.usedSize());
     return platformData;
 }
 
@@ -227,7 +224,7 @@ std::unique_ptr<FontPlatformData> FontCache::createFontPlatformData(const FontDe
     RefPtr<FcPattern> pattern = adoptRef(FcPatternCreate());
     FcPatternAddBool(pattern.get(), FC_SCALABLE, FcTrue);
 
-    CString familyUTF8 = family.string().utf8();
+    auto familyUTF8 = makeUTF8CString(family.string());
     if (const char* generic = mapGenericFamilyName(family))
         FcPatternAddString(pattern.get(), FC_FAMILY, reinterpret_cast<const FcChar8*>(generic));
     else if (!familyUTF8.isNull() && familyUTF8.length())
@@ -329,11 +326,11 @@ Vector<hb_feature_t> FontCache::computeFeatures(const FontDescription& fontDescr
         features.append({ tag, value, 0, static_cast<unsigned>(-1) });
     };
 
-    if (const auto* faceFeatures = fontCreationContext.fontFaceFeatures()) {
+    if (const auto* faceFeatures = fontCreationContext.features()) {
         for (const auto& setting : *faceFeatures)
             appendFeature(HB_TAG(setting.tag()[0], setting.tag()[1], setting.tag()[2], setting.tag()[3]), static_cast<uint32_t>(setting.value()));
     }
-    for (const auto& setting : fontDescription.featureSettings())
+    for (const auto& setting : fontDescription.features())
         appendFeature(HB_TAG(setting.tag()[0], setting.tag()[1], setting.tag()[2], setting.tag()[3]), static_cast<uint32_t>(setting.value()));
 
     return features;

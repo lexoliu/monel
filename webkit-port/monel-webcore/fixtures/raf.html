@@ -1,14 +1,17 @@
 <!doctype html>
 <html>
-<head><meta charset="utf-8"><title>raf page</title></head>
+<head><meta charset="utf-8"></head>
 <body>
 <script>
   window.__frames = 0;
-  requestAnimationFrame(function tick() {
-    window.__frames += 1;
-    document.title = "raf-" + window.__frames;
-    if (window.__frames < 3) requestAnimationFrame(tick);
-  });
+  function startFrames() {
+    requestAnimationFrame(function tick() {
+      window.__frames += 1;
+      document.title = "raf-" + window.__frames;
+      if (window.__frames < 3) requestAnimationFrame(tick);
+    });
+  }
+  document.title = "ready for frames";
 </script>
 </body>
 </html>
