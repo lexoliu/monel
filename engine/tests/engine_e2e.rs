@@ -28,12 +28,54 @@ use monel_waterui::{
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
+use tracing_subscriber::prelude::*;
 
 const PROBE_FLAG: &str = "--monel-mock-webcore-probe";
 const PROBE_MODE_ENV: &str = "MONEL_E2E_PROBE_MODE";
 const PROBE_DIRECT_ADDR_ENV: &str = "MONEL_E2E_DIRECT_ADDR";
 
-type E2eTestCase = (&'static str, fn(&tokio::runtime::Runtime));
+// Use the sandbox's structured exit report to distinguish a clean exit from
+// an engine that happened to disappear because the host killed it.
+#[derive(Debug, Default)]
+struct ProbeExit {
+    pid: u64,
+    code: Option<i64>,
+}
+
+impl tracing::field::Visit for ProbeExit {
+    fn record_u64(&mut self, field: &tracing::field::Field, value: u64) {
+        if field.name() == "pid" {
+            self.pid = value;
+        }
+    }
+
+    fn record_i64(&mut self, field: &tracing::field::Field, value: i64) {
+        if field.name() == "exit_code" {
+            self.code = Some(value);
+        }
+    }
+
+    fn record_debug(&mut self, _: &tracing::field::Field, _: &dyn std::fmt::Debug) {}
+}
+
+struct ExitMonitor(async_channel::Sender<ProbeExit>);
+
+impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for ExitMonitor {
+    fn on_event(&self, event: &tracing::Event<'_>, _: tracing_subscriber::layer::Context<'_, S>) {
+        if event.metadata().target() == "monel_sandbox::process"
+            && event.metadata().fields().field("exit_code").is_some()
+        {
+            let mut report = ProbeExit::default();
+            event.record(&mut report);
+            let _ = self.0.try_send(report);
+        }
+    }
+}
+
+type E2eTestCase = (
+    &'static str,
+    fn(&tokio::runtime::Runtime, &Receiver<ProbeExit>),
+);
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
@@ -42,9 +84,13 @@ fn main() {
         return;
     }
 
-    let _ = tracing_subscriber::fmt()
-        .with_max_level(tracing::Level::WARN)
-        .try_init();
+    let (exit_tx, exit_rx) = async_channel::unbounded();
+    tracing_subscriber::registry()
+        .with(
+            tracing_subscriber::fmt::layer().with_filter(tracing::level_filters::LevelFilter::WARN),
+        )
+        .with(ExitMonitor(exit_tx))
+        .init();
 
     let filter = args
         .iter()
@@ -53,34 +99,40 @@ fn main() {
         .cloned();
 
     let runtime = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(4)
         .enable_all()
         .build()
         .expect("build test tokio runtime");
 
     let tests: &[E2eTestCase] = &[
         (
+            "graceful_shutdown_restart_and_replacement",
+            test_graceful_shutdown,
+        ),
+        ("stuck_shutdown_is_bounded", |rt, exits| {
+            rt.block_on(test_stuck_shutdown(exits));
+        }),
+        (
             "sandboxed_round_trip_network_broker_and_scene_delivery",
-            |rt| rt.block_on(test_sandboxed_round_trip_network_broker_and_scene_delivery()),
+            |rt, _| rt.block_on(test_sandboxed_round_trip_network_broker_and_scene_delivery()),
         ),
         (
             "negative_ipc_oversized_frame_is_rejected_and_tears_down_sandbox",
-            |rt| rt.block_on(test_negative_ipc_oversized_frame_rejected()),
+            |rt, _| rt.block_on(test_negative_ipc_oversized_frame_rejected()),
         ),
         (
             "negative_ipc_malformed_draw_ops_rejected_and_tears_down_sandbox",
-            |rt| rt.block_on(test_negative_ipc_malformed_draw_ops_rejected()),
+            |rt, _| rt.block_on(test_negative_ipc_malformed_draw_ops_rejected()),
         ),
         (
             "crash_recovery_revokes_leases_reports_stderr_and_respawns_clean_sandbox",
-            |rt| rt.block_on(test_crash_recovery_revokes_leases_and_respawns()),
+            |rt, _| rt.block_on(test_crash_recovery_revokes_leases_and_respawns()),
         ),
         (
             "real_webcore_daemon_inside_heel_sandbox_renders_proxied_http_page",
-            |rt| rt.block_on(test_real_webcore_daemon_inside_heel_sandbox()),
+            |rt, exits| rt.block_on(test_real_webcore_daemon_inside_heel_sandbox(exits)),
         ),
-        ("real_webcore_favicon_png_raster_path", |rt| {
-            rt.block_on(test_real_webcore_favicon_png_raster_path());
+        ("real_webcore_favicon_png_raster_path", |rt, exits| {
+            rt.block_on(test_real_webcore_favicon_png_raster_path(exits));
         }),
     ];
 
@@ -92,7 +144,7 @@ fn main() {
             continue;
         }
         eprintln!("running test {name} ...");
-        test_fn(&runtime);
+        test_fn(&runtime, &exit_rx);
         eprintln!("test {name} ... ok");
         passed += 1;
     }
@@ -184,6 +236,11 @@ fn run_mock_webcore_probe() {
         return;
     }
 
+    if matches!(mode.as_str(), "drain" | "stuck") {
+        run_closing_probe(&mut reader, &mut writer, page_id, &mode);
+        return;
+    }
+
     let mut state = ProbeState {
         page_id,
         width,
@@ -199,6 +256,47 @@ fn run_mock_webcore_probe() {
     while let Ok(envelope) = reader.read_frame::<HostToEngine>() {
         if !handle_probe_command(&mut state, &mut reader, &mut writer, envelope.payload) {
             break;
+        }
+    }
+}
+
+fn run_closing_probe<R: std::io::Read, W: Write>(
+    reader: &mut FrameReader<R>,
+    writer: &mut FrameWriter<W>,
+    page_id: u64,
+    mode: &str,
+) {
+    let mut closed = false;
+    loop {
+        match reader
+            .read_frame::<HostToEngine>()
+            .expect("terminal command")
+            .payload
+        {
+            HostToEngine::Navigate { .. } => {}
+            HostToEngine::ClosePage { page_id: closing } => {
+                assert_eq!(closing, page_id);
+                closed = true;
+                // More frames than the host reader's bounded queue and
+                // enough data to fill the pipe before reading Shutdown.
+                for _ in 0..128 {
+                    writer
+                        .send(EngineToHost::TitleChanged {
+                            page_id,
+                            title: "x".repeat(4096),
+                        })
+                        .expect("write queued output");
+                }
+            }
+            HostToEngine::Shutdown => {
+                assert!(closed);
+                if mode == "stuck" {
+                    // Longer than the parent's deadline to observe a forced exit.
+                    std::thread::sleep(Duration::from_secs(15));
+                }
+                return;
+            }
+            other => panic!("unexpected closing probe command {}", other.variant_name()),
         }
     }
 }
@@ -620,6 +718,68 @@ fn mock_probe_sandbox_config(mode: &str, direct_addr: Option<SocketAddr>) -> Web
     builder.build()
 }
 
+async fn wait_for_exit(exits: &Receiver<ProbeExit>, pid: u32) -> ProbeExit {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let report = exits.recv().await.expect("exit monitor");
+            if report.pid == u64::from(pid) {
+                return report;
+            }
+        }
+    })
+    .await
+    .expect("sandbox did not reap the process")
+}
+
+async fn wait_for_engine(backend: &SandboxedWebCoreBackend, rx: &Receiver<BackendUpdate>) -> u32 {
+    wait_for_update(rx, Duration::from_secs(15), |event| {
+        matches!(
+            event,
+            BackendUpdate::EngineStatus(BackendEngineStatus::Running)
+        )
+    })
+    .await;
+    backend.engine_pid().expect("active process")
+}
+
+fn test_graceful_shutdown(rt: &tokio::runtime::Runtime, exits: &Receiver<ProbeExit>) {
+    // Start outside the test runtime to exercise the backend's owned executor.
+    let backend =
+        SandboxedWebCoreBackend::with_sandbox_config(mock_probe_sandbox_config("drain", None));
+    let config = MonelConfig::new("https://example.test/");
+    let (sink, rx, _) = make_sink();
+    backend.start(&config, sink).expect("start first engine");
+    let first = rt.block_on(wait_for_engine(&backend, &rx));
+    backend.restart().expect("restart live engine");
+    assert_eq!(rt.block_on(wait_for_exit(exits, first)).code, Some(0));
+    let second = rt.block_on(wait_for_engine(&backend, &rx));
+    assert_ne!(first, second);
+    let (replacement, updates, _) = make_sink();
+    backend
+        .start(&config, replacement)
+        .expect("replace active engine");
+    let third = rt.block_on(wait_for_engine(&backend, &updates));
+    assert_eq!(rt.block_on(wait_for_exit(exits, second)).code, Some(0));
+    assert_eq!(backend.engine_pid(), Some(third));
+    drop(backend);
+    assert_eq!(rt.block_on(wait_for_exit(exits, third)).code, Some(0));
+}
+
+async fn test_stuck_shutdown(exits: &Receiver<ProbeExit>) {
+    let backend =
+        SandboxedWebCoreBackend::with_sandbox_config(mock_probe_sandbox_config("stuck", None));
+    let (sink, rx, _) = make_sink();
+    backend
+        .start(&MonelConfig::new("https://example.test/"), sink)
+        .expect("start stuck engine");
+    let pid = wait_for_engine(&backend, &rx).await;
+    let start = tokio::time::Instant::now();
+    backend.shutdown();
+    assert_ne!(wait_for_exit(exits, pid).await.code, Some(0));
+    // The host must grant the whole readback grace period before termination.
+    assert!(start.elapsed() >= Duration::from_secs(5));
+}
+
 // ============================================================================
 // E2E Test 1: Full Round-Trip inside Real heel::Sandbox (DenyAll)
 // ============================================================================
@@ -855,7 +1015,7 @@ async fn test_crash_recovery_revokes_leases_and_respawns() {
 
 /// Raster (non-SVG) favicon path: the page declares a PNG icon fetched through
 /// the brokered network stack and the engine publishes the rasterized pixels.
-async fn test_real_webcore_favicon_png_raster_path() {
+async fn test_real_webcore_favicon_png_raster_path(exits: &Receiver<ProbeExit>) {
     let Some(webcore_bin) = locate_real_webcore_daemon() else {
         eprintln!("skipping real_webcore_favicon_png_raster_path: MonelWebCore binary not built");
         return;
@@ -921,7 +1081,9 @@ async fn test_real_webcore_favicon_png_raster_path() {
     })
     .await;
 
+    let pid = backend.engine_pid().expect("active real WebCore process");
     backend.shutdown();
+    assert_eq!(wait_for_exit(exits, pid).await.code, Some(0));
 }
 
 fn locate_real_webcore_daemon() -> Option<PathBuf> {
@@ -950,7 +1112,7 @@ fn force_kill_pid(pid: u32) {
 }
 
 #[allow(clippy::too_many_lines)]
-async fn test_real_webcore_daemon_inside_heel_sandbox() {
+async fn test_real_webcore_daemon_inside_heel_sandbox(exits: &Receiver<ProbeExit>) {
     let Some(webcore_bin) = locate_real_webcore_daemon() else {
         eprintln!(
             "skipping real_webcore_daemon_inside_heel_sandbox_renders_proxied_http_page: MonelWebCore binary not built"
@@ -1140,5 +1302,7 @@ async fn test_real_webcore_daemon_inside_heel_sandbox() {
         .expect("EvalJs works after real MonelWebCore crash recovery");
     assert_eq!(recovered_title, "\"Monel Real WebCore\"");
 
+    let pid = backend.engine_pid().expect("active real WebCore process");
     backend.shutdown();
+    assert_eq!(wait_for_exit(exits, pid).await.code, Some(0));
 }

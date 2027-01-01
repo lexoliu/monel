@@ -1045,7 +1045,16 @@ def main():
     print("[PASS] rAF advanced only on controlled VsyncTicks (window.__frames=3)")
     drive_to_idle()
     print("[PASS] Idle page 2 releases display demand (SetVsyncActive=false)")
+    # A successful close must not report an unknown page when the host
+    # records the processed envelope. Only the second close is invalid.
+    start = len(client.events)
     client.send({"type": "ClosePage", "page_id": 2})
+    client.send({"type": "ClosePage", "page_id": 2})
+    client.send({"type": "EvalJs", "page_id": 1, "request_id": 1061, "script": "true"})
+    reply = client.wait_for(lambda m: m["type"] == "JsResult" and m["request_id"] == 1061)
+    assert reply["ok"] and json.loads(reply["value"]) is True, reply
+    errors = [m for m in client.events[start:] if m["type"] == "Error"]
+    assert errors == [{"type": "Error", "code": 2002, "message": "unknown page_id in ClosePage"}], errors
 
     fixture = Path(__file__).parent / "fixtures" / "canvas-uploads.html"
     start = len(client.events)

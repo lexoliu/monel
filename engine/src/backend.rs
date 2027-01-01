@@ -303,8 +303,7 @@ struct SharedState {
     last_crash_report: Option<CrashRevocationReport>,
     command_tx: Option<mpsc::UnboundedSender<HostCommand>>,
     javascript_enabled: bool,
-    // Owned Tokio runtime created lazily when `start` is called outside an active Tokio context.
-    owned_runtime: Option<tokio::runtime::Runtime>,
+    generation: u64,
 }
 
 impl Default for SharedState {
@@ -319,7 +318,7 @@ impl Default for SharedState {
             last_crash_report: None,
             command_tx: None,
             javascript_enabled: true,
-            owned_runtime: None,
+            generation: 0,
         }
     }
 }
@@ -459,13 +458,18 @@ impl SandboxedWebCoreBackend {
 
 impl Drop for SandboxedWebCoreBackend {
     fn drop(&mut self) {
-        if let Ok(mut state) = self.shared.lock() {
-            if let Some(tx) = state.command_tx.take() {
-                let _ = tx.send(HostCommand::Shutdown);
-            }
-            if let Some(rt) = state.owned_runtime.take() {
-                rt.shutdown_background();
-            }
+        self.shutdown();
+    }
+}
+
+// The actor must finish closing its child before its private executor stops.
+// Dropping a Runtime directly on one of its own workers would block that worker.
+struct HostRuntime(Option<tokio::runtime::Runtime>);
+
+impl Drop for HostRuntime {
+    fn drop(&mut self) {
+        if let Some(runtime) = self.0.take() {
+            runtime.shutdown_background();
         }
     }
 }
@@ -490,6 +494,7 @@ impl MonelEngineBackend for SandboxedWebCoreBackend {
         let (handle, owned_runtime) = resolve_tokio_handle(self.runtime_handle.as_ref())
             .map_err(|err| MonelError::Backend(err.to_string()))?;
 
+        let runtime = HostRuntime(owned_runtime);
         let network_broker = NetworkBroker::new(&handle, net_config)
             .map_err(|err| MonelError::Backend(format!("network broker init failed: {err}")))?;
 
@@ -512,7 +517,7 @@ impl MonelEngineBackend for SandboxedWebCoreBackend {
         }));
         let zoom = clamp_zoom(config.initial_zoom);
 
-        {
+        let generation = {
             let mut state = self.shared.lock().map_err(|_| {
                 MonelError::BackendDisconnected("engine host mutex poisoned".to_owned())
             })?;
@@ -528,10 +533,9 @@ impl MonelEngineBackend for SandboxedWebCoreBackend {
             state.last_crash_report = None;
             state.javascript_enabled = config.javascript_enabled;
             state.command_tx = Some(command_tx);
-            if let Some(rt) = owned_runtime {
-                state.owned_runtime = Some(rt);
-            }
-        }
+            state.generation = state.generation.wrapping_add(1);
+            state.generation
+        };
 
         sink.set_zoom(zoom);
         sink.set_url(parsed_url.as_str());
@@ -555,6 +559,7 @@ impl MonelEngineBackend for SandboxedWebCoreBackend {
         let (media_broker, media_event_rx) = MediaBroker::spawn();
         let ws_broker = WebSocketBroker::new(handle.clone());
         let actor = HostActor {
+            generation,
             supervisor: EngineSupervisor::new(sandbox_config),
             network_broker,
             media_broker,
@@ -584,7 +589,10 @@ impl MonelEngineBackend for SandboxedWebCoreBackend {
             vsync_pages: BTreeSet::new(),
         };
 
-        handle.spawn(actor.run());
+        handle.spawn(async move {
+            actor.run().await;
+            drop(runtime);
+        });
         info!(
             url = %parsed_url,
             sandbox_mode = %sandbox_mode,
@@ -774,15 +782,55 @@ impl ActiveSession {
         }
     }
 
-    async fn send(&mut self, payload: HostToEngine) -> Result<(), String> {
+    fn outgoing(&mut self, payload: HostToEngine) -> Result<IpcEnvelope<HostToEngine>, String> {
         let envelope = IpcEnvelope::new(self.next_host_seq, payload);
         self.session
             .on_host_envelope(&envelope)
             .map_err(|err| format!("host IPC session error: {err}"))?;
         self.next_host_seq = self.next_host_seq.saturating_add(1);
+        Ok(envelope)
+    }
+
+    async fn send(&mut self, payload: HostToEngine) -> Result<(), String> {
+        let envelope = self.outgoing(payload)?;
         write_frame_async_with_limit(&mut self.stdin, &envelope, self.max_message_bytes)
             .await
             .map_err(|err| format!("host IPC write error: {err}"))
+    }
+
+    async fn close(&mut self, supervisor: &mut EngineSupervisor) -> Result<(), String> {
+        let terminal = [
+            self.outgoing(HostToEngine::ClosePage {
+                page_id: PRIMARY_PAGE_ID,
+            })?,
+            self.outgoing(HostToEngine::Shutdown)?,
+        ];
+        // A full output pipe must not prevent WebCore from reading the terminal
+        // commands. No frame received after this point may acquire new resources.
+        let send = async {
+            for envelope in &terminal {
+                write_frame_async_with_limit(&mut self.stdin, envelope, self.max_message_bytes)
+                    .await
+                    .map_err(|err| format!("terminal IPC write error: {err}"))?;
+            }
+            Ok::<(), String>(())
+        };
+        let drain = async {
+            while self.engine_rx.recv().await.is_some() {}
+            Ok(())
+        };
+        tokio::try_join!(send, drain)?;
+
+        // EOF can precede process exit. heel::Child::wait moves the child out
+        // across an await, so only use try_wait while a deadline can cancel us.
+        let process = supervisor
+            .engine_mut(PRIMARY_TAB_ID)
+            .ok_or_else(|| "missing WebCore process during close".to_owned())?;
+        while process.try_wait().map_err(|err| err.to_string())?.is_none() {
+            // Tokio timers have millisecond granularity.
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        Ok(())
     }
 }
 
@@ -827,6 +875,7 @@ fn spawn_phase2_worker(
 }
 
 struct HostActor {
+    generation: u64,
     supervisor: EngineSupervisor,
     network_broker: NetworkBroker,
     media_broker: MediaBroker,
@@ -1021,6 +1070,15 @@ enum LoopAction {
 }
 
 impl HostActor {
+    // A new start can replace this actor while the old process is closing.
+    // Its late cleanup must not clear the successor's PID or resource counts.
+    fn current_state(&self) -> Option<std::sync::MutexGuard<'_, SharedState>> {
+        self.shared
+            .lock()
+            .ok()
+            .filter(|state| state.generation == self.generation)
+    }
+
     async fn run(mut self) {
         let mut active = match self.launch_session(false).await {
             Ok(live) => Some(live),
@@ -1035,12 +1093,12 @@ impl HostActor {
                 let action = self.run_active_session(&mut live).await;
                 match action {
                     LoopAction::Shutdown => {
-                        self.graceful_shutdown(Some(live)).await;
+                        self.finish_session(Some(live), "engine shutting down")
+                            .await;
                         break;
                     }
                     LoopAction::Restart => {
-                        self.teardown_for_restart(&mut live).await;
-                        drop(live);
+                        self.finish_session(Some(live), "engine restarting").await;
                         active = match self.launch_session(true).await {
                             Ok(fresh) => Some(fresh),
                             Err(reason) => {
@@ -1058,7 +1116,7 @@ impl HostActor {
                 // Crashed state: wait for Restart or Shutdown while preserving Resize updates.
                 match self.command_rx.recv().await {
                     None | Some(HostCommand::Shutdown) => {
-                        self.graceful_shutdown(None).await;
+                        self.finish_session(None, "engine shutting down").await;
                         break;
                     }
                     Some(HostCommand::Restart) => {
@@ -1109,7 +1167,7 @@ impl HostActor {
             .supervisor
             .engine(PRIMARY_TAB_ID)
             .map(monel_sandbox::SandboxedEngineProcess::pid);
-        if let Ok(mut state) = self.shared.lock() {
+        if let Some(mut state) = self.current_state() {
             state.engine_pid = pid;
             state.active_lease_count = 0;
         }
@@ -1838,7 +1896,7 @@ impl HostActor {
                 self.handle_engine_navigation_event(payload);
             }
             EngineToHost::CursorChanged { cursor, .. } => {
-                if let Ok(mut state) = self.shared.lock() {
+                if let Some(mut state) = self.current_state() {
                     state.cursor = cursor;
                 }
                 trace!(?cursor, "WebCore cursor changed");
@@ -2787,7 +2845,7 @@ impl HostActor {
             "contained sandboxed WebCore crash and revoked session state"
         );
 
-        if let Ok(mut state) = self.shared.lock() {
+        if let Some(mut state) = self.current_state() {
             state.status = BackendEngineStatus::Crashed(full_reason.clone());
             state.engine_pid = None;
             state.active_lease_count = session.leases().active_count();
@@ -2799,43 +2857,38 @@ impl HostActor {
             .set_engine_status(BackendEngineStatus::Crashed(full_reason));
     }
 
-    async fn teardown_for_restart(&mut self, live: &mut ActiveSession) {
-        self.network_broker.cancel_all();
-        self.ws_broker.cancel_all();
-        self.media_broker.revoke_all();
-        self.revoke_phase2_resources(Some(live)).await;
-        let _ = live.send(HostToEngine::Shutdown).await;
-        self.active_frame_lease = None;
-        self.clear_registered_resources();
-        self.fail_pending_js("engine restarting");
-        let _ = self.supervisor.terminate_tab(PRIMARY_TAB_ID).await;
-        if let Ok(mut state) = self.shared.lock() {
-            state.engine_pid = None;
-            state.active_lease_count = 0;
-        }
-    }
-
-    async fn graceful_shutdown(&mut self, mut live: Option<ActiveSession>) {
+    async fn finish_session(&mut self, mut live: Option<ActiveSession>, reason: &str) {
         self.network_broker.cancel_all();
         self.ws_broker.cancel_all();
         self.media_broker.revoke_all();
         self.revoke_phase2_resources(live.as_mut()).await;
-        if let Some(session) = live.as_mut() {
-            let _ = session
-                .send(HostToEngine::ClosePage {
-                    page_id: PRIMARY_PAGE_ID,
-                })
-                .await;
-            let _ = session.send(HostToEngine::Shutdown).await;
+        if let Some(mut session) = live {
+            // A synchronous canvas readback is the longest outstanding IPC
+            // operation that can delay consumption of Shutdown.
+            match tokio::time::timeout(
+                CANVAS_2D_READBACK_TIMEOUT,
+                session.close(&mut self.supervisor),
+            )
+            .await
+            {
+                Ok(Ok(())) => {
+                    // try_wait cached the exit status. Reaping now only needs
+                    // to remove the process and dispose of its sandbox.
+                    if let Err(err) = self.supervisor.wait_exit(PRIMARY_TAB_ID).await {
+                        warn!(error = %err, "failed to reap WebCore after shutdown");
+                    }
+                }
+                Ok(Err(err)) => warn!(error = %err, "WebCore shutdown failed"),
+                Err(_) => warn!("WebCore did not exit before the shutdown deadline"),
+            }
         }
-        drop(live);
         self.active_frame_lease = None;
         self.clear_registered_resources();
-        self.fail_pending_js("engine shutting down");
+        self.fail_pending_js(reason);
         if let Err(err) = self.supervisor.terminate_all().await {
-            debug!(error = %err, "engine terminate_all during shutdown reported error");
+            warn!(error = %err, "failed to terminate remaining WebCore processes");
         }
-        if let Ok(mut state) = self.shared.lock() {
+        if let Some(mut state) = self.current_state() {
             state.engine_pid = None;
             state.active_lease_count = 0;
         }
@@ -2868,7 +2921,7 @@ impl HostActor {
         self.active_frame_lease = None;
         self.clear_registered_resources();
         self.fail_pending_js(&reason);
-        if let Ok(mut state) = self.shared.lock() {
+        if let Some(mut state) = self.current_state() {
             state.status = BackendEngineStatus::Crashed(reason.clone());
             state.engine_pid = None;
             state.active_lease_count = 0;
@@ -2909,15 +2962,13 @@ impl HostActor {
     }
 
     fn set_status(&self, status: BackendEngineStatus) {
-        if let Ok(mut state) = self.shared.lock() {
+        if let Some(mut state) = self.current_state() {
             state.status = status;
         }
     }
 
     fn current_crash_reason(&self) -> String {
-        self.shared
-            .lock()
-            .ok()
+        self.current_state()
             .and_then(|state| match &state.status {
                 BackendEngineStatus::Crashed(reason) => Some(reason.clone()),
                 _ => None,
@@ -2926,13 +2977,13 @@ impl HostActor {
     }
 
     fn sync_lease_count(&self, session: &ProtocolSession) {
-        if let Ok(mut state) = self.shared.lock() {
+        if let Some(mut state) = self.current_state() {
             state.active_lease_count = session.leases().active_count();
         }
     }
 
     fn sync_resource_counts(&self) {
-        if let Ok(mut state) = self.shared.lock() {
+        if let Some(mut state) = self.current_state() {
             (state.registered_font_count, state.registered_image_count) =
                 self.resources.resource_counts();
         }
@@ -3024,7 +3075,6 @@ fn resolve_tokio_handle(
         return Ok((current, None));
     }
     let runtime = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(2)
         .thread_name("monel-engine-host")
         .enable_all()
         .build()
