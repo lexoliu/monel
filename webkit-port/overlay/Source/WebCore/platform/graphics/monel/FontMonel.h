@@ -14,24 +14,17 @@
  * "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES ARE DISCLAIMED.
  */
 
-#include "config.h"
-#include "FontCascadeDescription.h"
+#pragma once
 
-// effectiveFamilyCount() and effectiveFamilyAt() are provided by FontDescriptionHarfBuzz.cpp.
-#if 0 && USE(CHERENKOV) && USE(FREETYPE)
+#include <WebCore/Glyph.h>
+#include <WebCore/PlatformExportMacros.h>
 
 namespace WebCore {
 
-unsigned FontCascadeDescription::effectiveFamilyCount() const
-{
-    return familyCount();
-}
+class FloatPoint;
+class Font;
+class Path;
 
-FontFamilySpecification FontCascadeDescription::effectiveFamilyAt(unsigned index) const
-{
-    return familyAt(index);
-}
+WEBCORE_EXPORT Path positionedMonelGlyphOutline(const Font&, Glyph, const FloatPoint&);
 
 } // namespace WebCore
-
-#endif // USE(CHERENKOV) && USE(FREETYPE)

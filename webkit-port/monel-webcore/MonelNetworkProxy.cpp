@@ -72,6 +72,13 @@ public:
 
     int64_t addTypes(const Vector<String>&, const String&, const WebCore::PasteboardContext*) final { return 0; }
     int64_t setTypes(const Vector<String>&, const String&, const WebCore::PasteboardContext*) final { return 0; }
+    int64_t setTypesForImageCopy(const Vector<String>& types, WebCore::SharedBuffer* data, const String& type, const String& name, const WebCore::PasteboardContext* context) final
+    {
+        auto count = setTypes(types, name, context);
+        if (!data || type.isEmpty())
+            return count;
+        return setBufferForType(data, type, name, context);
+    }
     int64_t setBufferForType(WebCore::SharedBuffer*, const String&, const String&, const WebCore::PasteboardContext*) final { return 0; }
     int64_t setURL(const WebCore::PasteboardURL&, const String&, const WebCore::PasteboardContext*) final { return 0; }
     int64_t setColor(const WebCore::Color&, const String&, const WebCore::PasteboardContext*) final { return 0; }
@@ -271,9 +278,8 @@ void MonelLoaderStrategy::scheduleLoad(WebCore::ResourceLoader& loader, uint64_t
     }
 
     const uint64_t requestId = m_nextRequestId.fetch_add(1, std::memory_order_relaxed);
-    std::string method = req.httpMethod().isEmpty() ? "GET" : std::string(req.httpMethod().utf8().data());
-    auto urlUtf8 = url.string().utf8();
-    std::string urlStr(urlUtf8.data(), urlUtf8.length());
+    std::string method = req.httpMethod().isEmpty() ? "GET" : makeUTF8CString(req.httpMethod()).toStdString();
+    auto urlStr = makeUTF8CString(url.string()).toStdString();
 
     auto failAsync = [&](ASCIILiteral reason) {
         WTF::RunLoop::mainSingleton().dispatch([loader = Ref { loader }, url = WTF::URL { url }, reason]() mutable {
@@ -303,9 +309,7 @@ void MonelLoaderStrategy::scheduleLoad(WebCore::ResourceLoader& loader, uint64_t
     for (const auto& header : req.httpHeaderFields()) {
         if (equalLettersIgnoringASCIICase(header.key, "cookie"_s))
             hasCookieHeader = true;
-        auto kUtf8 = header.key.utf8();
-        auto vUtf8 = header.value.utf8();
-        tryPushHeader(std::string(kUtf8.data(), kUtf8.length()), std::string(vUtf8.data(), vUtf8.length()));
+        tryPushHeader(makeUTF8CString(header.key).toStdString(), makeUTF8CString(header.value).toStdString());
     }
     if (m_cookieJar && !hasCookieHeader && req.allowCookies() && url.protocolIsInHTTPFamily()) {
         auto includeSecure = url.protocolIs("https"_s) ? WebCore::IncludeSecureCookies::Yes : WebCore::IncludeSecureCookies::No;
@@ -313,12 +317,9 @@ void MonelLoaderStrategy::scheduleLoad(WebCore::ResourceLoader& loader, uint64_t
             req.firstPartyForCookies(),
             WebCore::SameSiteInfo {},
             url,
-            std::nullopt,
-            std::nullopt,
             includeSecure);
         if (!cookieHeader.isEmpty()) {
-            auto utf8 = cookieHeader.utf8();
-            tryPushHeader("Cookie", std::string(utf8.data(), utf8.length()));
+            tryPushHeader("Cookie", makeUTF8CString(cookieHeader).toStdString());
         }
     }
 
@@ -451,14 +452,14 @@ void MonelLoaderStrategy::handleFetchResponseHead(const Ipc::MsgFetchResponseHea
     req.receivedHead = true;
 
     WTF::URL originalUrl = req.loader->url();
-    WTF::URL finalUrl(String::fromUTF8(msg.finalUrl));
+    WTF::URL finalUrl(String::fromUTF8(msg.finalUrl).releaseImpl());
     if (!finalUrl.isValid())
         finalUrl = originalUrl;
     if (finalUrl.fragmentIdentifier().isNull() && !originalUrl.fragmentIdentifier().isNull())
         finalUrl.setFragmentIdentifier(originalUrl.fragmentIdentifier());
 
     const bool wasRedirected = originalUrl.isValid()
-        && finalUrl.stringWithoutFragmentIdentifier() != originalUrl.stringWithoutFragmentIdentifier();
+        && !equalIgnoringFragmentIdentifier(finalUrl, originalUrl);
 
     String rawContentType;
     for (const auto& [name, value] : msg.headers) {
@@ -789,9 +790,8 @@ void MonelLoaderStrategy::loadResourceSynchronously(
         }
 
         const uint64_t requestId = m_nextRequestId.fetch_add(1, std::memory_order_relaxed);
-        std::string method = request.httpMethod().isEmpty() ? "GET" : std::string(request.httpMethod().utf8().data());
-        auto urlUtf8 = url.string().utf8();
-        std::string urlStr(urlUtf8.data(), urlUtf8.length());
+        std::string method = request.httpMethod().isEmpty() ? "GET" : makeUTF8CString(request.httpMethod()).toStdString();
+        auto urlStr = makeUTF8CString(url.string()).toStdString();
 
         if (urlStr.empty() || urlStr.size() > Ipc::kMaxUrlBytes) {
             error = WebCore::ResourceError("MonelNetwork"_s, -1, url, "URL exceeds IPC limit"_s);
@@ -814,16 +814,12 @@ void MonelLoaderStrategy::loadResourceSynchronously(
         for (const auto& header : request.httpHeaderFields()) {
             if (equalLettersIgnoringASCIICase(header.key, "cookie"_s))
                 hasCookieHeader = true;
-            auto kUtf8 = header.key.utf8();
-            auto vUtf8 = header.value.utf8();
-            tryPushHeader(std::string(kUtf8.data(), kUtf8.length()), std::string(vUtf8.data(), vUtf8.length()));
+            tryPushHeader(makeUTF8CString(header.key).toStdString(), makeUTF8CString(header.value).toStdString());
         }
         for (const auto& header : extraHeaders) {
             if (equalLettersIgnoringASCIICase(header.key, "cookie"_s))
                 hasCookieHeader = true;
-            auto kUtf8 = header.key.utf8();
-            auto vUtf8 = header.value.utf8();
-            tryPushHeader(std::string(kUtf8.data(), kUtf8.length()), std::string(vUtf8.data(), vUtf8.length()));
+            tryPushHeader(makeUTF8CString(header.key).toStdString(), makeUTF8CString(header.value).toStdString());
         }
         if (m_cookieJar && WTF::isMainThread() && !hasCookieHeader && request.allowCookies()) {
             auto includeSecure = url.protocolIs("https"_s) ? WebCore::IncludeSecureCookies::Yes : WebCore::IncludeSecureCookies::No;
@@ -831,12 +827,9 @@ void MonelLoaderStrategy::loadResourceSynchronously(
                 request.firstPartyForCookies(),
                 WebCore::SameSiteInfo {},
                 url,
-                std::nullopt,
-                std::nullopt,
                 includeSecure);
             if (!cookieHeader.isEmpty()) {
-                auto utf8 = cookieHeader.utf8();
-                tryPushHeader("Cookie", std::string(utf8.data(), utf8.length()));
+                tryPushHeader("Cookie", makeUTF8CString(cookieHeader).toStdString());
             }
         }
 
@@ -887,7 +880,7 @@ void MonelLoaderStrategy::loadResourceSynchronously(
             return;
         }
 
-        WTF::URL finalUrl(String::fromUTF8(waiter->finalUrl));
+        WTF::URL finalUrl(String::fromUTF8(waiter->finalUrl).releaseImpl());
         if (!finalUrl.isValid())
             finalUrl = url;
 
@@ -945,12 +938,6 @@ void MonelLoaderStrategy::crossOriginRedirectReceived(WebCore::ResourceLoader*, 
 void MonelLoaderStrategy::servePendingRequests(WebCore::ResourceLoadPriority) { }
 void MonelLoaderStrategy::suspendPendingRequests() { }
 void MonelLoaderStrategy::resumePendingRequests() { }
-
-void MonelLoaderStrategy::startPingLoad(WebCore::LocalFrame&, WebCore::ResourceRequest&, const WebCore::HTTPHeaderMap&, const WebCore::FetchOptions&, WebCore::ContentSecurityPolicyImposition, PingLoadCompletionHandler&& handler)
-{
-    if (handler)
-        handler({}, {});
-}
 
 void MonelLoaderStrategy::preconnectTo(WebCore::FrameLoader&, WebCore::ResourceRequest&&, WebCore::StoredCredentialsPolicy, ShouldPreconnectAsFirstParty, PreconnectCompletionHandler&& handler)
 {

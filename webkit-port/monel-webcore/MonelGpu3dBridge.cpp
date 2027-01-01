@@ -19,55 +19,18 @@
 #include "config.h"
 #include "MonelGpu3dBridge.h"
 
-#include <WebCore/WebGPUAdapter.h>
-#include <WebCore/WebGPUBindGroup.h>
-#include <WebCore/WebGPUBindGroupDescriptor.h>
-#include <WebCore/WebGPUBindGroupEntry.h>
-#include <WebCore/WebGPUBindGroupLayout.h>
-#include <WebCore/WebGPUBuffer.h>
-#include <WebCore/WebGPUBufferBinding.h>
-#include <WebCore/WebGPUBufferDescriptor.h>
-#include <WebCore/WebGPUBufferUsage.h>
-#include <WebCore/WebGPUCanvasConfiguration.h>
-#include <WebCore/WebGPUColor.h>
-#include <WebCore/WebGPUCommandBuffer.h>
-#include <WebCore/WebGPUCommandEncoder.h>
-#include <WebCore/WebGPUCompilationInfo.h>
-#include <WebCore/WebGPUCompilationMessage.h>
+#include <WebCore/NativeImage.h>
+#if ENABLE(MEDIA_STREAM) || ENABLE(WEB_CODECS)
+#include <WebCore/VideoFrame.h>
+#endif
 #include <WebCore/WebGPUCompositorIntegration.h>
-#include <WebCore/WebGPUComputePassEncoder.h>
-#include <WebCore/WebGPUComputePipeline.h>
-#include <WebCore/WebGPUComputePipelineDescriptor.h>
-#include <WebCore/WebGPUDevice.h>
-#include <WebCore/WebGPUExternalTexture.h>
-#include <WebCore/WebGPUIndexFormat.h>
-#include <WebCore/WebGPULoadOp.h>
-#include <WebCore/WebGPUPipelineLayout.h>
-#include <WebCore/WebGPUPresentationContext.h>
+#include <WebCore/WebGPUCppAPI.h>
 #include <WebCore/WebGPUPresentationContextDescriptor.h>
-#include <WebCore/WebGPUPrimitiveTopology.h>
-#include <WebCore/WebGPUQuerySet.h>
-#include <WebCore/WebGPUQueue.h>
-#include <WebCore/WebGPURenderBundle.h>
-#include <WebCore/WebGPURenderBundleEncoder.h>
-#include <WebCore/WebGPURenderPassDescriptor.h>
-#include <WebCore/WebGPURenderPassEncoder.h>
-#include <WebCore/WebGPURenderPipeline.h>
-#include <WebCore/WebGPURenderPipelineDescriptor.h>
-#include <WebCore/WebGPUSampler.h>
-#include <WebCore/WebGPUShaderModule.h>
-#include <WebCore/WebGPUShaderModuleDescriptor.h>
-#include <WebCore/WebGPUSupportedFeatures.h>
-#include <WebCore/WebGPUSupportedLimits.h>
-#include <WebCore/WebGPUTexture.h>
-#include <WebCore/WebGPUTextureFormat.h>
-#include <WebCore/WebGPUTextureView.h>
-#include <WebCore/WebGPUVertexFormat.h>
-#include <WebCore/WebGPUVertexStepMode.h>
-#include <WebCore/WebGPUXRBinding.h>
+#include <wtf/ThreadSafeWeakPtr.h>
 
 #include <algorithm>
 #include <cstring>
+#include <ranges>
 #include <utility>
 #include <wtf/RefCounted.h>
 #include <wtf/text/CString.h>
@@ -76,13 +39,15 @@ namespace Monel::Gpu3d {
 
 namespace {
 
+namespace GPU = ::WebGPU;
+
 std::string toBoundedUtf8(const WTF::String& text, size_t maxBytes)
 {
     if (text.isEmpty())
         return { };
-    auto utf8 = text.utf8();
+    auto utf8 = makeUTF8CString(text);
     size_t len = std::min(utf8.length(), maxBytes);
-    return std::string(utf8.data(), len);
+    return std::string(byteCast<char>(utf8.span()).data(), len);
 }
 
 std::string clampLabel(const std::string& label)
@@ -92,28 +57,25 @@ std::string clampLabel(const std::string& label)
     return label.substr(0, kMaxLabelBytes);
 }
 
-uint32_t translateBufferUsage(WebCore::WebGPU::BufferUsageFlags flags)
+uint32_t translateBufferUsage(OptionSet<GPU::BufferUsage> usage)
 {
-    using WebCore::WebGPU::BufferUsage;
-    uint32_t out = 0;
-    if (flags & static_cast<uint16_t>(BufferUsage::Vertex))
-        out |= static_cast<uint32_t>(Monel::Gpu3d::BufferUsage::Vertex);
-    if (flags & static_cast<uint16_t>(BufferUsage::Index))
-        out |= static_cast<uint32_t>(Monel::Gpu3d::BufferUsage::Index);
-    if (flags & static_cast<uint16_t>(BufferUsage::Uniform))
-        out |= static_cast<uint32_t>(Monel::Gpu3d::BufferUsage::Uniform);
-    if (flags & static_cast<uint16_t>(BufferUsage::Storage))
-        out |= static_cast<uint32_t>(Monel::Gpu3d::BufferUsage::Storage);
-    if (flags & static_cast<uint16_t>(BufferUsage::CopySource))
-        out |= static_cast<uint32_t>(Monel::Gpu3d::BufferUsage::CopySrc);
-    if (flags & static_cast<uint16_t>(BufferUsage::CopyDestination))
-        out |= static_cast<uint32_t>(Monel::Gpu3d::BufferUsage::CopyDst);
-    return out;
+    // Phase 2 uses the WebGPU bit positions. Mapping lives in this process,
+    // so the only extra usage the GPU needs for uploads is COPY_DST.
+    using enum GPU::BufferUsage;
+    if (usage.containsAny({ Invalid, Indirect, QueryResolve, MapRead }))
+        return 0;
+    if (usage.contains(MapWrite)) {
+        if (usage != OptionSet<GPU::BufferUsage> { MapWrite, CopySource })
+            return 0;
+        usage.remove(MapWrite);
+        usage.add(CopyDestination);
+    }
+    return usage.toRaw();
 }
 
-PrimitiveTopology translateTopology(WebCore::WebGPU::PrimitiveTopology topology)
+PrimitiveTopology translateTopology(GPU::PrimitiveTopology topology)
 {
-    using WebCore::WebGPU::PrimitiveTopology;
+    using GPU::PrimitiveTopology;
     switch (topology) {
     case PrimitiveTopology::PointList:
         return Monel::Gpu3d::PrimitiveTopology::PointList;
@@ -129,9 +91,9 @@ PrimitiveTopology translateTopology(WebCore::WebGPU::PrimitiveTopology topology)
     return Monel::Gpu3d::PrimitiveTopology::TriangleList;
 }
 
-VertexFormat translateVertexFormat(WebCore::WebGPU::VertexFormat format)
+VertexFormat translateVertexFormat(GPU::VertexFormat format)
 {
-    using WebCore::WebGPU::VertexFormat;
+    using GPU::VertexFormat;
     switch (format) {
     case VertexFormat::Float32x2:
         return Monel::Gpu3d::VertexFormat::Float32x2;
@@ -148,16 +110,16 @@ VertexFormat translateVertexFormat(WebCore::WebGPU::VertexFormat format)
     }
 }
 
-IndexFormat translateIndexFormat(WebCore::WebGPU::IndexFormat format)
+IndexFormat translateIndexFormat(GPU::IndexFormat format)
 {
-    return format == WebCore::WebGPU::IndexFormat::Uint16
+    return format == GPU::IndexFormat::Uint16
         ? IndexFormat::Uint16
         : IndexFormat::Uint32;
 }
 
-ColorFormat translateColorFormat(WebCore::WebGPU::TextureFormat format)
+ColorFormat translateColorFormat(GPU::TextureFormat format)
 {
-    using WebCore::WebGPU::TextureFormat;
+    using GPU::TextureFormat;
     switch (format) {
     case TextureFormat::Bgra8unorm:
         return ColorFormat::Bgra8Unorm;
@@ -168,45 +130,17 @@ ColorFormat translateColorFormat(WebCore::WebGPU::TextureFormat format)
     }
 }
 
-Ref<WebCore::WebGPU::SupportedLimits> makeBoundedSupportedLimits()
+GPU::Limits makeBoundedSupportedLimits()
 {
-    return WebCore::WebGPU::SupportedLimits::create(
-        kMaxSurfaceDimension, // maxTextureDimension1D
-        kMaxSurfaceDimension, // maxTextureDimension2D
-        256u, // maxTextureDimension3D
-        256u, // maxTextureArrayLayers
-        4u, // maxBindGroups
-        24u, // maxBindGroupsPlusVertexBuffers
-        64u, // maxBindingsPerBindGroup
-        8u, // maxDynamicUniformBuffersPerPipelineLayout
-        4u, // maxDynamicStorageBuffersPerPipelineLayout
-        16u, // maxSampledTexturesPerShaderStage
-        16u, // maxSamplersPerShaderStage
-        8u, // maxStorageBuffersPerShaderStage
-        4u, // maxStorageTexturesPerShaderStage
-        12u, // maxUniformBuffersPerShaderStage
-        65536ull, // maxUniformBufferBindingSize
-        kMaxBufferBytes, // maxStorageBufferBindingSize
-        256u, // minUniformBufferOffsetAlignment
-        256u, // minStorageBufferOffsetAlignment
-        8u, // maxVertexBuffers
-        kMaxBufferBytes, // maxBufferSize
-        16u, // maxVertexAttributes
-        2048u, // maxVertexBufferArrayStride
-        16u, // maxInterStageShaderVariables
-        8u, // maxColorAttachments
-        32u, // maxColorAttachmentBytesPerSample
-        16384u, // maxComputeWorkgroupStorageSize
-        256u, // maxComputeInvocationsPerWorkgroup
-        256u, // maxComputeWorkgroupSizeX
-        256u, // maxComputeWorkgroupSizeY
-        64u, // maxComputeWorkgroupSizeZ
-        65535u, // maxComputeWorkgroupsPerDimension
-        8u, // maxStorageBuffersInFragmentStage
-        4u, // maxStorageTexturesInFragmentStage
-        8u, // maxStorageBuffersInVertexStage
-        4u // maxStorageTexturesInVertexStage
-    );
+    auto limits = GPU::defaultLimits();
+    limits.maxTextureDimension1D = kMaxSurfaceDimension;
+    limits.maxTextureDimension2D = kMaxSurfaceDimension;
+    limits.maxTextureDimension3D = 256;
+    limits.maxBindingsPerBindGroup = 64;
+    limits.maxBufferSize = kMaxBufferBytes;
+    limits.maxStorageBufferBindingSize = kMaxBufferBytes;
+    limits.maxImmediateSize = 0;
+    return limits;
 }
 
 // Shared device state coordinating bounded command submission for one WebGPU context.
@@ -231,8 +165,16 @@ public:
             return false;
         if (width == 0 || height == 0 || width > kMaxSurfaceDimension || height > kMaxSurfaceDimension)
             return false;
-        if (m_created)
+        if (m_created) {
+            if (width == m_width && height == m_height)
+                return true;
+            SubmitCommandsRequest request { m_pageId, m_contextId, ++m_batchSeq, { ResizeSurfaceCmd { width, height } } };
+            if (!m_sink->submitCommands(request).ok)
+                return false;
+            m_width = width;
+            m_height = height;
             return true;
+        }
 
         CreateContextRequest req;
         req.pageId = m_pageId;
@@ -245,6 +187,8 @@ public:
         req.label = clampLabel(label);
 
         Reply reply = m_sink->createContext(req);
+        m_width = width;
+        m_height = height;
         m_created = reply.ok;
         return m_created;
     }
@@ -316,132 +260,228 @@ private:
     std::shared_ptr<CommandSink> m_sink;
     std::atomic<uint64_t> m_nextResourceId { 1 };
     uint64_t m_batchSeq { 0 };
+    uint32_t m_width { 1 };
+    uint32_t m_height { 1 };
     bool m_created { false };
     bool m_destroyed { false };
     std::mutex m_mutex;
 };
 
-// --- WebCore::WebGPU::* adapter implementations ---
+template<typename T, typename... Args>
+Ref<T> makeObject(Args&&... args)
+{
+    return adoptRef(*new T(std::forward<Args>(args)...));
+}
 
-class MonelWebGPUBuffer final : public WebCore::WebGPU::Buffer {
+template<typename Interface>
+class GPUObject : public Interface {
 public:
-    static Ref<MonelWebGPUBuffer> create(
-        std::shared_ptr<MonelWebGPUContextState> state,
-        uint64_t id,
-        uint64_t size,
-        bool mappedAtCreation)
+    explicit GPUObject(RefPtr<StringImpl> label = nullptr)
+        : m_label(WTF::move(label))
     {
-        return adoptRef(*new MonelWebGPUBuffer(std::move(state), id, size, mappedAtCreation));
     }
 
+    void setLabel(RefPtr<StringImpl>&& label) final { m_label = WTF::move(label); }
+    bool isValid() const override { return m_valid; }
+    void invalidate() { m_valid = false; }
+
+private:
+    RefPtr<StringImpl> m_label;
+    bool m_valid { true };
+};
+
+template<typename Interface>
+class DeviceObject : public GPUObject<Interface> {
+public:
+    explicit DeviceObject(GPU::Device& device, RefPtr<StringImpl> label = nullptr)
+        : GPUObject<Interface>(WTF::move(label))
+        , m_device(device)
+    {
+    }
+
+    bool isValid() const override { return GPUObject<Interface>::isValid() && !m_device->isLost(); }
+    GPU::Device& owner() const { return m_device.get(); }
+
+    void validationError(RefPtr<StringImpl> message) const
+    {
+        m_device->generateAValidationError(WTF::move(message));
+    }
+
+    template<typename T>
+    bool accepts(const T& resource) const
+    {
+        return resource.isValid() && &resource.owner() == &owner();
+    }
+
+private:
+    Ref<GPU::Device> m_device;
+};
+
+template<typename T, typename... Args>
+Ref<T> invalidObject(GPU::Device& device, Args&&... args)
+{
+    auto object = makeObject<T>(device, std::forward<Args>(args)...);
+    object->invalidate();
+    return object;
+}
+
+class MonelWebGPUBuffer final : public DeviceObject<GPU::Buffer> {
+public:
+    MonelWebGPUBuffer(GPU::Device& device, std::shared_ptr<MonelWebGPUContextState> state, uint64_t id, const GPU::BufferDescriptor& descriptor)
+        : DeviceObject(device, descriptor.label)
+        , m_state(std::move(state))
+        , m_id(id)
+        , m_size(descriptor.size)
+        , m_usage(descriptor.usage)
+    {
+        if (descriptor.mappedAtCreation)
+            map(0, m_size);
+    }
+
+    GPU::Device& device() const final { return owner(); }
     uint64_t resourceId() const { return m_id; }
+    uint64_t size() const final { return m_size; }
+    OptionSet<GPU::BufferUsage> usage() const final { return m_usage; }
+    GPU::BufferMapState mapState() const final { return m_mapState; }
 
-    void mapAsync(WebCore::WebGPU::MapModeFlags, WebCore::WebGPU::Size64, std::optional<WebCore::WebGPU::Size64>, CompletionHandler<void(bool)>&& callback) final
+    void mapAsync(OptionSet<GPU::MapMode> mode, uint64_t offset, std::optional<uint64_t> size, CompletionHandler<void(bool)>&& callback) final
     {
-        callback(!m_destroyed);
+        if (!isValid() || m_mapState != GPU::BufferMapState::Unmapped || offset > m_size || offset % 8
+            || size.value_or(m_size - offset) % 4 || size.value_or(0) > m_size - offset
+            || mode != GPU::MapMode::Write || !m_usage.contains(GPU::BufferUsage::MapWrite)) {
+            validationError("Invalid WebGPU buffer mapping range, mode or state"_s);
+            callback(false);
+            return;
+        }
+        map(offset, size.value_or(m_size - offset));
+        callback(true);
     }
 
-    void getMappedRange(WebCore::WebGPU::Size64 offset, std::optional<WebCore::WebGPU::Size64> size, NOESCAPE const Function<void(std::span<uint8_t>)>& callback) final
+    void getMappedRange(uint64_t offset, std::optional<uint64_t> size, NOESCAPE const Function<void(std::span<uint8_t>)>& callback) final
     {
-        if (m_destroyed || offset > m_staging.size()) {
-            callback({ });
-            return;
+        callback(persistentMappedRange(offset, size));
+    }
+
+    std::span<uint8_t> persistentMappedRange(uint64_t offset, std::optional<uint64_t> size) final
+    {
+        if (!isValid() || m_mapState != GPU::BufferMapState::Mapped || offset < m_mapOffset || offset > m_size || offset % 8)
+            return { };
+        auto start = offset - m_mapOffset;
+        auto length = size.value_or(m_size - offset);
+        if (start > m_staging.size() || length > m_staging.size() - start || length % 4)
+            return { };
+        return std::span(m_staging).subspan(start, length);
+    }
+
+    bool write(uint64_t offset, std::span<const uint8_t> bytes)
+    {
+        if (!isValid() || offset > m_size || bytes.size() > m_size - offset || offset % 4 || bytes.size() % 4) {
+            validationError("Invalid WebGPU buffer write range"_s);
+            return false;
         }
-        size_t len = size ? static_cast<size_t>(*size) : (m_staging.size() - static_cast<size_t>(offset));
-        if (static_cast<size_t>(offset) + len > m_staging.size()) {
-            callback({ });
-            return;
+        while (!bytes.empty()) {
+            auto chunk = bytes.first(std::min(bytes.size(), kMaxWriteChunkBytes));
+            std::vector<CommandRecord> batch;
+            batch.emplace_back(WriteBufferCmd { m_id, offset, { chunk.begin(), chunk.end() } });
+            auto reply = m_state->submitBatch(std::move(batch));
+            if (!reply.ok) {
+                validationError(WTF::String::fromUTF8(reply.errorMessage).impl());
+                return false;
+            }
+            bytes = bytes.subspan(chunk.size());
+            offset += chunk.size();
         }
-        callback(std::span<uint8_t>(m_staging.data() + static_cast<size_t>(offset), len));
+        return true;
     }
 
     void unmap() final
     {
-        if (m_destroyed || !m_mapped || m_staging.empty())
+        if (m_mapState != GPU::BufferMapState::Mapped)
             return;
-        m_mapped = false;
-        if (m_staging.size() <= kMaxWriteChunkBytes && (m_staging.size() % 4u) == 0u) {
-            std::vector<CommandRecord> batch;
-            batch.emplace_back(WriteBufferCmd { m_id, 0u, m_staging });
-            (void)m_state->submitBatch(std::move(batch));
-        }
+        m_mapState = GPU::BufferMapState::Unmapped;
+        auto staging = std::exchange(m_staging, { });
+        write(m_mapOffset, staging);
     }
 
     void destroy() final
     {
-        if (m_destroyed)
+        if (!isValid())
             return;
-        m_destroyed = true;
-        m_staging.clear();
+        invalidate();
+        m_mapState = GPU::BufferMapState::Unmapped;
+        m_staging = { };
         std::vector<CommandRecord> batch;
         batch.emplace_back(DestroyBufferCmd { m_id });
-        (void)m_state->submitBatch(std::move(batch));
+        auto reply = m_state->submitBatch(std::move(batch));
+        if (!reply.ok)
+            validationError(WTF::String::fromUTF8(reply.errorMessage).impl());
     }
 
-    void generateAValidationError() final { }
+    std::span<uint8_t> getBufferContents() final { return m_staging; }
 
-    std::span<uint8_t> getBufferContents() final
+    void copyFrom(std::span<const uint8_t> data, size_t offset) final
     {
-        return m_staging;
-    }
-
-    void copyFrom(std::span<const uint8_t> src, size_t offset) final
-    {
-        if (m_destroyed || offset + src.size() > m_staging.size())
+        if (!isValid() || offset < m_mapOffset || offset - m_mapOffset > m_staging.size() || data.size() > m_staging.size() - (offset - m_mapOffset)) {
+            validationError("WebGPU copy exceeds the mapped region"_s);
             return;
-        std::memcpy(m_staging.data() + offset, src.data(), src.size());
+        }
+        std::ranges::copy(data, m_staging.begin() + (offset - m_mapOffset));
     }
 
 private:
-    MonelWebGPUBuffer(std::shared_ptr<MonelWebGPUContextState> state, uint64_t id, uint64_t size, bool mappedAtCreation)
-        : m_state(std::move(state))
-        , m_id(id)
-        , m_mapped(mappedAtCreation)
+    void map(uint64_t offset, uint64_t length)
     {
-        if (mappedAtCreation && size <= kMaxWriteChunkBytes)
-            m_staging.resize(static_cast<size_t>(size), 0u);
+        m_staging.resize(length);
+        m_mapOffset = offset;
+        m_mapState = GPU::BufferMapState::Mapped;
     }
 
-    void setLabelInternal(const WTF::String&) final { }
-
     std::shared_ptr<MonelWebGPUContextState> m_state;
-    uint64_t m_id { 0 };
-    bool m_mapped { false };
-    bool m_destroyed { false };
+    uint64_t m_id;
+    uint64_t m_size;
+    OptionSet<GPU::BufferUsage> m_usage;
+    GPU::BufferMapState m_mapState { GPU::BufferMapState::Unmapped };
+    uint64_t m_mapOffset { 0 };
     std::vector<uint8_t> m_staging;
 };
 
-class MonelWebGPUShaderModule final : public WebCore::WebGPU::ShaderModule {
+template<typename Interface>
+class IdentifiedResource : public DeviceObject<Interface> {
 public:
-    static Ref<MonelWebGPUShaderModule> create(uint64_t id)
+    IdentifiedResource(GPU::Device& device, uint64_t id, RefPtr<StringImpl> label = nullptr)
+        : DeviceObject<Interface>(device, WTF::move(label))
+        , m_id(id)
     {
-        return adoptRef(*new MonelWebGPUShaderModule(id));
     }
 
     uint64_t resourceId() const { return m_id; }
 
-    void compilationInfo(CompletionHandler<void(Ref<WebCore::WebGPU::CompilationInfo>&&)>&& callback) final
-    {
-        Vector<Ref<WebCore::WebGPU::CompilationMessage>> messages;
-        callback(WebCore::WebGPU::CompilationInfo::create(WTF::move(messages)));
-    }
-
 private:
-    explicit MonelWebGPUShaderModule(uint64_t id)
-        : m_id(id)
-    {
-    }
-
-    void setLabelInternal(const WTF::String&) final { }
-
-    uint64_t m_id { 0 };
+    uint64_t m_id;
 };
 
-class MonelWebGPUBindGroupLayout final : public WebCore::WebGPU::BindGroupLayout {
+class MonelWebGPUShaderModule final : public IdentifiedResource<GPU::ShaderModule> {
 public:
-    static Ref<MonelWebGPUBindGroupLayout> create(uint64_t pipelineId, bool isCompute, uint32_t groupIndex)
+    using IdentifiedResource::IdentifiedResource;
+    GPU::Device& device() const final { return owner(); }
+
+    void compilationInfo(CompletionHandler<void(GPU::CompilationInfo&&)>&& callback) final
     {
-        return adoptRef(*new MonelWebGPUBindGroupLayout(pipelineId, isCompute, groupIndex));
+        GPU::CompilationInfo info;
+        if (!isValid())
+            info.messages.append(GPU::CompilationMessage { "Invalid WebGPU shader module"_s, GPU::CompilationMessageType::Error });
+        callback(WTF::move(info));
+    }
+};
+
+class MonelWebGPUBindGroupLayout final : public DeviceObject<GPU::BindGroupLayout> {
+public:
+    MonelWebGPUBindGroupLayout(GPU::Device& device, uint64_t pipelineId = 0, bool isCompute = false, uint32_t groupIndex = 0)
+        : DeviceObject(device)
+        , m_pipelineId(pipelineId)
+        , m_isCompute(isCompute)
+        , m_groupIndex(groupIndex)
+    {
     }
 
     uint64_t pipelineId() const { return m_pipelineId; }
@@ -449,736 +489,706 @@ public:
     uint32_t groupIndex() const { return m_groupIndex; }
 
 private:
-    MonelWebGPUBindGroupLayout(uint64_t pipelineId, bool isCompute, uint32_t groupIndex)
-        : m_pipelineId(pipelineId)
-        , m_isCompute(isCompute)
-        , m_groupIndex(groupIndex)
+    uint64_t m_pipelineId;
+    bool m_isCompute;
+    uint32_t m_groupIndex;
+};
+
+class MonelWebGPUBindGroup final : public IdentifiedResource<GPU::BindGroup> {
+public:
+    using IdentifiedResource::IdentifiedResource;
+
+    bool updateExternalTextures(GPU::ExternalTexture&) final
+    {
+        validationError("WebGPU external textures cannot cross the command channel"_s);
+        return false;
+    }
+};
+
+template<typename Interface>
+class MonelWebGPUPipeline final : public IdentifiedResource<Interface> {
+public:
+    using IdentifiedResource<Interface>::IdentifiedResource;
+
+    Ref<GPU::BindGroupLayout> getBindGroupLayout(uint32_t index) final
+    {
+        if (!this->isValid() || index >= this->owner().limits().maxBindGroups) {
+            this->validationError("Invalid WebGPU pipeline or bind group index"_s);
+            return invalidObject<MonelWebGPUBindGroupLayout>(this->owner());
+        }
+        return makeObject<MonelWebGPUBindGroupLayout>(this->owner(), this->resourceId(), std::is_same_v<Interface, GPU::ComputePipeline>, index);
+    }
+};
+
+using MonelWebGPURenderPipeline = MonelWebGPUPipeline<GPU::RenderPipeline>;
+using MonelWebGPUComputePipeline = MonelWebGPUPipeline<GPU::ComputePipeline>;
+using MonelWebGPUPipelineLayout = DeviceObject<GPU::PipelineLayout>;
+using MonelWebGPUSampler = DeviceObject<GPU::Sampler>;
+using MonelWebGPUTextureView = DeviceObject<GPU::TextureView>;
+
+class MonelWebGPUTexture final : public DeviceObject<GPU::Texture> {
+public:
+    MonelWebGPUTexture(GPU::Device& device, const GPU::TextureDescriptor& descriptor)
+        : DeviceObject(device, descriptor.label)
+        , m_size(descriptor.size)
+        , m_format(descriptor.format)
+        , m_usage(descriptor.usage)
+        , m_dimension(descriptor.dimension)
+        , m_mipLevelCount(descriptor.mipLevelCount)
+        , m_sampleCount(descriptor.sampleCount)
     {
     }
 
-    void setLabelInternal(const WTF::String&) final { }
+    GPU::Device& device() const final { return owner(); }
+    uint32_t width() const final { return m_size.width; }
+    uint32_t height() const final { return m_size.height; }
+    uint32_t depthOrArrayLayers() const final { return m_size.depthOrArrayLayers; }
+    uint32_t mipLevelCount() const final { return m_mipLevelCount; }
+    uint32_t sampleCount() const final { return m_sampleCount; }
+    GPU::TextureDimension dimension() const final { return m_dimension; }
+    std::optional<GPU::TextureFormat> optionalFormat() const final { return isValid() ? std::optional { m_format } : std::nullopt; }
+    OptionSet<GPU::TextureUsage> usage() const final { return m_usage; }
+    bool isValid() const final { return !m_destroyed && DeviceObject::isValid(); }
 
-    uint64_t m_pipelineId { 0 };
-    bool m_isCompute { false };
-    uint32_t m_groupIndex { 0 };
-};
+    RefPtr<GPU::TextureView> createView(const std::optional<GPU::TextureViewDescriptor>& descriptor) final
+    {
+        if (!isValid() || (descriptor && descriptor->baseMipLevel >= m_mipLevelCount)) {
+            validationError("Invalid WebGPU texture view"_s);
+            return createInvalidView();
+        }
+        return makeObject<MonelWebGPUTextureView>(owner(), descriptor ? descriptor->label : nullptr);
+    }
 
-class MonelWebGPUPipelineLayout final : public WebCore::WebGPU::PipelineLayout {
-public:
-    static Ref<MonelWebGPUPipelineLayout> create() { return adoptRef(*new MonelWebGPUPipelineLayout()); }
+    RefPtr<GPU::TextureView> createInvalidView() final { return invalidObject<MonelWebGPUTextureView>(owner()); }
+    void destroy() final { m_destroyed = true; }
+    void undestroy() final { m_destroyed = false; }
 
 private:
-    MonelWebGPUPipelineLayout() = default;
-    void setLabelInternal(const WTF::String&) final { }
+    GPU::Extent3D m_size;
+    GPU::TextureFormat m_format;
+    OptionSet<GPU::TextureUsage> m_usage;
+    GPU::TextureDimension m_dimension;
+    uint32_t m_mipLevelCount;
+    uint32_t m_sampleCount;
+    bool m_destroyed { false };
 };
 
-class MonelWebGPUBindGroup final : public WebCore::WebGPU::BindGroup {
+class MonelWebGPUQuerySet final : public DeviceObject<GPU::QuerySet> {
 public:
-    static Ref<MonelWebGPUBindGroup> create(uint64_t id)
-    {
-        return adoptRef(*new MonelWebGPUBindGroup(id));
-    }
+    using DeviceObject::DeviceObject;
 
-    uint64_t resourceId() const { return m_id; }
-
-    bool updateExternalTextures(WebCore::WebGPU::ExternalTexture&) final { return false; }
-
-private:
-    explicit MonelWebGPUBindGroup(uint64_t id)
-        : m_id(id)
-    {
-    }
-
-    void setLabelInternal(const WTF::String&) final { }
-
-    uint64_t m_id { 0 };
+    void destroy() final { invalidate(); }
+    uint32_t count() const final { return 0; }
+    std::optional<GPU::QueryType> type() const final { return std::nullopt; }
 };
 
-class MonelWebGPURenderPipeline final : public WebCore::WebGPU::RenderPipeline {
+template<typename Interface>
+class RecordedCommands final : public DeviceObject<Interface> {
 public:
-    static Ref<MonelWebGPURenderPipeline> create(uint64_t id)
-    {
-        return adoptRef(*new MonelWebGPURenderPipeline(id));
-    }
-
-    uint64_t resourceId() const { return m_id; }
-
-    Ref<WebCore::WebGPU::BindGroupLayout> getBindGroupLayout(uint32_t index) final
-    {
-        return MonelWebGPUBindGroupLayout::create(m_id, false, index);
-    }
-
-private:
-    explicit MonelWebGPURenderPipeline(uint64_t id)
-        : m_id(id)
+    explicit RecordedCommands(GPU::Device& device, std::vector<CommandRecord> commands = { })
+        : DeviceObject<Interface>(device)
+        , m_commands(std::move(commands))
     {
     }
 
-    void setLabelInternal(const WTF::String&) final { }
-
-    uint64_t m_id { 0 };
-};
-
-class MonelWebGPUComputePipeline final : public WebCore::WebGPU::ComputePipeline {
-public:
-    static Ref<MonelWebGPUComputePipeline> create(uint64_t id)
-    {
-        return adoptRef(*new MonelWebGPUComputePipeline(id));
-    }
-
-    uint64_t resourceId() const { return m_id; }
-
-    Ref<WebCore::WebGPU::BindGroupLayout> getBindGroupLayout(uint32_t index) final
-    {
-        return MonelWebGPUBindGroupLayout::create(m_id, true, index);
-    }
-
-private:
-    explicit MonelWebGPUComputePipeline(uint64_t id)
-        : m_id(id)
-    {
-    }
-
-    void setLabelInternal(const WTF::String&) final { }
-
-    uint64_t m_id { 0 };
-};
-
-class MonelWebGPUTextureView final : public WebCore::WebGPU::TextureView {
-public:
-    static Ref<MonelWebGPUTextureView> create() { return adoptRef(*new MonelWebGPUTextureView()); }
-
-private:
-    MonelWebGPUTextureView() = default;
-    void setLabelInternal(const WTF::String&) final { }
-};
-
-class MonelWebGPUTexture final : public WebCore::WebGPU::Texture {
-public:
-    static Ref<MonelWebGPUTexture> create() { return adoptRef(*new MonelWebGPUTexture()); }
-
-    RefPtr<WebCore::WebGPU::TextureView> createView(const std::optional<WebCore::WebGPU::TextureViewDescriptor>&) final
-    {
-        return MonelWebGPUTextureView::create();
-    }
-
-    void destroy() final { }
-    void undestroy() final { }
-
-private:
-    MonelWebGPUTexture() = default;
-    void setLabelInternal(const WTF::String&) final { }
-};
-
-class MonelWebGPUSampler final : public WebCore::WebGPU::Sampler {
-public:
-    static Ref<MonelWebGPUSampler> create() { return adoptRef(*new MonelWebGPUSampler()); }
-
-private:
-    MonelWebGPUSampler() = default;
-    void setLabelInternal(const WTF::String&) final { }
-};
-
-class MonelWebGPUExternalTexture final : public WebCore::WebGPU::ExternalTexture {
-public:
-    static Ref<MonelWebGPUExternalTexture> create() { return adoptRef(*new MonelWebGPUExternalTexture()); }
-
-    void destroy() final { }
-    void undestroy() final { }
-#if PLATFORM(COCOA)
-    void updateExternalTexture(CVPixelBufferRef) final { }
-#endif
-
-private:
-    MonelWebGPUExternalTexture() = default;
-    void setLabelInternal(const WTF::String&) final { }
-};
-
-class MonelWebGPUQuerySet final : public WebCore::WebGPU::QuerySet {
-public:
-    static Ref<MonelWebGPUQuerySet> create() { return adoptRef(*new MonelWebGPUQuerySet()); }
-
-    void destroy() final { }
-
-private:
-    MonelWebGPUQuerySet() = default;
-    void setLabelInternal(const WTF::String&) final { }
-};
-
-class MonelWebGPURenderBundle final : public WebCore::WebGPU::RenderBundle {
-public:
-    static Ref<MonelWebGPURenderBundle> create() { return adoptRef(*new MonelWebGPURenderBundle()); }
-
-private:
-    MonelWebGPURenderBundle() = default;
-    void setLabelInternal(const WTF::String&) final { }
-};
-
-class MonelWebGPURenderBundleEncoder final : public WebCore::WebGPU::RenderBundleEncoder {
-public:
-    static Ref<MonelWebGPURenderBundleEncoder> create() { return adoptRef(*new MonelWebGPURenderBundleEncoder()); }
-
-    void setPipeline(const WebCore::WebGPU::RenderPipeline&) final { }
-    void setIndexBuffer(const WebCore::WebGPU::Buffer&, WebCore::WebGPU::IndexFormat, WebCore::WebGPU::Size64, std::optional<WebCore::WebGPU::Size64>) final { }
-    void setVertexBuffer(WebCore::WebGPU::Index32, const WebCore::WebGPU::Buffer*, WebCore::WebGPU::Size64, std::optional<WebCore::WebGPU::Size64>) final { }
-    void draw(WebCore::WebGPU::Size32, WebCore::WebGPU::Size32, WebCore::WebGPU::Size32, WebCore::WebGPU::Size32) final { }
-    void drawIndexed(WebCore::WebGPU::Size32, WebCore::WebGPU::Size32, WebCore::WebGPU::Size32, WebCore::WebGPU::SignedOffset32, WebCore::WebGPU::Size32) final { }
-    void drawIndirect(const WebCore::WebGPU::Buffer&, WebCore::WebGPU::Size64) final { }
-    void drawIndexedIndirect(const WebCore::WebGPU::Buffer&, WebCore::WebGPU::Size64) final { }
-    void setBindGroup(WebCore::WebGPU::Index32, const WebCore::WebGPU::BindGroup*, std::optional<Vector<WebCore::WebGPU::BufferDynamicOffset>>&&) final { }
-    void setBindGroup(WebCore::WebGPU::Index32, const WebCore::WebGPU::BindGroup*, std::span<const uint32_t>, WebCore::WebGPU::Size64, WebCore::WebGPU::Size32) final { }
-    void pushDebugGroup(WTF::String&&) final { }
-    void popDebugGroup() final { }
-    void insertDebugMarker(WTF::String&&) final { }
-
-    RefPtr<WebCore::WebGPU::RenderBundle> finish(const WebCore::WebGPU::RenderBundleDescriptor&) final
-    {
-        return MonelWebGPURenderBundle::create();
-    }
-
-private:
-    MonelWebGPURenderBundleEncoder() = default;
-    void setLabelInternal(const WTF::String&) final { }
-};
-
-class MonelWebGPUCommandBuffer final : public WebCore::WebGPU::CommandBuffer {
-public:
-    static Ref<MonelWebGPUCommandBuffer> create(std::vector<CommandRecord>&& commands)
-    {
-        return adoptRef(*new MonelWebGPUCommandBuffer(std::move(commands)));
-    }
+    const std::vector<CommandRecord>& commands() const { return m_commands; }
 
     std::vector<CommandRecord> takeCommands()
     {
+        this->invalidate();
         return std::move(m_commands);
     }
 
 private:
-    explicit MonelWebGPUCommandBuffer(std::vector<CommandRecord>&& commands)
-        : m_commands(std::move(commands))
-    {
-    }
-
-    void setLabelInternal(const WTF::String&) final { }
-
     std::vector<CommandRecord> m_commands;
 };
 
-class MonelWebGPURenderPassEncoder final : public WebCore::WebGPU::RenderPassEncoder {
+using MonelWebGPUCommandBuffer = RecordedCommands<GPU::CommandBuffer>;
+using MonelWebGPURenderBundle = RecordedCommands<GPU::RenderBundle>;
+
+// A pass borrows its parent encoder's open recording. A validation error in
+// either invalidates the entire recording, including any commands already added.
+struct Recording {
+    std::vector<CommandRecord> commands;
+    bool passOpen { false };
+    bool valid { true };
+};
+
+template<typename Interface>
+class Encoder : public DeviceObject<Interface> {
 public:
-    static Ref<MonelWebGPURenderPassEncoder> create(std::shared_ptr<std::vector<CommandRecord>> sink)
+    explicit Encoder(GPU::Device& device, std::shared_ptr<Recording> recording = std::make_shared<Recording>())
+        : DeviceObject<Interface>(device)
+        , m_recording(std::move(recording))
     {
-        return adoptRef(*new MonelWebGPURenderPassEncoder(std::move(sink)));
     }
 
-    void setPipeline(const WebCore::WebGPU::RenderPipeline& pipeline) final
+    bool isValid() const final { return DeviceObject<Interface>::isValid() && m_recording->valid; }
+
+    void fail(RefPtr<StringImpl> error)
     {
-        const auto& impl = static_cast<const MonelWebGPURenderPipeline&>(pipeline);
-        push(RenderPassSetPipelineCmd { impl.resourceId() });
+        m_recording->valid = false;
+        this->validationError(WTF::move(error));
     }
 
-    void setIndexBuffer(const WebCore::WebGPU::Buffer& buffer, WebCore::WebGPU::IndexFormat format, WebCore::WebGPU::Size64 offset, std::optional<WebCore::WebGPU::Size64> size) final
+    void pushDebugGroup(RefPtr<StringImpl>&& label) final
     {
-        const auto& impl = static_cast<const MonelWebGPUBuffer&>(buffer);
-        push(RenderPassSetIndexBufferCmd { impl.resourceId(), translateIndexFormat(format), offset, size });
+        if (canRecord())
+            m_debugGroups.append(WTF::move(label));
     }
 
-    void setVertexBuffer(WebCore::WebGPU::Index32 slot, const WebCore::WebGPU::Buffer* buffer, WebCore::WebGPU::Size64 offset, std::optional<WebCore::WebGPU::Size64> size) final
+    void popDebugGroup() final
+    {
+        if (!canRecord())
+            return;
+        if (m_debugGroups.isEmpty())
+            return fail("No WebGPU debug group to pop"_s);
+        m_debugGroups.removeLast();
+    }
+
+    void insertDebugMarker(RefPtr<StringImpl>&& marker) final
+    {
+        if (canRecord())
+            m_marker = WTF::move(marker);
+    }
+
+protected:
+    bool canRecord()
+    {
+        constexpr bool isPass = std::is_same_v<Interface, GPU::RenderPassEncoder> || std::is_same_v<Interface, GPU::ComputePassEncoder>;
+        if (isValid() && m_recording->passOpen == isPass)
+            return true;
+        fail("WebGPU encoder is closed, invalid or already in a pass"_s);
+        return false;
+    }
+
+    bool canFinish()
+    {
+        if (!canRecord())
+            return false;
+        if (!m_debugGroups.isEmpty()) {
+            fail("WebGPU encoder has unclosed debug groups"_s);
+            return false;
+        }
+        return true;
+    }
+
+    void push(CommandRecord command)
+    {
+        if (!canRecord())
+            return;
+        if (m_recording->commands.size() == kMaxCommandsPerBatch)
+            return fail("WebGPU command count exceeds the batch limit"_s);
+        m_recording->commands.push_back(std::move(command));
+    }
+
+    template<typename Resource, typename Base>
+    const Resource* resource(const Base& base)
+    {
+        auto& resource = static_cast<const Resource&>(base);
+        if (!this->accepts(resource)) {
+            fail("Invalid WebGPU resource or device mismatch"_s);
+            return nullptr;
+        }
+        return &resource;
+    }
+
+    void endPass(CommandRecord command)
+    {
+        if (!canFinish())
+            return;
+        push(std::move(command));
+        m_recording->passOpen = false;
+        this->invalidate();
+    }
+
+    template<typename Commands>
+    Ref<Commands> finishCommands()
+    {
+        if (!canFinish())
+            return invalidObject<Commands>(this->owner());
+        this->invalidate();
+        return makeObject<Commands>(this->owner(), std::move(m_recording->commands));
+    }
+
+    std::shared_ptr<Recording> m_recording;
+
+private:
+    Vector<RefPtr<StringImpl>> m_debugGroups;
+    RefPtr<StringImpl> m_marker;
+};
+
+template<typename Interface, typename Pipeline, typename SetPipeline, typename SetBindGroup>
+class PassEncoder : public Encoder<Interface> {
+public:
+    using Encoder<Interface>::Encoder;
+
+    void setBindGroup(uint32_t index, const GPU::BindGroup* group, std::optional<std::span<const uint32_t>> offsets) final
+    {
+        if (!group || (offsets && !offsets->empty()))
+            return this->fail("WebGPU dynamic binding offsets and unbinding are unavailable"_s);
+        if (auto* value = this->template resource<MonelWebGPUBindGroup>(*group))
+            this->push(SetBindGroup { index, value->resourceId() });
+    }
+
+    void setImmediates(uint32_t, std::span<const uint8_t>) final
+    {
+        this->fail("WebGPU immediate data exceeds maxImmediateSize"_s);
+    }
+
+    void setPipeline(const Pipeline& pipeline) final
+    {
+        if (auto* value = this->template resource<MonelWebGPUPipeline<Pipeline>>(pipeline))
+            this->push(SetPipeline { value->resourceId() });
+    }
+};
+
+template<typename Interface>
+class RenderEncoder : public PassEncoder<Interface, GPU::RenderPipeline, RenderPassSetPipelineCmd, RenderPassSetBindGroupCmd> {
+    using Base = PassEncoder<Interface, GPU::RenderPipeline, RenderPassSetPipelineCmd, RenderPassSetBindGroupCmd>;
+
+public:
+    using Base::Base;
+
+    void setIndexBuffer(GPU::Buffer& buffer, GPU::IndexFormat format, uint64_t offset, std::optional<uint64_t> size) final
+    {
+        if (auto* value = this->template resource<MonelWebGPUBuffer>(buffer))
+            this->push(RenderPassSetIndexBufferCmd { value->resourceId(), translateIndexFormat(format), offset, size });
+    }
+
+    void setVertexBuffer(uint32_t slot, GPU::Buffer* buffer, uint64_t offset, std::optional<uint64_t> size) final
     {
         if (!buffer)
-            return;
-        const auto& impl = static_cast<const MonelWebGPUBuffer&>(*buffer);
-        push(RenderPassSetVertexBufferCmd { slot, impl.resourceId(), offset, size });
+            return this->push(RenderPassSetVertexBufferCmd { slot, 0, 0, std::nullopt });
+        if (auto* value = this->template resource<MonelWebGPUBuffer>(*buffer))
+            this->push(RenderPassSetVertexBufferCmd { slot, value->resourceId(), offset, size });
     }
 
-    void draw(WebCore::WebGPU::Size32 vertexCount, WebCore::WebGPU::Size32 instanceCount, WebCore::WebGPU::Size32 firstVertex, WebCore::WebGPU::Size32 firstInstance) final
+    void draw(uint32_t vertexCount, uint32_t instanceCount, uint32_t firstVertex, uint32_t firstInstance) final
     {
-        push(RenderPassDrawCmd { vertexCount, instanceCount, firstVertex, firstInstance });
+        this->push(RenderPassDrawCmd { vertexCount, instanceCount, firstVertex, firstInstance });
     }
 
-    void drawIndexed(WebCore::WebGPU::Size32 indexCount, WebCore::WebGPU::Size32 instanceCount, WebCore::WebGPU::Size32 firstIndex, WebCore::WebGPU::SignedOffset32 baseVertex, WebCore::WebGPU::Size32 firstInstance) final
+    void drawIndexed(uint32_t indexCount, uint32_t instanceCount, uint32_t firstIndex, int32_t baseVertex, uint32_t firstInstance) final
     {
-        push(RenderPassDrawIndexedCmd { indexCount, instanceCount, firstIndex, baseVertex, firstInstance });
+        this->push(RenderPassDrawIndexedCmd { indexCount, instanceCount, firstIndex, baseVertex, firstInstance });
     }
 
-    void drawIndirect(const WebCore::WebGPU::Buffer&, WebCore::WebGPU::Size64) final { }
-    void drawIndexedIndirect(const WebCore::WebGPU::Buffer&, WebCore::WebGPU::Size64) final { }
+    void drawIndirect(GPU::Buffer&, uint64_t) final { this->fail("WebGPU indirect draws require indirect buffers"_s); }
+    void drawIndexedIndirect(GPU::Buffer&, uint64_t) final { this->fail("WebGPU indirect indexed draws require indirect buffers"_s); }
+    void makeInvalid(RefPtr<StringImpl>&& error) final { this->fail(WTF::move(error)); }
+};
 
-    void setBindGroup(WebCore::WebGPU::Index32 index, const WebCore::WebGPU::BindGroup* group, std::optional<Vector<WebCore::WebGPU::BufferDynamicOffset>>&&) final
+class MonelWebGPURenderBundleEncoder final : public RenderEncoder<GPU::RenderBundleEncoder> {
+public:
+    using RenderEncoder::RenderEncoder;
+
+    RefPtr<GPU::RenderBundle> finish(const GPU::RenderBundleDescriptor&) final
     {
-        if (!group)
-            return;
-        const auto& impl = static_cast<const MonelWebGPUBindGroup&>(*group);
-        push(RenderPassSetBindGroupCmd { index, impl.resourceId() });
+        return finishCommands<MonelWebGPURenderBundle>();
     }
+};
 
-    void setBindGroup(WebCore::WebGPU::Index32 index, const WebCore::WebGPU::BindGroup* group, std::span<const uint32_t>, WebCore::WebGPU::Size64, WebCore::WebGPU::Size32) final
-    {
-        if (!group)
-            return;
-        const auto& impl = static_cast<const MonelWebGPUBindGroup&>(*group);
-        push(RenderPassSetBindGroupCmd { index, impl.resourceId() });
-    }
-
-    void pushDebugGroup(WTF::String&&) final { }
-    void popDebugGroup() final { }
-    void insertDebugMarker(WTF::String&&) final { }
+class MonelWebGPURenderPassEncoder final : public RenderEncoder<GPU::RenderPassEncoder> {
+public:
+    using RenderEncoder::RenderEncoder;
 
     void setViewport(float x, float y, float width, float height, float minDepth, float maxDepth) final
     {
         push(RenderPassSetViewportCmd { x, y, width, height, minDepth, maxDepth });
     }
 
-    void setScissorRect(WebCore::WebGPU::IntegerCoordinate x, WebCore::WebGPU::IntegerCoordinate y, WebCore::WebGPU::IntegerCoordinate width, WebCore::WebGPU::IntegerCoordinate height) final
+    void setScissorRect(uint32_t x, uint32_t y, uint32_t width, uint32_t height) final
     {
         push(RenderPassSetScissorRectCmd { x, y, width, height });
     }
 
-    void setBlendConstant(WebCore::WebGPU::Color) final { }
-    void setStencilReference(WebCore::WebGPU::StencilValue) final { }
-    void beginOcclusionQuery(WebCore::WebGPU::Size32) final { }
-    void endOcclusionQuery() final { }
-    void executeBundles(Vector<Ref<WebCore::WebGPU::RenderBundle>>&&) final { }
+    void setBlendConstant(const GPU::Color&) final { fail("WebGPU blend constants are unavailable"_s); }
+    void setStencilReference(uint32_t) final { fail("WebGPU stencil references are unavailable"_s); }
+    void beginOcclusionQuery(uint32_t) final { fail("WebGPU occlusion queries are unavailable"_s); }
+    void endOcclusionQuery() final { fail("WebGPU occlusion queries are unavailable"_s); }
 
-    void end() final
+    void executeBundles(std::span<const Ref<GPU::RenderBundle>> bundles) final
     {
-        if (m_ended)
-            return;
-        m_ended = true;
-        push(EndRenderPassCmd { });
-    }
-
-private:
-    explicit MonelWebGPURenderPassEncoder(std::shared_ptr<std::vector<CommandRecord>> sink)
-        : m_commands(std::move(sink))
-    {
-    }
-
-    void push(CommandRecord&& record)
-    {
-        if (m_commands && m_commands->size() < kMaxCommandsPerBatch)
-            m_commands->push_back(std::move(record));
-    }
-
-    void setLabelInternal(const WTF::String&) final { }
-
-    std::shared_ptr<std::vector<CommandRecord>> m_commands;
-    bool m_ended { false };
-};
-
-class MonelWebGPUComputePassEncoder final : public WebCore::WebGPU::ComputePassEncoder {
-public:
-    static Ref<MonelWebGPUComputePassEncoder> create(std::shared_ptr<std::vector<CommandRecord>> sink)
-    {
-        return adoptRef(*new MonelWebGPUComputePassEncoder(std::move(sink)));
-    }
-
-    void setPipeline(const WebCore::WebGPU::ComputePipeline& pipeline) final
-    {
-        const auto& impl = static_cast<const MonelWebGPUComputePipeline&>(pipeline);
-        push(ComputePassSetPipelineCmd { impl.resourceId() });
-    }
-
-    void dispatch(WebCore::WebGPU::Size32 x, WebCore::WebGPU::Size32 y, WebCore::WebGPU::Size32 z) final
-    {
-        push(ComputePassDispatchCmd { x, y, z });
-    }
-
-    void dispatchIndirect(const WebCore::WebGPU::Buffer&, WebCore::WebGPU::Size64) final { }
-
-    void end() final
-    {
-        if (m_ended)
-            return;
-        m_ended = true;
-        push(EndComputePassCmd { });
-    }
-
-    void setBindGroup(WebCore::WebGPU::Index32 index, const WebCore::WebGPU::BindGroup* group, std::optional<Vector<WebCore::WebGPU::BufferDynamicOffset>>&&) final
-    {
-        if (!group)
-            return;
-        const auto& impl = static_cast<const MonelWebGPUBindGroup&>(*group);
-        push(ComputePassSetBindGroupCmd { index, impl.resourceId() });
-    }
-
-    void setBindGroup(WebCore::WebGPU::Index32 index, const WebCore::WebGPU::BindGroup* group, std::span<const uint32_t>, WebCore::WebGPU::Size64, WebCore::WebGPU::Size32) final
-    {
-        if (!group)
-            return;
-        const auto& impl = static_cast<const MonelWebGPUBindGroup&>(*group);
-        push(ComputePassSetBindGroupCmd { index, impl.resourceId() });
-    }
-
-    void pushDebugGroup(WTF::String&&) final { }
-    void popDebugGroup() final { }
-    void insertDebugMarker(WTF::String&&) final { }
-
-private:
-    explicit MonelWebGPUComputePassEncoder(std::shared_ptr<std::vector<CommandRecord>> sink)
-        : m_commands(std::move(sink))
-    {
-    }
-
-    void push(CommandRecord&& record)
-    {
-        if (m_commands && m_commands->size() < kMaxCommandsPerBatch)
-            m_commands->push_back(std::move(record));
-    }
-
-    void setLabelInternal(const WTF::String&) final { }
-
-    std::shared_ptr<std::vector<CommandRecord>> m_commands;
-    bool m_ended { false };
-};
-
-class MonelWebGPUCommandEncoder final : public WebCore::WebGPU::CommandEncoder {
-public:
-    static Ref<MonelWebGPUCommandEncoder> create()
-    {
-        return adoptRef(*new MonelWebGPUCommandEncoder());
-    }
-
-    RefPtr<WebCore::WebGPU::RenderPassEncoder> beginRenderPass(const WebCore::WebGPU::RenderPassDescriptor& desc) final
-    {
-        BeginRenderPassCmd beginCmd;
-        if (!desc.colorAttachments.isEmpty() && desc.colorAttachments[0].has_value()) {
-            const auto& att = *desc.colorAttachments[0];
-            if (att.loadOp == WebCore::WebGPU::LoadOp::Clear) {
-                beginCmd.hasClearColor = true;
-                if (att.clearValue.has_value()) {
-                    WTF::switchOn(
-                        *att.clearValue,
-                        [&](const WebCore::WebGPU::ColorDict& dict) {
-                            beginCmd.clearR = dict.r;
-                            beginCmd.clearG = dict.g;
-                            beginCmd.clearB = dict.b;
-                            beginCmd.clearA = dict.a;
-                        },
-                        [&](const Vector<double>& vec) {
-                            if (vec.size() >= 4) {
-                                beginCmd.clearR = vec[0];
-                                beginCmd.clearG = vec[1];
-                                beginCmd.clearB = vec[2];
-                                beginCmd.clearA = vec[3];
-                            }
-                        });
-                }
-            }
+        for (auto& bundle : bundles) {
+            auto* value = resource<MonelWebGPURenderBundle>(bundle.get());
+            if (!value)
+                return;
+            if (value->commands().size() > kMaxCommandsPerBatch - m_recording->commands.size())
+                return fail("WebGPU render bundles exceed the batch limit"_s);
+            for (auto& command : value->commands())
+                push(command);
         }
-        if (m_commands->size() < kMaxCommandsPerBatch)
-            m_commands->push_back(beginCmd);
-        return MonelWebGPURenderPassEncoder::create(m_commands);
     }
 
-    RefPtr<WebCore::WebGPU::ComputePassEncoder> beginComputePass(const std::optional<WebCore::WebGPU::ComputePassDescriptor>&) final
-    {
-        if (m_commands->size() < kMaxCommandsPerBatch)
-            m_commands->push_back(BeginComputePassCmd { });
-        return MonelWebGPUComputePassEncoder::create(m_commands);
-    }
-
-    void copyBufferToBuffer(
-        const WebCore::WebGPU::Buffer& source,
-        WebCore::WebGPU::Size64 sourceOffset,
-        const WebCore::WebGPU::Buffer& destination,
-        WebCore::WebGPU::Size64 destinationOffset,
-        WebCore::WebGPU::Size64 size) final
-    {
-        if (m_commands->size() >= kMaxCommandsPerBatch)
-            return;
-        const auto& srcImpl = static_cast<const MonelWebGPUBuffer&>(source);
-        const auto& dstImpl = static_cast<const MonelWebGPUBuffer&>(destination);
-        m_commands->push_back(CopyBufferToBufferCmd {
-            srcImpl.resourceId(),
-            sourceOffset,
-            dstImpl.resourceId(),
-            destinationOffset,
-            size,
-        });
-    }
-
-    void copyBufferToTexture(const WebCore::WebGPU::ImageCopyBuffer&, const WebCore::WebGPU::ImageCopyTexture&, const WebCore::WebGPU::Extent3D&) final { }
-    void copyTextureToBuffer(const WebCore::WebGPU::ImageCopyTexture&, const WebCore::WebGPU::ImageCopyBuffer&, const WebCore::WebGPU::Extent3D&) final { }
-    void copyTextureToTexture(const WebCore::WebGPU::ImageCopyTexture&, const WebCore::WebGPU::ImageCopyTexture&, const WebCore::WebGPU::Extent3D&) final { }
-    void clearBuffer(const WebCore::WebGPU::Buffer&, WebCore::WebGPU::Size64, std::optional<WebCore::WebGPU::Size64>) final { }
-    void pushDebugGroup(WTF::String&&) final { }
-    void popDebugGroup() final { }
-    void insertDebugMarker(WTF::String&&) final { }
-    void writeTimestamp(const WebCore::WebGPU::QuerySet&, WebCore::WebGPU::Size32) final { }
-    void resolveQuerySet(const WebCore::WebGPU::QuerySet&, WebCore::WebGPU::Size32, WebCore::WebGPU::Size32, const WebCore::WebGPU::Buffer&, WebCore::WebGPU::Size64) final { }
-
-    RefPtr<WebCore::WebGPU::CommandBuffer> finish(const WebCore::WebGPU::CommandBufferDescriptor&) final
-    {
-        std::vector<CommandRecord> finished = std::move(*m_commands);
-        m_commands = std::make_shared<std::vector<CommandRecord>>();
-        return MonelWebGPUCommandBuffer::create(std::move(finished));
-    }
-
-private:
-    MonelWebGPUCommandEncoder()
-        : m_commands(std::make_shared<std::vector<CommandRecord>>())
-    {
-    }
-
-    void setLabelInternal(const WTF::String&) final { }
-
-    std::shared_ptr<std::vector<CommandRecord>> m_commands;
+    void end() final { endPass(EndRenderPassCmd { }); }
 };
 
-class MonelWebGPUQueue final : public WebCore::WebGPU::Queue {
+class MonelWebGPUComputePassEncoder final : public PassEncoder<GPU::ComputePassEncoder, GPU::ComputePipeline, ComputePassSetPipelineCmd, ComputePassSetBindGroupCmd> {
 public:
-    static Ref<MonelWebGPUQueue> create(std::shared_ptr<MonelWebGPUContextState> state)
+    using PassEncoder::PassEncoder;
+
+    void dispatch(uint32_t x, uint32_t y, uint32_t z) final { push(ComputePassDispatchCmd { x, y, z }); }
+    void dispatchIndirect(const GPU::Buffer&, uint64_t) final { fail("WebGPU indirect dispatch requires indirect buffers"_s); }
+    void end() final { endPass(EndComputePassCmd { }); }
+};
+
+class MonelWebGPUCommandEncoder final : public Encoder<GPU::CommandEncoder> {
+public:
+    using Encoder::Encoder;
+
+    RefPtr<GPU::RenderPassEncoder> beginRenderPass(const GPU::RenderPassDescriptor& descriptor) final
     {
-        return adoptRef(*new MonelWebGPUQueue(std::move(state)));
+        if (descriptor.colorAttachments.size() != 1 || !descriptor.colorAttachments.front() || descriptor.depthStencilAttachment
+            || descriptor.occlusionQuerySet || descriptor.timestampWrites)
+            return beginInvalidRenderPass("WebGPU requires a single color attachment without queries"_s);
+        const auto& attachment = *descriptor.colorAttachments.front();
+        if (attachment.resolveTarget || !std::visit([&](const auto& view) {
+            return view->isValid();
+        }, attachment.view))
+            return beginInvalidRenderPass("Invalid WebGPU color attachment"_s);
+        const auto& color = attachment.clearValue;
+        push(BeginRenderPassCmd { attachment.loadOp == GPU::LoadOp::Clear, color.r, color.g, color.b, color.a });
+        m_recording->passOpen = true;
+        return makeObject<MonelWebGPURenderPassEncoder>(owner(), m_recording);
     }
 
-    void submit(Vector<Ref<WebCore::WebGPU::CommandBuffer>>&& commandBuffers) final
+    RefPtr<GPU::ComputePassEncoder> beginComputePass(const std::optional<GPU::ComputePassDescriptor>& descriptor) final
     {
+        if (descriptor && descriptor->timestampWrites)
+            return beginInvalidComputePass("WebGPU timestamps require the timestamp-query feature"_s);
+        push(BeginComputePassCmd { });
+        m_recording->passOpen = true;
+        return makeObject<MonelWebGPUComputePassEncoder>(owner(), m_recording);
+    }
+
+    RefPtr<GPU::RenderPassEncoder> beginInvalidRenderPass(RefPtr<StringImpl>&& error) final
+    {
+        fail(WTF::move(error));
+        return invalidObject<MonelWebGPURenderPassEncoder>(owner(), m_recording);
+    }
+
+    RefPtr<GPU::ComputePassEncoder> beginInvalidComputePass(RefPtr<StringImpl>&& error) final
+    {
+        fail(WTF::move(error));
+        return invalidObject<MonelWebGPUComputePassEncoder>(owner(), m_recording);
+    }
+
+    void copyBufferToBuffer(const GPU::Buffer& source, uint64_t sourceOffset, GPU::Buffer& destination, uint64_t destinationOffset, uint64_t size) final
+    {
+        auto* src = resource<MonelWebGPUBuffer>(source);
+        auto* dst = resource<MonelWebGPUBuffer>(destination);
+        if (!src || !dst)
+            return;
+        if (src == dst || !src->usage().contains(GPU::BufferUsage::CopySource) || !dst->usage().contains(GPU::BufferUsage::CopyDestination)
+            || sourceOffset % 4 || destinationOffset % 4 || size % 4 || sourceOffset > src->size() || destinationOffset > dst->size()
+            || size > src->size() - sourceOffset || size > dst->size() - destinationOffset)
+            return fail("Invalid WebGPU buffer copy"_s);
+        push(CopyBufferToBufferCmd { src->resourceId(), sourceOffset, dst->resourceId(), destinationOffset, size });
+    }
+
+    void clearBuffer(GPU::Buffer& buffer, uint64_t offset, std::optional<uint64_t> size) final
+    {
+        auto* target = resource<MonelWebGPUBuffer>(buffer);
+        if (!target)
+            return;
+        if (!target->usage().contains(GPU::BufferUsage::CopyDestination) || offset > target->size() || offset % 4
+            || size.value_or(0) % 4 || size.value_or(0) > target->size() - offset)
+            return fail("Invalid WebGPU buffer clear"_s);
+        auto bytes = size.value_or(target->size() - offset);
+        while (bytes && canRecord()) {
+            auto chunk = std::min<uint64_t>(bytes, kMaxWriteChunkBytes);
+            push(WriteBufferCmd { target->resourceId(), offset, std::vector<uint8_t>(chunk) });
+            offset += chunk;
+            bytes -= chunk;
+        }
+    }
+
+    void copyBufferToTexture(const GPU::TexelCopyBufferInfo&, const GPU::TexelCopyTextureInfo&, const GPU::Extent3D&) final { fail("WebGPU texture uploads are unavailable"_s); }
+    void copyTextureToBuffer(const GPU::TexelCopyTextureInfo&, const GPU::TexelCopyBufferInfo&, const GPU::Extent3D&) final { fail("WebGPU texture readback is unavailable"_s); }
+    void copyTextureToTexture(const GPU::TexelCopyTextureInfo&, const GPU::TexelCopyTextureInfo&, const GPU::Extent3D&) final { fail("WebGPU texture copies are unavailable"_s); }
+    void writeTimestamp(GPU::QuerySet&, uint32_t) final { fail("WebGPU timestamps require the timestamp-query feature"_s); }
+    void resolveQuerySet(const GPU::QuerySet&, uint32_t, uint32_t, GPU::Buffer&, uint64_t) final { fail("WebGPU queries are unavailable"_s); }
+    void makeInvalid(RefPtr<StringImpl>&& error) final { fail(WTF::move(error)); }
+
+    RefPtr<GPU::CommandBuffer> finish(const GPU::CommandBufferDescriptor&) final
+    {
+        return finishCommands<MonelWebGPUCommandBuffer>();
+    }
+};
+
+class MonelWebGPUQueue final : public GPUObject<GPU::Queue> {
+public:
+    MonelWebGPUQueue(GPU::Device& device, std::shared_ptr<MonelWebGPUContextState> state)
+        : m_device(device)
+        , m_state(std::move(state))
+    {
+    }
+
+    RefPtr<GPU::Device> device() const final { return m_device.get(); }
+    bool isValid() const final
+    {
+        auto owner = device();
+        return owner && owner->isValid();
+    }
+
+    void submit(Vector<Ref<GPU::CommandBuffer>>&& buffers) final
+    {
+        auto owner = device();
+        if (!owner || owner->isLost())
+            return;
         std::vector<CommandRecord> combined;
-        for (auto& buffer : commandBuffers) {
+        for (auto& buffer : buffers) {
             auto& impl = static_cast<MonelWebGPUCommandBuffer&>(buffer.get());
-            auto cmds = impl.takeCommands();
-            if (combined.size() + cmds.size() > kMaxCommandsPerBatch)
-                break;
-            combined.insert(combined.end(), std::make_move_iterator(cmds.begin()), std::make_move_iterator(cmds.end()));
+            if (!impl.isValid() || &impl.owner() != owner.get() || impl.commands().size() > kMaxCommandsPerBatch - combined.size()) {
+                owner->generateAValidationError("Invalid WebGPU command buffer or oversized submission"_s);
+                return;
+            }
+            auto commands = impl.takeCommands();
+            if (combined.empty())
+                combined = std::move(commands);
+            else
+                combined.insert(combined.end(), std::make_move_iterator(commands.begin()), std::make_move_iterator(commands.end()));
         }
-        if (!combined.empty())
-            (void)m_state->submitBatch(std::move(combined));
+        auto reply = m_state->submitBatch(std::move(combined));
+        m_submitSucceeded = reply.ok;
+        if (!reply.ok)
+            owner->generateAValidationError(WTF::String::fromUTF8(reply.errorMessage).impl());
     }
 
-    void onSubmittedWorkDone(CompletionHandler<void()>&& callback) final
+    void onSubmittedWorkDone(CompletionHandler<void(bool)>&& callback) final
     {
-        callback();
+        callback(isValid() && m_submitSucceeded);
     }
 
-    void writeBuffer(
-        const WebCore::WebGPU::Buffer& buffer,
-        WebCore::WebGPU::Size64 bufferOffset,
-        std::span<const uint8_t> source,
-        WebCore::WebGPU::Size64 dataOffset,
-        std::optional<WebCore::WebGPU::Size64> size) final
+    void writeBuffer(GPU::Buffer& buffer, uint64_t offset, std::span<const uint8_t> bytes) final
     {
-        if (dataOffset > source.size())
+        auto owner = device();
+        if (!owner || owner->isLost())
             return;
-        size_t byteLen = size ? static_cast<size_t>(*size) : (source.size() - static_cast<size_t>(dataOffset));
-        if (byteLen == 0 || static_cast<size_t>(dataOffset) + byteLen > source.size())
+        if (&buffer.device() != owner.get() || !buffer.usage().contains(GPU::BufferUsage::CopyDestination) || buffer.mapState() != GPU::BufferMapState::Unmapped) {
+            owner->generateAValidationError("Invalid WebGPU queue write destination"_s);
             return;
-        if (byteLen > kMaxWriteChunkBytes || (byteLen % 4u) != 0u || (bufferOffset % 4u) != 0u)
-            return;
-
-        const auto& impl = static_cast<const MonelWebGPUBuffer&>(buffer);
-        WriteBufferCmd cmd;
-        cmd.bufferId = impl.resourceId();
-        cmd.offset = bufferOffset;
-        cmd.data.assign(
-            source.begin() + static_cast<std::ptrdiff_t>(dataOffset),
-            source.begin() + static_cast<std::ptrdiff_t>(dataOffset + byteLen));
-
-        std::vector<CommandRecord> batch;
-        batch.push_back(std::move(cmd));
-        (void)m_state->submitBatch(std::move(batch));
+        }
+        m_submitSucceeded = static_cast<MonelWebGPUBuffer&>(buffer).write(offset, bytes);
     }
 
-    void writeTexture(const WebCore::WebGPU::ImageCopyTexture&, std::span<const uint8_t>, const WebCore::WebGPU::ImageDataLayout&, const WebCore::WebGPU::Extent3D&) final { }
-
-    void writeBufferNoCopy(
-        const WebCore::WebGPU::Buffer& buffer,
-        WebCore::WebGPU::Size64 bufferOffset,
-        std::span<uint8_t> source,
-        WebCore::WebGPU::Size64 dataOffset,
-        std::optional<WebCore::WebGPU::Size64> size) final
+    void writeTexture(const GPU::TexelCopyTextureInfo&, std::span<const uint8_t>, const GPU::TexelCopyBufferLayout&, const GPU::Extent3D&) final
     {
-        writeBuffer(buffer, bufferOffset, std::span<const uint8_t>(source.data(), source.size()), dataOffset, size);
+        if (auto owner = device())
+            owner->generateAValidationError("WebGPU texture uploads are unavailable"_s);
     }
 
-    void writeTexture(const WebCore::WebGPU::ImageCopyTexture&, std::span<uint8_t>, const WebCore::WebGPU::ImageDataLayout&, const WebCore::WebGPU::Extent3D&) final { }
-    void copyExternalImageToTexture(const WebCore::WebGPU::ImageCopyExternalImage&, const WebCore::WebGPU::ImageCopyTextureTagged&, const WebCore::WebGPU::Extent3D&) final { }
-
-    RefPtr<WebCore::NativeImage> getNativeImage(WebCore::VideoFrame&) final
+#if PLATFORM(COCOA)
+    void copyExternalImageToTexture(const GPU::ImageCopyExternalImage&, const GPU::ImageCopyTextureTagged&, const GPU::Extent3D&) final
     {
-        return nullptr;
+        if (auto owner = device())
+            owner->generateAValidationError("WebGPU external images cannot cross the command channel"_s);
     }
+#endif
 
 private:
-    explicit MonelWebGPUQueue(std::shared_ptr<MonelWebGPUContextState> state)
-        : m_state(std::move(state))
-    {
-    }
-
-    void setLabelInternal(const WTF::String&) final { }
-
+    ThreadSafeWeakPtr<GPU::Device> m_device;
     std::shared_ptr<MonelWebGPUContextState> m_state;
+    bool m_submitSucceeded { true };
 };
 
-class MonelWebGPUDevice final : public WebCore::WebGPU::Device {
+class MonelWebGPUDevice final : public GPUObject<GPU::Device> {
 public:
-    static Ref<MonelWebGPUDevice> create(
-        std::shared_ptr<MonelWebGPUContextState> state,
-        Ref<WebCore::WebGPU::SupportedFeatures>&& features,
-        Ref<WebCore::WebGPU::SupportedLimits>&& limits)
+    MonelWebGPUDevice(GPU::Adapter& adapter, std::shared_ptr<MonelWebGPUContextState> state, const GPU::DeviceDescriptor& descriptor)
+        : GPUObject(descriptor.label)
+        , m_adapter(adapter)
+        , m_state(std::move(state))
     {
-        return adoptRef(*new MonelWebGPUDevice(std::move(state), WTF::move(features), WTF::move(limits)));
     }
 
-    std::shared_ptr<MonelWebGPUContextState> contextState() const { return m_state; }
+    ~MonelWebGPUDevice() final { destroy(); }
 
-    Ref<WebCore::WebGPU::Queue> queue() final { return m_queue; }
+    GPU::Adapter& adapter() const final { return m_adapter.get(); }
+    RefPtr<GPU::Instance> instance() const final { return m_adapter->instance(); }
+    Vector<GPU::FeatureName> features() const final { return m_adapter->features(); }
+    const GPU::Limits& limits() const final { return m_adapter->limits(); }
+    const std::shared_ptr<MonelWebGPUContextState>& contextState() const { return m_state; }
+
+    Ref<GPU::Queue> queue() final
+    {
+        if (!m_queue)
+            m_queue = makeObject<MonelWebGPUQueue>(*this, m_state);
+        return *m_queue;
+    }
+
+    bool isLost() const final { return !isValid(); }
 
     void destroy() final
     {
+        if (isLost())
+            return;
+        invalidate();
         m_state->destroy();
+        if (m_lostCallback)
+            std::exchange(m_lostCallback, { })(GPU::DeviceLostReason::Destroyed, "WebGPU device was destroyed"_s);
     }
 
-    RefPtr<WebCore::WebGPU::XRBinding> createXRBinding() final
+    void resolveDeviceLostPromise(CompletionHandler<void(GPU::DeviceLostReason, RefPtr<StringImpl>&&)>&& callback) final
     {
+        if (isLost())
+            return callback(GPU::DeviceLostReason::Destroyed, "WebGPU device was destroyed"_s);
+        m_lostCallback = WTF::move(callback);
+    }
+
+    RefPtr<GPU::XRBinding> createXRBinding() final
+    {
+        generateAValidationError("This WebGPU adapter is not XR compatible"_s);
         return nullptr;
     }
 
-    RefPtr<WebCore::WebGPU::Buffer> createBuffer(const WebCore::WebGPU::BufferDescriptor& desc) final
+    RefPtr<GPU::Buffer> createBuffer(const GPU::BufferDescriptor& desc) final
     {
         uint32_t usage = translateBufferUsage(desc.usage);
-        if (desc.size == 0 || desc.size > kMaxBufferBytes || (desc.size % 4u) != 0u || usage == 0)
-            return nullptr;
-        uint64_t bufferId = m_state->allocateId();
-        std::vector<CommandRecord> batch;
-        batch.emplace_back(CreateBufferCmd {
-            bufferId,
-            desc.size,
-            usage,
-            toBoundedUtf8(desc.label, kMaxLabelBytes),
-        });
-        Reply reply = m_state->submitBatch(std::move(batch));
-        if (!reply.ok)
-            return nullptr;
-        return MonelWebGPUBuffer::create(m_state, bufferId, desc.size, desc.mappedAtCreation);
+        if (isLost() || !desc.size || desc.size > kMaxBufferBytes || desc.size % 4 || !usage) {
+            generateAValidationError("Invalid WebGPU buffer size or unsupported usage"_s);
+            return createInvalidBuffer();
+        }
+        if (desc.mappedAtCreation)
+            usage |= static_cast<uint32_t>(GPU::BufferUsage::CopyDestination);
+        auto id = m_state->allocateId();
+        if (!submit(CreateBufferCmd { id, desc.size, usage, toBoundedUtf8(WTF::String { desc.label.get() }, kMaxLabelBytes) }))
+            return createInvalidBuffer();
+        return makeObject<MonelWebGPUBuffer>(*this, m_state, id, desc);
     }
 
-    RefPtr<WebCore::WebGPU::Texture> createTexture(const WebCore::WebGPU::TextureDescriptor&) final
+    RefPtr<GPU::Texture> createTexture(const GPU::TextureDescriptor& desc) final
     {
-        return MonelWebGPUTexture::create();
+        if (isLost() || !desc.size.width || !desc.size.height || !desc.size.depthOrArrayLayers || !desc.mipLevelCount
+            || !desc.sampleCount || desc.size.width > kMaxSurfaceDimension || desc.size.height > kMaxSurfaceDimension) {
+            generateAValidationError("Invalid WebGPU texture dimensions"_s);
+            return createInvalidTexture();
+        }
+        return makeObject<MonelWebGPUTexture>(*this, desc);
     }
 
-    RefPtr<WebCore::WebGPU::Sampler> createSampler(const WebCore::WebGPU::SamplerDescriptor&) final
+    RefPtr<GPU::Sampler> createSampler(const GPU::SamplerDescriptor& desc) final
     {
-        return MonelWebGPUSampler::create();
+        if (desc.lodMinClamp > desc.lodMaxClamp || !desc.maxAnisotropy) {
+            generateAValidationError("Invalid WebGPU sampler limits"_s);
+            return createInvalidSampler();
+        }
+        return makeObject<MonelWebGPUSampler>(*this, desc.label);
     }
 
-    RefPtr<WebCore::WebGPU::ExternalTexture> importExternalTexture(const WebCore::WebGPU::ExternalTextureDescriptor&) final
+#if PLATFORM(COCOA)
+    RefPtr<GPU::ExternalTexture> importExternalTexture(const GPU::ExternalTextureDescriptor&) final
     {
-        return MonelWebGPUExternalTexture::create();
+        generateAValidationError("WebGPU external textures cannot cross the command channel"_s);
+        return nullptr;
     }
-
-#if PLATFORM(COCOA) && ENABLE(VIDEO)
-    void updateExternalTexture(const WebCore::WebGPU::ExternalTexture&, const WebCore::MediaPlayerIdentifier&) final { }
 #endif
 
-    RefPtr<WebCore::WebGPU::BindGroupLayout> createBindGroupLayout(const WebCore::WebGPU::BindGroupLayoutDescriptor&) final
+    RefPtr<GPU::BindGroupLayout> createBindGroupLayout(const GPU::BindGroupLayoutDescriptor& desc) final
     {
-        return MonelWebGPUBindGroupLayout::create(0u, false, 0u);
+        if (desc.entries.size() > limits().maxBindingsPerBindGroup) {
+            generateAValidationError("WebGPU bind group layout exceeds the binding limit"_s);
+            return createInvalidBindGroupLayout();
+        }
+        auto layout = makeObject<MonelWebGPUBindGroupLayout>(*this);
+        layout->setLabel(RefPtr { desc.label });
+        return layout;
     }
 
-    RefPtr<WebCore::WebGPU::PipelineLayout> createPipelineLayout(const WebCore::WebGPU::PipelineLayoutDescriptor&) final
+    RefPtr<GPU::PipelineLayout> createPipelineLayout(const GPU::PipelineLayoutDescriptor& desc) final
     {
-        return MonelWebGPUPipelineLayout::create();
+        if (desc.immediateSize || desc.bindGroupLayouts.size() > limits().maxBindGroups
+            || std::ranges::any_of(desc.bindGroupLayouts, [&](auto& entry) {
+                auto& layout = static_cast<const MonelWebGPUBindGroupLayout&>(entry.get());
+                return !layout.isValid() || &layout.owner() != this;
+            })) {
+            generateAValidationError("Invalid WebGPU pipeline layout"_s);
+            return createInvalidPipelineLayout();
+        }
+        return makeObject<MonelWebGPUPipelineLayout>(*this, desc.label);
     }
 
-    RefPtr<WebCore::WebGPU::BindGroup> createBindGroup(const WebCore::WebGPU::BindGroupDescriptor& desc) final
+    RefPtr<GPU::BindGroup> createBindGroup(const GPU::BindGroupDescriptor& desc) final
     {
         const auto& layoutImpl = static_cast<const MonelWebGPUBindGroupLayout&>(desc.layout.get());
+        if (!layoutImpl.isValid() || &layoutImpl.owner() != this || desc.entries.size() > limits().maxBindingsPerBindGroup) {
+            generateAValidationError("Invalid WebGPU bind group layout or binding count"_s);
+            return createInvalidBindGroup();
+        }
         CreateBindGroupCmd cmd;
         cmd.bindGroupId = m_state->allocateId();
         cmd.pipelineId = layoutImpl.pipelineId();
         cmd.isComputePipeline = layoutImpl.isComputePipeline();
         cmd.groupIndex = layoutImpl.groupIndex();
-        cmd.label = toBoundedUtf8(desc.label, kMaxLabelBytes);
-
+        cmd.label = toBoundedUtf8(WTF::String { desc.label.get() }, kMaxLabelBytes);
         for (const auto& entry : desc.entries) {
-            if (auto* bufBinding = std::get_if<WebCore::WebGPU::BufferBinding>(&entry.resource)) {
-                const auto& bufImpl = static_cast<const MonelWebGPUBuffer&>(bufBinding->buffer.get());
-                cmd.entries.push_back(BufferBindingRecord {
-                    entry.binding,
-                    bufImpl.resourceId(),
-                    bufBinding->offset,
-                    bufBinding->size,
-                });
+            auto* binding = std::get_if<GPU::BufferBinding>(&entry.resource);
+            if (!binding || !binding->buffer->isValid() || &binding->buffer->device() != this || binding->offset > binding->buffer->size()
+                || binding->size.value_or(0) > binding->buffer->size() - binding->offset) {
+                generateAValidationError("Invalid WebGPU buffer binding"_s);
+                return createInvalidBindGroup();
             }
+            const auto& buffer = static_cast<const MonelWebGPUBuffer&>(binding->buffer.get());
+            cmd.entries.push_back({ entry.binding, buffer.resourceId(), binding->offset, binding->size });
         }
-
-        uint64_t bindGroupId = cmd.bindGroupId;
-        std::vector<CommandRecord> batch;
-        batch.push_back(std::move(cmd));
-        Reply reply = m_state->submitBatch(std::move(batch));
-        if (!reply.ok)
-            return nullptr;
-        return MonelWebGPUBindGroup::create(bindGroupId);
+        auto id = cmd.bindGroupId;
+        if (!submit(std::move(cmd)))
+            return createInvalidBindGroup();
+        return makeObject<MonelWebGPUBindGroup>(*this, id, desc.label);
     }
 
-    RefPtr<WebCore::WebGPU::ShaderModule> createShaderModule(const WebCore::WebGPU::ShaderModuleDescriptor& desc) final
+    RefPtr<GPU::ShaderModule> createShaderModule(const GPU::ShaderModuleDescriptor& desc) final
     {
-        auto utf8 = desc.code.utf8();
-        if (utf8.length() == 0 || utf8.length() > kMaxShaderSourceBytes)
-            return nullptr;
-        std::string source(utf8.data(), utf8.length());
-        if (source.find('\0') != std::string::npos)
-            return nullptr;
-
-        uint64_t shaderId = m_state->allocateId();
-        std::vector<CommandRecord> batch;
-        batch.emplace_back(CreateShaderModuleCmd {
-            shaderId,
-            std::move(source),
-            toBoundedUtf8(desc.label, kMaxLabelBytes),
-        });
-        Reply reply = m_state->submitBatch(std::move(batch));
-        if (!reply.ok)
-            return nullptr;
-        return MonelWebGPUShaderModule::create(shaderId);
+        auto source = makeUTF8CString(desc.code);
+        if (!source.length() || source.length() > kMaxShaderSourceBytes || std::memchr(source.data(), 0, source.length())) {
+            generateAValidationError("Invalid WebGPU shader source"_s);
+            return createInvalidShaderModule();
+        }
+        auto id = m_state->allocateId();
+        if (!submit(CreateShaderModuleCmd { id, source.toStdString(), toBoundedUtf8(WTF::String { desc.label.get() }, kMaxLabelBytes) }))
+            return createInvalidShaderModule();
+        return makeObject<MonelWebGPUShaderModule>(*this, id, desc.label);
     }
 
-    RefPtr<WebCore::WebGPU::ComputePipeline> createComputePipeline(const WebCore::WebGPU::ComputePipelineDescriptor& desc) final
+    RefPtr<GPU::ComputePipeline> createComputePipeline(const GPU::ComputePipelineDescriptor& desc) final
     {
-        const auto& shaderImpl = static_cast<const MonelWebGPUShaderModule&>(desc.compute.module.get());
-        std::string entryPoint = toBoundedUtf8(desc.compute.entryPoint, kMaxLabelBytes);
-        if (entryPoint.empty())
-            return nullptr;
-
-        uint64_t pipelineId = m_state->allocateId();
-        std::vector<CommandRecord> batch;
-        batch.emplace_back(CreateComputePipelineCmd {
-            pipelineId,
-            shaderImpl.resourceId(),
-            std::move(entryPoint),
-            toBoundedUtf8(desc.label, kMaxLabelBytes),
-        });
-        Reply reply = m_state->submitBatch(std::move(batch));
-        if (!reply.ok)
-            return nullptr;
-        return MonelWebGPUComputePipeline::create(pipelineId);
+        const auto& shader = static_cast<const MonelWebGPUShaderModule&>(desc.compute.module.get());
+        if (!shader.isValid() || &shader.device() != this || !desc.compute.constants.empty()) {
+            generateAValidationError("Invalid WebGPU compute stage"_s);
+            return createInvalidComputePipeline();
+        }
+        auto id = m_state->allocateId();
+        if (!submit(CreateComputePipelineCmd { id, shader.resourceId(), toBoundedUtf8(desc.compute.entryPoint, kMaxLabelBytes), toBoundedUtf8(WTF::String { desc.label.get() }, kMaxLabelBytes) }))
+            return createInvalidComputePipeline();
+        return makeObject<MonelWebGPUComputePipeline>(*this, id, desc.label);
     }
 
-    RefPtr<WebCore::WebGPU::RenderPipeline> createRenderPipeline(const WebCore::WebGPU::RenderPipelineDescriptor& desc) final
+    RefPtr<GPU::RenderPipeline> createRenderPipeline(const GPU::RenderPipelineDescriptor& desc) final
     {
-        if (!desc.fragment.has_value())
-            return nullptr;
-        const auto& vsImpl = static_cast<const MonelWebGPUShaderModule&>(desc.vertex.module.get());
-        const auto& fsImpl = static_cast<const MonelWebGPUShaderModule&>(desc.fragment->module.get());
+        if (!desc.fragment || !desc.vertex.stage.module->isValid() || !desc.fragment->stage.module->isValid()
+            || &desc.vertex.stage.module->device() != this || &desc.fragment->stage.module->device() != this
+            || !desc.vertex.stage.constants.empty() || !desc.fragment->stage.constants.empty()) {
+            generateAValidationError("Invalid WebGPU render stages"_s);
+            return createInvalidRenderPipeline();
+        }
+        const auto& vsImpl = static_cast<const MonelWebGPUShaderModule&>(desc.vertex.stage.module.get());
+        const auto& fsImpl = static_cast<const MonelWebGPUShaderModule&>(desc.fragment->stage.module.get());
 
         CreateRenderPipelineCmd cmd;
         cmd.pipelineId = m_state->allocateId();
         cmd.vertexShaderId = vsImpl.resourceId();
-        cmd.vertexEntryPoint = toBoundedUtf8(desc.vertex.entryPoint, kMaxLabelBytes);
+        cmd.vertexEntryPoint = toBoundedUtf8(desc.vertex.stage.entryPoint, kMaxLabelBytes);
         cmd.fragmentShaderId = fsImpl.resourceId();
-        cmd.fragmentEntryPoint = toBoundedUtf8(desc.fragment->entryPoint, kMaxLabelBytes);
-        cmd.topology = desc.primitive ? translateTopology(desc.primitive->topology) : PrimitiveTopology::TriangleList;
-        cmd.label = toBoundedUtf8(desc.label, kMaxLabelBytes);
+        cmd.fragmentEntryPoint = toBoundedUtf8(desc.fragment->stage.entryPoint, kMaxLabelBytes);
+        cmd.topology = translateTopology(desc.primitive.topology);
+        cmd.label = toBoundedUtf8(WTF::String { desc.label.get() }, kMaxLabelBytes);
 
         for (const auto& optLayout : desc.vertex.buffers) {
             if (!optLayout.has_value())
                 continue;
             VertexBufferLayoutRecord layoutRec;
             layoutRec.arrayStride = optLayout->arrayStride;
-            layoutRec.stepPerInstance = optLayout->stepMode == WebCore::WebGPU::VertexStepMode::Instance;
+            layoutRec.stepPerInstance = optLayout->stepMode == GPU::VertexStepMode::Instance;
             for (const auto& attr : optLayout->attributes) {
                 layoutRec.attributes.push_back(VertexAttributeRecord {
                     translateVertexFormat(attr.format),
@@ -1190,298 +1200,424 @@ public:
         }
 
         uint64_t pipelineId = cmd.pipelineId;
-        std::vector<CommandRecord> batch;
-        batch.push_back(std::move(cmd));
-        Reply reply = m_state->submitBatch(std::move(batch));
-        if (!reply.ok)
-            return nullptr;
-        return MonelWebGPURenderPipeline::create(pipelineId);
+        if (!submit(std::move(cmd)))
+            return createInvalidRenderPipeline();
+        return makeObject<MonelWebGPURenderPipeline>(*this, pipelineId, desc.label);
     }
 
-    void createComputePipelineAsync(const WebCore::WebGPU::ComputePipelineDescriptor& desc, CompletionHandler<void(RefPtr<WebCore::WebGPU::ComputePipeline>&&, WTF::String&&)>&& callback) final
+    template<typename Pipeline>
+    using PipelineCallback = CompletionHandler<void(std::expected<Ref<Pipeline>, GPU::PipelineError>&&)>;
+
+    template<typename Pipeline>
+    void completePipeline(RefPtr<Pipeline> pipeline, PipelineCallback<Pipeline>&& callback)
     {
-        auto pipeline = createComputePipeline(desc);
-        WTF::String error = pipeline ? WTF::String() : WTF::String::fromLatin1("Failed to create compute pipeline");
-        callback(WTF::move(pipeline), WTF::move(error));
+        if (!pipeline || !pipeline->isValid())
+            return callback(std::unexpected(GPU::PipelineError { GPU::PipelineErrorReason::Validation, "Failed to create WebGPU pipeline"_s }));
+        callback(pipeline.releaseNonNull());
     }
 
-    void createRenderPipelineAsync(const WebCore::WebGPU::RenderPipelineDescriptor& desc, CompletionHandler<void(RefPtr<WebCore::WebGPU::RenderPipeline>&&, WTF::String&&)>&& callback) final
+    void createComputePipelineAsync(const GPU::ComputePipelineDescriptor& desc, PipelineCallback<GPU::ComputePipeline>&& callback) final
     {
-        auto pipeline = createRenderPipeline(desc);
-        WTF::String error = pipeline ? WTF::String() : WTF::String::fromLatin1("Failed to create render pipeline");
-        callback(WTF::move(pipeline), WTF::move(error));
+        completePipeline(createComputePipeline(desc), WTF::move(callback));
     }
 
-    RefPtr<WebCore::WebGPU::CommandEncoder> createCommandEncoder(const std::optional<WebCore::WebGPU::CommandEncoderDescriptor>&) final
+    void createComputePipelineWithPipelineLayoutFromPipelineAsync(const GPU::ComputePipelineDescriptor& desc, const GPU::ComputePipeline& previous, PipelineCallback<GPU::ComputePipeline>&& callback) final
     {
-        return MonelWebGPUCommandEncoder::create();
+        if (!previous.isValid() || &static_cast<const MonelWebGPUComputePipeline&>(previous).owner() != this)
+            return callback(std::unexpected(GPU::PipelineError { GPU::PipelineErrorReason::Validation, "Invalid WebGPU replacement pipeline"_s }));
+        createComputePipelineAsync(desc, WTF::move(callback));
     }
 
-    RefPtr<WebCore::WebGPU::RenderBundleEncoder> createRenderBundleEncoder(const WebCore::WebGPU::RenderBundleEncoderDescriptor&) final
+    void createRenderPipelineAsync(const GPU::RenderPipelineDescriptor& desc, PipelineCallback<GPU::RenderPipeline>&& callback) final
     {
-        return MonelWebGPURenderBundleEncoder::create();
+        completePipeline(createRenderPipeline(desc), WTF::move(callback));
     }
 
-    RefPtr<WebCore::WebGPU::QuerySet> createQuerySet(const WebCore::WebGPU::QuerySetDescriptor&) final
+    void createRenderPipelineWithPipelineLayoutFromPipelineAsync(const GPU::RenderPipelineDescriptor& desc, const GPU::RenderPipeline& previous, PipelineCallback<GPU::RenderPipeline>&& callback) final
     {
-        return MonelWebGPUQuerySet::create();
+        if (!previous.isValid() || &static_cast<const MonelWebGPURenderPipeline&>(previous).owner() != this)
+            return callback(std::unexpected(GPU::PipelineError { GPU::PipelineErrorReason::Validation, "Invalid WebGPU replacement pipeline"_s }));
+        createRenderPipelineAsync(desc, WTF::move(callback));
     }
 
-    void pushErrorScope(WebCore::WebGPU::ErrorFilter) final { }
-
-    void popErrorScope(CompletionHandler<void(bool, std::optional<WebCore::WebGPU::Error>&&)>&& callback) final
+    RefPtr<GPU::CommandEncoder> createCommandEncoder(const GPU::CommandEncoderDescriptor& descriptor) final
     {
-        callback(true, std::nullopt);
+        auto encoder = makeObject<MonelWebGPUCommandEncoder>(*this);
+        encoder->setLabel(RefPtr { descriptor.label });
+        return encoder;
     }
 
-    void resolveUncapturedErrorEvent(CompletionHandler<void(bool, std::optional<WebCore::WebGPU::Error>&&)>&& callback) final
+    RefPtr<GPU::RenderBundleEncoder> createRenderBundleEncoder(const GPU::RenderBundleEncoderDescriptor& descriptor) final
     {
-        callback(false, std::nullopt);
+        auto encoder = makeObject<MonelWebGPURenderBundleEncoder>(*this);
+        encoder->setLabel(RefPtr { descriptor.label });
+        return encoder;
     }
 
-    void resolveDeviceLostPromise(CompletionHandler<void(WebCore::WebGPU::DeviceLostReason)>&& callback) final
+    RefPtr<GPU::QuerySet> createQuerySet(const GPU::QuerySetDescriptor&) final
     {
-        callback(WebCore::WebGPU::DeviceLostReason::Destroyed);
+        generateAValidationError("WebGPU queries cannot cross the command channel"_s);
+        return createInvalidQuerySet();
     }
 
-    Ref<WebCore::WebGPU::CommandEncoder> invalidCommandEncoder() final
+    void pushErrorScope(GPU::ErrorFilter filter) final
     {
-        return MonelWebGPUCommandEncoder::create();
+        m_errorScopes.append(ErrorScope { filter, std::nullopt });
     }
 
-    Ref<WebCore::WebGPU::CommandBuffer> invalidCommandBuffer() final
+    void popErrorScope(CompletionHandler<void(bool, std::optional<GPU::Error>&&)>&& callback) final
     {
-        return MonelWebGPUCommandBuffer::create({ });
+        if (m_errorScopes.isEmpty())
+            return callback(false, std::nullopt);
+        callback(true, m_errorScopes.takeLast().error);
     }
 
-    Ref<WebCore::WebGPU::RenderPassEncoder> invalidRenderPassEncoder() final
+    void setUncapturedErrorCallback(Function<void(GPU::Error&&)>&& callback) final
     {
-        return MonelWebGPURenderPassEncoder::create(std::make_shared<std::vector<CommandRecord>>());
+        m_uncapturedError = WTF::move(callback);
     }
 
-    Ref<WebCore::WebGPU::ComputePassEncoder> invalidComputePassEncoder() final
+    void generateAValidationError(RefPtr<StringImpl>&& message) final
     {
-        return MonelWebGPUComputePassEncoder::create(std::make_shared<std::vector<CommandRecord>>());
+        if (m_paused || isLost())
+            return;
+        GPU::Error error { GPU::ErrorType::Validation, WTF::move(message) };
+        for (auto& scope : std::views::reverse(m_errorScopes)) {
+            if (scope.filter != GPU::ErrorFilter::Validation)
+                continue;
+            if (!scope.error)
+                scope.error = WTF::move(error);
+            return;
+        }
+        if (m_uncapturedError)
+            m_uncapturedError(WTF::move(error));
     }
 
-    void pauseAllErrorReporting(bool) final { }
+    void pauseAllErrorReporting(bool paused) final { m_paused = paused; }
 
-    Ref<WebCore::WebGPU::BindGroupLayout> emptyBindGroupLayout() const final
+    RefPtr<GPU::RenderBundleEncoder> createInvalidRenderBundleEncoder(RefPtr<StringImpl>&& error) final
     {
-        return MonelWebGPUBindGroupLayout::create(0u, false, 0u);
+        auto encoder = makeObject<MonelWebGPURenderBundleEncoder>(*this);
+        encoder->makeInvalid(WTF::move(error));
+        return encoder;
     }
+
+    RefPtr<GPU::BindGroup> createInvalidBindGroup() final { return invalidObject<MonelWebGPUBindGroup>(*this, 0); }
+    RefPtr<GPU::BindGroupLayout> createInvalidBindGroupLayout() final { return invalidObject<MonelWebGPUBindGroupLayout>(*this); }
+    RefPtr<GPU::Buffer> createInvalidBuffer() final { return invalidObject<MonelWebGPUBuffer>(*this, m_state, 0, GPU::BufferDescriptor { }); }
+    RefPtr<GPU::CommandBuffer> createInvalidCommandBuffer() final { return invalidObject<MonelWebGPUCommandBuffer>(*this); }
+    RefPtr<GPU::CommandEncoder> createInvalidCommandEncoder() final { return invalidObject<MonelWebGPUCommandEncoder>(*this); }
+    RefPtr<GPU::ComputePipeline> createInvalidComputePipeline() final { return invalidObject<MonelWebGPUComputePipeline>(*this, 0); }
+    RefPtr<GPU::PipelineLayout> createInvalidPipelineLayout() final { return invalidObject<MonelWebGPUPipelineLayout>(*this); }
+    RefPtr<GPU::QuerySet> createInvalidQuerySet() final { return invalidObject<MonelWebGPUQuerySet>(*this); }
+    RefPtr<GPU::RenderPipeline> createInvalidRenderPipeline() final { return invalidObject<MonelWebGPURenderPipeline>(*this, 0); }
+    RefPtr<GPU::Sampler> createInvalidSampler() final { return invalidObject<MonelWebGPUSampler>(*this); }
+    RefPtr<GPU::ShaderModule> createInvalidShaderModule() final { return invalidObject<MonelWebGPUShaderModule>(*this, 0); }
+    RefPtr<GPU::Texture> createInvalidTexture() final { return invalidObject<MonelWebGPUTexture>(*this, GPU::TextureDescriptor { }); }
 
 private:
-    MonelWebGPUDevice(
-        std::shared_ptr<MonelWebGPUContextState> state,
-        Ref<WebCore::WebGPU::SupportedFeatures>&& features,
-        Ref<WebCore::WebGPU::SupportedLimits>&& limits)
-        : WebCore::WebGPU::Device(WTF::move(features), WTF::move(limits))
-        , m_state(state)
-        , m_queue(MonelWebGPUQueue::create(std::move(state)))
+    bool submit(CommandRecord command)
     {
+        std::vector<CommandRecord> batch;
+        batch.push_back(std::move(command));
+        auto result = m_state->submitBatch(std::move(batch));
+        if (!result.ok)
+            generateAValidationError(WTF::String::fromUTF8(result.errorMessage).impl());
+        return result.ok;
     }
 
-    void setLabelInternal(const WTF::String&) final { }
+    struct ErrorScope {
+        GPU::ErrorFilter filter;
+        std::optional<GPU::Error> error;
+    };
 
+    Ref<GPU::Adapter> m_adapter;
     std::shared_ptr<MonelWebGPUContextState> m_state;
-    Ref<MonelWebGPUQueue> m_queue;
+    RefPtr<MonelWebGPUQueue> m_queue;
+    Vector<ErrorScope> m_errorScopes;
+    Function<void(GPU::Error&&)> m_uncapturedError;
+    CompletionHandler<void(GPU::DeviceLostReason, RefPtr<StringImpl>&&)> m_lostCallback;
+    bool m_paused { false };
 };
 
-class MonelWebGPUAdapter final : public WebCore::WebGPU::Adapter {
+class MonelWebGPUPresentationContext final : public GPUObject<GPU::PresentationContext> {
 public:
-    static Ref<MonelWebGPUAdapter> create(
-        uint64_t pageId,
-        std::shared_ptr<CommandSink> sink,
-        std::shared_ptr<std::atomic<uint64_t>> nextContextId)
+    void configure(const GPU::CanvasConfiguration& config) final
     {
-        auto features = WebCore::WebGPU::SupportedFeatures::create(Vector<WTF::String> { });
-        auto limits = makeBoundedSupportedLimits();
-        return adoptRef(*new MonelWebGPUAdapter(
-            pageId,
-            std::move(sink),
-            std::move(nextContextId),
-            WTF::move(features),
-            WTF::move(limits)));
+        unconfigure();
+        auto& device = static_cast<MonelWebGPUDevice&>(config.device.get());
+        auto& state = device.contextState();
+        bool premultiplied = config.compositingAlphaMode == GPU::CanvasAlphaMode::Premultiplied;
+        if (!state->ensureCreated(config.width, config.height, translateColorFormat(config.format), premultiplied, "webgpu-canvas")) {
+            if (config.reportValidationErrors)
+                device.generateAValidationError("Failed to configure the WebGPU surface"_s);
+            return;
+        }
+        m_device = &device;
+        m_size = { config.width, config.height, 1 };
+        m_format = config.format;
+        m_usage = config.usage;
     }
 
-    bool xrCompatible() final { return false; }
-
-    void requestDevice(const WebCore::WebGPU::DeviceDescriptor& desc, CompletionHandler<void(RefPtr<WebCore::WebGPU::Device>&&)>&& callback) final
+    void unconfigure() final
     {
-        uint64_t contextId = m_nextContextId->fetch_add(1, std::memory_order_relaxed);
-        auto state = std::make_shared<MonelWebGPUContextState>(m_pageId, contextId, m_sink);
-        auto deviceFeatures = WebCore::WebGPU::SupportedFeatures::clone(features());
-        auto deviceLimits = WebCore::WebGPU::SupportedLimits::clone(limits());
-        auto device = MonelWebGPUDevice::create(std::move(state), WTF::move(deviceFeatures), WTF::move(deviceLimits));
-        if (!desc.label.isEmpty())
-            device->setLabel(WTF::String(desc.label));
-        callback(WTF::move(device));
+        discardTexture();
+        m_device = nullptr;
+    }
+
+    void present(uint32_t frameIndex) final
+    {
+        if (!m_device)
+            return;
+        discardTexture();
+        auto reply = m_device->contextState()->present(frameIndex);
+        if (!reply.ok)
+            m_device->generateAValidationError(WTF::String::fromUTF8(reply.errorMessage).impl());
+    }
+
+    RefPtr<GPU::Texture> getCurrentTexture(uint32_t frameIndex) final
+    {
+        if (!m_device || m_device->isLost())
+            return nullptr;
+        if (m_texture && m_frameIndex == frameIndex)
+            return m_texture;
+        discardTexture();
+        GPU::TextureDescriptor descriptor;
+        descriptor.size = m_size;
+        descriptor.format = m_format;
+        descriptor.usage = m_usage;
+        m_frameIndex = frameIndex;
+        m_texture = m_device->createTexture(descriptor);
+        return m_texture;
+    }
+
+    void renderBufferWasReplaced(uint32_t frameIndex) final
+    {
+        if (frameIndex == m_frameIndex)
+            discardTexture();
+    }
+
+    // The remote surface protocol does not carry GPU timestamps or IOSurfaces.
+    Seconds lastFrameGPUCost() const final { return 0_s; }
+    Seconds lastFramePresentStall() const final { return 0_s; }
+#if PLATFORM(COCOA)
+    bool copyRenderBuffer(uint32_t, IOSurfaceRef, GPU::RenderBufferCopyColorSpace) final { return false; }
+#endif
+
+private:
+    void discardTexture()
+    {
+        if (m_texture)
+            std::exchange(m_texture, nullptr)->destroy();
+    }
+
+    RefPtr<MonelWebGPUDevice> m_device;
+    RefPtr<GPU::Texture> m_texture;
+    GPU::Extent3D m_size;
+    GPU::TextureFormat m_format { GPU::TextureFormat::Bgra8unorm };
+    OptionSet<GPU::TextureUsage> m_usage;
+    uint32_t m_frameIndex { 0 };
+};
+
+class MonelWebGPUCompositorIntegration final : public WebCore::WebGPUCompositorIntegration {
+public:
+#if PLATFORM(COCOA)
+    uint32_t recreateRenderBuffers(int, int, WebCore::ColorSpace&&, WebCore::AlphaPremultiplication, GPU::TextureFormat, GPU::Device& device) final
+    {
+        m_device = device;
+        // Monel presents a single remote surface per GPU context. Its image
+        // identifier travels with PresentFrame rather than a Mach send right.
+        return 1;
+    }
+
+    void prepareForDisplay(uint32_t, CompletionHandler<void(MachSendRight&&, std::optional<uint32_t>)>&& callback) final
+    {
+        callback({ }, std::nullopt);
+    }
+#endif
+
+    RefPtr<WebCore::NativeImage> copyNativeImage(uint32_t) final
+    {
+        if (auto device = m_device.get())
+            device->generateAValidationError("WebGPU remote surfaces do not support native image readback"_s);
+        return nullptr;
+    }
+
+#if ENABLE(MEDIA_STREAM) || ENABLE(WEB_CODECS)
+    RefPtr<WebCore::VideoFrame> copyVideoFrame(uint32_t) final
+    {
+        if (auto device = m_device.get())
+            device->generateAValidationError("WebGPU remote surfaces do not support video readback"_s);
+        return nullptr;
+    }
+#endif
+
+    void updateContentsHeadroom(float headroom) final
+    {
+        if (headroom > 1) {
+            if (auto device = m_device.get())
+                device->generateAValidationError("WebGPU remote surfaces do not support extended dynamic range"_s);
+        }
     }
 
 private:
-    MonelWebGPUAdapter(
-        uint64_t pageId,
-        std::shared_ptr<CommandSink> sink,
-        std::shared_ptr<std::atomic<uint64_t>> nextContextId,
-        Ref<WebCore::WebGPU::SupportedFeatures>&& features,
-        Ref<WebCore::WebGPU::SupportedLimits>&& limits)
-        : WebCore::WebGPU::Adapter(WTF::String::fromLatin1("Monel wgpu SharedDevice"), features.get(), limits.get(), false, 0u, 0u)
-        , m_pageId(pageId)
+    ThreadSafeWeakPtr<GPU::Device> m_device;
+};
+
+class MonelWebGPUInstance final : public GPUObject<GPU::Instance> {
+public:
+    MonelWebGPUInstance(uint64_t pageId, std::shared_ptr<CommandSink> sink, std::shared_ptr<std::atomic<uint64_t>> nextContextId)
+        : m_pageId(pageId)
         , m_sink(std::move(sink))
         , m_nextContextId(std::move(nextContextId))
     {
     }
 
-    uint64_t m_pageId { 0 };
-    std::shared_ptr<CommandSink> m_sink;
-    std::shared_ptr<std::atomic<uint64_t>> m_nextContextId;
-};
-
-class MonelWebGPUCompositorIntegration final : public WebCore::WebGPU::CompositorIntegration {
-public:
-    static Ref<MonelWebGPUCompositorIntegration> create()
+    GPU::DispatchEventsResult dispatchEvents(Seconds) final
     {
-        return adoptRef(*new MonelWebGPUCompositorIntegration());
+        // CommandSink delivers replies inline, without a native event queue.
+        return isValid() ? GPU::DispatchEventsResult::NotNeeded : GPU::DispatchEventsResult::Failed;
     }
 
+    void requestAdapter(const GPU::RequestAdapterOptions&, CompletionHandler<void(RefPtr<GPU::Adapter>&&)>&&) final;
+
 #if PLATFORM(COCOA)
-    Vector<MachSendRight> recreateRenderBuffers(int, int, WebCore::DestinationColorSpace&&, WebCore::AlphaPremultiplication, WebCore::WebGPU::TextureFormat, unsigned, WebCore::WebGPU::Device&) final
+    RefPtr<GPU::PresentationContext> createPresentationContext(const GPU::PresentationContextDescriptor&) final
     {
-        return { };
+        // This entry point is for the native IOSurface compositor only.
+        return nullptr;
     }
 #endif
 
-    void prepareForDisplay(uint32_t, CompletionHandler<void()>&& callback) final
+    void destroy() final
     {
-        callback();
+        if (!isValid())
+            return;
+        invalidate();
+        for (auto& weakDevice : std::exchange(m_devices, { })) {
+            if (auto device = weakDevice.get())
+                device->destroy();
+        }
+        m_sink.reset();
     }
 
-    void withDisplayBufferAsNativeImage(uint32_t, Function<void(WebCore::NativeImage*)> callback) final
+    Ref<GPU::Device> createDevice(GPU::Adapter& adapter, const GPU::DeviceDescriptor& descriptor)
     {
-        callback(nullptr);
-    }
-
-    void paintCompositedResultsToCanvas(WebCore::ImageBuffer&, uint32_t) final { }
-    void updateContentsHeadroom(float) final { }
-
-private:
-    MonelWebGPUCompositorIntegration() = default;
-};
-
-class MonelWebGPUPresentationContext final : public WebCore::WebGPU::PresentationContext {
-public:
-    static Ref<MonelWebGPUPresentationContext> create()
-    {
-        return adoptRef(*new MonelWebGPUPresentationContext());
-    }
-
-    bool configure(const WebCore::WebGPU::CanvasConfiguration& config) final
-    {
-        const auto& deviceImpl = static_cast<const MonelWebGPUDevice&>(config.device.get());
-        m_state = deviceImpl.contextState();
-        bool premultiplied = config.compositingAlphaMode == WebCore::WebGPU::CanvasAlphaMode::Premultiplied;
-        return m_state->ensureCreated(1u, 1u, translateColorFormat(config.format), premultiplied, "webgpu-canvas");
-    }
-
-    void unconfigure() final
-    {
-        m_state.reset();
-    }
-
-    void present(uint32_t frameIndex, bool) final
-    {
-        if (m_state)
-            (void)m_state->present(frameIndex);
-    }
-
-    RefPtr<WebCore::WebGPU::Texture> getCurrentTexture(uint32_t) final
-    {
-        return MonelWebGPUTexture::create();
-    }
-
-    RefPtr<WebCore::NativeImage> getMetalTextureAsNativeImage(uint32_t, bool& isIOSurfaceSupportedFormat) final
-    {
-        isIOSurfaceSupportedFormat = false;
-        return nullptr;
+        auto contextId = m_nextContextId->fetch_add(1, std::memory_order_relaxed);
+        auto state = std::make_shared<MonelWebGPUContextState>(m_pageId, contextId, m_sink);
+        auto device = makeObject<MonelWebGPUDevice>(adapter, std::move(state), descriptor);
+        m_devices.removeAllMatching([](auto& entry) { return !entry.get(); });
+        m_devices.append(ThreadSafeWeakPtr<GPU::Device> { device.get() });
+        return device;
     }
 
 private:
-    MonelWebGPUPresentationContext() = default;
-
-    std::shared_ptr<MonelWebGPUContextState> m_state;
+    uint64_t m_pageId;
+    std::shared_ptr<CommandSink> m_sink;
+    std::shared_ptr<std::atomic<uint64_t>> m_nextContextId;
+    Vector<ThreadSafeWeakPtr<GPU::Device>> m_devices;
 };
 
-class MonelWebGPU final : public RefCounted<MonelWebGPU>, public WebCore::WebGPU::GPU {
+class MonelWebGPUAdapter final : public GPUObject<GPU::Adapter> {
 public:
-    static Ref<MonelWebGPU> create(uint64_t pageId, std::shared_ptr<CommandSink> sink)
+    explicit MonelWebGPUAdapter(MonelWebGPUInstance& instance)
+        : m_instance(instance)
     {
-        return adoptRef(*new MonelWebGPU(pageId, std::move(sink)));
+    }
+
+    RefPtr<GPU::Instance> instance() const final { return m_instance.ptr(); }
+    bool isValid() const final { return m_instance->isValid() && GPUObject::isValid(); }
+    Vector<GPU::FeatureName> features() const final { return { GPU::FeatureName::CoreFeaturesAndLimits }; }
+    const GPU::Limits& limits() const final { return m_limits; }
+    GPU::AdapterInfo info() final { return { "Monel wgpu SharedDevice"_s }; }
+    bool isXRCompatible() const final { return false; }
+
+    void requestDevice(const GPU::DeviceDescriptor& descriptor, CompletionHandler<void(std::expected<Ref<GPU::Device>, RefPtr<StringImpl>>&&)>&& callback) final
+    {
+        if (!isValid() || m_requested) {
+            callback(std::unexpected(RefPtr<StringImpl> { "WebGPU adapter is no longer available"_s }));
+            return;
+        }
+        if (std::ranges::any_of(descriptor.requiredFeatures, [](auto feature) { return feature != GPU::FeatureName::CoreFeaturesAndLimits; })) {
+            callback(std::unexpected(RefPtr<StringImpl> { "Unsupported WebGPU device feature"_s }));
+            return;
+        }
+        m_requested = true;
+        callback(m_instance->createDevice(*this, descriptor));
+    }
+
+private:
+    Ref<MonelWebGPUInstance> m_instance;
+    GPU::Limits m_limits { makeBoundedSupportedLimits() };
+    bool m_requested { false };
+};
+
+void MonelWebGPUInstance::requestAdapter(const GPU::RequestAdapterOptions& options, CompletionHandler<void(RefPtr<GPU::Adapter>&&)>&& callback)
+{
+    if (!isValid() || !m_sink || options.forceFallbackAdapter || options.xrCompatible)
+        return callback(nullptr);
+    callback(makeObject<MonelWebGPUAdapter>(*this));
+}
+
+class MonelWebGPU final : public RefCounted<MonelWebGPU>, public WebCore::WebGPUIntegration {
+public:
+    MonelWebGPU(uint64_t pageId, std::shared_ptr<CommandSink> sink, std::shared_ptr<std::atomic<uint64_t>> nextContextId)
+        : m_instance(makeObject<MonelWebGPUInstance>(pageId, std::move(sink), std::move(nextContextId)))
+    {
     }
 
     void ref() const final { RefCounted<MonelWebGPU>::ref(); }
     void deref() const final { RefCounted<MonelWebGPU>::deref(); }
+    void destroy() final { m_instance->destroy(); }
+    bool isLost() const final { return !m_instance->isValid(); }
 
-    void requestAdapter(const WebCore::WebGPU::RequestAdapterOptions&, CompletionHandler<void(RefPtr<WebCore::WebGPU::Adapter>&&)>&& callback) final
+    void requestAdapter(const GPU::RequestAdapterOptions& options, CompletionHandler<void(RefPtr<GPU::Adapter>&&)>&& callback) final
     {
-        if (!m_sink) {
-            callback(nullptr);
-            return;
-        }
-        callback(MonelWebGPUAdapter::create(m_pageId, m_sink, m_nextContextId));
+        m_instance->requestAdapter(options, WTF::move(callback));
     }
 
-    RefPtr<WebCore::WebGPU::PresentationContext> createPresentationContext(const WebCore::WebGPU::PresentationContextDescriptor&) final
+    RefPtr<GPU::PresentationContext> createPresentationContext(const WebCore::WebGPUPresentationContextDescriptor&) final
     {
-        return MonelWebGPUPresentationContext::create();
+        if (isLost())
+            return nullptr;
+        return makeObject<MonelWebGPUPresentationContext>();
     }
 
-    RefPtr<WebCore::WebGPU::CompositorIntegration> createCompositorIntegration() final
+    RefPtr<WebCore::WebGPUCompositorIntegration> createCompositorIntegration() final
     {
-        return MonelWebGPUCompositorIntegration::create();
+        if (isLost())
+            return nullptr;
+        return makeObject<MonelWebGPUCompositorIntegration>();
     }
 
-    void paintToCanvas(WebCore::NativeImage&, const WebCore::IntSize&, WebCore::GraphicsContext&) final { }
+    void copyExternalImageToTexture(GPU::Queue& queue, const WebCore::WebGPUExternalImageSource&, const WebCore::WebGPUImageCopyTextureTagged&, const GPU::Extent3D&) final
+    {
+        if (auto device = queue.device())
+            device->generateAValidationError("WebGPU external images cannot cross the command channel"_s);
+    }
 
-    bool isValid(const WebCore::WebGPU::CompositorIntegration&) const final { return true; }
-    bool isValid(const WebCore::WebGPU::Buffer&) const final { return true; }
-    bool isValid(const WebCore::WebGPU::Adapter&) const final { return true; }
-    bool isValid(const WebCore::WebGPU::BindGroup&) const final { return true; }
-    bool isValid(const WebCore::WebGPU::BindGroupLayout&) const final { return true; }
-    bool isValid(const WebCore::WebGPU::CommandBuffer&) const final { return true; }
-    bool isValid(const WebCore::WebGPU::CommandEncoder&) const final { return true; }
-    bool isValid(const WebCore::WebGPU::ComputePassEncoder&) const final { return true; }
-    bool isValid(const WebCore::WebGPU::ComputePipeline&) const final { return true; }
-    bool isValid(const WebCore::WebGPU::Device&) const final { return true; }
-    bool isValid(const WebCore::WebGPU::ExternalTexture&) const final { return true; }
-    bool isValid(const WebCore::WebGPU::PipelineLayout&) const final { return true; }
-    bool isValid(const WebCore::WebGPU::PresentationContext&) const final { return true; }
-    bool isValid(const WebCore::WebGPU::QuerySet&) const final { return true; }
-    bool isValid(const WebCore::WebGPU::Queue&) const final { return true; }
-    bool isValid(const WebCore::WebGPU::RenderBundleEncoder&) const final { return true; }
-    bool isValid(const WebCore::WebGPU::RenderBundle&) const final { return true; }
-    bool isValid(const WebCore::WebGPU::RenderPassEncoder&) const final { return true; }
-    bool isValid(const WebCore::WebGPU::RenderPipeline&) const final { return true; }
-    bool isValid(const WebCore::WebGPU::Sampler&) const final { return true; }
-    bool isValid(const WebCore::WebGPU::ShaderModule&) const final { return true; }
-    bool isValid(const WebCore::WebGPU::Texture&) const final { return true; }
-    bool isValid(const WebCore::WebGPU::TextureView&) const final { return true; }
-    bool isValid(const WebCore::WebGPU::XRBinding&) const final { return false; }
-    bool isValid(const WebCore::WebGPU::XRSubImage&) const final { return false; }
-    bool isValid(const WebCore::WebGPU::XRProjectionLayer&) const final { return false; }
-    bool isValid(const WebCore::WebGPU::XRView&) const final { return false; }
+    RefPtr<WebCore::NativeImage> nativeImage(GPU::Queue& queue, WebCore::VideoFrame&) final
+    {
+        if (auto device = queue.device())
+            device->generateAValidationError("WebGPU native video images cannot cross the command channel"_s);
+        return nullptr;
+    }
+
+    RefPtr<GPU::ExternalTexture> importExternalTexture(GPU::Device& device, const WebCore::WebGPUExternalTextureDescriptor&) final
+    {
+        device.generateAValidationError("WebGPU external textures cannot cross the command channel"_s);
+        return nullptr;
+    }
+
+#if PLATFORM(COCOA) && ENABLE(VIDEO)
+    void updateExternalTexture(GPU::Device& device, const GPU::ExternalTexture&, const WebCore::MediaPlayerIdentifier&) final
+    {
+        device.generateAValidationError("WebGPU external textures cannot cross the command channel"_s);
+    }
+#endif
 
 private:
-    MonelWebGPU(uint64_t pageId, std::shared_ptr<CommandSink> sink)
-        : m_pageId(pageId)
-        , m_sink(std::move(sink))
-        , m_nextContextId(std::make_shared<std::atomic<uint64_t>>(1u))
-    {
-    }
-
-    uint64_t m_pageId { 0 };
-    std::shared_ptr<CommandSink> m_sink;
-    std::shared_ptr<std::atomic<uint64_t>> m_nextContextId;
+    Ref<MonelWebGPUInstance> m_instance;
 };
 
 } // namespace
@@ -1702,9 +1838,9 @@ MonelGpu3dBridge::MonelGpu3dBridge(uint64_t pageId, std::shared_ptr<CommandSink>
 {
 }
 
-Ref<WebCore::WebGPU::GPU> MonelGpu3dBridge::createGPUForWebGPU() const
+Ref<WebCore::WebGPUIntegration> MonelGpu3dBridge::createGPUForWebGPU() const
 {
-    return MonelWebGPU::create(m_pageId, m_sink);
+    return makeObject<MonelWebGPU>(m_pageId, m_sink, m_nextContextId);
 }
 
 std::unique_ptr<MonelWebGL2Session> MonelGpu3dBridge::createWebGL2Session(
@@ -1712,7 +1848,7 @@ std::unique_ptr<MonelWebGL2Session> MonelGpu3dBridge::createWebGL2Session(
     uint32_t height,
     bool premultipliedAlpha) const
 {
-    uint64_t contextId = m_nextContextId.fetch_add(1, std::memory_order_relaxed);
+    uint64_t contextId = m_nextContextId->fetch_add(1, std::memory_order_relaxed);
     return std::make_unique<MonelWebGL2Session>(
         m_pageId,
         contextId,
@@ -1732,9 +1868,9 @@ RefPtr<WebCore::GraphicsContextGL> MonelGpu3dBridge::createGraphicsContextGL(
 }
 #endif
 
-Ref<WebCore::WebGPU::GPU> createMonelWebGPU(uint64_t pageId, std::shared_ptr<CommandSink> sink)
+Ref<WebCore::WebGPUIntegration> createMonelWebGPU(uint64_t pageId, std::shared_ptr<CommandSink> sink)
 {
-    return MonelWebGPU::create(pageId, std::move(sink));
+    return makeObject<MonelWebGPU>(pageId, std::move(sink), std::make_shared<std::atomic<uint64_t>>(1));
 }
 
 } // namespace Monel::Gpu3d

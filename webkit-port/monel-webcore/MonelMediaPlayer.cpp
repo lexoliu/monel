@@ -29,9 +29,9 @@
 #endif
 #include <WebCore/AudioTrackPrivate.h>
 #include <WebCore/Color.h>
-#include <WebCore/ContentType.h>
+#include <WebCore/MIMEType.h>
 #include <WebCore/DeprecatedGlobalSettings.h>
-#include <WebCore/DestinationColorSpace.h>
+#include <WebCore/ColorSpace.h>
 #include <WebCore/GraphicsContext.h>
 #include <WebCore/Logging.h>
 #include <WebCore/MediaDescription.h>
@@ -53,7 +53,7 @@
 #include <WebCore/VideoTrackPrivate.h>
 #if ENABLE(MEDIA_SOURCE)
 #include <WebCore/MediaSourcePrivate.h>
-#include <WebCore/MediaSourcePrivateClient.h>
+#include "MediaSourcePrivateClient.h"
 #include <WebCore/SourceBufferPrivate.h>
 #endif
 #include <algorithm>
@@ -258,42 +258,25 @@ bool isValidAacCodec(const String& token)
     return true;
 }
 
-bool hasExplicitCodecsParameter(const String& rawMime)
-{
-    bool first = true;
-    for (auto part : rawMime.split(';')) {
-        if (first) {
-            first = false;
-            continue;
-        }
-        String trimmed = part.trim(isASCIIWhitespace);
-        size_t eq = trimmed.find('=');
-        String key = (eq == notFound ? trimmed : trimmed.left(eq)).trim(isASCIIWhitespace);
-        if (equalLettersIgnoringASCIICase(key, "codecs"_s))
-            return true;
-    }
-    return false;
-}
-
 WebCore::MediaPlayer::SupportsType evaluateTypeSupport(const WebCore::MediaEngineSupportParameters& parameters)
 {
-    const auto& contentType = parameters.type;
-    String container = contentType.containerType().convertToASCIILowercase();
-    if (container.isEmpty()) {
+    if (!parameters.type) {
         if (parameters.platformType == WebCore::PlatformMediaDecodingType::MediaSource)
             return WebCore::MediaPlayer::SupportsType::MayBeSupported;
         return WebCore::MediaPlayer::SupportsType::IsNotSupported;
     }
 
+    const auto& contentType = *parameters.type;
+    const auto& container = contentType.essence();
     bool isVideoMp4 = (container == "video/mp4"_s || container == "video/quicktime"_s || container == "application/mp4"_s);
     bool isAudioMp4 = (container == "audio/mp4"_s);
     if (!isVideoMp4 && !isAudioMp4)
         return WebCore::MediaPlayer::SupportsType::IsNotSupported;
 
     const auto& caps = registryState().caps;
-    String codecsParam = contentType.parameter(WebCore::ContentType::codecsParameter());
+    String codecsParam = contentType.parameter("codecs"_s);
     if (codecsParam.isEmpty()) {
-        if (hasExplicitCodecsParameter(contentType.raw()))
+        if (!codecsParam.isNull())
             return WebCore::MediaPlayer::SupportsType::IsNotSupported;
         bool any = isVideoMp4 ? (caps.av1 || caps.h264Hw || caps.h265Hw) : caps.aac;
         return any ? WebCore::MediaPlayer::SupportsType::MayBeSupported : WebCore::MediaPlayer::SupportsType::IsNotSupported;
@@ -1022,11 +1005,11 @@ private:
         return m_videoImageId != 0 && m_videoWidth > 0 && m_videoHeight > 0;
     }
 
-    PlatformLayer* platformLayer() const final
+    PlatformLayer* platformLayer() final
     {
         if (!supportsAcceleratedRendering())
             return nullptr;
-        return reinterpret_cast<PlatformLayer*>(const_cast<uint8_t*>(&m_platformLayerToken));
+        return reinterpret_cast<PlatformLayer*>(&m_platformLayerToken);
     }
 
     std::optional<WebCore::VideoPlaybackQualityMetrics> videoPlaybackQualityMetrics() final
@@ -1051,7 +1034,7 @@ private:
             slots.erase(&m_platformLayerToken);
     }
 
-    WebCore::DestinationColorSpace colorSpace() final { return WebCore::DestinationColorSpace::SRGB(); }
+    WebCore::ColorSpace colorSpace() final { return WebCore::ColorSpace::SRGB(); }
     Ref<HostingContextPromise> requestHostingContext() final { return HostingContextPromise::createAndReject(); }
     RefPtr<WebCore::VideoFrame> videoFrameForCurrentTime() final { return nullptr; }
 #if ENABLE(WIRELESS_PLAYBACK_TARGET)
@@ -1147,7 +1130,7 @@ private:
 
 class MonelIpcSourceBufferPrivate final : public WebCore::SourceBufferPrivate {
 public:
-    static Ref<MonelIpcSourceBufferPrivate> create(MonelIpcMediaSourcePrivate& parent, MonelIpcMediaPlayerPrivate& player, uint32_t trackId, const WebCore::ContentType& contentType);
+    static Ref<MonelIpcSourceBufferPrivate> create(MonelIpcMediaSourcePrivate& parent, MonelIpcMediaPlayerPrivate& player, uint32_t trackId, const WebCore::MIMEType& contentType);
     ~MonelIpcSourceBufferPrivate() final;
 
     constexpr WebCore::MediaPlatformType platformType() const final { return WebCore::MediaPlatformType::Monel; }
@@ -1180,12 +1163,12 @@ public:
             m_videoSize = WebCore::FloatSize(static_cast<float>(ack.width), static_cast<float>(ack.height));
 
         if (ack.initialized && !m_emittedInitSegment) {
-            const bool isAudioContainer = m_contentType.containerType().startsWithIgnoringASCIICase("audio/"_s);
-            const bool isVideoContainer = m_contentType.containerType().startsWithIgnoringASCIICase("video/"_s);
+            const bool isAudioContainer = m_contentType.essence().startsWithIgnoringASCIICase("audio/"_s);
+            const bool isVideoContainer = m_contentType.essence().startsWithIgnoringASCIICase("video/"_s);
 
             bool codecDeclaresVideo = false;
             bool codecDeclaresAudio = false;
-            String codecsParam = m_contentType.parameter(WebCore::ContentType::codecsParameter());
+            String codecsParam = m_contentType.parameter("codecs"_s);
             if (!codecsParam.isEmpty()) {
                 for (auto rawCodec : codecsParam.split(',')) {
                     String token = rawCodec.trim(isASCIIWhitespace).convertToASCIILowercase();
@@ -1216,7 +1199,7 @@ public:
                     std::fprintf(stderr, "[MonelMedia] deferring init segment pid=%llu tid=%u mime=%s ack(v=%d,a=%d)\n",
                         static_cast<unsigned long long>(ack.playerId),
                         ack.trackId,
-                        m_contentType.raw().utf8().data(),
+                        safePrintfType(makeUTF8CString(m_contentType.serialize())),
                         ack.hasVideo ? 1 : 0,
                         ack.hasAudio ? 1 : 0);
                 }
@@ -1238,7 +1221,7 @@ public:
 
                 String codec = codecsParam;
                 if (codec.isEmpty())
-                    codec = m_contentType.containerType();
+                    codec = m_contentType.essence();
 
                 WebCore::TrackID baseTrackId = static_cast<WebCore::TrackID>(m_trackId) * 2;
                 if (m_hasVideoTrack) {
@@ -1310,7 +1293,7 @@ private:
         size_t byteCount { 0 };
     };
 
-    MonelIpcSourceBufferPrivate(MonelIpcMediaSourcePrivate& parent, MonelIpcMediaPlayerPrivate& player, uint32_t trackId, const WebCore::ContentType& contentType);
+    MonelIpcSourceBufferPrivate(MonelIpcMediaSourcePrivate& parent, MonelIpcMediaPlayerPrivate& player, uint32_t trackId, const WebCore::MIMEType& contentType);
 
     Ref<WebCore::MediaPromise> appendInternal(Ref<WebCore::SharedBuffer>&& data) final
     {
@@ -1336,7 +1319,7 @@ private:
             player->abortBufferForTrack(m_trackId);
     }
 
-    bool canSwitchToType(const WebCore::ContentType& contentType) final
+    bool canSwitchToType(const WebCore::MIMEType& contentType) final
     {
         WebCore::MediaEngineSupportParameters params {
             .platformType = WebCore::PlatformMediaDecodingType::MediaSource,
@@ -1360,7 +1343,7 @@ private:
 
     ThreadSafeWeakPtr<MonelIpcMediaPlayerPrivate> m_player;
     uint32_t m_trackId { 0 };
-    WebCore::ContentType m_contentType;
+    WebCore::MIMEType m_contentType;
     bool m_emittedInitSegment { false };
     bool m_hasVideoTrack { false };
     bool m_hasAudioTrack { false };
@@ -1403,7 +1386,7 @@ public:
         }
     }
 
-    AddStatus addSourceBuffer(const WebCore::ContentType& contentType, const WebCore::MediaSourceConfiguration&, RefPtr<WebCore::SourceBufferPrivate>& outPrivate) final
+    AddStatus addSourceBuffer(const WebCore::MIMEType& contentType, const WebCore::MediaSourceConfiguration&, RefPtr<WebCore::SourceBufferPrivate>& outPrivate) final
     {
         WebCore::MediaEngineSupportParameters params {
             .platformType = WebCore::PlatformMediaDecodingType::MediaSource,
@@ -1411,8 +1394,8 @@ public:
         };
         auto support = evaluateTypeSupport(params);
         if (mediaDebugEnabled()) {
-            auto raw = contentType.raw().utf8();
-            std::fprintf(stderr, "[MonelMedia] addSourceBuffer type=%s support=%d\n", raw.data(), static_cast<int>(support));
+            auto raw = makeUTF8CString(contentType.serialize());
+            std::fprintf(stderr, "[MonelMedia] addSourceBuffer type=%s support=%d\n", safePrintfType(raw), static_cast<int>(support));
         }
         if (support == WebCore::MediaPlayer::SupportsType::IsNotSupported)
             return AddStatus::NotSupported;
@@ -1498,7 +1481,7 @@ Ref<MonelIpcSourceBufferPrivate> MonelIpcSourceBufferPrivate::create(
     MonelIpcMediaSourcePrivate& parent,
     MonelIpcMediaPlayerPrivate& player,
     uint32_t trackId,
-    const WebCore::ContentType& contentType)
+    const WebCore::MIMEType& contentType)
 {
     return adoptRef(*new MonelIpcSourceBufferPrivate(parent, player, trackId, contentType));
 }
@@ -1507,7 +1490,7 @@ MonelIpcSourceBufferPrivate::MonelIpcSourceBufferPrivate(
     MonelIpcMediaSourcePrivate& parent,
     MonelIpcMediaPlayerPrivate& player,
     uint32_t trackId,
-    const WebCore::ContentType& contentType)
+    const WebCore::MIMEType& contentType)
     : WebCore::SourceBufferPrivate(parent)
     , m_player(player)
     , m_trackId(trackId)
@@ -1721,7 +1704,7 @@ void MonelMediaRegistry::install(Ipc::IpcWriter& writer, std::function<uint64_t(
                 if (configuration.video) {
                     WebCore::MediaEngineSupportParameters params;
                     params.platformType = configuration.type;
-                    params.type = WebCore::ContentType { configuration.video->contentType };
+                    params.type = WebCore::MIMEType::parse(configuration.video->contentType);
                     auto s = evaluateTypeSupport(params);
                     if (s == WebCore::MediaPlayer::SupportsType::IsNotSupported)
                         supported = false;
@@ -1738,8 +1721,8 @@ void MonelMediaRegistry::install(Ipc::IpcWriter& writer, std::function<uint64_t(
                 if (supported && configuration.audio) {
                     WebCore::MediaEngineSupportParameters params;
                     params.platformType = configuration.type;
-                    params.type = WebCore::ContentType { configuration.audio->contentType };
-                    if (evaluateTypeSupport(params) == WebCore::MediaPlayer::SupportsType::IsNotSupported)
+                    params.type = WebCore::MIMEType::parse(configuration.audio->contentType);
+                    if (!params.type || evaluateTypeSupport(params) == WebCore::MediaPlayer::SupportsType::IsNotSupported)
                         supported = false;
                 }
                 WebCore::PlatformMediaCapabilitiesDecodingInfo info;

@@ -27,7 +27,7 @@
 
 #if ENABLE(MEDIA_SOURCE) && PLATFORM(MONEL) && OS(LINUX)
 
-#include "ContentType.h"
+#include "MIMEType.h"
 #include "SourceBufferPrivate.h"
 
 namespace WebCore {
@@ -36,7 +36,7 @@ class MediaSourcePrivateMonel;
 
 class SourceBufferPrivateMonel final : public SourceBufferPrivate {
 public:
-    static Ref<SourceBufferPrivateMonel> create(MediaSourcePrivateMonel&, uint32_t trackId, const ContentType&);
+    static Ref<SourceBufferPrivateMonel> create(MediaSourcePrivateMonel&, uint32_t trackId, const MIMEType&);
     ~SourceBufferPrivateMonel() final;
 
     constexpr MediaPlatformType platformType() const final { return MediaPlatformType::Monel; }
@@ -52,17 +52,17 @@ public:
 #endif
 
 private:
-    SourceBufferPrivateMonel(MediaSourcePrivateMonel&, uint32_t trackId, const ContentType&);
+    SourceBufferPrivateMonel(MediaSourcePrivateMonel&, uint32_t trackId, const MIMEType&);
 
     Ref<MediaPromise> appendInternal(Ref<SharedBuffer>&&) final;
     void resetParserStateInternal() final;
-    bool canSwitchToType(const ContentType&) final;
+    bool canSwitchToType(const MIMEType&) final;
     void platformDidRemoveCodedFrames(const MediaTime& start, const MediaTime& end) final;
 
     RefPtr<MediaSourcePrivateMonel> monelMediaSource() const;
 
     uint32_t m_trackId { 0 };
-    ContentType m_contentType;
+    MIMEType m_contentType;
     bool m_emittedInitSegment { false };
     bool m_hasVideoTrack { false };
     bool m_hasAudioTrack { false };

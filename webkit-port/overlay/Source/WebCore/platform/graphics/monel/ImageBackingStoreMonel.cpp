@@ -19,7 +19,7 @@
 
 #if USE(CHERENKOV) && !USE(CG)
 
-#include "DestinationColorSpace.h"
+#include "ColorSpace.h"
 #include "PixelFormat.h"
 #include "PlatformImageMonel.h"
 
@@ -38,7 +38,7 @@ PlatformImagePtr ImageBackingStore::image() const
         m_size,
         bytesPerRow,
         PixelFormat::BGRA8,
-        DestinationColorSpace::SRGB(),
+        ColorSpace::SRGB(),
         true,
         m_premultiplyAlpha);
 }

@@ -124,7 +124,7 @@ private:
 
     void paint(GraphicsContext&, const FloatRect&) final;
     RefPtr<NativeImage> nativeImageForCurrentTime() final;
-    DestinationColorSpace colorSpace() final;
+    ColorSpace colorSpace() final;
     String engineDescription() const final;
     String errorMessage() const final { return m_errorMessage; }
 

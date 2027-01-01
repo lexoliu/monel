@@ -17,7 +17,7 @@
  */
 
 #include "config.h"
-#include "MonelSoftwareImageBufferBackend.h"
+#include "ImageBufferMonelBackend.h"
 
 #if USE(CHERENKOV) && !USE(CG) && !USE(SKIA)
 
@@ -31,7 +31,7 @@
 #include <WebCore/GlyphBuffer.h>
 #include <WebCore/Gradient.h>
 #include <WebCore/GraphicsContext.h>
-#include <WebCore/ImageBufferBackend.h>
+#include <WebCore/ImageBuffer.h>
 #include <WebCore/IntPoint.h>
 #include <WebCore/IntRect.h>
 #include <WebCore/IntSize.h>
@@ -57,7 +57,7 @@
 #include <wtf/Vector.h>
 #include <wtf/text/MakeString.h>
 
-namespace Monel {
+namespace WebCore {
 
 namespace {
 
@@ -389,7 +389,7 @@ public:
         const WebCore::IntSize& backendSize,
         unsigned bytesPerRow,
         WebCore::PixelFormat pixelFormat,
-        const WebCore::DestinationColorSpace& colorSpace,
+        const WebCore::ColorSpace& colorSpace,
         const WebCore::AffineTransform& baseTransform)
         : m_pixels(pixels)
         , m_size(backendSize)
@@ -404,18 +404,18 @@ public:
     ~MonelSoftwareGraphicsContext() final = default;
 
     bool hasPlatformContext() const final { return false; }
-    const WebCore::DestinationColorSpace& colorSpace() const final { return m_colorSpace; }
+    const WebCore::ColorSpace& colorSpace() const final { return m_colorSpace; }
     WebCore::RenderingMode renderingMode() const final { return WebCore::RenderingMode::Unaccelerated; }
 
     RefPtr<WebCore::ImageBuffer> createImageBuffer(
         const WebCore::FloatSize& size,
         float resolutionScale = 1,
-        const WebCore::DestinationColorSpace& colorSpace = WebCore::DestinationColorSpace::SRGB(),
+        const WebCore::ColorSpace& colorSpace = WebCore::ColorSpace::SRGB(),
         std::optional<WebCore::RenderingMode> renderingMode = std::nullopt,
         std::optional<WebCore::RenderingMethod> = std::nullopt,
         WebCore::ImageBufferFormat pixelFormat = { WebCore::PixelFormat::BGRA8 }) const final
     {
-        return createSoftwareImageBuffer(
+        return WebCore::ImageBuffer::create(
             size,
             renderingMode.value_or(WebCore::RenderingMode::Unaccelerated),
             WebCore::RenderingPurpose::Unspecified,
@@ -426,7 +426,7 @@ public:
 
     RefPtr<WebCore::ImageBuffer> createAlignedImageBuffer(
         const WebCore::FloatSize& size,
-        const WebCore::DestinationColorSpace& colorSpace = WebCore::DestinationColorSpace::SRGB(),
+        const WebCore::ColorSpace& colorSpace = WebCore::ColorSpace::SRGB(),
         std::optional<WebCore::RenderingMethod> renderingMethod = std::nullopt) const final
     {
         return createScaledImageBuffer(size, scaleFactor(), colorSpace, WebCore::RenderingMode::Unaccelerated, renderingMethod);
@@ -434,7 +434,7 @@ public:
 
     RefPtr<WebCore::ImageBuffer> createAlignedImageBuffer(
         const WebCore::FloatRect& rect,
-        const WebCore::DestinationColorSpace& colorSpace = WebCore::DestinationColorSpace::SRGB(),
+        const WebCore::ColorSpace& colorSpace = WebCore::ColorSpace::SRGB(),
         std::optional<WebCore::RenderingMethod> renderingMethod = std::nullopt) const final
     {
         return createScaledImageBuffer(rect, scaleFactor(), colorSpace, WebCore::RenderingMode::Unaccelerated, renderingMethod);
@@ -490,7 +490,7 @@ public:
 
     WebCore::IntRect clipBounds() const final { return m_clipBounds; }
 
-    void clipToImageBuffer(WebCore::ImageBuffer&, const WebCore::FloatRect& rect) final
+    void clipToNativeImage(const WebCore::NativeImage&, const WebCore::FloatRect& rect) final
     {
         m_clipBounds.intersect(WebCore::enclosingIntRect(m_ctm.mapRect(rect)));
     }
@@ -536,12 +536,12 @@ public:
         fillRectWithColor(rect, color, compositeOperation(), effectiveAlpha());
     }
 
-    void fillRect(const WebCore::FloatRect& rect, WebCore::Gradient& gradient) final
+    void fillRect(const WebCore::FloatRect& rect, const WebCore::Gradient& gradient) final
     {
         fillRect(rect, gradient, WebCore::AffineTransform(), RequiresClipToRect::Yes);
     }
 
-    void fillRect(const WebCore::FloatRect& rect, WebCore::Gradient& gradient, const WebCore::AffineTransform& gradientSpaceTransform, RequiresClipToRect = RequiresClipToRect::Yes) final
+    void fillRect(const WebCore::FloatRect& rect, const WebCore::Gradient& gradient, const WebCore::AffineTransform& gradientSpaceTransform, RequiresClipToRect = RequiresClipToRect::Yes) final
     {
         rasterizeGradientRect(rect, gradient, gradientSpaceTransform, compositeOperation(), effectiveAlpha());
     }
@@ -604,10 +604,10 @@ public:
     {
         if (!sourceImage || sourceImageRect.isEmpty())
             return;
-        drawImageBuffer(*sourceImage, sourceImageRect, WebCore::FloatRect(WebCore::FloatPoint(), sourceImage->logicalSize()), WebCore::ImagePaintingOptions {});
+        drawImageBuffer(*sourceImage, sourceImageRect, WebCore::FloatRect(WebCore::FloatPoint(), sourceImage->logicalSize()), WebCore::RasterDrawingOptions {});
     }
 
-    void drawImageBuffer(WebCore::ImageBuffer& imageBuffer, const WebCore::FloatRect& destRect, const WebCore::FloatRect& srcRect, WebCore::ImagePaintingOptions options = { }) final
+    void drawImageBuffer(WebCore::ImageBuffer& imageBuffer, const WebCore::FloatRect& destRect, const WebCore::FloatRect& srcRect, WebCore::RasterDrawingOptions options = { }) final
     {
         if (destRect.isEmpty() || srcRect.isEmpty())
             return;
@@ -619,7 +619,7 @@ public:
         drawNativeImage(*nativeImage, destRect, scaledSrc, options);
     }
 
-    void drawNativeImage(const WebCore::NativeImage& image, const WebCore::FloatRect& destRect, const WebCore::FloatRect& srcRect, WebCore::ImagePaintingOptions options = { }) final
+    void drawNativeImage(const WebCore::NativeImage& image, const WebCore::FloatRect& destRect, const WebCore::FloatRect& srcRect, WebCore::RasterDrawingOptions options = { }) final
     {
         if (destRect.isEmpty() || srcRect.isEmpty() || m_clipBounds.isEmpty())
             return;
@@ -689,7 +689,7 @@ public:
         }
     }
 
-    void drawPattern(const WebCore::NativeImage& image, const WebCore::FloatRect& destRect, const WebCore::FloatRect& tileRect, const WebCore::AffineTransform& patternTransform, const WebCore::FloatPoint& phase, const WebCore::FloatSize& spacing, WebCore::ImagePaintingOptions options = { }) final
+    void drawPattern(const WebCore::NativeImage& image, const WebCore::FloatRect& destRect, const WebCore::FloatRect& tileRect, const WebCore::AffineTransform& patternTransform, const WebCore::FloatPoint& phase, const WebCore::FloatSize& spacing, WebCore::RasterDrawingOptions options = { }) final
     {
         if (destRect.isEmpty() || tileRect.isEmpty() || m_clipBounds.isEmpty())
             return;
@@ -823,7 +823,7 @@ public:
     }
 
     void drawGlyphsImmediate(
-        const WebCore::Font& font,
+        const WebCore::FontBase& font,
         std::span<const WebCore::GlyphBufferGlyph> glyphs,
         std::span<const WebCore::GlyphBufferAdvance> advances,
         const WebCore::FloatPoint& localAnchor,
@@ -1274,298 +1274,248 @@ private:
     WebCore::IntSize m_size;
     unsigned m_bytesPerRow;
     bool m_isBgra;
-    WebCore::DestinationColorSpace m_colorSpace;
+    WebCore::ColorSpace m_colorSpace;
     WebCore::AffineTransform m_ctm;
     WebCore::IntRect m_clipBounds;
     float m_layerAlpha { 1.0f };
     std::vector<SavedState> m_savedStates;
 };
 
-class MonelSoftwareImageBufferBackend final : public WebCore::ImageBufferBackend {
-public:
-    static constexpr WebCore::RenderingMode renderingMode = WebCore::RenderingMode::Unaccelerated;
-
-    static size_t calculateMemoryCost(const Parameters& parameters)
-    {
-        auto backendSize = WebCore::ImageBufferBackend::calculateSafeBackendSize(parameters);
-        if (backendSize.isEmpty())
-            return 0;
-        unsigned stride = static_cast<unsigned>(backendSize.width()) * 4u;
-        return WebCore::ImageBufferBackend::calculateMemoryCost(backendSize, stride);
-    }
-
-    static std::unique_ptr<MonelSoftwareImageBufferBackend> create(const Parameters& parameters, const WebCore::ImageBufferCreationContext&)
-    {
-        auto backendSize = WebCore::ImageBufferBackend::calculateSafeBackendSize(parameters);
-        if (backendSize.isEmpty())
-            return nullptr;
-
-        uint64_t totalBytes = static_cast<uint64_t>(backendSize.width()) * static_cast<uint64_t>(backendSize.height()) * 4u;
-        if (totalBytes == 0 || totalBytes > (512ull * 1024ull * 1024ull))
-            return nullptr;
-
-        Parameters safeParams = parameters;
-        safeParams.backendSize = backendSize;
-        if (safeParams.bufferFormat.pixelFormat != WebCore::PixelFormat::RGBA8
-            && safeParams.bufferFormat.pixelFormat != WebCore::PixelFormat::BGRA8
-            && safeParams.bufferFormat.pixelFormat != WebCore::PixelFormat::BGRX8) {
-            safeParams.bufferFormat.pixelFormat = WebCore::PixelFormat::BGRA8;
-        }
-        return std::unique_ptr<MonelSoftwareImageBufferBackend>(new MonelSoftwareImageBufferBackend(safeParams));
-    }
-
-    ~MonelSoftwareImageBufferBackend() final = default;
-
-    WebCore::GraphicsContext& context() final
-    {
-        return *m_context;
-    }
-
-    bool canMapBackingStore() const final { return true; }
-
-    RefPtr<WebCore::NativeImage> copyNativeImage() final
-    {
-        Vector<uint8_t> copy;
-        copy.append(std::span<const uint8_t>(m_pixels.data(), m_pixels.size()));
-        auto platformImage = WebCore::MonelPlatformImage::createFromBytes(
-            WTF::move(copy),
-            size(),
-            bytesPerRow(),
-            pixelFormat(),
-            colorSpace(),
-            true,
-            true);
-        return WebCore::NativeImage::create(RefPtr<WebCore::MonelPlatformImage> { WTF::move(platformImage) });
-    }
-
-    RefPtr<WebCore::NativeImage> createNativeImageReference() final
-    {
-        return copyNativeImage();
-    }
-
-    void getPixelBuffer(const WebCore::IntRect& srcRect, WebCore::PixelBuffer& destination) final
-    {
-        destination.zeroFill();
-        if (srcRect.isEmpty() || size().isEmpty())
-            return;
-
-        auto dstSpan = destination.bytes();
-        const auto dstFormat = destination.format();
-        if (dstFormat.pixelFormat != WebCore::PixelFormat::RGBA8 && dstFormat.pixelFormat != WebCore::PixelFormat::BGRA8)
-            return;
-
-        const bool srcBgra = isBgraOrder(pixelFormat());
-        const bool dstBgra = isBgraOrder(dstFormat.pixelFormat);
-        const bool dstUnpremul = dstFormat.alphaFormat == WebCore::AlphaPremultiplication::Unpremultiplied;
-
-        const int dstWidth = srcRect.width();
-        const int dstHeight = srcRect.height();
-        if (dstWidth <= 0 || dstHeight <= 0)
-            return;
-
-        const WebCore::IntRect backendRect(WebCore::IntPoint(), size());
-        const WebCore::IntRect clipped = WebCore::intersection(backendRect, srcRect);
-        if (clipped.isEmpty())
-            return;
-
-        const size_t dstRowBytes = static_cast<size_t>(dstWidth) * 4u;
-        const size_t srcRowBytes = bytesPerRow();
-
-        for (int y = 0; y < clipped.height(); ++y) {
-            int sy = clipped.y() + y;
-            int dy = sy - srcRect.y();
-            if (dy < 0 || dy >= dstHeight)
-                continue;
-            const uint8_t* srcRow = m_pixels.data() + static_cast<size_t>(sy) * srcRowBytes;
-            size_t dstRowOffset = static_cast<size_t>(dy) * dstRowBytes;
-            if (dstRowOffset + dstRowBytes > dstSpan.size())
-                continue;
-            uint8_t* dstRow = dstSpan.data() + dstRowOffset;
-
-            for (int x = 0; x < clipped.width(); ++x) {
-                int sx = clipped.x() + x;
-                int dx = sx - srcRect.x();
-                if (dx < 0 || dx >= dstWidth)
-                    continue;
-                const uint8_t* sp = srcRow + static_cast<size_t>(sx) * 4u;
-                uint8_t r = srcBgra ? sp[2] : sp[0];
-                uint8_t g = sp[1];
-                uint8_t b = srcBgra ? sp[0] : sp[2];
-                uint8_t a = sp[3];
-
-                if (dstUnpremul) {
-                    r = unpremultiplyChannel(r, a);
-                    g = unpremultiplyChannel(g, a);
-                    b = unpremultiplyChannel(b, a);
-                }
-
-                uint8_t* dp = dstRow + static_cast<size_t>(dx) * 4u;
-                if (dstBgra) {
-                    dp[0] = b;
-                    dp[1] = g;
-                    dp[2] = r;
-                    dp[3] = a;
-                } else {
-                    dp[0] = r;
-                    dp[1] = g;
-                    dp[2] = b;
-                    dp[3] = a;
-                }
-            }
-        }
-    }
-
-    void putPixelBuffer(const WebCore::PixelBufferSourceView& source, const WebCore::IntRect& srcRect, const WebCore::IntPoint& destPoint, WebCore::AlphaPremultiplication destFormat) final
-    {
-        if (srcRect.isEmpty() || source.size().isEmpty() || size().isEmpty())
-            return;
-
-        const auto srcFormat = source.format();
-        if (srcFormat.pixelFormat != WebCore::PixelFormat::RGBA8 && srcFormat.pixelFormat != WebCore::PixelFormat::BGRA8)
-            return;
-
-        const auto srcSpan = source.bytes();
-        const int srcBufW = source.size().width();
-        const int srcBufH = source.size().height();
-        const int dstBufW = size().width();
-        const int dstBufH = size().height();
-
-        // Clamp coordinates carefully across source buffer, srcRect, and destination backend.
-        int startX = 0;
-        int startY = 0;
-        int copyW = srcRect.width();
-        int copyH = srcRect.height();
-
-        if (srcRect.x() < 0) {
-            int shift = -srcRect.x();
-            startX += shift;
-            copyW -= shift;
-        }
-        if (srcRect.y() < 0) {
-            int shift = -srcRect.y();
-            startY += shift;
-            copyH -= shift;
-        }
-        if (destPoint.x() + startX < 0) {
-            int shift = -(destPoint.x() + startX);
-            startX += shift;
-            copyW -= shift;
-        }
-        if (destPoint.y() + startY < 0) {
-            int shift = -(destPoint.y() + startY);
-            startY += shift;
-            copyH -= shift;
-        }
-
-        int srcX0 = srcRect.x() + startX;
-        int srcY0 = srcRect.y() + startY;
-        int dstX0 = destPoint.x() + startX;
-        int dstY0 = destPoint.y() + startY;
-
-        copyW = std::min(copyW, std::min(srcBufW - srcX0, dstBufW - dstX0));
-        copyH = std::min(copyH, std::min(srcBufH - srcY0, dstBufH - dstY0));
-        if (copyW <= 0 || copyH <= 0)
-            return;
-
-        const bool srcBgra = isBgraOrder(srcFormat.pixelFormat);
-        const bool dstBgra = isBgraOrder(pixelFormat());
-        const bool srcIsPremul = srcFormat.alphaFormat == WebCore::AlphaPremultiplication::Premultiplied;
-        // Backing store is always premultiplied; honor destFormat if caller explicitly requests Premultiplied/Unpremultiplied conversion.
-        const bool storePremul = (destFormat == WebCore::AlphaPremultiplication::Premultiplied);
-        const size_t srcRowBytes = static_cast<size_t>(srcBufW) * 4u;
-        const size_t dstRowBytes = bytesPerRow();
-
-        for (int y = 0; y < copyH; ++y) {
-            size_t srcRowOffset = static_cast<size_t>(srcY0 + y) * srcRowBytes;
-            if (srcRowOffset + static_cast<size_t>(srcX0 + copyW) * 4u > srcSpan.size())
-                continue;
-            const uint8_t* srcRow = srcSpan.data() + srcRowOffset;
-            uint8_t* dstRow = m_pixels.data() + static_cast<size_t>(dstY0 + y) * dstRowBytes;
-
-            for (int x = 0; x < copyW; ++x) {
-                const uint8_t* sp = srcRow + static_cast<size_t>(srcX0 + x) * 4u;
-                uint8_t r = srcBgra ? sp[2] : sp[0];
-                uint8_t g = sp[1];
-                uint8_t b = srcBgra ? sp[0] : sp[2];
-                uint8_t a = sp[3];
-
-                if (!srcIsPremul && storePremul) {
-                    r = premultiplyChannel(r, a);
-                    g = premultiplyChannel(g, a);
-                    b = premultiplyChannel(b, a);
-                } else if (srcIsPremul && !storePremul) {
-                    r = unpremultiplyChannel(r, a);
-                    g = unpremultiplyChannel(g, a);
-                    b = unpremultiplyChannel(b, a);
-                }
-
-                uint8_t* dp = dstRow + static_cast<size_t>(dstX0 + x) * 4u;
-                if (dstBgra) {
-                    dp[0] = b;
-                    dp[1] = g;
-                    dp[2] = r;
-                    dp[3] = a;
-                } else {
-                    dp[0] = r;
-                    dp[1] = g;
-                    dp[2] = b;
-                    dp[3] = a;
-                }
-            }
-        }
-    }
-
-    String debugDescription() const final
-    {
-        return makeString("MonelSoftwareImageBufferBackend "_s, size().width(), 'x', size().height());
-    }
-
-protected:
-    unsigned bytesPerRow() const final
-    {
-        return static_cast<unsigned>(size().width()) * 4u;
-    }
-
-private:
-    explicit MonelSoftwareImageBufferBackend(const Parameters& parameters)
-        : WebCore::ImageBufferBackend(parameters)
-        , m_pixels(static_cast<size_t>(parameters.backendSize.width()) * static_cast<size_t>(parameters.backendSize.height()) * 4u, 0u)
-        , m_context(std::make_unique<MonelSoftwareGraphicsContext>(
-              m_pixels,
-              parameters.backendSize,
-              static_cast<unsigned>(parameters.backendSize.width()) * 4u,
-              parameters.bufferFormat.pixelFormat,
-              parameters.colorSpace,
-              WebCore::ImageBufferBackend::calculateBaseTransform(parameters)))
-    {
-    }
-
-    std::vector<uint8_t> m_pixels;
-    std::unique_ptr<MonelSoftwareGraphicsContext> m_context;
-};
-
 } // namespace
 
-RefPtr<WebCore::ImageBuffer> createSoftwareImageBuffer(
-    const WebCore::FloatSize& size,
-    WebCore::RenderingMode,
-    WebCore::RenderingPurpose purpose,
-    float resolutionScale,
-    const WebCore::DestinationColorSpace& colorSpace,
-    WebCore::ImageBufferFormat bufferFormat)
+ImageBufferMonelBackend::~ImageBufferMonelBackend() = default;
+
+std::unique_ptr<ImageBufferMonelBackend> ImageBufferMonelBackend::create(const ImageBufferParameters& parameters, const ImageBufferCreationContext&)
 {
-    if (size.isEmpty() || !std::isfinite(size.width()) || !std::isfinite(size.height()) || !(resolutionScale > 0.0f))
+    auto backendSize = ImageBufferBackend::calculateSafeBackendSize(parameters);
+    if (backendSize.isEmpty())
         return nullptr;
 
-    return WebCore::ImageBuffer::create<MonelSoftwareImageBufferBackend>(
-        size,
-        resolutionScale,
-        colorSpace,
-        bufferFormat,
-        purpose,
-        WebCore::ImageBufferCreationContext { });
+    uint64_t totalBytes = static_cast<uint64_t>(backendSize.width()) * static_cast<uint64_t>(backendSize.height()) * 4u;
+    if (totalBytes == 0 || totalBytes > (512ull * 1024ull * 1024ull))
+        return nullptr;
+
+    auto format = parameters.bufferFormat.pixelFormat;
+    if (format != PixelFormat::RGBA8 && format != PixelFormat::BGRA8 && format != PixelFormat::BGRX8)
+        return nullptr;
+    return std::unique_ptr<ImageBufferMonelBackend>(new ImageBufferMonelBackend(parameters));
 }
 
-} // namespace Monel
+RefPtr<NativeImage> ImageBufferMonelBackend::copyNativeImage()
+{
+    Vector<uint8_t> copy;
+    copy.append(std::span<const uint8_t>(m_pixels.data(), m_pixels.size()));
+    auto platformImage = MonelPlatformImage::createFromBytes(
+        WTF::move(copy),
+        size(),
+        bytesPerRow(),
+        pixelFormat(),
+        colorSpace(),
+        true,
+        true);
+    return NativeImage::create(RefPtr<MonelPlatformImage> { WTF::move(platformImage) });
+}
+
+RefPtr<NativeImage> ImageBufferMonelBackend::createNativeImageReference()
+{
+    return copyNativeImage();
+}
+
+void ImageBufferMonelBackend::getPixelBuffer(const IntRect& srcRect, PixelBuffer& destination)
+{
+    destination.zeroFill();
+    if (srcRect.isEmpty() || size().isEmpty())
+        return;
+
+    auto dstSpan = destination.bytes();
+    const auto dstFormat = destination.format();
+    if (dstFormat.pixelFormat != PixelFormat::RGBA8 && dstFormat.pixelFormat != PixelFormat::BGRA8)
+        return;
+
+    const bool srcBgra = isBgraOrder(pixelFormat());
+    const bool dstBgra = isBgraOrder(dstFormat.pixelFormat);
+    const bool dstUnpremul = dstFormat.alphaFormat == AlphaPremultiplication::Unpremultiplied;
+
+    const int dstWidth = srcRect.width();
+    const int dstHeight = srcRect.height();
+    if (dstWidth <= 0 || dstHeight <= 0)
+        return;
+
+    const IntRect backendRect(IntPoint(), size());
+    const IntRect clipped = intersection(backendRect, srcRect);
+    if (clipped.isEmpty())
+        return;
+
+    const size_t dstRowBytes = static_cast<size_t>(dstWidth) * 4u;
+    const size_t srcRowBytes = bytesPerRow();
+
+    for (int y = 0; y < clipped.height(); ++y) {
+        int sy = clipped.y() + y;
+        int dy = sy - srcRect.y();
+        if (dy < 0 || dy >= dstHeight)
+            continue;
+        const uint8_t* srcRow = m_pixels.data() + static_cast<size_t>(sy) * srcRowBytes;
+        size_t dstRowOffset = static_cast<size_t>(dy) * dstRowBytes;
+        if (dstRowOffset + dstRowBytes > dstSpan.size())
+            continue;
+        uint8_t* dstRow = dstSpan.data() + dstRowOffset;
+
+        for (int x = 0; x < clipped.width(); ++x) {
+            int sx = clipped.x() + x;
+            int dx = sx - srcRect.x();
+            if (dx < 0 || dx >= dstWidth)
+                continue;
+            const uint8_t* sp = srcRow + static_cast<size_t>(sx) * 4u;
+            uint8_t r = srcBgra ? sp[2] : sp[0];
+            uint8_t g = sp[1];
+            uint8_t b = srcBgra ? sp[0] : sp[2];
+            uint8_t a = sp[3];
+
+            if (dstUnpremul) {
+                r = unpremultiplyChannel(r, a);
+                g = unpremultiplyChannel(g, a);
+                b = unpremultiplyChannel(b, a);
+            }
+
+            uint8_t* dp = dstRow + static_cast<size_t>(dx) * 4u;
+            if (dstBgra) {
+                dp[0] = b;
+                dp[1] = g;
+                dp[2] = r;
+                dp[3] = a;
+            } else {
+                dp[0] = r;
+                dp[1] = g;
+                dp[2] = b;
+                dp[3] = a;
+            }
+        }
+    }
+}
+
+void ImageBufferMonelBackend::putPixelBuffer(const PixelBufferSourceView& source, const IntRect& srcRect, const IntPoint& destPoint, AlphaPremultiplication destFormat)
+{
+    if (srcRect.isEmpty() || source.size().isEmpty() || size().isEmpty())
+        return;
+
+    const auto srcFormat = source.format();
+    if (srcFormat.pixelFormat != PixelFormat::RGBA8 && srcFormat.pixelFormat != PixelFormat::BGRA8)
+        return;
+
+    const auto srcSpan = source.bytes();
+    const int srcBufW = source.size().width();
+    const int srcBufH = source.size().height();
+    const int dstBufW = size().width();
+    const int dstBufH = size().height();
+
+    // Clamp coordinates carefully across source buffer, srcRect, and destination backend.
+    int startX = 0;
+    int startY = 0;
+    int copyW = srcRect.width();
+    int copyH = srcRect.height();
+
+    if (srcRect.x() < 0) {
+        int shift = -srcRect.x();
+        startX += shift;
+        copyW -= shift;
+    }
+    if (srcRect.y() < 0) {
+        int shift = -srcRect.y();
+        startY += shift;
+        copyH -= shift;
+    }
+    if (destPoint.x() + startX < 0) {
+        int shift = -(destPoint.x() + startX);
+        startX += shift;
+        copyW -= shift;
+    }
+    if (destPoint.y() + startY < 0) {
+        int shift = -(destPoint.y() + startY);
+        startY += shift;
+        copyH -= shift;
+    }
+
+    int srcX0 = srcRect.x() + startX;
+    int srcY0 = srcRect.y() + startY;
+    int dstX0 = destPoint.x() + startX;
+    int dstY0 = destPoint.y() + startY;
+
+    copyW = std::min(copyW, std::min(srcBufW - srcX0, dstBufW - dstX0));
+    copyH = std::min(copyH, std::min(srcBufH - srcY0, dstBufH - dstY0));
+    if (copyW <= 0 || copyH <= 0)
+        return;
+
+    const bool srcBgra = isBgraOrder(srcFormat.pixelFormat);
+    const bool dstBgra = isBgraOrder(pixelFormat());
+    const bool srcIsPremul = srcFormat.alphaFormat == AlphaPremultiplication::Premultiplied;
+    // Backing store is always premultiplied; honor destFormat if caller explicitly requests Premultiplied/Unpremultiplied conversion.
+    const bool storePremul = (destFormat == AlphaPremultiplication::Premultiplied);
+    const size_t srcRowBytes = static_cast<size_t>(srcBufW) * 4u;
+    const size_t dstRowBytes = bytesPerRow();
+
+    for (int y = 0; y < copyH; ++y) {
+        size_t srcRowOffset = static_cast<size_t>(srcY0 + y) * srcRowBytes;
+        if (srcRowOffset + static_cast<size_t>(srcX0 + copyW) * 4u > srcSpan.size())
+            continue;
+        const uint8_t* srcRow = srcSpan.data() + srcRowOffset;
+        uint8_t* dstRow = m_pixels.data() + static_cast<size_t>(dstY0 + y) * dstRowBytes;
+
+        for (int x = 0; x < copyW; ++x) {
+            const uint8_t* sp = srcRow + static_cast<size_t>(srcX0 + x) * 4u;
+            uint8_t r = srcBgra ? sp[2] : sp[0];
+            uint8_t g = sp[1];
+            uint8_t b = srcBgra ? sp[0] : sp[2];
+            uint8_t a = sp[3];
+
+            if (!srcIsPremul && storePremul) {
+                r = premultiplyChannel(r, a);
+                g = premultiplyChannel(g, a);
+                b = premultiplyChannel(b, a);
+            } else if (srcIsPremul && !storePremul) {
+                r = unpremultiplyChannel(r, a);
+                g = unpremultiplyChannel(g, a);
+                b = unpremultiplyChannel(b, a);
+            }
+
+            uint8_t* dp = dstRow + static_cast<size_t>(dstX0 + x) * 4u;
+            if (dstBgra) {
+                dp[0] = b;
+                dp[1] = g;
+                dp[2] = r;
+                dp[3] = a;
+            } else {
+                dp[0] = r;
+                dp[1] = g;
+                dp[2] = b;
+                dp[3] = a;
+            }
+        }
+    }
+}
+
+String ImageBufferMonelBackend::debugDescription() const
+{
+    return makeString("ImageBufferMonelBackend "_s, size().width(), 'x', size().height());
+}
+
+unsigned ImageBufferMonelBackend::bytesPerRow() const
+{
+    return static_cast<unsigned>(size().width()) * 4u;
+}
+
+ImageBufferMonelBackend::ImageBufferMonelBackend(const ImageBufferParameters& parameters)
+    : ImageBufferBackend(parameters)
+    , m_pixels(static_cast<size_t>(parameters.backendSize().width()) * static_cast<size_t>(parameters.backendSize().height()) * 4u, 0u)
+    , m_context(std::make_unique<MonelSoftwareGraphicsContext>(
+          m_pixels,
+          parameters.backendSize(),
+          static_cast<unsigned>(parameters.backendSize().width()) * 4u,
+          parameters.bufferFormat.pixelFormat,
+          parameters.colorSpace,
+          ImageBufferBackend::calculateBaseTransform(parameters)))
+{
+}
+
+} // namespace WebCore
 
 #endif // USE(CHERENKOV) && !USE(CG) && !USE(SKIA)

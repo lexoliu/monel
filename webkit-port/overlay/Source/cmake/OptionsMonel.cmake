@@ -4,8 +4,12 @@ SET_AND_EXPOSE_TO_BUILD(USE_HYPER ON)
 SET_AND_EXPOSE_TO_BUILD(USE_CHERENKOV ON)
 
 if (APPLE)
-    set(JavaScriptCore_COCOA_PUBLIC_MODULEMAP "${CMAKE_SOURCE_DIR}/Source/JavaScriptCore/JavaScriptCoreMonel.modulemap")
+    set(ENABLE_WEBDRIVER OFF CACHE BOOL "" FORCE)
     include(OptionsCocoa)
+    # Monel ships its own frameworks. Never bind the isolated engine to the
+    # system WebKit installation selected by OptionsCocoa.
+    set(CMAKE_BUILD_WITH_INSTALL_NAME_DIR OFF)
+    set(CMAKE_MACOSX_RPATH ON)
     set(ENABLE_BACK_FORWARD_LIST_SWIFT OFF CACHE BOOL "" FORCE)
     set(ENABLE_IPC_TESTING_SWIFT OFF CACHE BOOL "" FORCE)
     set(ENABLE_SWIFT_DEMO_URI_SCHEME OFF CACHE BOOL "" FORCE)
@@ -235,3 +239,11 @@ else ()
 endif ()
 
 set(ENABLE_WEBKIT_LEGACY OFF)
+
+# Keep Clang's profile names identical in the training and optimized builds.
+if (ENABLE_LLVM_PROFILE_GENERATION OR USE_PGO_PROFILE)
+    add_compile_options(
+        "$<$<COMPILE_LANGUAGE:C,CXX,OBJC,OBJCXX>:SHELL:-mllvm -system-headers-coverage>"
+        "$<$<COMPILE_LANGUAGE:C,CXX,OBJC,OBJCXX>:SHELL:-mllvm -static-func-full-module-prefix=false>"
+    )
+endif ()
