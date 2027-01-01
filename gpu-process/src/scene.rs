@@ -3282,12 +3282,7 @@ impl CherenkovScene {
 
     /// Draws a line using the current stroke state.
     pub fn draw_line(&mut self, start: Point, end: Point) {
-        let stroke = self.state.stroke_style.clone();
-        let shape = SceneShape::Line(Line::new(start, end));
-        self.draw_stroke_shadow(&stroke, &shape);
-        let paint = self.state.stroke.clone();
-        self.stroke_paint(&stroke, &paint, &shape, self.state.composite);
-        self.operation_count += 1;
+        self.stroke_shape(SceneShape::Line(Line::new(start, end)));
     }
 
     /// Fills an ellipse bounded by a rectangle.
@@ -4452,7 +4447,10 @@ impl CherenkovScene {
     /// Panics when no path is active.
     pub fn stroke_path(&mut self) {
         let path = self.take_path();
-        let shape = SceneShape::from_path(path, false);
+        self.stroke_shape(SceneShape::from_path(path, false));
+    }
+
+    fn stroke_shape(&mut self, shape: SceneShape) {
         if self.state.drop_shadow.is_none()
             && let SceneBlend::Native(blend) = self.state.composite
             && !matches!(blend, BlendMode::Clear | BlendMode::Src)
