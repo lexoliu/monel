@@ -80,13 +80,9 @@ impl<Format: MediaFormat> MediaDecoder<Format> {
             height,
             "creating WaterKit decoder"
         );
-        let mut config = DecoderConfig::new(Format::CODEC, width, height);
-        if matches!(Format::CODEC, CodecType::H264 | CodecType::H265) {
-            // Require hardware-accelerated real-time decode (on Apple
-            // VideoToolbox this sets RequireHardwareAcceleratedVideoDecoder
-            // and RealTime, preventing silent non-IOSurface software fallback).
-            config = config.real_time(true);
-        }
+        // Playback needs prompt output for every codec. WaterKit keeps the
+        // hardware requirement for AVC and HEVC and limits AV1 frame delay.
+        let mut config = DecoderConfig::new(Format::CODEC, width, height).real_time(true);
         if let Some(codec_config) = configuration {
             config = config.codec_config(codec_config);
         }
