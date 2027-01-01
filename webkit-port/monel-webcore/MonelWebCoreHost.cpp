@@ -3054,6 +3054,9 @@ void MonelWebCorePage::paintNow()
     const uint64_t nextGeneration = m_frameGeneration + 1;
     MonelRemoteCanvasRegistry::flushAllForPage(m_pageId);
 
+    // All retained pictures share this commit's buffer. sendCommitLayerTree
+    // serializes their ranges before another paint can reuse the storage.
+    m_packedOpsBuffer.clear();
     if (retainedLayersEnabled() && (m_rootGraphicsLayer || m_overlayGraphicsLayer)) {
         if (m_rootWindowLayerId == 0)
             m_rootWindowLayerId = allocateSyntheticLayerId();
@@ -3086,10 +3089,11 @@ void MonelWebCorePage::paintNow()
             }
             view->setPaintBehavior(savedBehavior);
             m_suppressPaintScheduling = false;
-            auto rootPacked = rootCtx.finishPackedOps();
-            const uint32_t rootOpCount = rootCtx.opCount();
             const bool layerAlreadyLive = m_liveLayerIds.contains(m_rootWindowLayerId);
-            if (rootOpCount > 0 && rootPacked.size() >= 4) {
+            if (auto picture = rootCtx.finishLayerPicture(
+                    std::clamp(m_width, 1u, Ipc::kMaxViewportDim),
+                    std::clamp(m_height, 1u, Ipc::kMaxViewportDim))) {
+                const auto rootPacked = picture->packedOps(m_packedOpsBuffer);
                 uint64_t hash = 14695981039346656037ULL;
                 for (uint8_t b : rootPacked) {
                     hash ^= static_cast<uint64_t>(b);
@@ -3099,15 +3103,12 @@ void MonelWebCorePage::paintNow()
                     && m_rootWindowHadContent
                     && hash == m_lastRootWindowHash
                     && rootPacked.size() == m_lastRootWindowBytes;
-                if (!unchanged) {
+                if (unchanged)
+                    m_packedOpsBuffer.clear();
+                else {
                     m_lastRootWindowHash = hash;
                     m_lastRootWindowBytes = rootPacked.size();
-                    Ipc::LayerContentPicturePacked pic;
-                    pic.packedOps.assign(rootPacked.begin(), rootPacked.end());
-                    pic.opCount = rootOpCount;
-                    pic.contentSize[0] = std::clamp(m_width, 1u, Ipc::kMaxViewportDim);
-                    pic.contentSize[1] = std::clamp(m_height, 1u, Ipc::kMaxViewportDim);
-                    rootWindowContent = std::move(pic);
+                    rootWindowContent = *picture;
                 }
             } else if (!layerAlreadyLive || m_rootWindowHadContent) {
                 m_lastRootWindowHash = 0;
@@ -3156,7 +3157,8 @@ void MonelWebCorePage::paintNow()
                 m_lastProcessedSeq,
                 scrollRoot,
                 rootIds,
-                mutations);
+                mutations,
+                m_packedOpsBuffer);
             m_host.imageCache().sweepStaleCanvasSlots(m_pageId, m_frameGeneration);
             if (perfLog) {
                 const MonotonicTime tSend = MonotonicTime::now();

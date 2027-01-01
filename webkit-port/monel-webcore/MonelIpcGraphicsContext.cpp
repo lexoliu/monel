@@ -608,12 +608,12 @@ MonelIpcGraphicsContext::MonelIpcGraphicsContext(
     , m_fontCache(fontCache)
     , m_imageCache(imageCache)
     , m_packedOps(packedOpsOut)
+    , m_pictureStart(packedOpsOut.size())
 {
-    m_packedOps.clear();
     if (m_packedOps.capacity() < 8192u)
         m_packedOps.reserve(8192u);
     // Reserve 4-byte little-endian header for u32 op_count (patched in finishPackedOps).
-    m_packedOps.resize(4, 0);
+    m_packedOps.resize(m_pictureStart + sizeof(m_opCount));
     m_opCount = 0;
     m_scopes.reserve(32);
     m_scopes.push_back(PendingScope { true, false, WebCore::AffineTransform {} });
@@ -643,7 +643,7 @@ bool MonelIpcGraphicsContext::canEmitNormalOp() const
 {
     const uint64_t openScopes = static_cast<uint64_t>(m_emittedSaveDepth) + m_emittedLayerDepth;
     return static_cast<uint64_t>(m_opCount) + openScopes < Ipc::kMaxDrawOpsPerFrame
-        && m_packedOps.size() + openScopes + 1024u < Ipc::kMaxMessageBytes;
+        && m_packedOps.size() - m_pictureStart + openScopes + 1024u < Ipc::kMaxMessageBytes;
 }
 
 bool MonelIpcGraphicsContext::canEmitScopedPushOp() const
@@ -651,7 +651,7 @@ bool MonelIpcGraphicsContext::canEmitScopedPushOp() const
     const uint64_t openScopes = static_cast<uint64_t>(m_emittedSaveDepth) + m_emittedLayerDepth;
     return static_cast<uint64_t>(m_opCount) + openScopes + 2u <= Ipc::kMaxDrawOpsPerFrame
         && openScopes < Ipc::kMaxStateStackDepth
-        && m_packedOps.size() + openScopes + 1024u < Ipc::kMaxMessageBytes;
+        && m_packedOps.size() - m_pictureStart + openScopes + 1024u < Ipc::kMaxMessageBytes;
 }
 
 bool MonelIpcGraphicsContext::intersectsViewport(const WebCore::FloatRect& localRect) const
@@ -803,9 +803,18 @@ std::span<const uint8_t> MonelIpcGraphicsContext::finishPackedOps()
     m_layerEmittedStack.clear();
     m_emittedStack.clear();
     m_layerTrackedStack.clear();
-    if (m_packedOps.size() >= 4)
-        std::memcpy(m_packedOps.data(), &m_opCount, 4);
-    return m_packedOps;
+    std::memcpy(m_packedOps.data() + m_pictureStart, &m_opCount, sizeof(m_opCount));
+    return std::span<const uint8_t>(m_packedOps).subspan(m_pictureStart);
+}
+
+std::optional<Ipc::LayerContentPicturePacked> MonelIpcGraphicsContext::finishLayerPicture(uint32_t width, uint32_t height)
+{
+    const auto packed = finishPackedOps();
+    if (!m_opCount) {
+        m_packedOps.resize(m_pictureStart);
+        return std::nullopt;
+    }
+    return Ipc::LayerContentPicturePacked { m_pictureStart, packed.size(), m_opCount, { width, height } };
 }
 
 MonelIpcGraphicsContext::CanvasCommit MonelIpcGraphicsContext::takeCommittedOps()
@@ -2655,7 +2664,6 @@ void MonelIpcGraphicsContext::drawGlyphsImmediate(const WebCore::FontBase& font,
             boldPx = 0.0f;
 
         const size_t opStart = m_packedOps.size();
-        m_packedOps.reserve(opStart + 32u + glyphs.size() * 12u + fontEntry->variations.size() * 8u);
         m_packedOps.push_back(19);
         m_referencesResources = true;
         Ipc::appendLE64(m_packedOps, fontEntry->fontId);

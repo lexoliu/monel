@@ -1042,9 +1042,8 @@ Ipc::LayerContentKind MonelGraphicsLayer::paintContent(
         paintGraphicsLayerContents(context, localBounds);
     }
 
-    auto packedSpan = context.finishPackedOps();
-    const uint32_t opCount = context.opCount();
-    if (opCount == 0 || packedSpan.size() < 4)
+    auto picture = context.finishLayerPicture(contentW, contentH);
+    if (!picture)
         return Ipc::LayerContentNone {};
 
     static const bool perfLog = std::getenv("MONEL_PERF_LOG") != nullptr;
@@ -1059,8 +1058,8 @@ Ipc::LayerContentKind MonelGraphicsLayer::paintContent(
                 static_cast<unsigned long long>(m_layerId),
                 sz.width(),
                 sz.height(),
-                opCount,
-                packedSpan.size(),
+                picture->opCount,
+                picture->byteCount,
                 hasVideoSlot ? 1 : 0,
                 drawsContent() ? 1 : 0,
                 hasBg ? 1 : 0,
@@ -1072,12 +1071,7 @@ Ipc::LayerContentKind MonelGraphicsLayer::paintContent(
         }
     }
 
-    Ipc::LayerContentPicturePacked picture;
-    picture.packedOps.assign(packedSpan.begin(), packedSpan.end());
-    picture.opCount = opCount;
-    picture.contentSize[0] = contentW;
-    picture.contentSize[1] = contentH;
-    return picture;
+    return *picture;
 }
 
 MonelGraphicsLayerFactory::MonelGraphicsLayerFactory(MonelGraphicsLayer::DirtyCallback onDirty)
@@ -1356,7 +1350,7 @@ bool collectRetainedLayerTreeCommit(
         }
         size_t contentBytes = 64u;
         if (const auto* pic = std::get_if<Ipc::LayerContentPicturePacked>(&content))
-            contentBytes += pic->packedOps.size();
+            contentBytes += pic->byteCount;
         if (accumulatedContentBytes + contentBytes > kMaxContentPayloadBytes)
             return false;
         if (outMutations.size() >= Ipc::kMaxLayerMutationsPerCommit)

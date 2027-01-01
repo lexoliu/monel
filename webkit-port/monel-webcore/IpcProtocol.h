@@ -486,9 +486,17 @@ struct LayerProperties {
 
 struct LayerContentNone { };
 struct LayerContentPicturePacked {
-    std::vector<uint8_t> packedOps;
-    uint32_t opCount { 0 };
-    uint32_t contentSize[2] { 1, 1 };
+    // Later pictures can grow the page buffer. Resolve each range only when
+    // serializing the complete tree into the writer's owned message.
+    size_t byteOffset;
+    size_t byteCount;
+    uint32_t opCount;
+    uint32_t contentSize[2];
+
+    std::span<const uint8_t> packedOps(std::span<const uint8_t> pictures) const
+    {
+        return pictures.subspan(byteOffset, byteCount);
+    }
 };
 struct LayerContentExternalSlot {
     uint64_t imageId { 0 };
@@ -961,7 +969,8 @@ public:
         uint64_t processedSeq,
         const std::optional<ScrollRoot>& scrollRoot,
         const std::vector<uint64_t>& rootLayers,
-        const std::vector<LayerMutation>& mutations);
+        const std::vector<LayerMutation>& mutations,
+        std::span<const uint8_t> pictures);
     bool sendWsConnect(
         uint64_t wsId,
         uint64_t pageId,

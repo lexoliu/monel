@@ -446,6 +446,46 @@ def decode_packed_op_types(data, circles=None, images=None, strokes=None):
     return types
 
 
+def check_layer_pictures(client, page_id):
+    fixture = Path(__file__).parent / "fixtures" / "layer-pictures.html"
+
+    def updates(frame):
+        if frame["type"] == "CommitLayerTree" and frame["page_id"] == page_id:
+            for mutation in frame["mutations"]:
+                if mutation["type"] == "UpdateContent":
+                    yield mutation["layer_id"], mutation["content"]
+
+    def text_pictures(frame):
+        pictures = {}
+        for layer_id, content in updates(frame):
+            if content["type"] == "PicturePacked":
+                data = content["packed_ops"]
+                ops = decode_packed_op_types(data)
+                assert len(ops) == content["op_count"]
+                if "DrawGlyphs" in ops:
+                    pictures[layer_id] = data
+        return pictures
+
+    def evaluate(request_id, script):
+        client.send({"type": "EvalJs", "page_id": page_id, "request_id": request_id, "script": script})
+
+    # A small picture precedes a text layer that outgrows the initial buffer.
+    # The page may also send an empty startup frame before either is painted.
+    client.send({"type": "LoadHtml", "page_id": page_id, "html": fixture.read_text(encoding="ascii"), "base_url": "https://example.test/"})
+    first = text_pictures(client.wait_for(lambda m: len(text_pictures(m)) == 2))
+    small, large = sorted(first, key=lambda layer_id: len(first[layer_id]))
+    assert len(first[small]) < 8192 < len(first[large])
+
+    evaluate(108, "document.getElementById('first').textContent = 'Changed'; second.style.backgroundColor = 'green'")
+    changed = text_pictures(client.wait_for(lambda m: text_pictures(m).keys() == first.keys()))
+    assert all(changed[layer] != first[layer] for layer in first)
+    evaluate(109, "second.replaceChildren(); second.style.backgroundColor = 'transparent'")
+    client.wait_for(lambda m: any(layer == large and content["type"] == "None" for layer, content in updates(m)))
+    evaluate(110, "second.textContent = 'Recreated'; second.style.backgroundColor = 'red'")
+    restored = text_pictures(client.wait_for(lambda m: large in text_pictures(m)))
+    assert len(restored[large]) < len(first[large])
+
+
 def frame_op_types(msg):
     if msg["type"] == "CommitFrame":
         return [op["type"] for op in msg["ops"]]
@@ -1097,6 +1137,9 @@ def main():
         first, moved, spaced, colored, shadowed = images[:5]
         assert first == moved, images
         assert len({first[0], spaced[0], colored[0], shadowed[0]}) == 4, images
+
+    check_layer_pictures(client, 1)
+    print("[PASS] Independent retained pictures across buffer growth, clear and redraw")
 
     # A second document in the same page cannot reuse the first one's draws.
     check_canvas_readbacks(client, 1)
