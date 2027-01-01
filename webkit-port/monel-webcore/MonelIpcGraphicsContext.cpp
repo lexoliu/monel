@@ -844,6 +844,11 @@ MonelIpcGraphicsContext::MonelIpcGraphicsContext(
 
 MonelIpcGraphicsContext::~MonelIpcGraphicsContext() = default;
 
+void MonelIpcGraphicsContext::setCanvasTarget(MonelRemoteCanvasSharing& canvas)
+{
+    m_canvasTarget = &canvas;
+}
+
 void MonelIpcGraphicsContext::setOutputRootTransform(const WebCore::AffineTransform& transform)
 {
     if (!isFiniteTransform(transform))
@@ -1708,6 +1713,8 @@ void MonelIpcGraphicsContext::drawImageBuffer(WebCore::ImageBuffer& imageBuffer,
             m_tracked.compositeOperator = toIpcCompositeOperator(options.compositeOperator());
             m_tracked.blendMode = toIpcBlendMode(options.blendMode());
         }
+        if (m_canvasTarget)
+            remoteCanvas->addReader(*m_canvasTarget);
         emitDrawImage(remoteCanvas->gpuImageId(), src, dst, sampling, 1.0f);
         if (hasCustomComposite) {
             m_tracked.compositeOperator = prevOp;
@@ -3224,7 +3231,7 @@ void MonelIpcGraphicsContext::clearRect(const WebCore::FloatRect& rect)
     if (!intersectsViewport(rect))
         return;
 
-    if (m_allowFullClearReset
+    if (m_canvasTarget
         && m_layerDepth == 0
         && !m_tracked.hasClip
         && !m_viewportRect.isEmpty()) {

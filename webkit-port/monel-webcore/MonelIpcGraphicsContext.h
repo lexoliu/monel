@@ -25,12 +25,14 @@
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
+#include <wtf/CheckedPtr.h>
 
 namespace Monel {
 
 struct CachedFontEntry;
 struct FontRegistrationCache;
 struct ImageRegistrationCache;
+class MonelRemoteCanvasSharing;
 
 class MonelIpcGraphicsContext final : public WebCore::DisplayList::Recorder {
     WTF_MAKE_TZONE_ALLOCATED_INLINE(MonelIpcGraphicsContext);
@@ -59,7 +61,7 @@ public:
     };
     CanvasCommit takeCommittedOps();
     bool hasPendingOps() const { return m_opCount > 0 || m_pendingFullClear; }
-    void setAllowFullClearReset(bool allow) { m_allowFullClearReset = allow; }
+    void setCanvasTarget(MonelRemoteCanvasSharing&);
     void setOutputRootTransform(const WebCore::AffineTransform& transform);
     uint32_t opCount() const { return m_opCount; }
 
@@ -279,7 +281,7 @@ private:
     uint32_t m_layerDepth { 0 };
     uint32_t m_emittedSaveDepth { 0 };
     uint32_t m_emittedLayerDepth { 0 };
-    bool m_allowFullClearReset { false };
+    CheckedPtr<MonelRemoteCanvasSharing> m_canvasTarget;
     bool m_pendingFullClear { false };
     WebCore::AffineTransform m_outputRootTransform;
 };

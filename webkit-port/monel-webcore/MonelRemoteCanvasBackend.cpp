@@ -395,6 +395,8 @@ public:
 
     ~MonelRemoteCanvasImageBufferBackend() final
     {
+        if (!m_revoked)
+            m_sharing.flushReaders();
         m_sharing.detachBackend();
         auto& st = remoteCanvasState();
         Ipc::IpcWriter* writer = nullptr;
@@ -433,6 +435,8 @@ public:
         if (m_revoked || !m_context || !m_context->hasPendingOps())
             return;
 
+        m_sharing.flushReaders();
+        m_sharing.finishBatch();
         auto [packedOps, opCount, reset, referencesResources] = m_context->takeCommittedOps();
         // Only self-contained programs on transparent pixels have identical
         // results across canvases. Images and fonts can change behind an ID.
@@ -646,6 +650,8 @@ public:
 
         if (m_context && m_context->hasPendingOps())
             flushContext();
+        else
+            m_sharing.flushReaders();
         m_readback.reset();
 
         Ipc::IpcWriter* writer = nullptr;
@@ -813,7 +819,7 @@ private:
               imageCache,
               m_pendingOps))
     {
-        m_context->setAllowFullClearReset(true);
+        m_context->setCanvasTarget(m_sharing);
 #if USE(CG)
         // WebCore's ImageBuffer::baseTransform() includes a CoreGraphics
         // bottom-left Y-flip. Cherenkov canvas textures are top-left origin on
@@ -1012,6 +1018,26 @@ bool MonelRemoteCanvasSharing::flush()
         return false;
     m_backend->flushContext();
     return true;
+}
+
+void MonelRemoteCanvasSharing::addReader(MonelRemoteCanvasSharing& target)
+{
+    if (&target == this)
+        return;
+    // A canvas switching from source to destination must retire its own
+    // readers first. This keeps dependencies one level deep even for A -> B -> A.
+    target.flushReaders();
+    m_readers.add(target);
+}
+
+void MonelRemoteCanvasSharing::flushReaders()
+{
+    // The image ID names mutable GPU storage. Submit the batches that still
+    // read these pixels before a write or destruction can reach the host.
+    // A submitted batch revokes its weak references in every source at once.
+    for (auto& reader : m_readers)
+        reader.flush();
+    m_readers.clear();
 }
 
 void MonelRemoteCanvasRegistry::install(
