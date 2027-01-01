@@ -799,10 +799,7 @@ fn translate_draw_call_op(
         DrawOp::StrokeCircularArc { arc } | DrawOp::FillCircularPie { arc } => {
             record_circular_arc(scene, *arc, matches!(op, DrawOp::FillCircularPie { .. }));
         }
-        DrawOp::StrokePath { elements } => {
-            record_path(scene, elements);
-            scene.stroke_path();
-        }
+        DrawOp::StrokePath { elements } => record_stroke(scene, elements),
         DrawOp::DrawGlyphs {
             font_id,
             font_size,
@@ -1078,6 +1075,24 @@ fn record_circular_arc(scene: &mut CherenkovScene, arc: CircularArc, filled: boo
     } else {
         scene.stroke_path();
     }
+}
+
+fn record_stroke(scene: &mut CherenkovScene, elements: &[PathElement]) {
+    if let [
+        PathElement::MoveTo { x, y },
+        PathElement::LineTo { x: end_x, y: end_y },
+    ] = elements
+    {
+        let start = Point::new(*x, *y);
+        let end = Point::new(*end_x, *end_y);
+        // Coincident endpoints still need the path stroker's cap semantics.
+        if start != end {
+            scene.draw_line(start, end);
+            return;
+        }
+    }
+    record_path(scene, elements);
+    scene.stroke_path();
 }
 
 fn record_path(scene: &mut CherenkovScene, elements: &[PathElement]) {
@@ -1693,6 +1708,99 @@ mod tests {
             .expect("translate_prevalidated_frame");
         assert_eq!(full.summary, fast.summary);
         assert_eq!(full.submission.extent(), fast.submission.extent());
+    }
+
+    #[test]
+    fn packed_strokes_preserve_caps_dashes_transforms_and_joins() {
+        use std::num::NonZeroU32;
+
+        use monel_gpu_process::renderer::{PageTexture, RenderSize, readback_rgba8};
+        use monel_gpu_process::runtime::RenderRuntime;
+
+        let mut ops = vec![
+            DrawOp::ConcatTransform {
+                transform: Transform2d {
+                    e: 4.0,
+                    f: 4.0,
+                    ..Transform2d::IDENTITY
+                },
+            },
+            DrawOp::SetStrokeColor {
+                color: ColorF32::srgb(0.0, 1.0, 0.0, 0.5),
+            },
+        ];
+        let style = |cap, dash_pattern| DrawOp::SetStrokeStyle {
+            style: StrokeStyle {
+                width: 8.0,
+                cap,
+                join: StrokeJoin::Miter,
+                miter_limit: 10.0,
+                dash_pattern,
+                dash_offset: 0.0,
+            },
+        };
+        for (y, cap, dash_pattern) in [
+            (8.0, StrokeCap::Butt, vec![]),
+            (24.0, StrokeCap::Square, vec![]),
+            (40.0, StrokeCap::Round, vec![]),
+            (56.0, StrokeCap::Butt, vec![8.0, 8.0]),
+        ] {
+            ops.push(style(cap, dash_pattern));
+            ops.push(DrawOp::StrokePath {
+                elements: vec![
+                    PathElement::MoveTo { x: 16.0, y },
+                    PathElement::LineTo { x: 48.0, y },
+                ],
+            });
+        }
+        ops.push(style(StrokeCap::Butt, vec![]));
+        ops.push(DrawOp::StrokePath {
+            elements: vec![
+                PathElement::MoveTo { x: 16.0, y: 72.0 },
+                PathElement::LineTo { x: 48.0, y: 72.0 },
+                PathElement::LineTo { x: 48.0, y: 88.0 },
+            ],
+        });
+        ops.push(DrawOp::StrokePath {
+            elements: vec![
+                PathElement::MoveTo { x: 8.0, y: 88.0 },
+                PathElement::LineTo { x: 8.0, y: 88.0 },
+            ],
+        });
+
+        let submission = translate_prevalidated_packed_frame(
+            64,
+            96,
+            1.0,
+            &monel_ipc::encode_packed_draw_ops(&ops),
+            u32::try_from(ops.len()).unwrap(),
+            &SceneResourceTable::new(),
+        )
+        .expect("translate packed lines");
+        let runtime = RenderRuntime::new().expect("create renderer");
+        let target = PageTexture::new(
+            runtime.device(),
+            RenderSize {
+                width: NonZeroU32::new(64).unwrap(),
+                height: NonZeroU32::new(96).unwrap(),
+            },
+            Some("packed strokes"),
+        );
+        runtime
+            .render(&submission, &target, PixelFormat::Rgba8, false)
+            .expect("render lines");
+        let pixels = readback_rgba8(runtime.device(), runtime.queue(), &target);
+        let alpha = |x: usize, y: usize| pixels[(y * 64 + x) * 4 + 3];
+        for (x, y) in [(22, 12), (16, 24), (17, 44), (22, 60), (54, 74), (52, 88)] {
+            assert!(
+                alpha(x, y).abs_diff(128) <= 1,
+                "expected half opacity at {x},{y}, got {}",
+                alpha(x, y)
+            );
+        }
+        for (x, y) in [(17, 12), (15, 28), (16, 40), (31, 60), (12, 92)] {
+            assert_eq!(alpha(x, y), 0, "unexpected stroke at {x},{y}");
+        }
     }
 
     fn destination_in_mask_test_ops() -> Vec<DrawOp> {
