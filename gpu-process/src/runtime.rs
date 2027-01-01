@@ -4117,9 +4117,9 @@ impl RenderWorker {
                     _ => None,
                 };
                 let effective_ops = stripped_ops.as_deref().unwrap_or(base_ops);
-                if !program_needs_multipass(effective_ops, &[], Affine::IDENTITY) {
-                    let pure_vector = is_pure_vector_slice(effective_ops)
-                        && !contains_gpu_cached_image_slice(effective_ops, &self.cached_images);
+                // Recordable vector operations only use normal blending.
+                let pure_vector = is_recordable_vector_slice(effective_ops, &self.cached_images);
+                if pure_vector || !program_needs_multipass(effective_ops, &[], Affine::IDENTITY) {
                     let present_mode = if effective_preserve {
                         match &overwrite {
                             ProgramOverwrite::LeadingFullClear
@@ -5421,9 +5421,7 @@ impl RenderWorker {
                 && layer_fmt == PixelFormat::Rgba16F
                 && scaled_submission.filtered_images.is_empty()
                 && !ops.is_empty()
-                && is_pure_vector_slice(ops)
-                && !contains_gpu_cached_image_slice(ops, &self.cached_images)
-                && !program_needs_multipass(ops, &[], Affine::IDENTITY)
+                && is_recordable_vector_slice(ops, &self.cached_images)
             {
                 // Every active slot was just touched in the LRU. Flush before the
                 // next acquisition could evict an unconsumed output.
@@ -5834,8 +5832,7 @@ impl RenderWorker {
         let cropped_partial = partial_mode.as_ref().and_then(|mode| {
             if backdrop.is_none()
                 && filtered_textures.is_empty()
-                && is_pure_vector_slice(&program_to_render.ops)
-                && !contains_gpu_cached_image_slice(&program_to_render.ops, &self.cached_images)
+                && is_recordable_vector_slice(&program_to_render.ops, &self.cached_images)
             {
                 let blur_pad = blur_halo_pad_px(&program_to_render.ops);
                 cropped_dirty_surface(mode.bounding_scissor(), target_size, blur_pad)
@@ -6901,8 +6898,7 @@ impl RenderWorker {
                     // fresh transparent frame when cleared.
                     tx[root].content(Picture::record(|_| {}));
                 }
-            } else if is_pure_vector_slice(ops)
-                && !contains_gpu_cached_image_slice(ops, &self.cached_images)
+            } else if is_recordable_vector_slice(ops, &self.cached_images)
                 && new_root_children.is_empty()
             {
                 let picture = record_vector_ops_offset(
@@ -7705,58 +7701,78 @@ fn contains_path_clip(ops: &[SceneOp]) -> bool {
     })
 }
 
-fn op_needs_clipped_multipass(
-    blend: SceneBlend,
-    effective_clips: &[SceneShape],
-    is_gpu_content: bool,
-) -> bool {
+// Normal blending never needs a destructive pass. Avoid building the clip
+// stack for each glyph run, and only inspect group contents for path clips.
+fn isolated_pass_clips<'a>(
+    op: &SceneOp,
+    active_clips: &'a [SceneShape],
+    active_transform: Affine,
+) -> Option<(SceneBlend, Cow<'a, [SceneShape]>)> {
+    let blend = match op {
+        SceneOp::Fill { blend, .. }
+        | SceneOp::Stroke { blend, .. }
+        | SceneOp::GlyphRun { blend, .. } => SceneBlend::Native(*blend),
+        SceneOp::Group { blend, .. }
+        | SceneOp::CachedImage { blend, .. }
+        | SceneOp::ExternalImage { blend, .. }
+        | SceneOp::ExternalPatternStroke { blend, .. }
+        | SceneOp::FilteredImage { blend, .. } => *blend,
+        SceneOp::Shadow { .. }
+        | SceneOp::CircularArc { .. }
+        | SceneOp::Clear { .. }
+        | SceneOp::ClearStroke { .. }
+        | SceneOp::Transform { .. }
+        | SceneOp::Clip { .. }
+        | SceneOp::ImageMask { .. } => return None,
+    };
     match blend {
-        SceneBlend::PlusDarker => true,
-        SceneBlend::Native(native) if is_multipass_destructive_blend(native) => {
-            match simplify_clips(effective_clips) {
-                SimplifiedClips::Empty => false,
-                SimplifiedClips::Shapes(shapes) => {
-                    shapes.len() >= 2
-                        || (is_gpu_content
-                            && shapes.iter().any(|s| matches!(s, SceneShape::Path { .. })))
-                }
-            }
-        }
-        SceneBlend::Native(_) => false,
+        SceneBlend::PlusDarker => return Some((blend, Cow::Borrowed(active_clips))),
+        SceneBlend::Native(mode) if !is_multipass_destructive_blend(mode) => return None,
+        SceneBlend::Native(_) => {}
     }
+    let clips = op_effective_clips_for_multipass(op, active_clips, active_transform);
+    let SimplifiedClips::Shapes(shapes) = simplify_clips(&clips) else {
+        return None;
+    };
+    let needs_pass = shapes.len() >= 2
+        || (matches!(shapes.as_slice(), [SceneShape::Path { .. }])
+            && match op {
+                SceneOp::Group { children, .. } => contains_gpu_content(children),
+                SceneOp::ExternalImage { .. }
+                | SceneOp::ExternalPatternStroke { .. }
+                | SceneOp::FilteredImage { .. } => true,
+                _ => false,
+            });
+    needs_pass.then_some((blend, clips))
 }
 
-fn op_effective_clips_for_multipass(
+fn op_effective_clips_for_multipass<'a>(
     op: &SceneOp,
-    active_clips: &[SceneShape],
+    active_clips: &'a [SceneShape],
     active_transform: Affine,
-) -> Vec<SceneShape> {
-    let mut clips = active_clips.to_vec();
-    match op {
+) -> Cow<'a, [SceneShape]> {
+    let additional = match op {
         SceneOp::Fill {
             shape,
             transform,
             blend,
             ..
-        } if blend.is_destructive() => {
-            clips.push(shape.transformed(active_transform * *transform));
-        }
+        } if blend.is_destructive() => shape.transformed(active_transform * *transform),
         SceneOp::CachedImage {
             clip,
             blend: SceneBlend::Native(b),
             ..
-        } if b.is_destructive() => {
-            clips.push(clip.transformed(active_transform));
-        }
-        SceneOp::ExternalImage { clip, .. } => {
-            clips.push(clip.transformed(active_transform));
-        }
-        SceneOp::FilteredImage { clip: Some(c), .. } => {
-            clips.push(c.transformed(active_transform));
-        }
-        _ => {}
-    }
-    clips
+        } if b.is_destructive() => clip.transformed(active_transform),
+        SceneOp::ExternalImage { clip, .. }
+        | SceneOp::FilteredImage {
+            clip: Some(clip), ..
+        } => clip.transformed(active_transform),
+        _ => return Cow::Borrowed(active_clips),
+    };
+    let mut clips = Vec::with_capacity(active_clips.len() + 1);
+    clips.extend_from_slice(active_clips);
+    clips.push(additional);
+    Cow::Owned(clips)
 }
 
 fn program_needs_multipass(
@@ -7779,36 +7795,11 @@ fn program_needs_multipass(
             transform,
             children,
         } => program_needs_multipass(children, active_clips, active_transform * *transform),
-        SceneOp::Group {
-            blend, children, ..
-        } => {
-            let is_gpu = contains_gpu_content(children);
-            op_needs_clipped_multipass(*blend, active_clips, is_gpu)
+        SceneOp::Group { children, .. } | SceneOp::ImageMask { children, .. } => {
+            isolated_pass_clips(op, active_clips, active_transform).is_some()
                 || program_needs_multipass(children, &[], active_transform)
         }
-        SceneOp::ImageMask { children, .. } => {
-            program_needs_multipass(children, &[], active_transform)
-        }
-        SceneOp::Fill { blend, .. }
-        | SceneOp::Stroke { blend, .. }
-        | SceneOp::GlyphRun { blend, .. } => {
-            let clips = op_effective_clips_for_multipass(op, active_clips, active_transform);
-            op_needs_clipped_multipass(SceneBlend::Native(*blend), &clips, false)
-        }
-        SceneOp::CachedImage { blend, .. } => {
-            let clips = op_effective_clips_for_multipass(op, active_clips, active_transform);
-            op_needs_clipped_multipass(*blend, &clips, false)
-        }
-        SceneOp::ExternalImage { blend, .. }
-        | SceneOp::ExternalPatternStroke { blend, .. }
-        | SceneOp::FilteredImage { blend, .. } => {
-            let clips = op_effective_clips_for_multipass(op, active_clips, active_transform);
-            op_needs_clipped_multipass(*blend, &clips, true)
-        }
-        SceneOp::Shadow { .. }
-        | SceneOp::CircularArc { .. }
-        | SceneOp::Clear { .. }
-        | SceneOp::ClearStroke { .. } => false,
+        _ => isolated_pass_clips(op, active_clips, active_transform).is_some(),
     })
 }
 
@@ -7881,19 +7872,18 @@ fn flatten_multipass(
                 blur_sigma,
                 children,
             } => {
+                let nested = program_needs_multipass(children, &[], active_transform);
                 if *blend == SceneBlend::PlusDarker
                     && *opacity >= 1.0
                     && blur_sigma.is_none()
-                    && !program_needs_multipass(children, &[], active_transform)
+                    && !nested
                 {
                     chunks.push(MultipassChunk::PlusDarker {
                         clips: active_clips.to_vec(),
                         transform: active_transform,
                         children: children.clone(),
                     });
-                } else if program_needs_multipass(children, &[], active_transform)
-                    || *blend == SceneBlend::PlusDarker
-                {
+                } else if nested || *blend == SceneBlend::PlusDarker {
                     chunks.push(MultipassChunk::NestedGroup {
                         clips: active_clips.to_vec(),
                         transform: active_transform,
@@ -7902,105 +7892,37 @@ fn flatten_multipass(
                         blur_sigma: *blur_sigma,
                         children: children.clone(),
                     });
-                } else if op_needs_clipped_multipass(
-                    *blend,
-                    active_clips,
-                    contains_gpu_content(children),
-                ) {
-                    let unclipped = wrap_single_in_transform(active_transform, op.clone());
-                    chunks.push(MultipassChunk::MultiClipDestructive {
-                        clips: active_clips.to_vec(),
-                        unclipped_op: Box::new(unclipped),
-                    });
                 } else {
-                    let wrapped = wrap_single_in_clips_and_transform(
-                        active_clips,
-                        active_transform,
-                        op.clone(),
-                    );
-                    chunks.push(MultipassChunk::Normal(Box::new(wrapped)));
+                    chunks.push(flatten_single_op(op, active_clips, active_transform));
                 }
             }
-            SceneOp::Fill { blend, .. }
-            | SceneOp::Stroke { blend, .. }
-            | SceneOp::GlyphRun { blend, .. } => {
-                let clips = op_effective_clips_for_multipass(op, active_clips, active_transform);
-                if op_needs_clipped_multipass(SceneBlend::Native(*blend), &clips, false) {
-                    let unclipped = wrap_single_in_transform(active_transform, op.clone());
-                    chunks.push(MultipassChunk::MultiClipDestructive {
-                        clips,
-                        unclipped_op: Box::new(unclipped),
-                    });
-                } else {
-                    let wrapped = wrap_single_in_clips_and_transform(
-                        active_clips,
-                        active_transform,
-                        op.clone(),
-                    );
-                    chunks.push(MultipassChunk::Normal(Box::new(wrapped)));
-                }
-            }
-            SceneOp::CachedImage { blend, .. } => {
-                let clips = op_effective_clips_for_multipass(op, active_clips, active_transform);
-                if *blend == SceneBlend::PlusDarker {
-                    let normal_op = with_normal_blend(op);
-                    chunks.push(MultipassChunk::PlusDarker {
-                        clips: active_clips.to_vec(),
-                        transform: active_transform,
-                        children: vec![normal_op],
-                    });
-                } else if op_needs_clipped_multipass(*blend, &clips, false) {
-                    let unclipped = wrap_single_in_transform(active_transform, op.clone());
-                    chunks.push(MultipassChunk::MultiClipDestructive {
-                        clips,
-                        unclipped_op: Box::new(unclipped),
-                    });
-                } else {
-                    let wrapped = wrap_single_in_clips_and_transform(
-                        active_clips,
-                        active_transform,
-                        op.clone(),
-                    );
-                    chunks.push(MultipassChunk::Normal(Box::new(wrapped)));
-                }
-            }
-            SceneOp::ExternalImage { blend, .. }
-            | SceneOp::ExternalPatternStroke { blend, .. }
-            | SceneOp::FilteredImage { blend, .. } => {
-                let clips = op_effective_clips_for_multipass(op, active_clips, active_transform);
-                if *blend == SceneBlend::PlusDarker {
-                    let normal_op = with_normal_blend(op);
-                    chunks.push(MultipassChunk::PlusDarker {
-                        clips: active_clips.to_vec(),
-                        transform: active_transform,
-                        children: vec![normal_op],
-                    });
-                } else if op_needs_clipped_multipass(*blend, &clips, true) {
-                    let unclipped = wrap_single_in_transform(active_transform, op.clone());
-                    chunks.push(MultipassChunk::MultiClipDestructive {
-                        clips,
-                        unclipped_op: Box::new(unclipped),
-                    });
-                } else {
-                    let wrapped = wrap_single_in_clips_and_transform(
-                        active_clips,
-                        active_transform,
-                        op.clone(),
-                    );
-                    chunks.push(MultipassChunk::Normal(Box::new(wrapped)));
-                }
-            }
-            other => {
-                let wrapped = wrap_single_in_clips_and_transform(
-                    active_clips,
-                    active_transform,
-                    other.clone(),
-                );
-                chunks.push(MultipassChunk::Normal(Box::new(wrapped)));
-            }
+            other => chunks.push(flatten_single_op(other, active_clips, active_transform)),
         }
     }
     chunks
+}
+
+fn flatten_single_op(
+    op: &SceneOp,
+    active_clips: &[SceneShape],
+    active_transform: Affine,
+) -> MultipassChunk {
+    match isolated_pass_clips(op, active_clips, active_transform) {
+        Some((SceneBlend::PlusDarker, clips)) => MultipassChunk::PlusDarker {
+            clips: clips.into_owned(),
+            transform: active_transform,
+            children: vec![with_normal_blend(op)],
+        },
+        Some((SceneBlend::Native(_), clips)) => MultipassChunk::MultiClipDestructive {
+            clips: clips.into_owned(),
+            unclipped_op: Box::new(wrap_single_in_transform(active_transform, op.clone())),
+        },
+        None => MultipassChunk::Normal(Box::new(wrap_single_in_clips_and_transform(
+            active_clips,
+            active_transform,
+            op.clone(),
+        ))),
+    }
 }
 
 fn with_normal_blend(op: &SceneOp) -> SceneOp {
@@ -8833,23 +8755,24 @@ fn strip_leading_multi_scoped_clears(ops: &[SceneOp], size: RenderSize) -> Vec<S
     strip_leading_multi_scoped_clears_ops(ops, Affine::IDENTITY, target)
 }
 
-fn is_pure_vector_op(op: &SceneOp) -> bool {
+fn is_vector_op(op: &SceneOp, accepts_image: impl Fn(&CachedImageSource) -> bool + Copy) -> bool {
     match op {
         SceneOp::Shadow { .. } | SceneOp::CircularArc { .. } => true,
         SceneOp::Fill { blend, .. }
         | SceneOp::Stroke { blend, .. }
         | SceneOp::GlyphRun { blend, .. } => *blend == BlendMode::Normal,
-        SceneOp::CachedImage { blend, .. } => {
-            matches!(blend, SceneBlend::Native(BlendMode::Normal))
+        SceneOp::CachedImage { blend, source, .. } => {
+            matches!(blend, SceneBlend::Native(BlendMode::Normal)) && accepts_image(source)
         }
-        SceneOp::Clip { children, .. } | SceneOp::Transform { children, .. } => {
-            is_pure_vector_slice(children)
-        }
-        SceneOp::Group {
+        SceneOp::Clip { children, .. }
+        | SceneOp::Transform { children, .. }
+        | SceneOp::Group {
             blend: SceneBlend::Native(BlendMode::Normal),
             children,
             ..
-        } => is_pure_vector_slice(children),
+        } => children
+            .iter()
+            .all(|child| is_vector_op(child, accepts_image)),
         SceneOp::Clear { .. }
         | SceneOp::ClearStroke { .. }
         | SceneOp::Group { .. }
@@ -8860,29 +8783,20 @@ fn is_pure_vector_op(op: &SceneOp) -> bool {
     }
 }
 
-fn is_pure_vector_slice(ops: &[SceneOp]) -> bool {
-    ops.iter().all(is_pure_vector_op)
+fn is_pure_vector_op(op: &SceneOp) -> bool {
+    is_vector_op(op, |_| true)
 }
 
-fn contains_gpu_cached_image_op(op: &SceneOp, cached_images: &CachedImageCache) -> bool {
-    match op {
-        SceneOp::CachedImage { source, .. } => match source {
-            CachedImageSource::Live(id) => cached_images.is_gpu_texture(*id),
-            CachedImageSource::CanvasSnapshot { .. } => true,
-        },
-        SceneOp::Clip { children, .. }
-        | SceneOp::Transform { children, .. }
-        | SceneOp::Group { children, .. }
-        | SceneOp::ImageMask { children, .. } => {
-            contains_gpu_cached_image_slice(children, cached_images)
-        }
-        _ => false,
-    }
+fn is_recordable_vector_op(op: &SceneOp, cached_images: &CachedImageCache) -> bool {
+    is_vector_op(op, |source| match source {
+        CachedImageSource::Live(id) => !cached_images.is_gpu_texture(*id),
+        CachedImageSource::CanvasSnapshot { .. } => false,
+    })
 }
 
-fn contains_gpu_cached_image_slice(ops: &[SceneOp], cached_images: &CachedImageCache) -> bool {
+fn is_recordable_vector_slice(ops: &[SceneOp], cached_images: &CachedImageCache) -> bool {
     ops.iter()
-        .any(|op| contains_gpu_cached_image_op(op, cached_images))
+        .all(|op| is_recordable_vector_op(op, cached_images))
 }
 
 fn is_src_over_op(op: &SceneOp) -> bool {
@@ -10308,14 +10222,10 @@ fn lower_ops_into_layer(
 ) {
     let mut index = 0;
     while index < ops.len() {
-        if is_pure_vector_op(&ops[index])
-            && !contains_gpu_cached_image_op(&ops[index], ctx.cached_images)
-        {
+        if is_recordable_vector_op(&ops[index], ctx.cached_images) {
             let start = index;
-            while index < ops.len()
-                && is_pure_vector_op(&ops[index])
-                && !contains_gpu_cached_image_op(&ops[index], ctx.cached_images)
-            {
+            index += 1;
+            while index < ops.len() && is_recordable_vector_op(&ops[index], ctx.cached_images) {
                 index += 1;
             }
             let surface_bounds = ctx.visible_bounds;
@@ -20532,10 +20442,7 @@ fn extract_direct_srgb_plan<'a>(
                         }
                         continue;
                     }
-                    if unit_alpha
-                        && is_pure_vector_op(op)
-                        && !contains_gpu_cached_image_op(op, cached_images)
-                    {
+                    if unit_alpha && is_recordable_vector_op(op, cached_images) {
                         push_cherenkov_op(chunks, wrap_cherenkov(op));
                         continue;
                     }
@@ -21874,6 +21781,131 @@ mod tests {
         for pixel in pixels.as_chunks::<4>().0 {
             assert_eq!(pixel, &[255, 255, 255, 255]);
         }
+    }
+
+    #[test]
+    fn pass_selection_preserves_transformed_destructive_clips() {
+        use super::{
+            Affine, BlendMode, MultipassChunk, Paint, SceneOp, SceneShape, WorkingColor,
+            flatten_multipass, program_needs_multipass,
+        };
+        let rect = Rect::new(0.0, 0.0, 8.0, 8.0);
+        let clips = [SceneShape::Ellipse(kurbo::Ellipse::from_rect(rect))];
+        let transform = Affine::translate((2.0, 0.0));
+        let fill = |blend| SceneOp::Fill {
+            shape: SceneShape::Rect(rect),
+            transform: Affine::IDENTITY,
+            paint: Paint::Solid(WorkingColor::WHITE),
+            blend,
+        };
+        let normal = [fill(BlendMode::Normal)];
+        assert!(!program_needs_multipass(&normal, &clips, transform));
+        for mode in [BlendMode::SrcIn, BlendMode::SrcOut, BlendMode::DestAtop] {
+            let ops = [fill(mode)];
+            assert!(!program_needs_multipass(&ops, &clips, Affine::IDENTITY));
+            assert!(program_needs_multipass(&ops, &clips, transform));
+            let chunks = flatten_multipass(&ops, &clips, transform);
+            let [
+                MultipassChunk::MultiClipDestructive {
+                    clips: effective, ..
+                },
+            ] = chunks.as_slice()
+            else {
+                panic!("translated destructive fill needs both clips");
+            };
+            assert_eq!(
+                effective,
+                &[
+                    clips[0].clone(),
+                    SceneShape::Rect(Rect::new(2.0, 0.0, 10.0, 8.0))
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn path_clip_isolates_destructive_groups_with_gpu_content() {
+        use super::{
+            Affine, BlendMode, FillRule, MultipassChunk, SceneBlend, SceneOp, SceneShape,
+            flatten_multipass, program_needs_multipass,
+        };
+        let mut path = kurbo::BezPath::new();
+        path.move_to((0.0, 0.0));
+        path.line_to((8.0, 0.0));
+        path.line_to((4.0, 8.0));
+        path.close_path();
+        let clips = [SceneShape::Path {
+            path,
+            fill_rule: FillRule::NonZero,
+        }];
+        let group = |mode, children| {
+            [SceneOp::Group {
+                opacity: 1.0,
+                blend: SceneBlend::Native(mode),
+                blur_sigma: None,
+                children,
+            }]
+        };
+        let filtered = SceneOp::FilteredImage {
+            index: 0,
+            clip: None,
+            output_transform: Affine::IDENTITY,
+            alpha: 1.0,
+            blend: SceneBlend::default(),
+        };
+        let cached = single_cached_image_scene(8.0, 8.0, 37).program.ops;
+        for (ops, isolated) in [
+            (group(BlendMode::SrcIn, cached), false),
+            (group(BlendMode::Normal, vec![filtered.clone()]), false),
+            (group(BlendMode::SrcIn, vec![filtered]), true),
+        ] {
+            assert_eq!(
+                program_needs_multipass(&ops, &clips, Affine::IDENTITY),
+                isolated
+            );
+            let chunks = flatten_multipass(&ops, &clips, Affine::IDENTITY);
+            assert_eq!(
+                matches!(
+                    chunks.as_slice(),
+                    [MultipassChunk::MultiClipDestructive { .. }]
+                ),
+                isolated
+            );
+        }
+    }
+
+    #[test]
+    fn vector_classification_checks_nested_image_backing_once() {
+        use super::{
+            Affine, CachedImageSource, MultipassChunk, SceneBlend, SceneOp, flatten_multipass,
+            is_vector_op, program_needs_multipass,
+        };
+        let op = SceneOp::Transform {
+            transform: Affine::scale(2.0),
+            children: single_cached_image_scene(8.0, 8.0, 37).program.ops,
+        };
+        let visits = std::cell::Cell::new(0);
+        assert!(is_vector_op(&op, |source| {
+            visits.set(visits.get() + 1);
+            matches!(source, CachedImageSource::Live(37))
+        }));
+        assert_eq!(visits.get(), 1);
+        assert!(!is_vector_op(&op, |_| false));
+        let group = [SceneOp::Group {
+            opacity: 0.5,
+            blend: SceneBlend::PlusDarker,
+            blur_sigma: None,
+            children: vec![op],
+        }];
+        assert!(!is_vector_op(&group[0], |_| true));
+        assert!(program_needs_multipass(&group, &[], Affine::IDENTITY));
+        assert!(matches!(
+            flatten_multipass(&group, &[], Affine::IDENTITY).as_slice(),
+            [MultipassChunk::NestedGroup {
+                blend: SceneBlend::PlusDarker,
+                ..
+            }]
+        ));
     }
 
     #[test]
@@ -23396,7 +23428,7 @@ mod tests {
 
     #[test]
     fn cached_image_batches_as_pure_vector_and_renders_exact_pixels() {
-        use super::is_pure_vector_slice;
+        use super::is_pure_vector_op;
         use crate::scene::{CachedImageDraw, Transform2d};
 
         let runtime = RenderRuntime::new().expect("create GPU runtime");
@@ -23455,7 +23487,7 @@ mod tests {
         });
         let submission = scene.finish_submission();
         assert!(
-            is_pure_vector_slice(&submission.program.ops),
+            submission.program.ops.iter().all(is_pure_vector_op),
             "Normal-blend CachedImage must batch inside the pure vector Picture path"
         );
 
