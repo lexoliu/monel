@@ -4075,9 +4075,33 @@ pub struct MediaSessionFrameCopy {
     pub copied: bool,
 }
 
+// WaterKit serializes the track's decoder record in an avcC box.
+fn avc_length_size(config: &[u8]) -> Option<usize> {
+    let (record, consumed) = transmux::parse_box(config).ok()?;
+    if consumed != config.len() || record.header.box_type.0 != *b"avcC" {
+        return None;
+    }
+    let avc = transmux::AVCConfigurationBox::parse_body(record.body).ok()?;
+    Some(usize::from(avc.config.length_size_minus_one) + 1)
+}
+
+// H.264 sections 7.3.1 and 7.4.1: header 0x01 is a non-IDR slice with
+// nal_ref_idc == 0. Only discard complete access units made of these slices.
+// In particular, never discard an in-band parameter set or SEI message.
+fn disposable_avc(sample: &EncodedSample, length_size: usize) -> bool {
+    if sample.is_keyframe() || sample.is_discontinuity() || sample.encryption().is_some() {
+        return false;
+    }
+    transmux::iter_length_prefixed_nals_with(sample.data(), length_size)
+        .is_ok_and(|nals| !nals.is_empty() && nals.iter().all(|nal| matches!(*nal, [0x01, _, ..])))
+}
+
 enum ActiveVideoDecoder {
     Av1(MediaDecoder<Av1>),
-    H264(MediaDecoder<H264>),
+    H264 {
+        decoder: MediaDecoder<H264>,
+        length_size: Option<usize>,
+    },
     H265(MediaDecoder<H265>),
 }
 
@@ -4085,7 +4109,7 @@ impl std::fmt::Debug for ActiveVideoDecoder {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Av1(_) => f.write_str("ActiveVideoDecoder::Av1"),
-            Self::H264(_) => f.write_str("ActiveVideoDecoder::H264"),
+            Self::H264 { .. } => f.write_str("ActiveVideoDecoder::H264"),
             Self::H265(_) => f.write_str("ActiveVideoDecoder::H265"),
         }
     }
@@ -4104,11 +4128,10 @@ impl ActiveVideoDecoder {
                 width,
                 height,
             )?)),
-            Codec::H264 => Ok(Self::H264(MediaDecoder::<H264>::new(
-                codec_config,
-                width,
-                height,
-            )?)),
+            Codec::H264 => Ok(Self::H264 {
+                length_size: codec_config.and_then(avc_length_size),
+                decoder: MediaDecoder::<H264>::new(codec_config, width, height)?,
+            }),
             Codec::H265 => Ok(Self::H265(MediaDecoder::<H265>::new(
                 codec_config,
                 width,
@@ -4123,7 +4146,7 @@ impl ActiveVideoDecoder {
     fn decode(&mut self, packet: DecodePacket<'_>) -> waterkit_codec::DecodeStream {
         match self {
             Self::Av1(dec) => dec.decode(packet),
-            Self::H264(dec) => dec.decode(packet),
+            Self::H264 { decoder, .. } => decoder.decode(packet),
             Self::H265(dec) => dec.decode(packet),
         }
     }
@@ -4131,7 +4154,7 @@ impl ActiveVideoDecoder {
     fn drain(&mut self) -> waterkit_codec::DecodeStream {
         match self {
             Self::Av1(dec) => dec.drain(),
-            Self::H264(dec) => dec.drain(),
+            Self::H264 { decoder, .. } => decoder.drain(),
             Self::H265(dec) => dec.drain(),
         }
     }
@@ -4141,6 +4164,7 @@ enum VideoDecodeCommand {
     Decode {
         sample: EncodedSample,
         pts: Duration,
+        following_references: Vec<(EncodedSample, Duration)>,
         picture_start: Option<Duration>,
         fallback_color: VideoColorInfo,
     },
@@ -4163,7 +4187,7 @@ enum VideoDecodeOutput {
 struct VideoDecodeWorker {
     cmd_tx: Option<SyncSender<VideoDecodeCommand>>,
     output_rx: Option<Receiver<VideoDecodeOutput>>,
-    in_flight_packets: Arc<AtomicUsize>,
+    in_flight_batches: Arc<AtomicUsize>,
     drain_pending: bool,
     cancel: Arc<AtomicBool>,
     worker: Option<std::thread::JoinHandle<()>>,
@@ -4173,8 +4197,8 @@ impl std::fmt::Debug for VideoDecodeWorker {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("VideoDecodeWorker")
             .field(
-                "in_flight_packets",
-                &self.in_flight_packets.load(Ordering::Relaxed),
+                "in_flight_batches",
+                &self.in_flight_batches.load(Ordering::Relaxed),
             )
             .field("drain_pending", &self.drain_pending)
             .finish_non_exhaustive()
@@ -4204,51 +4228,71 @@ fn run_video_decode_loop(
     let mut picture_start = Duration::ZERO;
     let mut biplanar_scratch = Vec::new();
     while let Ok(cmd) = cmd_rx.recv() {
-        if cancel_worker.load(Ordering::Acquire) {
-            break;
-        }
-        let (frames, packet_pts, fallback_color) = match cmd {
+        let (first, following, fallback_color) = match cmd {
             VideoDecodeCommand::Decode {
                 sample,
                 pts,
+                following_references,
                 picture_start: target,
                 fallback_color,
             } => {
-                // A retained decoder can move its output window forward.
-                // Already submitted packets keep their original ordering.
+                // Move the output window only after earlier packets have run.
                 if let Some(target) = target {
                     picture_start = target;
                 }
-                let packet = DecodePacket::new(sample.data().as_ref(), pts);
-                (decoder.decode(packet), Some(pts), fallback_color)
+                (Some((sample, pts)), following_references, fallback_color)
             }
-            VideoDecodeCommand::Drain { fallback_color } => (decoder.drain(), None, fallback_color),
+            VideoDecodeCommand::Drain { fallback_color } => (None, Vec::new(), fallback_color),
         };
-        for item in frames {
+        let draining = first.is_none();
+        for input in std::iter::once(first).chain(following.into_iter().map(Some)) {
             if cancel_worker.load(Ordering::Acquire) {
                 return;
             }
-            match item {
-                Ok(frame) if frame.timestamp() >= picture_start => {
-                    let bgra = convert_decoded_frame_to_bgra_with_scratch(
-                        &frame,
-                        fallback_color,
-                        &mut biplanar_scratch,
-                    );
-                    if output_tx.send(VideoDecodeOutput::Frame(bgra)).is_err() {
-                        return;
+            let (frames, packet_pts) = match input {
+                Some((sample, pts)) => {
+                    if pts < picture_start
+                        && let ActiveVideoDecoder::H264 {
+                            length_size: Some(size),
+                            ..
+                        } = decoder
+                        && disposable_avc(&sample, *size)
+                    {
+                        continue;
                     }
+                    let packet = DecodePacket::new(sample.data().as_ref(), pts);
+                    (decoder.decode(packet), Some(pts))
                 }
-                // The decoder still needs pre-roll packets for references.
-                Ok(_) => {}
-                Err(err) => {
-                    warn!(?packet_pts, error = %err, "WaterKit background video decode failed");
-                    let _ = output_tx.send(VideoDecodeOutput::Error(err.to_string()));
-                    break;
+                None => (decoder.drain(), None),
+            };
+            // Reordered output can contain the target even when the input
+            // timestamp belongs to the pre-roll.
+            for item in frames {
+                if cancel_worker.load(Ordering::Acquire) {
+                    return;
+                }
+                match item {
+                    Ok(frame) if frame.timestamp() >= picture_start => {
+                        let bgra = convert_decoded_frame_to_bgra_with_scratch(
+                            &frame,
+                            fallback_color,
+                            &mut biplanar_scratch,
+                        );
+                        if output_tx.send(VideoDecodeOutput::Frame(bgra)).is_err() {
+                            return;
+                        }
+                    }
+                    // The decoder still needs pre-roll packets for references.
+                    Ok(_) => {}
+                    Err(err) => {
+                        warn!(?packet_pts, error = %err, "WaterKit background video decode failed");
+                        let _ = output_tx.send(VideoDecodeOutput::Error(err.to_string()));
+                        break;
+                    }
                 }
             }
         }
-        if packet_pts.is_some() {
+        if !draining {
             in_flight_worker.fetch_sub(1, Ordering::AcqRel);
         } else if output_tx.send(VideoDecodeOutput::Drained).is_err() {
             return;
@@ -4269,10 +4313,10 @@ impl VideoDecodeWorker {
         let (output_tx, output_rx) =
             mpsc::sync_channel::<VideoDecodeOutput>(SESSION_MAX_DECODED_BGRA_FRAMES);
         let (init_tx, init_rx) = mpsc::sync_channel::<Result<(), StreamingError>>(1);
-        let in_flight_packets = Arc::new(AtomicUsize::new(0));
+        let in_flight_batches = Arc::new(AtomicUsize::new(0));
         let cancel = Arc::new(AtomicBool::new(false));
 
-        let in_flight_worker = Arc::clone(&in_flight_packets);
+        let in_flight_worker = Arc::clone(&in_flight_batches);
         let cancel_worker = Arc::clone(&cancel);
         let handle = std::thread::Builder::new()
             .name("monel-video-decode".to_owned())
@@ -4308,7 +4352,7 @@ impl VideoDecodeWorker {
             Ok(Ok(())) => Ok(Self {
                 cmd_tx: Some(cmd_tx),
                 output_rx: Some(output_rx),
-                in_flight_packets,
+                in_flight_batches,
                 drain_pending: false,
                 cancel,
                 worker: Some(handle),
@@ -4325,12 +4369,13 @@ impl VideoDecodeWorker {
     }
 
     fn in_flight(&self) -> usize {
-        self.in_flight_packets.load(Ordering::Acquire)
+        self.in_flight_batches.load(Ordering::Acquire)
     }
 
     fn try_submit(
         &self,
         sample: &BufferedSample,
+        following_references: &[BufferedSample],
         fallback_color: VideoColorInfo,
         picture_start: Option<Duration>,
     ) -> Result<bool, StreamingError> {
@@ -4338,14 +4383,18 @@ impl VideoDecodeWorker {
             .cmd_tx
             .as_ref()
             .ok_or(StreamingError::DecoderNotInitialized)?;
-        self.in_flight_packets.fetch_add(1, Ordering::AcqRel);
+        self.in_flight_batches.fetch_add(1, Ordering::AcqRel);
         if let Err(error) = tx.try_send(VideoDecodeCommand::Decode {
             sample: sample.sample.clone(),
             pts: sample.pts,
+            following_references: following_references
+                .iter()
+                .map(|s| (s.sample.clone(), s.pts))
+                .collect(),
             picture_start,
             fallback_color,
         }) {
-            self.in_flight_packets.fetch_sub(1, Ordering::AcqRel);
+            self.in_flight_batches.fetch_sub(1, Ordering::AcqRel);
             return match error {
                 TrySendError::Full(_) => Ok(false),
                 TrySendError::Disconnected(_) => Err(StreamingError::DecoderNotInitialized),
@@ -5565,21 +5614,34 @@ impl MediaPlayerSession {
             .get_mut(&video_key)
             .ok_or(StreamingError::DecoderNotInitialized)?
             .mse;
-        // Pre-roll packets consume the seek budget, not a second, smaller
-        // input budget. Advance only after the worker takes the sample.
         let picture_start = self
             .pending_seek
             .as_ref()
             .and_then(|seek| seek.picture_start);
         let available = target_queue.saturating_sub(self.decoded_frames.len() + worker.in_flight());
-        for sample in buffer.video_samples[buffer.video_cursor..]
-            .iter()
-            .take(max_samples.min(available))
-        {
-            if !worker.try_submit(sample, self.video_color, picture_start)? {
+        let mut samples = &buffer.video_samples[buffer.video_cursor..];
+        samples = &samples[..samples.len().min(max_samples)];
+        for _ in 0..available {
+            let Some((sample, rest)) = samples.split_first() else {
+                break;
+            };
+            // Coalesce only consecutive references. A reordered picture
+            // at or beyond the target always reserves its own output slot.
+            let following = if let Some(start) = picture_start
+                && sample.pts < start
+            {
+                rest.iter()
+                    .take(SESSION_MAX_DECODED_BGRA_FRAMES - 1)
+                    .take_while(|s| s.pts < start)
+                    .count()
+            } else {
+                0
+            };
+            if !worker.try_submit(sample, &rest[..following], self.video_color, picture_start)? {
                 break;
             }
-            buffer.video_cursor += 1;
+            buffer.video_cursor += 1 + following;
+            samples = &rest[following..];
         }
         self.drain_video_worker_outputs();
         Ok(())
@@ -5615,13 +5677,24 @@ impl MediaPlayerSession {
             return Ok(());
         }
         let samples = &buffer.mse.video_samples[buffer.mse.video_cursor..];
-        let mut batch = max_samples;
+        // Each worker command can carry up to one seek tick of references.
+        // A normal playback command still consumes just one sample.
+        let mut batch = if self.video_worker.is_some()
+            && self
+                .pending_seek
+                .as_ref()
+                .is_some_and(|s| s.picture_start.is_some())
+        {
+            max_samples * SESSION_MAX_DECODED_BGRA_FRAMES
+        } else {
+            max_samples
+        };
         if let Some(description) = samples.first().and_then(|s| s.video_description.as_ref()) {
             // Keep each submission batch within a single initialization,
             // including when a seek has rewound into an earlier rendition.
             batch = samples
                 .iter()
-                .take(max_samples)
+                .take(batch)
                 .take_while(|s| {
                     s.video_description
                         .as_ref()
@@ -6706,6 +6779,73 @@ mod tests {
     }
 
     #[test]
+    fn avc_preroll_requires_a_complete_track_configuration() {
+        // Baseline configuration with in-band parameter sets (avc3).
+        let mut config = [
+            0, 0, 0, 15, b'a', b'v', b'c', b'C', 1, 66, 0, 30, 0xff, 0xe0, 0,
+        ];
+        for size in [1, 2, 4] {
+            config[12] = 0xfc | (size - 1);
+            assert_eq!(avc_length_size(&config), Some(usize::from(size)));
+        }
+        config[12] = 0xfe;
+        assert_eq!(avc_length_size(&config), None);
+        config[12] = 0xff;
+        assert_eq!(avc_length_size(&config[..14]), None);
+        config[4] = b'h';
+        assert_eq!(avc_length_size(&config), None);
+    }
+
+    #[test]
+    fn avc_preroll_never_skips_a_reference_or_a_state_change() {
+        let timing = pending_video_sample();
+        let sample = |bytes: &[u8], sync| {
+            EncodedSample::new(
+                timing.track_id(),
+                timing.decode_time(),
+                timing.presentation_time(),
+                timing.duration(),
+                sync,
+                bytes.to_vec().into(),
+            )
+        };
+        // AVC sample lengths are big endian and can be one, two or four bytes.
+        for size in [1, 2, 4] {
+            let slice = [0, 0, 0, 3, 0x01, 0x9e, 0x20];
+            let unit = &slice[4 - size..];
+            let packet = sample(unit, false);
+            assert!(disposable_avc(&packet, size));
+            assert!(disposable_avc(&sample(&unit.repeat(2), false), size));
+            assert!(!disposable_avc(&sample(unit, true), size));
+            assert!(!disposable_avc(
+                &packet.clone().with_discontinuity(true),
+                size
+            ));
+            let protected = packet.with_encryption(waterkit_video::SampleEncryption::new(
+                vec![0; 8],
+                Vec::new(),
+            ));
+            assert!(!disposable_avc(&protected, size));
+            for header in [0x41, 0x65, 0x06, 0x67, 0x68, 0x81] {
+                let mut mixed = unit.repeat(2);
+                mixed[unit.len() + size] = header;
+                assert!(!disposable_avc(&sample(&mixed, false), size));
+            }
+        }
+        // Leave malformed framing to the decoder, including incomplete final units.
+        for bytes in [
+            &[][..],
+            &[0],
+            &[0, 0],
+            &[0, 1, 1],
+            &[0, 4, 1, 0x9e],
+            &[0, 2, 1, 0x9e, 0],
+        ] {
+            assert!(!disposable_avc(&sample(bytes, false), 2));
+        }
+    }
+
+    #[test]
     fn bframe_out_of_order_pts_reordering_and_bounded_hold() {
         let mut session = session_with_pending_video(Codec::H264);
 
@@ -6899,7 +7039,7 @@ mod tests {
         session.video_worker = Some(VideoDecodeWorker {
             cmd_tx: Some(tx),
             output_rx: Some(replies),
-            in_flight_packets: Arc::new(AtomicUsize::new(0)),
+            in_flight_batches: Arc::new(AtomicUsize::new(0)),
             drain_pending: false,
             cancel: Arc::new(AtomicBool::new(false)),
             worker: None,
@@ -7080,6 +7220,104 @@ mod tests {
         session.seek(0.08);
         assert_eq!(session.video_decoder_open_count, opens + 1);
         assert!(session.decoded_frames.is_empty());
+    }
+
+    #[test]
+    fn seek_feeds_references_and_the_requested_picture_in_one_tick() {
+        let budget = SESSION_MAX_DECODED_BGRA_FRAMES;
+        let (mut session, rx) = stalled_video_worker(budget);
+        let mse = &mut session.tracks.get_mut(&1).expect("track").mse;
+        let sample = mse.video_samples.pop().expect("packet");
+        let target = 3 * budget;
+        for index in 0..target + budget {
+            let mut packet = sample.clone();
+            packet.pts = sample.duration * u32::try_from(index).unwrap();
+            mse.video_samples.push(packet);
+        }
+        let position = mse.video_samples[target].pts;
+        session.pending_seek = Some(VideoSeek {
+            position,
+            picture_start: Some(position),
+        });
+        session.tick_and_state();
+        let cursor = session.tracks[&1].mse.video_cursor;
+        assert!(cursor > target, "only {cursor} packets reached the worker");
+        assert!(cursor <= target + budget);
+        let commands = rx.try_iter().collect::<Vec<_>>();
+        assert!(commands.len() <= budget);
+        assert_eq!(
+            session.video_worker.as_ref().unwrap().in_flight(),
+            commands.len()
+        );
+        let mut submitted = Vec::new();
+        for command in commands {
+            let VideoDecodeCommand::Decode {
+                pts,
+                following_references,
+                picture_start,
+                ..
+            } = command
+            else {
+                panic!("early drain")
+            };
+            assert_eq!(picture_start, Some(position));
+            assert!(following_references.len() < budget);
+            assert!(following_references.is_empty() || pts < position);
+            submitted.push(pts);
+            for (_, reference) in following_references {
+                assert!(reference < position);
+                submitted.push(reference);
+            }
+        }
+        let samples = &session.tracks[&1].mse.video_samples[..cursor];
+        assert!(submitted.iter().copied().eq(samples.iter().map(|s| s.pts)));
+    }
+
+    #[test]
+    fn seek_reference_batches_stop_at_reordered_output_and_backpressure() {
+        let (mut session, rx) = stalled_video_worker(1);
+        let mse = &mut session.tracks.get_mut(&1).expect("track").mse;
+        let sample = mse.video_samples.pop().expect("packet");
+        for pts in [0, 33, 165, 66, 99, 132] {
+            mse.video_samples.push(BufferedSample {
+                pts: Duration::from_millis(pts),
+                ..sample.clone()
+            });
+        }
+        let position = Duration::from_millis(132);
+        session.pending_seek = Some(VideoSeek {
+            position,
+            picture_start: Some(position),
+        });
+        for cursor in [2, 3, 5, 6] {
+            session.tick_and_state();
+            assert_eq!(session.tracks[&1].mse.video_cursor, cursor);
+            assert!(matches!(
+                rx.try_recv(),
+                Ok(VideoDecodeCommand::Decode { .. })
+            ));
+        }
+    }
+
+    #[test]
+    fn seek_reference_batches_do_not_cross_a_rendition_change() {
+        let (mut session, rx) = stalled_video_worker(2);
+        // Keep the initial append from consuming the first rendition.
+        session.set_current_frame(synthetic_bgra_frame(0, 1));
+        let next = build_cmaf_av1_init(128, 72, &[0x81, 0x04, 0x0C, 0x00]);
+        assert!(session.append_bytes(1, &next).ok);
+        let mse = &mut session.tracks.get_mut(&1).expect("track").mse;
+        mse.push_video_sample(pending_video_sample())
+            .expect("new rendition");
+        assert_eq!(mse.video_cursor, 0);
+        let position = Duration::from_secs(1);
+        session.pending_seek = Some(VideoSeek {
+            position,
+            picture_start: Some(position),
+        });
+        session.tick_and_state();
+        assert_eq!(session.tracks[&1].mse.video_cursor, 1);
+        assert_eq!(rx.try_iter().count(), 1);
     }
 
     #[test]
