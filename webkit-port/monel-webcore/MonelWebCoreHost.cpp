@@ -3493,6 +3493,7 @@ void MonelWebCoreHost::handleEnvelope(Ipc::DecodedEnvelope&& envelope)
             if (auto* corePage = it->second->corePage())
                 m_corePageToId.erase(corePage);
             m_pages.erase(it);
+            return; // A closed page cannot receive a host watermark.
         } else if constexpr (std::is_same_v<T, Ipc::MsgNavigate>) {
             if (auto* page = findPage(msg.pageId))
                 page->navigate(msg.url);
