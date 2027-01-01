@@ -1,0 +1,35 @@
+<!doctype html>
+<style>
+    body { margin: 0; background: #193252; }
+    #outer, #inner { position: absolute; overflow: auto; scrollbar-width: none; }
+    #outer { left: 40px; top: 60px; width: 400px; height: 330px; background: #193252; }
+    #spacer { height: 800px; }
+    #inner { left: 32px; top: 168px; width: 320px; height: 240px; background: white; }
+    #content { width: 820px; height: 19000px; }
+    #band { position: absolute; left: 464px; top: 17280px; width: 320px; height: 360px; background: magenta; }
+</style>
+<div id="outer">
+    <div id="spacer"></div>
+    <div id="inner"><div id="content"><div id="band"></div></div></div>
+</div>
+<script>
+    const outer = document.getElementById("outer");
+    const inner = document.getElementById("inner");
+    const band = document.getElementById("band");
+    band.onclick = () => { band.style.background = "cyan"; };
+    function showBand() {
+        inner.style.height = "240px";
+        outer.scrollTop = 100;
+        inner.scrollTo(384, 17140);
+        return inner.scrollTop;
+    }
+    function resizeAndScroll() {
+        inner.style.height = "320px";
+        outer.scrollTop = 180;
+        return outer.scrollTop;
+    }
+    window.onload = () => {
+        showBand();
+        location.hash = "overflow-ready";
+    };
+</script>

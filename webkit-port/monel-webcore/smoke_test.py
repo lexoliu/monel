@@ -446,6 +446,46 @@ def decode_packed_op_types(data, circles=None, images=None, strokes=None):
     return types
 
 
+def check_layer_pictures(client, page_id):
+    fixture = Path(__file__).parent / "fixtures" / "layer-pictures.html"
+
+    def updates(frame):
+        if frame["type"] == "CommitLayerTree" and frame["page_id"] == page_id:
+            for mutation in frame["mutations"]:
+                if mutation["type"] == "UpdateContent":
+                    yield mutation["layer_id"], mutation["content"]
+
+    def text_pictures(frame):
+        pictures = {}
+        for layer_id, content in updates(frame):
+            if content["type"] == "PicturePacked":
+                data = content["packed_ops"]
+                ops = decode_packed_op_types(data)
+                assert len(ops) == content["op_count"]
+                if "DrawGlyphs" in ops:
+                    pictures[layer_id] = data
+        return pictures
+
+    def evaluate(request_id, script):
+        client.send({"type": "EvalJs", "page_id": page_id, "request_id": request_id, "script": script})
+
+    # A small picture precedes a text layer that outgrows the initial buffer.
+    # The page may also send an empty startup frame before either is painted.
+    client.send({"type": "LoadHtml", "page_id": page_id, "html": fixture.read_text(encoding="ascii"), "base_url": "https://example.test/"})
+    first = text_pictures(client.wait_for(lambda m: len(text_pictures(m)) == 2))
+    small, large = sorted(first, key=lambda layer_id: len(first[layer_id]))
+    assert len(first[small]) < 8192 < len(first[large])
+
+    evaluate(108, "document.getElementById('first').textContent = 'Changed'; second.style.backgroundColor = 'green'")
+    changed = text_pictures(client.wait_for(lambda m: text_pictures(m).keys() == first.keys()))
+    assert all(changed[layer] != first[layer] for layer in first)
+    evaluate(109, "second.replaceChildren(); second.style.backgroundColor = 'transparent'")
+    client.wait_for(lambda m: any(layer == large and content["type"] == "None" for layer, content in updates(m)))
+    evaluate(110, "second.textContent = 'Recreated'; second.style.backgroundColor = 'red'")
+    restored = text_pictures(client.wait_for(lambda m: large in text_pictures(m)))
+    assert len(restored[large]) < len(first[large])
+
+
 def frame_op_types(msg):
     if msg["type"] == "CommitFrame":
         return [op["type"] for op in msg["ops"]]
@@ -510,6 +550,26 @@ def check_glyph_outlines(client, page_id):
         assert math.isclose(mx - x, 8, abs_tol=0.01) and math.isclose(my - y, 48, abs_tol=0.01), moved
 
 
+def check_overflow_tiles(client, page_id):
+    fixture = Path(__file__).parent / "fixtures" / "overflow-tiles.html"
+    client.send({"type": "LoadHtml", "page_id": page_id, "html": fixture.read_text(encoding="ascii"),
+                 "base_url": "https://example.test/overflow"})
+
+    def scrolling_layers(msg, top):
+        if msg["type"] != "CommitLayerTree" or msg["page_id"] != page_id:
+            return []
+        return [m["layer_id"] for m in msg["mutations"]
+                if m.get("properties", {}).get("scroll_offset") == [384, top]]
+
+    initial = client.wait_for(lambda m: scrolling_layers(m, 17140))
+    container, = scrolling_layers(initial, 17140)
+    # A short scroll stays inside the same resident rows and columns.
+    client.send({"type": "EvalJs", "page_id": page_id, "request_id": 108,
+                 "script": "inner.scrollTop += 12"})
+    moved = client.wait_for(lambda m: container in scrolling_layers(m, 17152))
+    assert not any(m["type"] == "UpdateContent" for m in moved["mutations"]), "scroll repainted resident tiles"
+
+
 def check_canvas_copies(client, page_id):
     fixture = Path(__file__).parent / "fixtures" / "canvas-copies.html"
     start = len(client.events)
@@ -528,6 +588,49 @@ def check_canvas_copies(client, page_id):
         ("Canvas2DPutPixels", source), (commit, first), (commit, source),
         (commit, second), ("DestroyCanvas2D", source),
     ], operations
+
+
+def check_navigation_cache(client, page_id):
+    base = "https://cache.test/"
+    resources = Path(__file__).parent / "fixtures"
+    page = (resources / "navigation-cache.html").read_bytes()
+    image = (resources / "navigation-cache.svg").read_bytes()
+    requests = []
+
+    for route in ("first", "between", "second"):
+        url = base + route
+        client.send({"type": "Navigate", "page_id": page_id, "url": url})
+        deadline = time.monotonic() + 10
+        while True:
+            event = client.recv(timeout=deadline - time.monotonic())
+            if event["type"] == "NavigationFinished" and event["url"] == url:
+                break
+            if event["type"] != "FetchRequest" or not event["url"].startswith(base):
+                continue
+            path = event["url"][len(base):]
+            if path == "favicon.ico":
+                continue
+            if event["url"] == url:
+                mime = "text/html"
+                data = b"<!doctype html><title>Between</title>" if route == "between" else page
+            else:
+                assert path in ("fresh.svg", "private.svg"), event
+                requests.append((route, path))
+                mime, data = "image/svg+xml", image
+            policy = "max-age=3600" if path == "fresh.svg" else "no-store"
+            rid = event["request_id"]
+            client.send({"type": "FetchResponseHead", "request_id": rid, "status": 200,
+                         "final_url": event["url"], "headers": [["content-type", mime], ["cache-control", policy]],
+                         "mime_type": mime})
+            client.send({"type": "FetchResponseChunk", "request_id": rid, "data": data})
+            client.send({"type": "FetchResponseComplete", "request_id": rid})
+
+        if route != "between":
+            client.send({"type": "EvalJs", "page_id": page_id, "request_id": 121, "script": "document.title"})
+            title = client.wait_for(lambda m: m["type"] == "JsResult" and m["request_id"] == 121)
+            assert title["ok"] and json.loads(title["value"]) == "32,32", title
+
+    assert sorted(requests) == [("first", "fresh.svg"), ("first", "private.svg"), ("second", "private.svg")], requests
 
 
 def check_canvas_readbacks(client, page_id):
@@ -699,6 +802,9 @@ def main():
 
     fonts = [m for m in client.events if m["type"] == "RegisterFont"]
     assert len(fonts) >= 1, "Expected at least one RegisterFont event"
+    faces = {(f["sfnt_bytes"], f["face_index"]) for f in fonts}
+    assert len(faces) == len(fonts), "A font face was registered more than once"
+    assert len({f["content_hash"] for f in fonts}) == len(faces)
     for f in fonts:
         assert f["font_id"] > 0
         assert isinstance(f["sfnt_bytes"], bytes) and len(f["sfnt_bytes"]) > 100
@@ -1005,7 +1111,31 @@ def main():
     print("[PASS] rAF advanced only on controlled VsyncTicks (window.__frames=3)")
     drive_to_idle()
     print("[PASS] Idle page 2 releases display demand (SetVsyncActive=false)")
+    # A successful close must not report an unknown page when the host
+    # records the processed envelope. Only the second close is invalid.
+    start = len(client.events)
     client.send({"type": "ClosePage", "page_id": 2})
+    client.send({"type": "ClosePage", "page_id": 2})
+    client.send({"type": "EvalJs", "page_id": 1, "request_id": 1061, "script": "true"})
+    reply = client.wait_for(lambda m: m["type"] == "JsResult" and m["request_id"] == 1061)
+    assert reply["ok"] and json.loads(reply["value"]) is True, reply
+    errors = [m for m in client.events[start:] if m["type"] == "Error"]
+    assert errors == [{"type": "Error", "code": 2002, "message": "unknown page_id in ClosePage"}], errors
+
+    fixture = Path(__file__).parent / "fixtures" / "canvas-uploads.html"
+    start = len(client.events)
+    client.send({"type": "LoadHtml", "page_id": 1, "html": fixture.read_text(encoding="ascii"),
+                 "base_url": "https://example.test/"})
+    result = client.wait_for(lambda m: m["type"] == "TitleChanged" and m["title"].startswith("uploads "))
+    writes = [m for m in client.events[start:] if m["type"] == "Canvas2DPutPixels" and m["page_id"] == 1]
+    assert len(writes) == 2, [(m["x"], m["y"], m["width"], m["height"]) for m in writes]
+    assert writes[0]["canvas_id"] == writes[1]["canvas_id"]
+    assert [(m["x"], m["y"], m["width"], m["height"]) for m in writes] == [(0, 0, 3, 2), (1, 1, 2, 1)]
+    assert all(m["premultiplied"] for m in writes), [m["format"] for m in writes]
+    assert bytes(writes[0]["pixels"]) == bytes([255, 0, 0, 255] * 6)
+    assert bytes(writes[1]["pixels"]) == bytes([0, 128, 0, 128, 0, 0, 255, 255])
+    assert result["title"] == "uploads 255,0,0,255,0,255,0,128,0,0,255,255", result
+    print("[PASS] Canvas pixel uploads preserve source bytes, clipping and alpha")
 
     # Page finalization must propagate changes inside local subframes.
     fixture = Path(__file__).parent / "fixtures" / "subframe-transform.html"
@@ -1036,6 +1166,8 @@ def main():
     assert result["ok"] and json.loads(result["value"]) == "translateX(53px)", result
     assert moved["generation"] > initial["generation"]
     client.wait_for(lambda m: m["type"] == "SetVsyncActive" and m["page_id"] == 1 and not m["active"])
+
+    check_overflow_tiles(client, 1)
 
     # Only standalone open arcs and sectors can omit the general path.
     arcs = (Path(__file__).parent / "fixtures" / "circular-paths.html").read_text(encoding="ascii")
@@ -1083,6 +1215,9 @@ def main():
         assert first == moved, images
         assert len({first[0], spaced[0], colored[0], shadowed[0]}) == 4, images
 
+    check_layer_pictures(client, 1)
+    print("[PASS] Independent retained pictures across buffer growth, clear and redraw")
+
     # A second document in the same page cannot reuse the first one's draws.
     check_canvas_readbacks(client, 1)
     check_canvas_readbacks(client, 1)
@@ -1093,6 +1228,9 @@ def main():
     if sys.platform == "darwin":
         check_webgpu(client, 1)
         print("[PASS] WebGPU buffer usage, validation, resize and device teardown")
+
+    check_navigation_cache(client, 1)
+    print("[PASS] Navigation retains fresh images and refetches no-store images")
 
     # 11. ClosePage + Shutdown
     # Stop the pacer before ClosePage so no tick races the page teardown.

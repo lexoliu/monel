@@ -1,5 +1,5 @@
 repository=https://github.com/water-rs/waterkit.git
 source=git
-commit=04ead0e90e926b1e5ba926c4733a383ed67c028c
+commit=a4d8e3de89400804a44e27895b9962f07bc6de4f
 version=0.4.0
 waterkit-video-processing=0.3.0

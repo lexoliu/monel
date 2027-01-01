@@ -24,12 +24,11 @@
  */
 
 #include "IpcProtocol.h"
+#include "PackedDraw.h"
 
 #include <algorithm>
-#include <bit>
 #include <cctype>
 #include <cmath>
-#include <cstring>
 #include <limits>
 #include <variant>
 
@@ -41,6 +40,10 @@ constexpr uint32_t kErrMalformed = 1001u;
 constexpr uint32_t kErrUnsupportedVersion = 1002u;
 constexpr uint32_t kErrInvalidField = 1003u;
 constexpr uint32_t kErrUnknownType = 1004u;
+
+// Let a burst drain to half the IPC queue budget before resuming producers.
+constexpr size_t kMaxQueuedBytes = 64u * 1024u * 1024u;
+constexpr size_t kResumeQueuedBytes = kMaxQueuedBytes / 2u;
 
 std::string_view colorSpaceName(ColorSpace space)
 {
@@ -419,7 +422,7 @@ void writeLayerProperties(MsgPack::Encoder& enc, const LayerProperties& props)
     writeLayerAnimations(enc, props.animations);
 }
 
-void writeLayerContentKind(MsgPack::Encoder& enc, const LayerContentKind& content)
+void writeLayerContentKind(MsgPack::Encoder& enc, const LayerContentKind& content, std::span<const uint8_t> pictures)
 {
     std::visit([&](const auto& item) {
         using T = std::decay_t<decltype(item)>;
@@ -429,7 +432,7 @@ void writeLayerContentKind(MsgPack::Encoder& enc, const LayerContentKind& conten
         } else if constexpr (std::is_same_v<T, LayerContentPicturePacked>) {
             enc.writeMapHeader(4);
             enc.writeFieldString("type", "PicturePacked");
-            enc.writeFieldBinary("packed_ops", item.packedOps);
+            enc.writeFieldBinary("packed_ops", item.packedOps(pictures));
             enc.writeFieldUint("op_count", item.opCount);
             enc.writeKey("content_size");
             enc.writeArrayHeader(2);
@@ -448,7 +451,7 @@ void writeLayerContentKind(MsgPack::Encoder& enc, const LayerContentKind& conten
     }, content);
 }
 
-void writeLayerMutation(MsgPack::Encoder& enc, const LayerMutation& mutation)
+void writeLayerMutation(MsgPack::Encoder& enc, const LayerMutation& mutation, std::span<const uint8_t> pictures)
 {
     std::visit([&](const auto& m) {
         using T = std::decay_t<decltype(m)>;
@@ -481,7 +484,7 @@ void writeLayerMutation(MsgPack::Encoder& enc, const LayerMutation& mutation)
             enc.writeFieldString("type", "UpdateContent");
             enc.writeFieldUint("layer_id", m.layerId);
             enc.writeKey("content");
-            writeLayerContentKind(enc, m.content);
+            writeLayerContentKind(enc, m.content, pictures);
         } else if constexpr (std::is_same_v<T, LayerMutationDestroy>) {
             enc.writeMapHeader(2);
             enc.writeFieldString("type", "Destroy");
@@ -1446,226 +1449,6 @@ EnvelopeDecodeResult decodeHostEnvelope(std::span<const uint8_t> frameBytes)
     return fail(kErrUnknownType, "unknown HostToEngine message type: " + std::string(type));
 }
 
-namespace {
-
-static_assert(std::endian::native == std::endian::little, "Monel packed DrawOp encoder assumes little-endian host");
-
-void appendLE32(std::vector<uint8_t>& out, uint32_t v)
-{
-    const size_t pos = out.size();
-    out.resize(pos + 4);
-    std::memcpy(out.data() + pos, &v, 4);
-}
-
-void appendLE64(std::vector<uint8_t>& out, uint64_t v)
-{
-    const size_t pos = out.size();
-    out.resize(pos + 8);
-    std::memcpy(out.data() + pos, &v, 8);
-}
-
-void appendF32(std::vector<uint8_t>& out, float v)
-{
-    uint32_t bits = 0;
-    std::memcpy(&bits, &v, 4);
-    appendLE32(out, bits);
-}
-
-void appendF64(std::vector<uint8_t>& out, double v)
-{
-    uint64_t bits = 0;
-    std::memcpy(&bits, &v, 8);
-    appendLE64(out, bits);
-}
-
-uint8_t encodePackedColorSpace(ColorSpace space)
-{
-    switch (space) {
-    case ColorSpace::Srgb: return 0;
-    case ColorSpace::LinearSrgb: return 1;
-    case ColorSpace::DisplayP3: return 2;
-    case ColorSpace::LinearDisplayP3: return 3;
-    case ColorSpace::Rec2020: return 4;
-    case ColorSpace::ExtendedSrgb: return 5;
-    case ColorSpace::ExtendedLinearSrgb: return 6;
-    }
-    return 0;
-}
-
-uint8_t encodePackedCompositeOperator(CompositeOperator op)
-{
-    switch (op) {
-    case CompositeOperator::Clear: return 0;
-    case CompositeOperator::Copy: return 1;
-    case CompositeOperator::SourceOver: return 2;
-    case CompositeOperator::SourceIn: return 3;
-    case CompositeOperator::SourceOut: return 4;
-    case CompositeOperator::SourceAtop: return 5;
-    case CompositeOperator::DestinationOver: return 6;
-    case CompositeOperator::DestinationIn: return 7;
-    case CompositeOperator::DestinationOut: return 8;
-    case CompositeOperator::DestinationAtop: return 9;
-    case CompositeOperator::Xor: return 10;
-    case CompositeOperator::PlusDarker: return 11;
-    case CompositeOperator::PlusLighter: return 12;
-    case CompositeOperator::Difference: return 13;
-    }
-    return 2;
-}
-
-uint8_t encodePackedBlendMode(BlendMode mode)
-{
-    switch (mode) {
-    case BlendMode::Normal: return 0;
-    case BlendMode::Multiply: return 1;
-    case BlendMode::Screen: return 2;
-    case BlendMode::Darken: return 3;
-    case BlendMode::Lighten: return 4;
-    case BlendMode::Overlay: return 5;
-    case BlendMode::ColorDodge: return 6;
-    case BlendMode::ColorBurn: return 7;
-    case BlendMode::HardLight: return 8;
-    case BlendMode::SoftLight: return 9;
-    case BlendMode::Difference: return 10;
-    case BlendMode::Exclusion: return 11;
-    case BlendMode::Hue: return 12;
-    case BlendMode::Saturation: return 13;
-    case BlendMode::Color: return 14;
-    case BlendMode::Luminosity: return 15;
-    case BlendMode::PlusDarker: return 16;
-    case BlendMode::PlusLighter: return 17;
-    }
-    return 0;
-}
-
-uint8_t encodePackedFillRule(FillRule rule)
-{
-    return rule == FillRule::EvenOdd ? 1 : 0;
-}
-
-uint8_t encodePackedStrokeCap(StrokeCap cap)
-{
-    switch (cap) {
-    case StrokeCap::Butt: return 0;
-    case StrokeCap::Round: return 1;
-    case StrokeCap::Square: return 2;
-    }
-    return 0;
-}
-
-uint8_t encodePackedStrokeJoin(StrokeJoin join)
-{
-    switch (join) {
-    case StrokeJoin::Miter: return 0;
-    case StrokeJoin::Round: return 1;
-    case StrokeJoin::Bevel: return 2;
-    }
-    return 0;
-}
-
-uint8_t encodePackedImageSampling(ImageSampling sampling)
-{
-    switch (sampling) {
-    case ImageSampling::Nearest: return 0;
-    case ImageSampling::Linear: return 1;
-    case ImageSampling::Cubic: return 2;
-    }
-    return 1;
-}
-
-uint8_t encodePackedVideoPlaneFormat(VideoPlaneFormat format)
-{
-    switch (format) {
-    case VideoPlaneFormat::Nv12: return 0;
-    case VideoPlaneFormat::I420: return 1;
-    case VideoPlaneFormat::P010: return 2;
-    case VideoPlaneFormat::Rgba8: return 3;
-    case VideoPlaneFormat::Bgra8: return 4;
-    }
-    return 3;
-}
-
-uint8_t encodePackedGradientSpread(GradientSpread spread)
-{
-    switch (spread) {
-    case GradientSpread::Pad: return 0;
-    case GradientSpread::Reflect: return 1;
-    case GradientSpread::Repeat: return 2;
-    }
-    return 0;
-}
-
-void appendPackedRect(std::vector<uint8_t>& out, const RectF64& r)
-{
-    appendF64(out, r.x);
-    appendF64(out, r.y);
-    appendF64(out, r.width);
-    appendF64(out, r.height);
-}
-
-void appendPackedRadii(std::vector<uint8_t>& out, const CornerRadii& r)
-{
-    appendF64(out, r.topLeft);
-    appendF64(out, r.topRight);
-    appendF64(out, r.bottomRight);
-    appendF64(out, r.bottomLeft);
-}
-
-void appendPackedColor(std::vector<uint8_t>& out, const ColorF32& c)
-{
-    appendF32(out, c.r);
-    appendF32(out, c.g);
-    appendF32(out, c.b);
-    appendF32(out, c.a);
-    out.push_back(encodePackedColorSpace(c.space));
-}
-
-void appendPackedPathElements(std::vector<uint8_t>& out, const std::vector<PathElement>& elements)
-{
-    appendLE32(out, static_cast<uint32_t>(elements.size()));
-    for (const auto& el : elements) {
-        std::visit([&](const auto& e) {
-            using E = std::decay_t<decltype(e)>;
-            if constexpr (std::is_same_v<E, PathMoveTo>) {
-                out.push_back(0);
-                appendF64(out, e.x);
-                appendF64(out, e.y);
-            } else if constexpr (std::is_same_v<E, PathLineTo>) {
-                out.push_back(1);
-                appendF64(out, e.x);
-                appendF64(out, e.y);
-            } else if constexpr (std::is_same_v<E, PathQuadTo>) {
-                out.push_back(2);
-                appendF64(out, e.cx);
-                appendF64(out, e.cy);
-                appendF64(out, e.x);
-                appendF64(out, e.y);
-            } else if constexpr (std::is_same_v<E, PathCubicTo>) {
-                out.push_back(3);
-                appendF64(out, e.c1x);
-                appendF64(out, e.c1y);
-                appendF64(out, e.c2x);
-                appendF64(out, e.c2y);
-                appendF64(out, e.x);
-                appendF64(out, e.y);
-            } else if constexpr (std::is_same_v<E, PathClose>) {
-                out.push_back(4);
-            }
-        }, el);
-    }
-}
-
-void appendPackedGradientStops(std::vector<uint8_t>& out, const std::vector<GradientStop>& stops)
-{
-    appendLE32(out, static_cast<uint32_t>(stops.size()));
-    for (const auto& s : stops) {
-        appendF32(out, s.offset);
-        appendPackedColor(out, s.color);
-    }
-}
-
-} // namespace
-
 std::vector<uint8_t> encodePackedDrawOps(const std::vector<DrawOp>& ops)
 {
     std::vector<uint8_t> out;
@@ -1681,12 +1464,7 @@ std::vector<uint8_t> encodePackedDrawOps(const std::vector<DrawOp>& ops)
                 out.push_back(1);
             } else if constexpr (std::is_same_v<T, OpConcatTransform>) {
                 out.push_back(2);
-                appendF64(out, cmd.transform.a);
-                appendF64(out, cmd.transform.b);
-                appendF64(out, cmd.transform.c);
-                appendF64(out, cmd.transform.d);
-                appendF64(out, cmd.transform.e);
-                appendF64(out, cmd.transform.f);
+                appendPackedTransform(out, cmd.transform);
             } else if constexpr (std::is_same_v<T, OpClipRect>) {
                 out.push_back(3);
                 appendPackedRect(out, cmd.rect);
@@ -1723,9 +1501,7 @@ std::vector<uint8_t> encodePackedDrawOps(const std::vector<DrawOp>& ops)
                 out.push_back(encodePackedBlendMode(cmd.blendMode));
             } else if constexpr (std::is_same_v<T, OpSetDropShadow>) {
                 out.push_back(11);
-                appendF64(out, cmd.offsetX);
-                appendF64(out, cmd.offsetY);
-                appendF64(out, cmd.blurRadius);
+                appendPackedFields(out, std::array { cmd.offsetX, cmd.offsetY, cmd.blurRadius });
                 appendPackedColor(out, cmd.color);
                 appendF32(out, cmd.opacity);
             } else if constexpr (std::is_same_v<T, OpClearDropShadow>) {
@@ -1760,20 +1536,13 @@ std::vector<uint8_t> encodePackedDrawOps(const std::vector<DrawOp>& ops)
             } else if constexpr (std::is_same_v<T, OpDrawGlyphs>) {
                 out.push_back(19);
                 appendLE64(out, cmd.fontId);
-                appendF32(out, cmd.fontSize);
-                appendF32(out, cmd.syntheticObliqueSkew);
-                appendF32(out, cmd.syntheticBoldPx);
+                appendPackedFields(out, std::array { cmd.fontSize, cmd.syntheticObliqueSkew, cmd.syntheticBoldPx });
                 appendLE32(out, static_cast<uint32_t>(cmd.glyphs.size()));
-                for (const auto& g : cmd.glyphs) {
-                    appendLE32(out, g.glyphId);
-                    appendF32(out, g.x);
-                    appendF32(out, g.y);
-                }
+                for (const auto& g : cmd.glyphs)
+                    appendPackedGlyph(out, g.glyphId, g.x, g.y);
                 appendLE32(out, static_cast<uint32_t>(cmd.variations.size()));
-                for (const auto& v : cmd.variations) {
-                    appendLE32(out, v.tag);
-                    appendF32(out, v.value);
-                }
+                for (const auto& v : cmd.variations)
+                    appendPackedVariation(out, v);
             } else if constexpr (std::is_same_v<T, OpDrawImage>) {
                 out.push_back(20);
                 appendLE64(out, cmd.imageId);
@@ -1793,22 +1562,16 @@ std::vector<uint8_t> encodePackedDrawOps(const std::vector<DrawOp>& ops)
             } else if constexpr (std::is_same_v<T, OpFillLinearGradient>) {
                 out.push_back(22);
                 appendPackedRect(out, cmd.rect);
-                appendF64(out, cmd.startX);
-                appendF64(out, cmd.startY);
-                appendF64(out, cmd.endX);
-                appendF64(out, cmd.endY);
+                appendPackedFields(out, std::array { cmd.startX, cmd.startY, cmd.endX, cmd.endY });
                 out.push_back(encodePackedGradientSpread(cmd.spread));
                 appendPackedGradientStops(out, cmd.stops);
             } else if constexpr (std::is_same_v<T, OpFillRadialGradient>) {
                 out.push_back(23);
                 appendPackedRect(out, cmd.rect);
-                appendF64(out, cmd.startX);
-                appendF64(out, cmd.startY);
+                appendPackedFields(out, std::array { cmd.startX, cmd.startY });
                 appendF32(out, cmd.startRadius);
-                appendF64(out, cmd.endX);
-                appendF64(out, cmd.endY);
-                appendF32(out, cmd.endRadius);
-                appendF32(out, cmd.aspectRatio);
+                appendPackedFields(out, std::array { cmd.endX, cmd.endY });
+                appendPackedFields(out, std::array { cmd.endRadius, cmd.aspectRatio });
                 out.push_back(encodePackedGradientSpread(cmd.spread));
                 appendPackedGradientStops(out, cmd.stops);
             }
@@ -1846,9 +1609,18 @@ void IpcWriter::flush()
     });
 }
 
+void IpcWriter::updateQueuedBytes(size_t removed, size_t added)
+{
+    // The queue mutex protects the transition, including in-place replacements.
+    const size_t previous = m_queuedBytes;
+    m_queuedBytes = previous - removed + added;
+    if (previous >= kResumeQueuedBytes && m_queuedBytes < kResumeQueuedBytes)
+        m_flushCv.notify_all();
+}
+
 bool IpcWriter::enqueuePayload(QueuedPayload&& item)
 {
-    constexpr size_t kMaxQueuedBytes = 64u * 1024u * 1024u;
+    bool wakeWriter;
     const size_t itemBytes = item.payloadBytes.size() + item.rawTail.size;
     {
         std::unique_lock<std::mutex> lock(m_queueMutex);
@@ -1856,7 +1628,7 @@ bool IpcWriter::enqueuePayload(QueuedPayload&& item)
         // cannot grow Process 2 RSS without limit and trigger OS OOM/Jetsam kills.
         if (m_queuedBytes >= kMaxQueuedBytes && std::this_thread::get_id() != m_writerThread.get_id()) {
             m_flushCv.wait(lock, [this]() {
-                return m_stopping || m_broken || m_queuedBytes < kMaxQueuedBytes / 2u;
+                return m_stopping || m_broken || m_queuedBytes < kResumeQueuedBytes;
             });
         }
         if (m_stopping || m_broken)
@@ -1867,18 +1639,19 @@ bool IpcWriter::enqueuePayload(QueuedPayload&& item)
             for (auto& queued : m_queue) {
                 if (queued.replaceImageId == item.replaceImageId) {
                     const size_t prevBytes = queued.payloadBytes.size() + queued.rawTail.size;
-                    m_queuedBytes = m_queuedBytes >= prevBytes ? (m_queuedBytes - prevBytes) : 0;
                     queued = std::move(item);
-                    m_queuedBytes += itemBytes;
-                    m_queueCv.notify_one();
+                    updateQueuedBytes(prevBytes, itemBytes);
                     return true;
                 }
             }
         }
+        // A busy writer checks the queue before sleeping. A nonempty queue
+        // already has a wakeup, even if this commit replaces its last item.
+        wakeWriter = m_queue.empty() && !m_writing;
+        size_t removedBytes = 0;
         if (item.isCommitFrame && item.commitPageId != 0) {
             // Coalesce stale unsent frames for the same page while preserving
             // strict FIFO order for all preceding resource/control messages.
-            size_t removedBytes = 0;
             m_queue.erase(
                 std::remove_if(m_queue.begin(), m_queue.end(), [&](const QueuedPayload& queued) {
                     if (queued.isCommitFrame && queued.commitPageId == item.commitPageId) {
@@ -1888,12 +1661,12 @@ bool IpcWriter::enqueuePayload(QueuedPayload&& item)
                     return false;
                 }),
                 m_queue.end());
-            m_queuedBytes = m_queuedBytes >= removedBytes ? (m_queuedBytes - removedBytes) : 0;
         }
         m_queue.push_back(std::move(item));
-        m_queuedBytes += itemBytes;
+        updateQueuedBytes(removedBytes, itemBytes);
     }
-    m_queueCv.notify_one();
+    if (wakeWriter)
+        m_queueCv.notify_one();
     return true;
 }
 
@@ -1913,10 +1686,8 @@ void IpcWriter::writerThreadMain()
             item = std::move(m_queue.front());
             m_queue.pop_front();
             const size_t poppedBytes = item.payloadBytes.size() + item.rawTail.size;
-            m_queuedBytes = m_queuedBytes >= poppedBytes ? (m_queuedBytes - poppedBytes) : 0;
+            updateQueuedBytes(poppedBytes, 0);
             m_writing = true;
-            if (m_queuedBytes < 32u * 1024u * 1024u)
-                m_flushCv.notify_all();
         }
 
         // Build only the small (~32-byte) envelope header and scatter-write
@@ -2366,7 +2137,7 @@ bool IpcWriter::sendCanvas2DPutPixels(
     uint32_t height,
     ImagePixelFormat format,
     bool premultiplied,
-    std::span<const uint8_t> pixels)
+    std::vector<uint8_t>&& pixels)
 {
     if (pageId == 0 || canvasId == 0 || (canvasId & 0xF000000000000000ULL) != 0)
         return false;
@@ -2374,8 +2145,7 @@ bool IpcWriter::sendCanvas2DPutPixels(
         return false;
     if (pixels.empty() || pixels.size() + 256u > kMaxMessageBytes)
         return false;
-    std::vector<uint8_t> ownedPixels(pixels.begin(), pixels.end());
-    auto pixelTail = TailBuffer::fromVector(std::move(ownedPixels));
+    auto pixelTail = TailBuffer::fromVector(std::move(pixels));
 
     MsgPack::Encoder prefixEnc(224u);
     prefixEnc.writeMapHeader(10);
@@ -2453,13 +2223,14 @@ bool IpcWriter::sendCommitLayerTree(
     uint64_t processedSeq,
     const std::optional<ScrollRoot>& scrollRoot,
     const std::vector<uint64_t>& rootLayers,
-    const std::vector<LayerMutation>& mutations)
+    const std::vector<LayerMutation>& mutations,
+    std::span<const uint8_t> pictures)
 {
     if (pageId == 0 || generation == 0 || viewportWidth == 0 || viewportHeight == 0
         || viewportWidth > kMaxViewportDim || viewportHeight > kMaxViewportDim
         || !std::isfinite(scale) || !(scale > 0.0f)
         || rootLayers.size() > kMaxLayerChildren
-        || mutations.size() > kMaxLayerMutationsPerCommit) {
+        || mutations.size() > kMaxLayerMutationsPerCommit || pictures.size() > kMaxMessageBytes) {
         return false;
     }
     if (scrollRoot) {
@@ -2473,14 +2244,8 @@ bool IpcWriter::sendCommitLayerTree(
             return false;
     }
 
-    size_t reserveHint = 256u + rootLayers.size() * 10u + mutations.size() * 192u;
-    for (const auto& m : mutations) {
-        if (const auto* upd = std::get_if<LayerMutationUpdateContent>(&m)) {
-            if (const auto* pic = std::get_if<LayerContentPicturePacked>(&upd->content))
-                reserveHint += pic->packedOps.size();
-        }
-    }
-    reserveHint = std::min<size_t>(reserveHint, kMaxMessageBytes);
+    const size_t reserveHint = std::min<size_t>(
+        256u + rootLayers.size() * 10u + mutations.size() * 192u + pictures.size(), kMaxMessageBytes);
 
     // IMPORTANT: isCommitFrame MUST be false so incremental layer Create/Destroy
     // mutations are never coalesced/dropped in the writer queue.
@@ -2516,7 +2281,7 @@ bool IpcWriter::sendCommitLayerTree(
         enc.writeKey("mutations");
         enc.writeArrayHeader(mutations.size());
         for (const auto& mutation : mutations)
-            writeLayerMutation(enc, mutation);
+            writeLayerMutation(enc, mutation, pictures);
     }, false, 0, reserveHint);
 }
 

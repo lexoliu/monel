@@ -157,6 +157,7 @@
 #include <cmath>
 #include <tuple>
 #include <cstdio>
+#include <wtf/MemoryPressureHandler.h>
 #include <wtf/MonotonicTime.h>
 #include <wtf/RunLoop.h>
 #include <wtf/TZoneMallocInlines.h>
@@ -1008,13 +1009,6 @@ public:
             MonelRemoteCanvasRegistry::clearReadbacks(m_owner.pageId());
         if (!m_frame->isMainFrame() || m_owner.isPopup())
             return;
-        WebCore::MemoryCache::singleton().pruneDeadResourcesToSize(0);
-        WebCore::releaseMemory(
-            WTF::Critical::Yes,
-            WTF::Synchronous::No,
-            WebCore::MaintainBackForwardCache::No,
-            WebCore::MaintainMemoryCache::No);
-        WTF::releaseFastMallocFreeMemory();
         std::string url;
         if (auto* loader = m_frame->loader().documentLoader())
             url = toStdString(loader->url().string());
@@ -2037,11 +2031,6 @@ MonelWebCorePage::MonelWebCorePage(MonelWebCoreHost& host, uint64_t pageId, uint
     if (isPopup())
         m_page->setOpenedByDOM();
     auto& settings = m_page->settings();
-    static bool memoryCacheConfigured = false;
-    if (!memoryCacheConfigured) {
-        memoryCacheConfigured = true;
-        WebCore::MemoryCache::singleton().setCapacities(64 * 1024 * 1024, 128 * 1024 * 1024, 256 * 1024 * 1024);
-    }
     settings.setScriptEnabled(true);
     settings.setBeaconAPIEnabled(true);
     settings.setJavaScriptCanOpenWindowsAutomatically(true);
@@ -2091,6 +2080,7 @@ MonelWebCorePage::MonelWebCorePage(MonelWebCoreHost& host, uint64_t pageId, uint
     // Ordinary simple documents must still produce a real composited scroll
     // layer so the host can scroll it asynchronously between commits.
     settings.setForceCompositingMode(!isPopup() && retainedLayersEnabled());
+    settings.setAsyncOverflowScrollingEnabled(!isPopup() && retainedLayersEnabled());
 #if ENABLE(THREADED_ANIMATIONS)
     // Monel exports CSS transform/opacity animations to its GPU compositor via
     // GraphicsLayer::addAnimation() rather than WebCore's AcceleratedEffectStack.
@@ -3054,6 +3044,9 @@ void MonelWebCorePage::paintNow()
     const uint64_t nextGeneration = m_frameGeneration + 1;
     MonelRemoteCanvasRegistry::flushAllForPage(m_pageId);
 
+    // All retained pictures share this commit's buffer. sendCommitLayerTree
+    // serializes their ranges before another paint can reuse the storage.
+    m_packedOpsBuffer.clear();
     if (retainedLayersEnabled() && (m_rootGraphicsLayer || m_overlayGraphicsLayer)) {
         if (m_rootWindowLayerId == 0)
             m_rootWindowLayerId = allocateSyntheticLayerId();
@@ -3086,10 +3079,11 @@ void MonelWebCorePage::paintNow()
             }
             view->setPaintBehavior(savedBehavior);
             m_suppressPaintScheduling = false;
-            auto rootPacked = rootCtx.finishPackedOps();
-            const uint32_t rootOpCount = rootCtx.opCount();
             const bool layerAlreadyLive = m_liveLayerIds.contains(m_rootWindowLayerId);
-            if (rootOpCount > 0 && rootPacked.size() >= 4) {
+            if (auto picture = rootCtx.finishLayerPicture(
+                    std::clamp(m_width, 1u, Ipc::kMaxViewportDim),
+                    std::clamp(m_height, 1u, Ipc::kMaxViewportDim))) {
+                const auto rootPacked = picture->packedOps(m_packedOpsBuffer);
                 uint64_t hash = 14695981039346656037ULL;
                 for (uint8_t b : rootPacked) {
                     hash ^= static_cast<uint64_t>(b);
@@ -3099,15 +3093,12 @@ void MonelWebCorePage::paintNow()
                     && m_rootWindowHadContent
                     && hash == m_lastRootWindowHash
                     && rootPacked.size() == m_lastRootWindowBytes;
-                if (!unchanged) {
+                if (unchanged)
+                    m_packedOpsBuffer.clear();
+                else {
                     m_lastRootWindowHash = hash;
                     m_lastRootWindowBytes = rootPacked.size();
-                    Ipc::LayerContentPicturePacked pic;
-                    pic.packedOps.assign(rootPacked.begin(), rootPacked.end());
-                    pic.opCount = rootOpCount;
-                    pic.contentSize[0] = std::clamp(m_width, 1u, Ipc::kMaxViewportDim);
-                    pic.contentSize[1] = std::clamp(m_height, 1u, Ipc::kMaxViewportDim);
-                    rootWindowContent = std::move(pic);
+                    rootWindowContent = *picture;
                 }
             } else if (!layerAlreadyLive || m_rootWindowHadContent) {
                 m_lastRootWindowHash = 0;
@@ -3156,7 +3147,8 @@ void MonelWebCorePage::paintNow()
                 m_lastProcessedSeq,
                 scrollRoot,
                 rootIds,
-                mutations);
+                mutations,
+                m_packedOpsBuffer);
             m_host.imageCache().sweepStaleCanvasSlots(m_pageId, m_frameGeneration);
             if (perfLog) {
                 const MonotonicTime tSend = MonotonicTime::now();
@@ -3243,6 +3235,15 @@ MonelWebCoreHost::MonelWebCoreHost(int outFd)
     , m_cookieJar(MonelCookieJar::create())
     , m_storageBundle(MonelStorageBundle::create())
 {
+    // Keep the existing minimum and maximum dead-resource budgets and
+    // total cache size. A navigation is not a memory-pressure notification.
+    WebCore::MemoryCache::singleton().setCapacities(64 * 1024 * 1024, 128 * 1024 * 1024, 256 * 1024 * 1024);
+    auto& pressure = WTF::MemoryPressureHandler::singleton();
+    pressure.setLowMemoryHandler([](WTF::Critical critical, WTF::Synchronous synchronous) {
+        WebCore::releaseMemory(critical, synchronous);
+    });
+    pressure.install();
+
     m_strategies = std::make_unique<MonelPlatformStrategies>(
         m_writer,
         [this](WebCore::Page* page) {
@@ -3509,6 +3510,7 @@ void MonelWebCoreHost::handleEnvelope(Ipc::DecodedEnvelope&& envelope)
             if (auto* corePage = it->second->corePage())
                 m_corePageToId.erase(corePage);
             m_pages.erase(it);
+            return; // A closed page cannot receive a host watermark.
         } else if constexpr (std::is_same_v<T, Ipc::MsgNavigate>) {
             if (auto* page = findPage(msg.pageId))
                 page->navigate(msg.url);

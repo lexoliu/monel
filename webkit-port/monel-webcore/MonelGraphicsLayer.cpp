@@ -883,7 +883,8 @@ void MonelGraphicsLayer::updatePageTiles(const WebCore::IntRect& viewport, doubl
     std::vector<PageTile> previous = std::move(m_pageTiles);
     m_pageTiles.clear();
     const auto& sz = size();
-    if (sz.isEmpty() || viewport.isEmpty())
+    // An overflow area with only composited children has no backing to paint.
+    if ((isOverflowBacking() && !drawsContent()) || sz.isEmpty() || viewport.isEmpty())
         return;
     const WebCore::IntRect layerBounds(
         0, 0,
@@ -1042,9 +1043,8 @@ Ipc::LayerContentKind MonelGraphicsLayer::paintContent(
         paintGraphicsLayerContents(context, localBounds);
     }
 
-    auto packedSpan = context.finishPackedOps();
-    const uint32_t opCount = context.opCount();
-    if (opCount == 0 || packedSpan.size() < 4)
+    auto picture = context.finishLayerPicture(contentW, contentH);
+    if (!picture)
         return Ipc::LayerContentNone {};
 
     static const bool perfLog = std::getenv("MONEL_PERF_LOG") != nullptr;
@@ -1059,8 +1059,8 @@ Ipc::LayerContentKind MonelGraphicsLayer::paintContent(
                 static_cast<unsigned long long>(m_layerId),
                 sz.width(),
                 sz.height(),
-                opCount,
-                packedSpan.size(),
+                picture->opCount,
+                picture->byteCount,
                 hasVideoSlot ? 1 : 0,
                 drawsContent() ? 1 : 0,
                 hasBg ? 1 : 0,
@@ -1072,12 +1072,7 @@ Ipc::LayerContentKind MonelGraphicsLayer::paintContent(
         }
     }
 
-    Ipc::LayerContentPicturePacked picture;
-    picture.packedOps.assign(packedSpan.begin(), packedSpan.end());
-    picture.opCount = opCount;
-    picture.contentSize[0] = contentW;
-    picture.contentSize[1] = contentH;
-    return picture;
+    return *picture;
 }
 
 MonelGraphicsLayerFactory::MonelGraphicsLayerFactory(MonelGraphicsLayer::DirtyCallback onDirty)
@@ -1179,7 +1174,13 @@ bool collectRetainedLayerTreeCommit(
         reachableOrder.push_back(layer);
 
         std::vector<uint64_t> childIds;
-        if (layer->isPageTiledBacking()) {
+        if (layer->isOverflowBacking()) {
+            // The container clips the scrolled contents and moves its bounds
+            // origin. Its own viewport is independent of every ancestor.
+            const auto& container = *layer->parent();
+            layer->updatePageTiles(enclosingIntRect(WebCore::FloatRect(container.boundsOrigin(), container.size())), contentsScale);
+        }
+        if (layer->usesResidentTiles()) {
             pageTiledLayers.push_back(layer);
             // Resident page tiles render below real children, inside the
             // layer's proper scroll subtree.
@@ -1268,7 +1269,7 @@ bool collectRetainedLayerTreeCommit(
     }
 
     // Resident page tiles are synthetic retained layers: a tile sits at its
-    // document rect inside the PageTiledBacking layer, masks to its own
+    // content rect inside the scrolling layer, masks to its own
     // bounds, and carries no parent link (Phase C attaches it).
     auto makePageTileProps = [](const WebCore::IntRect& rect) -> Ipc::LayerProperties {
         Ipc::LayerProperties props;
@@ -1356,7 +1357,7 @@ bool collectRetainedLayerTreeCommit(
         }
         size_t contentBytes = 64u;
         if (const auto* pic = std::get_if<Ipc::LayerContentPicturePacked>(&content))
-            contentBytes += pic->packedOps.size();
+            contentBytes += pic->byteCount;
         if (accumulatedContentBytes + contentBytes > kMaxContentPayloadBytes)
             return false;
         if (outMutations.size() >= Ipc::kMaxLayerMutationsPerCommit)
@@ -1379,9 +1380,8 @@ bool collectRetainedLayerTreeCommit(
     for (auto* layer : reachableOrder) {
         const uint64_t id = layer->layerId();
         const bool isNew = newlyCreatedIds.contains(id);
-        // A PageTiledBacking layer never emits monolithic content: its pixels
-        // live in the resident tile nodes below it.
-        if (layer->isPageTiledBacking())
+        // A tiled layer's pixels live in the resident nodes below it.
+        if (layer->usesResidentTiles())
             continue;
         if (!isNew && !layer->isContentDirty())
             continue;

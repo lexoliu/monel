@@ -615,7 +615,7 @@ public:
         bool durationChanged = false;
         bool readyStateChanged = false;
         bool networkStateChanged = false;
-        bool timeChanged = false;
+        bool timeDiscontinuity = false;
         bool characteristicChanged = false;
         bool videoBindingChanged = false;
 
@@ -651,8 +651,11 @@ public:
 
         MediaTime newTime = MediaTime::createWithDouble(std::max(0.0, update.currentTimeSeconds));
         if (std::abs(m_currentTime.toDouble() - newTime.toDouble()) > 0.001) {
+            // HTMLMediaElement schedules periodic timeupdate events while playing.
+            // Calling timeChanged for each picture would also dispatch an
+            // unthrottled discontinuity event and invalidate the paused position.
+            timeDiscontinuity = update.paused || update.completedSeekId || newTime < m_currentTime;
             m_currentTime = newTime;
-            timeChanged = true;
         }
 
         auto newReady = toReadyState(update.readyState);
@@ -701,7 +704,7 @@ public:
             player->networkStateChanged();
         if (readyStateChanged)
             player->readyStateChanged();
-        if (timeChanged || becameEnded)
+        if (timeDiscontinuity || becameEnded)
             player->timeChanged();
         if (acceleratedChanged)
             player->renderingModeChanged();

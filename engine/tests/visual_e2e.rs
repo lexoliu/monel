@@ -55,6 +55,7 @@ fn main() {
         test_subframe_tiles(&exe, &gpu, &out_dir_run).await;
         test_async_root_scroll(&exe, &gpu, &out_dir_run).await;
         test_async_root_scroll_blocked(&exe, &gpu, &out_dir_run).await;
+        test_overflow_tiles(&exe, &gpu, &out_dir_run).await;
         test_redirect_referer_ime_and_new_tab(&exe, &gpu, &out_dir_run).await;
         if run_live {
             test_live_sites(&exe, &gpu, &out_dir_run).await;
@@ -1077,6 +1078,124 @@ async fn test_async_root_scroll_blocked(exe: &Path, gpu: &RenderRuntime, out_dir
     eprintln!(
         "[PASS] async_root_scroll_blocked: nested_scrollTop={nested_top}, scrollY={scroll_y_blocked}"
     );
+    backend.shutdown();
+}
+
+fn overflow_matches(
+    pixels: &[u8],
+    width: u32,
+    top: u32,
+    band: [u8; 3],
+    background: [u8; 3],
+    canvas: [u8; 3],
+) -> bool {
+    let matches = |x, y, rgb: [u8; 3]| {
+        count_pixels(pixels, width, x, y, x + 8, y + 8, |r, g, b| {
+            [r, g, b]
+                .into_iter()
+                .zip(rgb)
+                .all(|(c, ref_c)| c.abs_diff(ref_c) <= 1)
+        }) == 64
+    };
+    matches(220, top + 2, band)
+        && matches(220, top - 12, background)
+        && matches(120, 302, background)
+        && matches(394, 302, canvas)
+        && matches(220, 374, canvas)
+        && matches(220, 42, canvas)
+}
+
+/// The inner scroller starts at (72, 128). Its 320 x 240 clip ends at
+/// (392, 368) even after the outer scroll and inner resize.
+async fn test_overflow_tiles(exe: &Path, gpu: &RenderRuntime, out_dir: &Path) {
+    let (width, height) = (800, 600);
+    let backend = spawn_backend(exe, width, height, 1.0);
+    let (tx, rx) = async_channel::bounded(256);
+    let scene = SceneReplaySink::new();
+    backend
+        .start(
+            &MonelConfig::new("about:blank"),
+            MonelEngineSink::new(tx, scene.clone()),
+        )
+        .expect("start backend");
+    backend
+        .load_html(
+            include_str!("../../webkit-port/monel-webcore/fixtures/overflow-tiles.html"),
+            "https://example.test/overflow",
+        )
+        .expect("load overflow fixture");
+    let updates = wait_for_update(
+        &rx,
+        Duration::from_secs(10),
+        |u| matches!(u, BackendUpdate::Url(url) if url.ends_with("#overflow-ready")),
+    )
+    .await;
+    assert_no_crash(&updates, "loading overflow");
+    let mut generation = 0;
+    let mut renderer = LatestFrameRenderer::new();
+    let canvas = [25, 50, 82];
+    for (name, script, offset, top, color) in [
+        ("deep", "inner.scrollTop", "17140", 268, [255, 0, 255]),
+        (
+            "scroll",
+            "inner.scrollTop += 12",
+            "17152",
+            256,
+            [255, 0, 255],
+        ),
+        ("click", "inner.scrollTop", "17152", 256, [0, 255, 255]),
+        ("resize", "resizeAndScroll()", "180", 176, [0, 255, 255]),
+        (
+            "origin",
+            "inner.scrollTo(0,0);inner.scrollTop",
+            "0",
+            176,
+            [255, 255, 255],
+        ),
+        (
+            "return",
+            "band.style.background='lime';showBand()",
+            "17140",
+            268,
+            [0, 255, 0],
+        ),
+        ("remove", "outer.remove();window.scrollY", "0", 268, canvas),
+    ] {
+        if name == "click" {
+            for pressed in [true, false] {
+                backend.dispatch_input(MonelInputEvent::PointerButton {
+                    pressed,
+                    x: 224.0,
+                    y: 304.0,
+                    button: MonelPointerButton::Primary,
+                    click_count: 1,
+                });
+            }
+        }
+        assert_eq!(eval_js_string(&backend, script).await, offset);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+        loop {
+            if scene.submission_generation() > generation {
+                let pixels = renderer.render(gpu, &scene, &mut generation, width, height);
+                write_png(
+                    &out_dir.join(format!("overflow_{name}.png")),
+                    width,
+                    height,
+                    &pixels,
+                );
+                let background = if name == "remove" { canvas } else { [255; 3] };
+                if overflow_matches(&pixels, width, top, color, background, canvas) {
+                    break;
+                }
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "missing overflow pixels after {name} at generation {generation}"
+            );
+            let updates = drain_updates(&rx, Duration::from_millis(30)).await;
+            assert_no_crash(&updates, name);
+        }
+    }
     backend.shutdown();
 }
 

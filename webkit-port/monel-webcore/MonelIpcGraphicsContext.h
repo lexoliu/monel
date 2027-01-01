@@ -49,6 +49,7 @@ public:
     ~MonelIpcGraphicsContext() final;
 
     std::span<const uint8_t> finishPackedOps();
+    std::optional<Ipc::LayerContentPicturePacked> finishLayerPicture(uint32_t width, uint32_t height);
     // Incremental commit for persistent Remote 2D Canvas contexts: unwinds open
     // wire scopes for balanced ops, returns packed bytes + opCount + reset flag,
     // and retains each scope's relative transform so subsequent draw
@@ -262,6 +263,7 @@ private:
     FontRegistrationCache& m_fontCache;
     ImageRegistrationCache& m_imageCache;
     std::vector<uint8_t>& m_packedOps;
+    const size_t m_pictureStart;
     uint32_t m_opCount { 0 };
     bool m_referencesResources { false };
     std::vector<Ipc::PathElement> m_pathScratch;

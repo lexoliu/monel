@@ -10,6 +10,7 @@ repository.workspace = true
 [features]
 default = ["media", "rendering"]
 media = [
+    "dep:transmux",
     "dep:wgpu",
     "dep:waterkit-audio",
     "dep:waterkit-codec",
@@ -49,6 +50,7 @@ pollster = { workspace = true, optional = true }
 shaderloom = { workspace = true, features = ["runtime"], optional = true }
 thiserror = { workspace = true, optional = true }
 tracing.workspace = true
+transmux = { workspace = true, optional = true }
 waterkit-audio = { workspace = true, optional = true }
 waterkit-codec = { workspace = true, optional = true }
 waterkit-video = { workspace = true, optional = true }

@@ -229,6 +229,10 @@ jobs:
         uses: water-rs/stow@main
         with:
           workspaces: .
+          # macOS builds the full workspace in rust. Keep it the sole cache
+          # writer there. Linux tests a subset and needs its own lint cache.
+          shared-key: ${{ matrix.platform == 'macos' && 'rust' || github.job }}
+          save-if: ${{ matrix.platform != 'macos' }}
 
       - name: Install Linux system dependencies
         if: matrix.platform == 'linux'

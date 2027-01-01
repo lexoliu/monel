@@ -21,6 +21,7 @@
 
 #include "MonelRemoteCanvasBackend.h"
 #include "MonelWebCoreHost.h"
+#include "PackedDraw.h"
 
 #include <WebCore/Color.h>
 #include <WebCore/ColorTypes.h>
@@ -38,11 +39,16 @@
 #include <WebCore/PathElement.h>
 #include <WebCore/PixelFormat.h>
 #include <algorithm>
-#include <bit>
+#include <array>
 #include <cmath>
 #include <cstring>
 #include <numbers>
 #include <wtf/TZoneMallocInlines.h>
+
+// Use the xxHash header bundled with WebKit without linking ANGLE's private symbols.
+#define XXH_INLINE_ALL
+#include <xxhash.h>
+#undef XXH_INLINE_ALL
 
 #if OS(LINUX) && USE(FREETYPE)
 #include <WebCore/FontPlatformDataMonel.h>
@@ -359,217 +365,9 @@ void toIpcPathElements(const WebCore::Path& path, std::vector<Ipc::PathElement>&
     });
 }
 
-static_assert(std::endian::native == std::endian::little, "Monel direct packed DrawOp encoder assumes little-endian host");
-
-inline void appendLE32(std::vector<uint8_t>& out, uint32_t v)
-{
-    const size_t pos = out.size();
-    out.resize(pos + 4);
-    std::memcpy(out.data() + pos, &v, 4);
-}
-
-inline void appendLE64(std::vector<uint8_t>& out, uint64_t v)
-{
-    const size_t pos = out.size();
-    out.resize(pos + 8);
-    std::memcpy(out.data() + pos, &v, 8);
-}
-
-inline void appendF32(std::vector<uint8_t>& out, float v)
-{
-    uint32_t bits = 0;
-    std::memcpy(&bits, &v, 4);
-    appendLE32(out, bits);
-}
-
-inline void appendF64(std::vector<uint8_t>& out, double v)
-{
-    uint64_t bits = 0;
-    std::memcpy(&bits, &v, 8);
-    appendLE64(out, bits);
-}
-
-inline uint8_t packedColorSpace(Ipc::ColorSpace space)
-{
-    switch (space) {
-    case Ipc::ColorSpace::Srgb: return 0;
-    case Ipc::ColorSpace::LinearSrgb: return 1;
-    case Ipc::ColorSpace::DisplayP3: return 2;
-    case Ipc::ColorSpace::LinearDisplayP3: return 3;
-    case Ipc::ColorSpace::Rec2020: return 4;
-    case Ipc::ColorSpace::ExtendedSrgb: return 5;
-    case Ipc::ColorSpace::ExtendedLinearSrgb: return 6;
-    }
-    return 0;
-}
-
-inline uint8_t packedCompositeOperator(Ipc::CompositeOperator op)
-{
-    switch (op) {
-    case Ipc::CompositeOperator::Clear: return 0;
-    case Ipc::CompositeOperator::Copy: return 1;
-    case Ipc::CompositeOperator::SourceOver: return 2;
-    case Ipc::CompositeOperator::SourceIn: return 3;
-    case Ipc::CompositeOperator::SourceOut: return 4;
-    case Ipc::CompositeOperator::SourceAtop: return 5;
-    case Ipc::CompositeOperator::DestinationOver: return 6;
-    case Ipc::CompositeOperator::DestinationIn: return 7;
-    case Ipc::CompositeOperator::DestinationOut: return 8;
-    case Ipc::CompositeOperator::DestinationAtop: return 9;
-    case Ipc::CompositeOperator::Xor: return 10;
-    case Ipc::CompositeOperator::PlusDarker: return 11;
-    case Ipc::CompositeOperator::PlusLighter: return 12;
-    case Ipc::CompositeOperator::Difference: return 13;
-    }
-    return 2;
-}
-
-inline uint8_t packedBlendMode(Ipc::BlendMode mode)
-{
-    switch (mode) {
-    case Ipc::BlendMode::Normal: return 0;
-    case Ipc::BlendMode::Multiply: return 1;
-    case Ipc::BlendMode::Screen: return 2;
-    case Ipc::BlendMode::Darken: return 3;
-    case Ipc::BlendMode::Lighten: return 4;
-    case Ipc::BlendMode::Overlay: return 5;
-    case Ipc::BlendMode::ColorDodge: return 6;
-    case Ipc::BlendMode::ColorBurn: return 7;
-    case Ipc::BlendMode::HardLight: return 8;
-    case Ipc::BlendMode::SoftLight: return 9;
-    case Ipc::BlendMode::Difference: return 10;
-    case Ipc::BlendMode::Exclusion: return 11;
-    case Ipc::BlendMode::Hue: return 12;
-    case Ipc::BlendMode::Saturation: return 13;
-    case Ipc::BlendMode::Color: return 14;
-    case Ipc::BlendMode::Luminosity: return 15;
-    case Ipc::BlendMode::PlusDarker: return 16;
-    case Ipc::BlendMode::PlusLighter: return 17;
-    }
-    return 0;
-}
-
-inline uint8_t packedFillRule(Ipc::FillRule rule)
-{
-    return rule == Ipc::FillRule::EvenOdd ? 1 : 0;
-}
-
-inline uint8_t packedStrokeCap(Ipc::StrokeCap cap)
-{
-    switch (cap) {
-    case Ipc::StrokeCap::Butt: return 0;
-    case Ipc::StrokeCap::Round: return 1;
-    case Ipc::StrokeCap::Square: return 2;
-    }
-    return 0;
-}
-
-inline uint8_t packedStrokeJoin(Ipc::StrokeJoin join)
-{
-    switch (join) {
-    case Ipc::StrokeJoin::Miter: return 0;
-    case Ipc::StrokeJoin::Round: return 1;
-    case Ipc::StrokeJoin::Bevel: return 2;
-    }
-    return 0;
-}
-
-inline uint8_t packedImageSampling(Ipc::ImageSampling sampling)
-{
-    switch (sampling) {
-    case Ipc::ImageSampling::Nearest: return 0;
-    case Ipc::ImageSampling::Linear: return 1;
-    case Ipc::ImageSampling::Cubic: return 2;
-    }
-    return 1;
-}
-
-inline uint8_t packedGradientSpread(Ipc::GradientSpread spread)
-{
-    switch (spread) {
-    case Ipc::GradientSpread::Pad: return 0;
-    case Ipc::GradientSpread::Reflect: return 1;
-    case Ipc::GradientSpread::Repeat: return 2;
-    }
-    return 0;
-}
-
 void CircularArc::appendTo(std::vector<uint8_t>& out) const
 {
-    appendF64(out, center.x());
-    appendF64(out, center.y());
-    appendF64(out, radius);
-    appendF64(out, start);
-    appendF64(out, sweep);
-}
-
-inline void appendPackedRect(std::vector<uint8_t>& out, const Ipc::RectF64& r)
-{
-    appendF64(out, r.x);
-    appendF64(out, r.y);
-    appendF64(out, r.width);
-    appendF64(out, r.height);
-}
-
-inline void appendPackedRadii(std::vector<uint8_t>& out, const Ipc::CornerRadii& r)
-{
-    appendF64(out, r.topLeft);
-    appendF64(out, r.topRight);
-    appendF64(out, r.bottomRight);
-    appendF64(out, r.bottomLeft);
-}
-
-inline void appendPackedColor(std::vector<uint8_t>& out, const Ipc::ColorF32& c)
-{
-    appendF32(out, c.r);
-    appendF32(out, c.g);
-    appendF32(out, c.b);
-    appendF32(out, c.a);
-    out.push_back(packedColorSpace(c.space));
-}
-
-void appendPackedPathElements(std::vector<uint8_t>& out, std::span<const Ipc::PathElement> elements)
-{
-    appendLE32(out, static_cast<uint32_t>(elements.size()));
-    for (const auto& el : elements) {
-        std::visit([&](const auto& e) {
-            using E = std::decay_t<decltype(e)>;
-            if constexpr (std::is_same_v<E, Ipc::PathMoveTo>) {
-                out.push_back(0);
-                appendF64(out, e.x);
-                appendF64(out, e.y);
-            } else if constexpr (std::is_same_v<E, Ipc::PathLineTo>) {
-                out.push_back(1);
-                appendF64(out, e.x);
-                appendF64(out, e.y);
-            } else if constexpr (std::is_same_v<E, Ipc::PathQuadTo>) {
-                out.push_back(2);
-                appendF64(out, e.cx);
-                appendF64(out, e.cy);
-                appendF64(out, e.x);
-                appendF64(out, e.y);
-            } else if constexpr (std::is_same_v<E, Ipc::PathCubicTo>) {
-                out.push_back(3);
-                appendF64(out, e.c1x);
-                appendF64(out, e.c1y);
-                appendF64(out, e.c2x);
-                appendF64(out, e.c2y);
-                appendF64(out, e.x);
-                appendF64(out, e.y);
-            } else if constexpr (std::is_same_v<E, Ipc::PathClose>) {
-                out.push_back(4);
-            }
-        }, el);
-    }
-}
-
-void appendPackedGradientStops(std::vector<uint8_t>& out, std::span<const Ipc::GradientStop> stops)
-{
-    appendLE32(out, static_cast<uint32_t>(stops.size()));
-    for (const auto& s : stops) {
-        appendF32(out, s.offset);
-        appendPackedColor(out, s.color);
-    }
+    Ipc::appendPackedFields(out, std::array<double, 5> { center.x(), center.y(), radius, start, sweep });
 }
 
 #if USE(CG)
@@ -581,7 +379,10 @@ std::vector<Ipc::VariationSetting> extractCtFontVariations(CTFontRef ctFont)
     auto variationDict = adoptCF(CTFontCopyVariation(ctFont));
     if (!variationDict)
         return computed;
-    auto axesArray = adoptCF(CTFontCopyVariationAxes(ctFont));
+    // Normalization only needs axis identifiers and bounds. Read them from
+    // the descriptor to avoid localizing axis names during paint.
+    auto descriptor = adoptCF(CTFontCopyFontDescriptor(ctFont));
+    auto axesArray = adoptCF(static_cast<CFArrayRef>(CTFontDescriptorCopyAttribute(descriptor.get(), kCTFontVariationAxesAttribute)));
     if (!axesArray)
         return computed;
     const CFIndex axisCount = CFArrayGetCount(axesArray.get());
@@ -702,14 +503,10 @@ bool extractCgImagePixels(
 }
 #endif
 
-uint64_t fnv1aHash64(std::span<const uint8_t> bytes)
+uint64_t fontContentHash(std::span<const uint8_t> bytes, uint32_t faceIndex)
 {
-    uint64_t hash = 14695981039346656037ULL;
-    for (uint8_t b : bytes) {
-        hash ^= b;
-        hash *= 1099511628211ULL;
-    }
-    return hash;
+    // Faces in a collection share the same bytes.
+    return XXH3_64bits_withSeed(bytes.data(), bytes.size(), faceIndex);
 }
 
 uint64_t fastPixelHash64(std::span<const uint8_t> bytes, uint32_t width, uint32_t height, uint8_t formatTag)
@@ -815,12 +612,12 @@ MonelIpcGraphicsContext::MonelIpcGraphicsContext(
     , m_fontCache(fontCache)
     , m_imageCache(imageCache)
     , m_packedOps(packedOpsOut)
+    , m_pictureStart(packedOpsOut.size())
 {
-    m_packedOps.clear();
     if (m_packedOps.capacity() < 8192u)
         m_packedOps.reserve(8192u);
     // Reserve 4-byte little-endian header for u32 op_count (patched in finishPackedOps).
-    m_packedOps.resize(4, 0);
+    m_packedOps.resize(m_pictureStart + sizeof(m_opCount));
     m_opCount = 0;
     m_scopes.reserve(32);
     m_scopes.push_back(PendingScope { true, false, WebCore::AffineTransform {} });
@@ -850,7 +647,7 @@ bool MonelIpcGraphicsContext::canEmitNormalOp() const
 {
     const uint64_t openScopes = static_cast<uint64_t>(m_emittedSaveDepth) + m_emittedLayerDepth;
     return static_cast<uint64_t>(m_opCount) + openScopes < Ipc::kMaxDrawOpsPerFrame
-        && m_packedOps.size() + openScopes + 1024u < Ipc::kMaxMessageBytes;
+        && m_packedOps.size() - m_pictureStart + openScopes + 1024u < Ipc::kMaxMessageBytes;
 }
 
 bool MonelIpcGraphicsContext::canEmitScopedPushOp() const
@@ -858,7 +655,7 @@ bool MonelIpcGraphicsContext::canEmitScopedPushOp() const
     const uint64_t openScopes = static_cast<uint64_t>(m_emittedSaveDepth) + m_emittedLayerDepth;
     return static_cast<uint64_t>(m_opCount) + openScopes + 2u <= Ipc::kMaxDrawOpsPerFrame
         && openScopes < Ipc::kMaxStateStackDepth
-        && m_packedOps.size() + openScopes + 1024u < Ipc::kMaxMessageBytes;
+        && m_packedOps.size() - m_pictureStart + openScopes + 1024u < Ipc::kMaxMessageBytes;
 }
 
 bool MonelIpcGraphicsContext::intersectsViewport(const WebCore::FloatRect& localRect) const
@@ -1010,9 +807,18 @@ std::span<const uint8_t> MonelIpcGraphicsContext::finishPackedOps()
     m_layerEmittedStack.clear();
     m_emittedStack.clear();
     m_layerTrackedStack.clear();
-    if (m_packedOps.size() >= 4)
-        std::memcpy(m_packedOps.data(), &m_opCount, 4);
-    return m_packedOps;
+    std::memcpy(m_packedOps.data() + m_pictureStart, &m_opCount, sizeof(m_opCount));
+    return std::span<const uint8_t>(m_packedOps).subspan(m_pictureStart);
+}
+
+std::optional<Ipc::LayerContentPicturePacked> MonelIpcGraphicsContext::finishLayerPicture(uint32_t width, uint32_t height)
+{
+    const auto packed = finishPackedOps();
+    if (!m_opCount) {
+        m_packedOps.resize(m_pictureStart);
+        return std::nullopt;
+    }
+    return Ipc::LayerContentPicturePacked { m_pictureStart, packed.size(), m_opCount, { width, height } };
 }
 
 MonelIpcGraphicsContext::CanvasCommit MonelIpcGraphicsContext::takeCommittedOps()
@@ -1090,12 +896,7 @@ bool MonelIpcGraphicsContext::emitConcatTransformRaw(const Ipc::Transform2d& t)
         return false;
     ++m_opCount;
     m_packedOps.push_back(2);
-    appendF64(m_packedOps, t.a);
-    appendF64(m_packedOps, t.b);
-    appendF64(m_packedOps, t.c);
-    appendF64(m_packedOps, t.d);
-    appendF64(m_packedOps, t.e);
-    appendF64(m_packedOps, t.f);
+    Ipc::appendPackedTransform(m_packedOps, t);
     return true;
 }
 
@@ -1105,7 +906,7 @@ void MonelIpcGraphicsContext::emitClipRect(const Ipc::RectF64& rect)
         return;
     ++m_opCount;
     m_packedOps.push_back(3);
-    appendPackedRect(m_packedOps, rect);
+    Ipc::appendPackedRect(m_packedOps, rect);
 }
 
 void MonelIpcGraphicsContext::emitClipRoundedRect(const Ipc::RectF64& rect, const Ipc::CornerRadii& radii)
@@ -1114,8 +915,8 @@ void MonelIpcGraphicsContext::emitClipRoundedRect(const Ipc::RectF64& rect, cons
         return;
     ++m_opCount;
     m_packedOps.push_back(4);
-    appendPackedRect(m_packedOps, rect);
-    appendPackedRadii(m_packedOps, radii);
+    Ipc::appendPackedRect(m_packedOps, rect);
+    Ipc::appendPackedRadii(m_packedOps, radii);
 }
 
 void MonelIpcGraphicsContext::emitClipPath(std::span<const Ipc::PathElement> elements, Ipc::FillRule fillRule)
@@ -1124,8 +925,8 @@ void MonelIpcGraphicsContext::emitClipPath(std::span<const Ipc::PathElement> ele
         return;
     ++m_opCount;
     m_packedOps.push_back(5);
-    m_packedOps.push_back(packedFillRule(fillRule));
-    appendPackedPathElements(m_packedOps, elements);
+    m_packedOps.push_back(Ipc::encodePackedFillRule(fillRule));
+    Ipc::appendPackedPathElements(m_packedOps, elements);
 }
 
 bool MonelIpcGraphicsContext::emitSetFillColorRaw(const Ipc::ColorF32& color)
@@ -1134,7 +935,7 @@ bool MonelIpcGraphicsContext::emitSetFillColorRaw(const Ipc::ColorF32& color)
         return false;
     ++m_opCount;
     m_packedOps.push_back(6);
-    appendPackedColor(m_packedOps, color);
+    Ipc::appendPackedColor(m_packedOps, color);
     return true;
 }
 
@@ -1144,7 +945,7 @@ bool MonelIpcGraphicsContext::emitSetStrokeColorRaw(const Ipc::ColorF32& color)
         return false;
     ++m_opCount;
     m_packedOps.push_back(7);
-    appendPackedColor(m_packedOps, color);
+    Ipc::appendPackedColor(m_packedOps, color);
     return true;
 }
 
@@ -1157,14 +958,13 @@ bool MonelIpcGraphicsContext::emitStrokeStyleRaw(const Ipc::StrokeStyle& s)
     const float miter = (std::isfinite(s.miterLimit) && s.miterLimit > 0.0) ? static_cast<float>(s.miterLimit) : 10.0f;
     const float dashOff = std::isfinite(s.dashOffset) ? static_cast<float>(s.dashOffset) : 0.0f;
     m_packedOps.push_back(8);
-    appendF32(m_packedOps, w);
-    m_packedOps.push_back(packedStrokeCap(s.cap));
-    m_packedOps.push_back(packedStrokeJoin(s.join));
-    appendF32(m_packedOps, miter);
-    appendF32(m_packedOps, dashOff);
-    appendLE32(m_packedOps, static_cast<uint32_t>(s.dashPattern.size()));
+    Ipc::appendF32(m_packedOps, w);
+    m_packedOps.push_back(Ipc::encodePackedStrokeCap(s.cap));
+    m_packedOps.push_back(Ipc::encodePackedStrokeJoin(s.join));
+    Ipc::appendPackedFields(m_packedOps, std::array { miter, dashOff });
+    Ipc::appendLE32(m_packedOps, static_cast<uint32_t>(s.dashPattern.size()));
     for (double d : s.dashPattern)
-        appendF32(m_packedOps, static_cast<float>(d));
+        Ipc::appendF32(m_packedOps, static_cast<float>(d));
     return true;
 }
 
@@ -1174,7 +974,7 @@ bool MonelIpcGraphicsContext::emitSetAlphaRaw(float alpha)
         return false;
     ++m_opCount;
     m_packedOps.push_back(9);
-    appendF32(m_packedOps, alpha);
+    Ipc::appendF32(m_packedOps, alpha);
     return true;
 }
 
@@ -1184,8 +984,8 @@ bool MonelIpcGraphicsContext::emitSetCompositeModeRaw(Ipc::CompositeOperator op,
         return false;
     ++m_opCount;
     m_packedOps.push_back(10);
-    m_packedOps.push_back(packedCompositeOperator(op));
-    m_packedOps.push_back(packedBlendMode(mode));
+    m_packedOps.push_back(Ipc::encodePackedCompositeOperator(op));
+    m_packedOps.push_back(Ipc::encodePackedBlendMode(mode));
     return true;
 }
 
@@ -1195,11 +995,9 @@ bool MonelIpcGraphicsContext::emitSetDropShadowRaw(double offsetX, double offset
         return false;
     ++m_opCount;
     m_packedOps.push_back(11);
-    appendF64(m_packedOps, offsetX);
-    appendF64(m_packedOps, offsetY);
-    appendF64(m_packedOps, blurRadius);
-    appendPackedColor(m_packedOps, color);
-    appendF32(m_packedOps, opacity);
+    Ipc::appendPackedFields(m_packedOps, std::array { offsetX, offsetY, blurRadius });
+    Ipc::appendPackedColor(m_packedOps, color);
+    Ipc::appendF32(m_packedOps, opacity);
     return true;
 }
 
@@ -1220,12 +1018,12 @@ bool MonelIpcGraphicsContext::emitBeginTransparencyLayerRaw(float opacity, Ipc::
     ++m_emittedLayerDepth;
     m_emittedScopes.push_back(EmittedScope::TransparencyLayer);
     m_packedOps.push_back(13);
-    appendF32(m_packedOps, opacity);
-    m_packedOps.push_back(packedCompositeOperator(op));
-    m_packedOps.push_back(packedBlendMode(mode));
+    Ipc::appendF32(m_packedOps, opacity);
+    m_packedOps.push_back(Ipc::encodePackedCompositeOperator(op));
+    m_packedOps.push_back(Ipc::encodePackedBlendMode(mode));
     if (blurSigma) {
         m_packedOps.push_back(1);
-        appendF32(m_packedOps, *blurSigma);
+        Ipc::appendF32(m_packedOps, *blurSigma);
     } else {
         m_packedOps.push_back(0);
     }
@@ -1248,7 +1046,7 @@ void MonelIpcGraphicsContext::emitFillRect(const Ipc::RectF64& rect)
         return;
     ++m_opCount;
     m_packedOps.push_back(15);
-    appendPackedRect(m_packedOps, rect);
+    Ipc::appendPackedRect(m_packedOps, rect);
 }
 
 void MonelIpcGraphicsContext::emitFillRoundedRect(const Ipc::RectF64& rect, const Ipc::CornerRadii& radii)
@@ -1257,8 +1055,8 @@ void MonelIpcGraphicsContext::emitFillRoundedRect(const Ipc::RectF64& rect, cons
         return;
     ++m_opCount;
     m_packedOps.push_back(16);
-    appendPackedRect(m_packedOps, rect);
-    appendPackedRadii(m_packedOps, radii);
+    Ipc::appendPackedRect(m_packedOps, rect);
+    Ipc::appendPackedRadii(m_packedOps, radii);
 }
 
 void MonelIpcGraphicsContext::emitFillPath(std::span<const Ipc::PathElement> elements, Ipc::FillRule fillRule)
@@ -1267,8 +1065,8 @@ void MonelIpcGraphicsContext::emitFillPath(std::span<const Ipc::PathElement> ele
         return;
     ++m_opCount;
     m_packedOps.push_back(17);
-    m_packedOps.push_back(packedFillRule(fillRule));
-    appendPackedPathElements(m_packedOps, elements);
+    m_packedOps.push_back(Ipc::encodePackedFillRule(fillRule));
+    Ipc::appendPackedPathElements(m_packedOps, elements);
 }
 
 void MonelIpcGraphicsContext::emitStrokePath(std::span<const Ipc::PathElement> elements)
@@ -1277,7 +1075,7 @@ void MonelIpcGraphicsContext::emitStrokePath(std::span<const Ipc::PathElement> e
         return;
     ++m_opCount;
     m_packedOps.push_back(18);
-    appendPackedPathElements(m_packedOps, elements);
+    Ipc::appendPackedPathElements(m_packedOps, elements);
 }
 
 void MonelIpcGraphicsContext::emitDrawImage(uint64_t imageId, const Ipc::RectF64& srcRect, const Ipc::RectF64& dstRect, Ipc::ImageSampling sampling, float opacity)
@@ -1287,11 +1085,11 @@ void MonelIpcGraphicsContext::emitDrawImage(uint64_t imageId, const Ipc::RectF64
     ++m_opCount;
     m_packedOps.push_back(20);
     m_referencesResources = true;
-    appendLE64(m_packedOps, imageId);
-    appendPackedRect(m_packedOps, srcRect);
-    appendPackedRect(m_packedOps, dstRect);
-    m_packedOps.push_back(packedImageSampling(sampling));
-    appendF32(m_packedOps, opacity);
+    Ipc::appendLE64(m_packedOps, imageId);
+    Ipc::appendPackedRect(m_packedOps, srcRect);
+    Ipc::appendPackedRect(m_packedOps, dstRect);
+    m_packedOps.push_back(Ipc::encodePackedImageSampling(sampling));
+    Ipc::appendF32(m_packedOps, opacity);
 }
 
 void MonelIpcGraphicsContext::emitFillLinearGradient(const Ipc::RectF64& rect, double sx, double sy, double ex, double ey, Ipc::GradientSpread spread, std::span<const Ipc::GradientStop> stops)
@@ -1300,13 +1098,10 @@ void MonelIpcGraphicsContext::emitFillLinearGradient(const Ipc::RectF64& rect, d
         return;
     ++m_opCount;
     m_packedOps.push_back(22);
-    appendPackedRect(m_packedOps, rect);
-    appendF64(m_packedOps, sx);
-    appendF64(m_packedOps, sy);
-    appendF64(m_packedOps, ex);
-    appendF64(m_packedOps, ey);
-    m_packedOps.push_back(packedGradientSpread(spread));
-    appendPackedGradientStops(m_packedOps, stops);
+    Ipc::appendPackedRect(m_packedOps, rect);
+    Ipc::appendPackedFields(m_packedOps, std::array { sx, sy, ex, ey });
+    m_packedOps.push_back(Ipc::encodePackedGradientSpread(spread));
+    Ipc::appendPackedGradientStops(m_packedOps, stops);
 }
 
 void MonelIpcGraphicsContext::emitFillRadialGradient(const Ipc::RectF64& rect, double sx, double sy, float sr, double ex, double ey, float er, float aspectRatio, Ipc::GradientSpread spread, std::span<const Ipc::GradientStop> stops)
@@ -1315,16 +1110,13 @@ void MonelIpcGraphicsContext::emitFillRadialGradient(const Ipc::RectF64& rect, d
         return;
     ++m_opCount;
     m_packedOps.push_back(23);
-    appendPackedRect(m_packedOps, rect);
-    appendF64(m_packedOps, sx);
-    appendF64(m_packedOps, sy);
-    appendF32(m_packedOps, sr);
-    appendF64(m_packedOps, ex);
-    appendF64(m_packedOps, ey);
-    appendF32(m_packedOps, er);
-    appendF32(m_packedOps, aspectRatio);
-    m_packedOps.push_back(packedGradientSpread(spread));
-    appendPackedGradientStops(m_packedOps, stops);
+    Ipc::appendPackedRect(m_packedOps, rect);
+    Ipc::appendPackedFields(m_packedOps, std::array { sx, sy });
+    Ipc::appendF32(m_packedOps, sr);
+    Ipc::appendPackedFields(m_packedOps, std::array { ex, ey });
+    Ipc::appendPackedFields(m_packedOps, std::array { er, aspectRatio });
+    m_packedOps.push_back(Ipc::encodePackedGradientSpread(spread));
+    Ipc::appendPackedGradientStops(m_packedOps, stops);
 }
 
 void MonelIpcGraphicsContext::save(WebCore::GraphicsContextState::Purpose purpose)
@@ -2535,7 +2327,7 @@ bool MonelIpcGraphicsContext::ensureFontRegistered(const WebCore::FontBase& font
         return false;
     }
 
-    const uint64_t contentHash = fnv1aHash64(bytes) ^ (static_cast<uint64_t>(monelFace->faceIndex()) * 0x9E3779B97F4A7C15ULL);
+    const uint64_t contentHash = fontContentHash(bytes, monelFace->faceIndex());
     if (auto it = m_fontCache.contentHashToFontId.find(contentHash); it != m_fontCache.contentHashToFontId.end()) {
         auto [inserted, _] = m_fontCache.resourceCache.emplace(
             resourceId,
@@ -2729,7 +2521,7 @@ bool MonelIpcGraphicsContext::ensureFontRegistered(const WebCore::FontBase& font
         dataOffset += paddedLen;
     }
 
-    const uint64_t contentHash = fnv1aHash64(sfnt) ^ (static_cast<uint64_t>(sfnt.size()) * 0xBF58476D1CE4E5B9ULL);
+    const uint64_t contentHash = fontContentHash(sfnt, 0);
     if (auto it = m_fontCache.contentHashToFontId.find(contentHash); it != m_fontCache.contentHashToFontId.end()) {
         if (!canonicalKey.empty())
             m_fontCache.canonicalKeyToFontId.emplace(canonicalKey, it->second);
@@ -2790,7 +2582,7 @@ bool MonelIpcGraphicsContext::ensureFontRegistered(const WebCore::FontBase& font
         m_fontCache.resourceCache.emplace(resourceId, CachedFontEntry {});
         return false;
     }
-    const uint64_t contentHash = fnv1aHash64(sfnt) ^ (static_cast<uint64_t>(faceIndex) * 0x9E3779B97F4A7C15ULL);
+    const uint64_t contentHash = fontContentHash(sfnt, faceIndex);
     if (auto it = m_fontCache.contentHashToFontId.find(contentHash); it != m_fontCache.contentHashToFontId.end()) {
         auto [inserted, _] = m_fontCache.resourceCache.emplace(
             resourceId,
@@ -2876,23 +2668,18 @@ void MonelIpcGraphicsContext::drawGlyphsImmediate(const WebCore::FontBase& font,
             boldPx = 0.0f;
 
         const size_t opStart = m_packedOps.size();
-        m_packedOps.reserve(opStart + 32u + glyphs.size() * 12u + fontEntry->variations.size() * 8u);
         m_packedOps.push_back(19);
         m_referencesResources = true;
-        appendLE64(m_packedOps, fontEntry->fontId);
-        appendF32(m_packedOps, fontSize);
-        appendF32(m_packedOps, obliqueSkew);
-        appendF32(m_packedOps, boldPx);
+        Ipc::appendLE64(m_packedOps, fontEntry->fontId);
+        Ipc::appendPackedFields(m_packedOps, std::array { fontSize, obliqueSkew, boldPx });
 
         const size_t glyphCountOffset = m_packedOps.size();
-        appendLE32(m_packedOps, 0);
+        Ipc::appendLE32(m_packedOps, 0);
         uint32_t writtenGlyphs = 0;
         WebCore::FloatPoint pen = localAnchor;
         for (size_t i = 0; i < glyphs.size(); ++i) {
             if (std::isfinite(pen.x()) && std::isfinite(pen.y())) {
-                appendLE32(m_packedOps, static_cast<uint32_t>(glyphs[i]));
-                appendF32(m_packedOps, pen.x());
-                appendF32(m_packedOps, pen.y());
+                Ipc::appendPackedGlyph(m_packedOps, static_cast<uint32_t>(glyphs[i]), pen.x(), pen.y());
                 ++writtenGlyphs;
             }
             if (i < advances.size())
@@ -2906,11 +2693,9 @@ void MonelIpcGraphicsContext::drawGlyphsImmediate(const WebCore::FontBase& font,
         std::memcpy(m_packedOps.data() + glyphCountOffset, &writtenGlyphs, 4);
 
         const uint32_t varCount = static_cast<uint32_t>(fontEntry->variations.size());
-        appendLE32(m_packedOps, varCount);
-        for (const auto& v : fontEntry->variations) {
-            appendLE32(m_packedOps, v.tag);
-            appendF32(m_packedOps, v.value);
-        }
+        Ipc::appendLE32(m_packedOps, varCount);
+        for (const auto& v : fontEntry->variations)
+            Ipc::appendPackedVariation(m_packedOps, v);
         ++m_opCount;
         return;
     }
