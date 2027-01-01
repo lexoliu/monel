@@ -2,13 +2,15 @@
 @group(0) @binding(1) var src_sampler: sampler;
 
 struct VsIn {
-    @location(0) pos_ndc: vec2<f32>,
-    @location(1) uv: vec2<f32>,
-    @location(2) params: vec2<f32>, // x = alpha, y = opaque_src
-    @location(3) clip_rect: vec4<f32>,
-    @location(4) clip_radii: vec4<f32>,
-    @location(5) clip_rect2: vec4<f32>,
-    @location(6) clip_radii2: vec4<f32>,
+    @location(0) corner0: vec4<f32>,
+    @location(1) corner1: vec4<f32>,
+    @location(2) corner2: vec4<f32>,
+    @location(3) corner3: vec4<f32>,
+    @location(4) params: vec2<f32>, // x = alpha, y = opaque_src
+    @location(5) clip_rect: vec4<f32>,
+    @location(6) clip_radii: vec4<f32>,
+    @location(7) clip_rect2: vec4<f32>,
+    @location(8) clip_radii2: vec4<f32>,
 }
 
 struct VsOut {
@@ -22,10 +24,12 @@ struct VsOut {
 }
 
 @vertex
-fn vs_main(v: VsIn) -> VsOut {
+fn vs_main(v: VsIn, @builtin(vertex_index) vertex: u32) -> VsOut {
+    let corners = array(v.corner0, v.corner1, v.corner2, v.corner3);
+    let corner = corners[array(0u, 1u, 2u, 1u, 3u, 2u)[vertex]];
     var out: VsOut;
-    out.pos = vec4<f32>(v.pos_ndc, 0.0, 1.0);
-    out.uv = v.uv;
+    out.pos = vec4<f32>(corner.xy, 0.0, 1.0);
+    out.uv = corner.zw;
     out.params = v.params;
     out.clip_rect = v.clip_rect;
     out.clip_radii = v.clip_radii;

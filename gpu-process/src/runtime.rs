@@ -16521,14 +16521,40 @@ fn clear_color_for_format(premul_srgb: [f32; 4], target_format: PixelFormat) -> 
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
-struct ExternalBlitVertex {
-    pos_ndc: [f32; 2],
-    uv: [f32; 2],
+struct ExternalBlitInstance {
+    // Each corner carries its own position and texture coordinates.
+    corners: [[f32; 4]; 4],
     params: [f32; 2], // [alpha, opaque_src]
     clip_rect: [f32; 4],
     clip_radii: [f32; 4],
     clip_rect2: [f32; 4],
     clip_radii2: [f32; 4],
+}
+
+#[allow(
+    clippy::cast_possible_truncation,
+    reason = "the shader consumes 32-bit coordinates"
+)]
+fn blit_corners(
+    quad: [Point; 4],
+    device_to_image: Affine,
+    target_size: RenderSize,
+    image_width: f64,
+    image_height: f64,
+) -> [[f32; 4]; 4] {
+    let inv_w = 1.0 / f64::from(target_size.width.get());
+    let inv_h = 1.0 / f64::from(target_size.height.get());
+    let inv_img_w = 1.0 / image_width;
+    let inv_img_h = 1.0 / image_height;
+    quad.map(|p| {
+        let src = device_to_image * p;
+        [
+            (p.x * inv_w * 2.0 - 1.0) as f32,
+            (1.0 - p.y * inv_h * 2.0) as f32,
+            (src.x * inv_img_w) as f32,
+            (src.y * inv_img_h) as f32,
+        ]
+    })
 }
 
 type ExternalBlitCacheKey = (usize, u32, u32, u32, PixelFormat);
@@ -16564,8 +16590,8 @@ enum ResolvedBlitSource {
 }
 
 struct ExternalBlitDraw {
-    vertex_start: u32,
-    vertex_count: u32,
+    instance_start: u32,
+    instance_count: u32,
     scissor: ScissorRect,
     replace: bool,
     source: ResolvedBlitSource,
@@ -16676,8 +16702,8 @@ struct RetainedScratchSlot {
 }
 
 struct RetainedBlitDraw {
-    vertex_start: u32,
-    vertex_count: u32,
+    instance_start: u32,
+    instance_count: u32,
     scissor: ScissorRect,
     pipeline: RetainedBlitPipeline,
     source: RetainedBlitSource,
@@ -16792,8 +16818,8 @@ struct ExternalImageBlitter {
     bgra_replace_p3: wgpu::RenderPipeline,
     bgrx_replace_p3: wgpu::RenderPipeline,
     rgba_replace_p3: wgpu::RenderPipeline,
-    vertex_buffer: Option<(wgpu::Buffer, usize)>,
-    vertices_scratch: Vec<ExternalBlitVertex>,
+    instance_buffer: Option<(wgpu::Buffer, usize)>,
+    instances_scratch: Vec<ExternalBlitInstance>,
     retained_scratch_pool: Vec<RetainedScratchSlot>,
     solid_black_bg: wgpu::BindGroup,
     cache: LruCache<ExternalBlitCacheKey, CachedBlitSource>,
@@ -16834,46 +16860,14 @@ impl ExternalImageBlitter {
             label: Some("Monel external blit shader"),
             source: wgpu::ShaderSource::Wgsl(include_str!("shaders/external_blit.wgsl").into()),
         });
-        let vertex_attrs = [
-            wgpu::VertexAttribute {
-                format: wgpu::VertexFormat::Float32x2,
-                offset: 0,
-                shader_location: 0,
-            },
-            wgpu::VertexAttribute {
-                format: wgpu::VertexFormat::Float32x2,
-                offset: 8,
-                shader_location: 1,
-            },
-            wgpu::VertexAttribute {
-                format: wgpu::VertexFormat::Float32x2,
-                offset: 16,
-                shader_location: 2,
-            },
-            wgpu::VertexAttribute {
-                format: wgpu::VertexFormat::Float32x4,
-                offset: 24,
-                shader_location: 3,
-            },
-            wgpu::VertexAttribute {
-                format: wgpu::VertexFormat::Float32x4,
-                offset: 40,
-                shader_location: 4,
-            },
-            wgpu::VertexAttribute {
-                format: wgpu::VertexFormat::Float32x4,
-                offset: 56,
-                shader_location: 5,
-            },
-            wgpu::VertexAttribute {
-                format: wgpu::VertexFormat::Float32x4,
-                offset: 72,
-                shader_location: 6,
-            },
+        let vertex_attrs = wgpu::vertex_attr_array![
+            0 => Float32x4, 1 => Float32x4, 2 => Float32x4, 3 => Float32x4,
+            4 => Float32x2,
+            5 => Float32x4, 6 => Float32x4, 7 => Float32x4, 8 => Float32x4,
         ];
         let vertex_layout = wgpu::VertexBufferLayout {
-            array_stride: std::mem::size_of::<ExternalBlitVertex>() as u64,
-            step_mode: wgpu::VertexStepMode::Vertex,
+            array_stride: std::mem::size_of::<ExternalBlitInstance>() as u64,
+            step_mode: wgpu::VertexStepMode::Instance,
             attributes: &vertex_attrs,
         };
         let make =
@@ -17063,8 +17057,8 @@ impl ExternalImageBlitter {
                 "fs_premul_srgb_to_p3",
                 wgpu::BlendState::REPLACE,
             ),
-            vertex_buffer: None,
-            vertices_scratch: Vec::new(),
+            instance_buffer: None,
+            instances_scratch: Vec::new(),
             retained_scratch_pool: Vec::new(),
             solid_black_bg,
             cache: LruCache::new(
@@ -17169,48 +17163,37 @@ impl ExternalImageBlitter {
         items: &[RetainedBlitOp],
         target_size: RenderSize,
     ) -> Vec<RetainedBlitDraw> {
-        let inv_w = 1.0 / f64::from(target_size.width.get());
-        let inv_h = 1.0 / f64::from(target_size.height.get());
-        self.vertices_scratch.clear();
-        self.vertices_scratch.reserve(items.len() * 6);
+        self.instances_scratch.clear();
+        self.instances_scratch.reserve(items.len());
         let mut draws: Vec<RetainedBlitDraw> = Vec::with_capacity(items.len());
 
         for item in items {
-            let inv_img_w = 1.0 / f64::from(item.tex_width.max(1));
-            let inv_img_h = 1.0 / f64::from(item.tex_height.max(1));
-            let make_vertex = |p: Point| {
-                let src = item.device_to_image * p;
-                ExternalBlitVertex {
-                    pos_ndc: [
-                        (p.x * inv_w * 2.0 - 1.0) as f32,
-                        (1.0 - p.y * inv_h * 2.0) as f32,
-                    ],
-                    uv: [(src.x * inv_img_w) as f32, (src.y * inv_img_h) as f32],
-                    params: [item.alpha, item.opaque_src],
-                    clip_rect: item.clip_rect,
-                    clip_radii: item.clip_radii,
-                    clip_rect2: item.clip_rect2,
-                    clip_radii2: item.clip_radii2,
-                }
-            };
-            let v00 = make_vertex(item.quad_px[0]);
-            let v10 = make_vertex(item.quad_px[1]);
-            let v01 = make_vertex(item.quad_px[2]);
-            let v11 = make_vertex(item.quad_px[3]);
-            let vertex_start = self.vertices_scratch.len() as u32;
-            self.vertices_scratch
-                .extend_from_slice(&[v00, v10, v01, v10, v11, v01]);
+            let instance_start = self.instances_scratch.len() as u32;
+            self.instances_scratch.push(ExternalBlitInstance {
+                corners: blit_corners(
+                    item.quad_px,
+                    item.device_to_image,
+                    target_size,
+                    f64::from(item.tex_width.max(1)),
+                    f64::from(item.tex_height.max(1)),
+                ),
+                params: [item.alpha, item.opaque_src],
+                clip_rect: item.clip_rect,
+                clip_radii: item.clip_radii,
+                clip_rect2: item.clip_rect2,
+                clip_radii2: item.clip_radii2,
+            });
 
             if let Some(last) = draws.last_mut()
                 && last.scissor == item.scissor
                 && last.pipeline == item.pipeline
                 && last.source == item.source
             {
-                last.vertex_count += 6;
+                last.instance_count += 1;
             } else {
                 draws.push(RetainedBlitDraw {
-                    vertex_start,
-                    vertex_count: 6,
+                    instance_start,
+                    instance_count: 1,
                     scissor: item.scissor,
                     pipeline: item.pipeline,
                     source: item.source,
@@ -17230,69 +17213,25 @@ impl ExternalImageBlitter {
         target: &wgpu::Texture,
         target_size: RenderSize,
     ) {
-        let verts = [
-            ExternalBlitVertex {
-                pos_ndc: [-1.0, 1.0],
-                uv: [0.0, 0.0],
-                params: [1.0, 0.0],
-                clip_rect: [0.0; 4],
-                clip_radii: [0.0; 4],
-                clip_rect2: [0.0; 4],
-                clip_radii2: [0.0; 4],
-            },
-            ExternalBlitVertex {
-                pos_ndc: [1.0, 1.0],
-                uv: [1.0, 0.0],
-                params: [1.0, 0.0],
-                clip_rect: [0.0; 4],
-                clip_radii: [0.0; 4],
-                clip_rect2: [0.0; 4],
-                clip_radii2: [0.0; 4],
-            },
-            ExternalBlitVertex {
-                pos_ndc: [1.0, -1.0],
-                uv: [1.0, 1.0],
-                params: [1.0, 0.0],
-                clip_rect: [0.0; 4],
-                clip_radii: [0.0; 4],
-                clip_rect2: [0.0; 4],
-                clip_radii2: [0.0; 4],
-            },
-            ExternalBlitVertex {
-                pos_ndc: [-1.0, 1.0],
-                uv: [0.0, 0.0],
-                params: [1.0, 0.0],
-                clip_rect: [0.0; 4],
-                clip_radii: [0.0; 4],
-                clip_rect2: [0.0; 4],
-                clip_radii2: [0.0; 4],
-            },
-            ExternalBlitVertex {
-                pos_ndc: [1.0, -1.0],
-                uv: [1.0, 1.0],
-                params: [1.0, 0.0],
-                clip_rect: [0.0; 4],
-                clip_radii: [0.0; 4],
-                clip_rect2: [0.0; 4],
-                clip_radii2: [0.0; 4],
-            },
-            ExternalBlitVertex {
-                pos_ndc: [-1.0, -1.0],
-                uv: [0.0, 1.0],
-                params: [1.0, 0.0],
-                clip_rect: [0.0; 4],
-                clip_radii: [0.0; 4],
-                clip_rect2: [0.0; 4],
-                clip_radii2: [0.0; 4],
-            },
-        ];
-        self.ensure_vertex_buffer(device, verts.len());
+        // Rotate the corner order so the two triangles retain the
+        // top-left to bottom-right diagonal of the full-screen pass.
+        let quad = ExternalBlitInstance {
+            corners: [
+                [1.0, 1.0, 1.0, 0.0],
+                [1.0, -1.0, 1.0, 1.0],
+                [-1.0, 1.0, 0.0, 0.0],
+                [-1.0, -1.0, 0.0, 1.0],
+            ],
+            params: [1.0, 0.0],
+            ..ExternalBlitInstance::zeroed()
+        };
+        self.ensure_instance_buffer(device, 1);
         let vbuf = &self
-            .vertex_buffer
+            .instance_buffer
             .as_ref()
-            .expect("external blit vertex buffer allocated")
+            .expect("external blit instance buffer allocated")
             .0;
-        queue.write_buffer(vbuf, 0, bytemuck::cast_slice(&verts));
+        queue.write_buffer(vbuf, 0, bytemuck::bytes_of(&quad));
 
         let dst_view = target.create_view(&wgpu::TextureViewDescriptor::default());
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -17585,15 +17524,15 @@ impl ExternalImageBlitter {
         load: wgpu::LoadOp<wgpu::Color>,
     ) {
         let draws = self.build_retained_draw_batches(items, target_size);
-        let total_vertices = self.vertices_scratch.len();
-        if total_vertices > 0 {
-            self.ensure_vertex_buffer(device, total_vertices);
+        let total_instances = self.instances_scratch.len();
+        if total_instances > 0 {
+            self.ensure_instance_buffer(device, total_instances);
             let vbuf = &self
-                .vertex_buffer
+                .instance_buffer
                 .as_ref()
-                .expect("external blit vertex buffer allocated")
+                .expect("external blit instance buffer allocated")
                 .0;
-            queue.write_buffer(vbuf, 0, bytemuck::cast_slice(&self.vertices_scratch));
+            queue.write_buffer(vbuf, 0, bytemuck::cast_slice(&self.instances_scratch));
         }
 
         let dst_view = target.create_view(&wgpu::TextureViewDescriptor::default());
@@ -17617,11 +17556,11 @@ impl ExternalImageBlitter {
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
-            if total_vertices > 0 {
+            if total_instances > 0 {
                 let vbuf = &self
-                    .vertex_buffer
+                    .instance_buffer
                     .as_ref()
-                    .expect("external blit vertex buffer present")
+                    .expect("external blit instance buffer present")
                     .0;
                 pass.set_vertex_buffer(0, vbuf.slice(..));
                 let mut active_pipeline: Option<RetainedBlitPipeline> = None;
@@ -17683,8 +17622,8 @@ impl ExternalImageBlitter {
                     };
                     pass.set_bind_group(0, bg, &[]);
                     pass.draw(
-                        draw.vertex_start..draw.vertex_start + draw.vertex_count,
-                        0..1,
+                        0..6,
+                        draw.instance_start..draw.instance_start + draw.instance_count,
                     );
                 }
             }
@@ -17708,30 +17647,30 @@ impl ExternalImageBlitter {
         }
     }
 
-    fn ensure_vertex_buffer(
+    fn ensure_instance_buffer(
         &mut self,
         device: &wgpu::Device,
-        vertex_count: usize,
+        instance_count: usize,
     ) -> &wgpu::Buffer {
         let needs_alloc = self
-            .vertex_buffer
+            .instance_buffer
             .as_ref()
-            .is_none_or(|(_, cap)| *cap < vertex_count);
+            .is_none_or(|(_, cap)| *cap < instance_count);
         if needs_alloc {
-            let cap = vertex_count.next_power_of_two().max(256);
-            let byte_size = (cap * std::mem::size_of::<ExternalBlitVertex>()) as u64;
+            let cap = instance_count.next_power_of_two().max(256);
+            let byte_size = (cap * std::mem::size_of::<ExternalBlitInstance>()) as u64;
             let buffer = device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("Monel external blit vertex buffer"),
+                label: Some("Monel external blit instance buffer"),
                 size: byte_size,
                 usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             });
-            self.vertex_buffer = Some((buffer, cap));
+            self.instance_buffer = Some((buffer, cap));
         }
         &self
-            .vertex_buffer
+            .instance_buffer
             .as_ref()
-            .expect("external blit vertex buffer allocated")
+            .expect("external blit instance buffer allocated")
             .0
     }
 
@@ -17840,10 +17779,8 @@ impl ExternalImageBlitter {
         output_space: ColorSpace,
         load_op: wgpu::LoadOp<wgpu::Color>,
     ) {
-        let inv_w = 1.0 / f64::from(target_size.width.get());
-        let inv_h = 1.0 / f64::from(target_size.height.get());
-        self.vertices_scratch.clear();
-        self.vertices_scratch.reserve(items.len() * 6);
+        self.instances_scratch.clear();
+        self.instances_scratch.reserve(items.len());
         let mut draws: Vec<ExternalBlitDraw> = Vec::with_capacity(items.len());
 
         for item in items {
@@ -17868,30 +17805,18 @@ impl ExternalImageBlitter {
                     },
                 ),
             };
-            let inv_img_w = 1.0 / img_w;
-            let inv_img_h = 1.0 / img_h;
-            let make_vertex = |p: Point| {
-                let src = item.device_to_image * p;
-                ExternalBlitVertex {
-                    pos_ndc: [
-                        (p.x * inv_w * 2.0 - 1.0) as f32,
-                        (1.0 - p.y * inv_h * 2.0) as f32,
-                    ],
-                    uv: [(src.x * inv_img_w) as f32, (src.y * inv_img_h) as f32],
-                    params: [item.alpha, opaque_src],
-                    clip_rect: [0.0; 4],
-                    clip_radii: [0.0; 4],
-                    clip_rect2: [0.0; 4],
-                    clip_radii2: [0.0; 4],
-                }
-            };
-            let v00 = make_vertex(item.quad_px[0]);
-            let v10 = make_vertex(item.quad_px[1]);
-            let v01 = make_vertex(item.quad_px[2]);
-            let v11 = make_vertex(item.quad_px[3]);
-            let vertex_start = self.vertices_scratch.len() as u32;
-            self.vertices_scratch
-                .extend_from_slice(&[v00, v10, v01, v10, v11, v01]);
+            let instance_start = self.instances_scratch.len() as u32;
+            self.instances_scratch.push(ExternalBlitInstance {
+                corners: blit_corners(
+                    item.quad_px,
+                    item.device_to_image,
+                    target_size,
+                    img_w,
+                    img_h,
+                ),
+                params: [item.alpha, opaque_src],
+                ..ExternalBlitInstance::zeroed()
+            });
 
             let merged = if let Some(last) = draws.last_mut()
                 && last.scissor == item.scissor
@@ -17908,7 +17833,7 @@ impl ExternalImageBlitter {
                             nearest: cur_nearest,
                         },
                     ) if prev_key == cur_key && prev_nearest == cur_nearest => {
-                        last.vertex_count += 6;
+                        last.instance_count += 1;
                         true
                     }
                     (
@@ -17921,7 +17846,7 @@ impl ExternalImageBlitter {
                             nearest: cur_nearest,
                         },
                     ) if prev_id == cur_id && prev_nearest == cur_nearest => {
-                        last.vertex_count += 6;
+                        last.instance_count += 1;
                         true
                     }
                     _ => false,
@@ -17931,8 +17856,8 @@ impl ExternalImageBlitter {
             };
             if !merged {
                 draws.push(ExternalBlitDraw {
-                    vertex_start,
-                    vertex_count: 6,
+                    instance_start,
+                    instance_count: 1,
                     scissor: item.scissor,
                     replace: item.replace,
                     source,
@@ -17940,15 +17865,15 @@ impl ExternalImageBlitter {
             }
         }
 
-        let total_vertices = self.vertices_scratch.len();
-        if total_vertices > 0 {
-            self.ensure_vertex_buffer(device, total_vertices);
+        let total_instances = self.instances_scratch.len();
+        if total_instances > 0 {
+            self.ensure_instance_buffer(device, total_instances);
             let vbuf = &self
-                .vertex_buffer
+                .instance_buffer
                 .as_ref()
-                .expect("external blit vertex buffer allocated")
+                .expect("external blit instance buffer allocated")
                 .0;
-            queue.write_buffer(vbuf, 0, bytemuck::cast_slice(&self.vertices_scratch));
+            queue.write_buffer(vbuf, 0, bytemuck::cast_slice(&self.instances_scratch));
         }
 
         let is_p3 = matches!(output_space, ColorSpace::DisplayP3);
@@ -17991,11 +17916,11 @@ impl ExternalImageBlitter {
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
-            if total_vertices > 0 {
+            if total_instances > 0 {
                 let vbuf = &self
-                    .vertex_buffer
+                    .instance_buffer
                     .as_ref()
-                    .expect("external blit vertex buffer present")
+                    .expect("external blit instance buffer present")
                     .0;
                 let mut active_replace: Option<bool> = None;
                 pass.set_vertex_buffer(0, vbuf.slice(..));
@@ -18044,8 +17969,8 @@ impl ExternalImageBlitter {
                     };
                     pass.set_bind_group(0, bg, &[]);
                     pass.draw(
-                        draw.vertex_start..draw.vertex_start + draw.vertex_count,
-                        0..1,
+                        0..6,
+                        draw.instance_start..draw.instance_start + draw.instance_count,
                     );
                 }
             }
@@ -24283,6 +24208,76 @@ mod tests {
         assert_eq!(px(72, 72), [255, 255, 0, 255]);
         // Background outside all shapes stays transparent.
         assert_eq!(px(2, 2), [0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn image_quads_keep_corner_uvs_and_source_offsets() {
+        use crate::scene::{CachedImageDraw, Transform2d};
+        let runtime = RenderRuntime::new().expect("real Monel render runtime");
+        let size = RenderSize {
+            width: NonZeroU32::new(48).unwrap(),
+            height: NonZeroU32::new(16).unwrap(),
+        };
+        let target = PageTexture::new(runtime.device(), size, Some("image quad test"));
+        let corners = [
+            [255, 0, 0, 255],
+            [0, 255, 0, 255],
+            [0, 0, 255, 255],
+            [255, 255, 0, 255],
+        ];
+        let second = [[0, 255, 255, 255]; 4];
+        for (id, pixels) in [(1, &corners), (2, &second)] {
+            assert!(
+                runtime
+                    .register_cached_image(
+                        id,
+                        2,
+                        2,
+                        pixels.as_flattened(),
+                        PixelFormat::Rgba8,
+                        ColorSpace::Srgb,
+                        true
+                    )
+                    .unwrap()
+            );
+        }
+        let mut scene = CherenkovScene::new(PageExtent::new(48.0, 16.0).unwrap());
+        for (image_id, x) in [(1, 0.0), (1, 16.0), (2, 32.0)] {
+            scene.draw_cached_image(CachedImageDraw {
+                image_id,
+                destination: Rect::new(x, 0.0, x + 16.0, 16.0),
+                image_transform: Transform2d {
+                    a: 8.0,
+                    b: 0.0,
+                    c: 0.0,
+                    d: 8.0,
+                    e: x,
+                    f: 0.0,
+                },
+                interpolation_quality: 0,
+                composite_operator: 2,
+                blend_mode: 1,
+                is_opaque: true,
+            });
+        }
+        runtime
+            .render(
+                &scene.finish_submission(),
+                &target,
+                PixelFormat::Rgba8,
+                false,
+            )
+            .expect("image quads");
+        let pixels = readback_rgba8(runtime.device(), runtime.queue(), &target);
+        for (offset, expected) in [(0, corners), (16, corners), (32, second)] {
+            for ((x, y), color) in [(2, 2), (13, 2), (2, 13), (13, 13)]
+                .into_iter()
+                .zip(expected)
+            {
+                let i = (48 * y + offset + x) * 4;
+                assert_eq!(&pixels[i..i + 4], &color);
+            }
+        }
     }
 
     #[test]
