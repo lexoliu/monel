@@ -51,7 +51,7 @@ public:
     RefPtr<MediaPlayerPrivateInterface> player() const final;
     void setPlayer(MediaPlayerPrivateInterface*) final;
 
-    AddStatus addSourceBuffer(const ContentType&, const MediaSourceConfiguration&, RefPtr<SourceBufferPrivate>&) final;
+    AddStatus addSourceBuffer(const MIMEType&, const MediaSourceConfiguration&, RefPtr<SourceBufferPrivate>&) final;
     void removeSourceBuffer(SourceBufferPrivate&) final;
     void notifyActiveSourceBuffersChanged() final;
     void durationChanged(const MediaTime&) final;

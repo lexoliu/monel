@@ -20,7 +20,7 @@
 
 #include "IpcProtocol.h"
 
-#include <WebCore/DestinationColorSpace.h>
+#include <WebCore/ColorSpace.h>
 #include <WebCore/FloatSize.h>
 #include <WebCore/ImageBuffer.h>
 #include <WebCore/ImageBufferBackend.h>
@@ -86,7 +86,7 @@ RefPtr<WebCore::ImageBuffer> createRemoteCanvasImageBuffer(
     uint64_t pageId,
     const WebCore::FloatSize& size,
     float resolutionScale,
-    const WebCore::DestinationColorSpace& colorSpace,
+    const WebCore::ColorSpace& colorSpace,
     WebCore::ImageBufferFormat bufferFormat);
 
 } // namespace Monel

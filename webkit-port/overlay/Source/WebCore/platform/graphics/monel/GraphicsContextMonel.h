@@ -19,7 +19,7 @@
 #if USE(CHERENKOV) && !USE(CG)
 
 #include <WebCore/AffineTransform.h>
-#include <WebCore/DestinationColorSpace.h>
+#include <WebCore/ColorSpace.h>
 #include <WebCore/GraphicsContext.h>
 #include <WebCore/IntRect.h>
 #include <wtf/Vector.h>
@@ -32,11 +32,11 @@ namespace WebCore {
 // and fails fast with a diagnostic if CPU rasterization is invoked directly.
 class WEBCORE_EXPORT GraphicsContextMonel final : public GraphicsContext {
 public:
-    GraphicsContextMonel(const IntSize&, const DestinationColorSpace&, RenderingMode = RenderingMode::Unaccelerated, RenderingPurpose = RenderingPurpose::Unspecified);
+    GraphicsContextMonel(const IntSize&, const ColorSpace&, RenderingMode = RenderingMode::Unaccelerated, RenderingPurpose = RenderingPurpose::Unspecified);
     ~GraphicsContextMonel() final;
 
     bool hasPlatformContext() const final { return false; }
-    const DestinationColorSpace& colorSpace() const final { return m_colorSpace; }
+    const ColorSpace& colorSpace() const final { return m_colorSpace; }
     RenderingMode renderingMode() const final { return m_renderingMode; }
 
     void didUpdateState(GraphicsContextState&) final;
@@ -63,7 +63,7 @@ public:
     void clipOut(const Path&) final;
     void clipPath(const Path&, WindRule) final;
     IntRect clipBounds() const final;
-    void clipToImageBuffer(ImageBuffer&, const FloatRect&) final;
+    void clipToNativeImage(const NativeImage&, const FloatRect&) final;
 
     void beginTransparencyLayer(float) final;
     void beginTransparencyLayer(CompositeOperator, BlendMode) final;
@@ -72,7 +72,7 @@ public:
     using GraphicsContext::fillRect;
     void fillRect(const FloatRect&, RequiresClipToRect = RequiresClipToRect::Yes) final;
     void fillRect(const FloatRect&, const Color&) final;
-    void fillRect(const FloatRect&, Gradient&, const AffineTransform&, RequiresClipToRect = RequiresClipToRect::Yes) final;
+    void fillRect(const FloatRect&, const Gradient&, const AffineTransform&, RequiresClipToRect = RequiresClipToRect::Yes) final;
     void fillRoundedRectImpl(const FloatRoundedRect&, const Color&) final;
     void fillRectWithRoundedHole(const FloatRect&, const FloatRoundedRect&, const Color&) final;
     void fillPath(const Path&) final;
@@ -80,8 +80,8 @@ public:
     void strokePath(const Path&) final;
     void clearRect(const FloatRect&) final;
 
-    void drawNativeImage(const NativeImage&, const FloatRect&, const FloatRect&, ImagePaintingOptions) final;
-    void drawPattern(const NativeImage&, const FloatRect&, const FloatRect&, const AffineTransform&, const FloatPoint&, const FloatSize&, ImagePaintingOptions) final;
+    void drawNativeImage(const NativeImage&, const FloatRect&, const FloatRect&, RasterDrawingOptions) final;
+    void drawPattern(const NativeImage&, const FloatRect&, const FloatRect&, const AffineTransform&, const FloatPoint&, const FloatSize&, RasterDrawingOptions) final;
     void drawRect(const FloatRect&, float) final;
     void drawLine(const FloatPoint&, const FloatPoint&) final;
     void drawLinesForText(const FloatPoint&, float, std::span<const FloatSegment>, bool, bool, StrokeStyle) final;
@@ -97,7 +97,7 @@ private:
     };
 
     IntSize m_size;
-    DestinationColorSpace m_colorSpace;
+    ColorSpace m_colorSpace;
     RenderingMode m_renderingMode;
     AffineTransform m_ctm;
     IntRect m_clipBounds;

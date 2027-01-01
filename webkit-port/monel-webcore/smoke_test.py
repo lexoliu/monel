@@ -9,6 +9,7 @@ import queue
 import struct
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 
@@ -186,11 +187,14 @@ def unpack_msgpack(buf):
 
 class DaemonClient:
     def __init__(self, binary_path):
+        # A pipe can fill before a failed daemon closes stdout. Keep its
+        # diagnostics available even if it exits before the first reply.
+        self._stderr = tempfile.TemporaryFile()
         self.proc = subprocess.Popen(
             [binary_path],
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
+            stderr=self._stderr,
         )
         self.seq = 1
         self.events = []
@@ -263,25 +267,33 @@ class DaemonClient:
         return env["payload"]
 
     def wait_for(self, predicate, timeout=10.0):
+        return self.wait_for_all(predicate, timeout=timeout)[0]
+
+    def wait_for_all(self, *predicates, timeout=10.0):
+        """Collect independent replies in any order, starting at the next IPC frame."""
         deadline = time.monotonic() + timeout
-        while True:
-            rem = deadline - time.monotonic()
-            if rem <= 0:
-                seen = [e.get("type") for e in self.events]
-                raise TimeoutError(f"Condition not met within {timeout}s; seen={seen}")
-            msg = self.recv(timeout=rem)
-            if predicate(msg):
-                return msg
+        pending = dict(enumerate(predicates))
+        replies = [None] * len(predicates)
+        while pending:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError(f"Missing replies {list(pending)} after {timeout}s")
+            message = self.recv(timeout=remaining)
+            for index, predicate in tuple(pending.items()):
+                if predicate(message):
+                    replies[index] = message
+                    del pending[index]
+        return replies
 
     def close(self):
-        stderr_data = b""
         try:
             self.proc.stdin.close()
         except OSError:
             pass
         rc = self.proc.wait(timeout=10.0)
-        if self.proc.stderr:
-            stderr_data = self.proc.stderr.read()
+        self._stderr.seek(0)
+        stderr_data = self._stderr.read()
+        self._stderr.close()
         return rc, stderr_data.decode("utf-8", errors="replace")
 
 
@@ -486,8 +498,12 @@ def main():
     client = DaemonClient(binary)
 
     # 1. Handshake
-    client.send({"type": "Hello", "protocol_version": PROTOCOL_VERSION, "max_message_bytes": 8 * 1024 * 1024})
-    ready = client.wait_for(lambda m: m["type"] == "Ready")
+    try:
+        client.send({"type": "Hello", "protocol_version": PROTOCOL_VERSION, "max_message_bytes": 8 * 1024 * 1024})
+        ready = client.wait_for(lambda m: m["type"] == "Ready")
+    except (BrokenPipeError, EOFError) as error:
+        rc, stderr_text = client.close()
+        raise RuntimeError(f"MonelWebCore exited before Ready (status {rc}): {stderr_text}") from error
     assert ready["protocol_version"] == PROTOCOL_VERSION
     assert ready["engine_name"] == "monel-webcore"
     print(f"[PASS] Handshake: {ready}")
@@ -755,7 +771,6 @@ def main():
         "html": anim_html,
         "base_url": "https://example.test/anim",
     })
-    client.wait_for(lambda m: m["type"] == "NavigationFinished" and m["url"] == "https://example.test/anim")
 
     def extract_layer_animations(msg):
         if msg.get("type") != "CommitLayerTree":
@@ -767,7 +782,10 @@ def main():
                 found.extend(props["animations"])
         return found
 
-    anim_commit = client.wait_for(lambda m: len(extract_layer_animations(m)) > 0, timeout=10.0)
+    _, anim_commit = client.wait_for_all(
+        lambda m: m["type"] == "NavigationFinished" and m["url"] == "https://example.test/anim",
+        lambda m: m.get("page_id") == 1 and bool(extract_layer_animations(m)),
+    )
     exported_anims = extract_layer_animations(anim_commit)
     roll_anim = exported_anims[0]
     assert abs(roll_anim["duration_s"] - 4.0) < 0.05, f"Expected duration_s ~= 4.0, got {roll_anim}"
@@ -785,12 +803,11 @@ def main():
         "request_id": 105,
         "script": "const a = document.getElementById('dm').getAnimations()[0]; a.playbackRate = 2.0; a.playbackRate;",
     })
-    js_rate = client.wait_for(lambda m: m["type"] == "JsResult" and m["request_id"] == 105)
-    assert js_rate["ok"] is True, js_rate
-    rate_commit = client.wait_for(
-        lambda m: any(abs(a["duration_s"] - 2.0) < 0.05 for a in extract_layer_animations(m)),
-        timeout=10.0,
+    js_rate, rate_commit = client.wait_for_all(
+        lambda m: m["type"] == "JsResult" and m["request_id"] == 105,
+        lambda m: m.get("page_id") == 1 and any(abs(a["duration_s"] - 2.0) < 0.05 for a in extract_layer_animations(m)),
     )
+    assert js_rate["ok"] is True, js_rate
     rate_anim = next(a for a in extract_layer_animations(rate_commit) if abs(a["duration_s"] - 2.0) < 0.05)
     print(f"[PASS] Compositor playbackRate=2.0 exported: duration_s={rate_anim['duration_s']:.2f} elapsed_s={rate_anim['elapsed_s']:.2f}")
 
@@ -802,10 +819,9 @@ def main():
         "html": neg_delay_html,
         "base_url": "https://example.test/anim-neg-delay",
     })
-    client.wait_for(lambda m: m["type"] == "NavigationFinished" and m["url"] == "https://example.test/anim-neg-delay")
-    neg_commit = client.wait_for(
-        lambda m: any(abs(a["duration_s"] - 6.0) < 0.05 for a in extract_layer_animations(m)),
-        timeout=10.0,
+    _, neg_commit = client.wait_for_all(
+        lambda m: m["type"] == "NavigationFinished" and m["url"] == "https://example.test/anim-neg-delay",
+        lambda m: m.get("page_id") == 1 and any(abs(a["duration_s"] - 6.0) < 0.05 for a in extract_layer_animations(m)),
     )
     neg_anim = next(a for a in extract_layer_animations(neg_commit) if abs(a["duration_s"] - 6.0) < 0.05)
     assert 1.3 <= neg_anim["elapsed_s"] <= 2.3, f"Expected elapsed_s near 1.5s for -1.5s delay (not 3.0s), got {neg_anim}"

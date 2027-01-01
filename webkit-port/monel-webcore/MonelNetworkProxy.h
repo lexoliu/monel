@@ -69,7 +69,6 @@ public:
     void servePendingRequests(WebCore::ResourceLoadPriority minimumPriority) final;
     void suspendPendingRequests() final;
     void resumePendingRequests() final;
-    void startPingLoad(WebCore::LocalFrame&, WebCore::ResourceRequest&, const WebCore::HTTPHeaderMap&, const WebCore::FetchOptions&, WebCore::ContentSecurityPolicyImposition, PingLoadCompletionHandler&&) final;
     void preconnectTo(WebCore::FrameLoader&, WebCore::ResourceRequest&&, WebCore::StoredCredentialsPolicy, ShouldPreconnectAsFirstParty, PreconnectCompletionHandler&&) final;
     void setCaptureExtraNetworkLoadMetricsEnabled(bool) final;
     bool isOnLine() const final { return true; }

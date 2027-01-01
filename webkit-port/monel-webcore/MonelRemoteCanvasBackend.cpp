@@ -23,7 +23,7 @@
 #include "MonelWebCoreHost.h"
 
 #include <WebCore/AffineTransform.h>
-#include <WebCore/DestinationColorSpace.h>
+#include <WebCore/ColorSpace.h>
 #include <WebCore/FloatRect.h>
 #include <WebCore/ImageBuffer.h>
 #include <WebCore/IntPoint.h>
@@ -160,14 +160,14 @@ inline uint8_t unpremultiplyChannel(uint8_t c, uint8_t a)
     return static_cast<uint8_t>(std::min<unsigned>(255u, (static_cast<unsigned>(c) * 255u + static_cast<unsigned>(a) / 2u) / static_cast<unsigned>(a)));
 }
 
-Ipc::ColorSpace toIpcColorSpace(const WebCore::DestinationColorSpace& space)
+Ipc::ColorSpace toIpcColorSpace(const WebCore::ColorSpace& space)
 {
 #if ENABLE(DESTINATION_COLOR_SPACE_LINEAR_SRGB)
-    if (space == WebCore::DestinationColorSpace::LinearSRGB())
+    if (space == WebCore::ColorSpace::LinearSRGB())
         return Ipc::ColorSpace::LinearSrgb;
 #endif
 #if ENABLE(DESTINATION_COLOR_SPACE_DISPLAY_P3)
-    if (space == WebCore::DestinationColorSpace::DisplayP3())
+    if (space == WebCore::ColorSpace::DisplayP3())
         return Ipc::ColorSpace::DisplayP3;
 #endif
     UNUSED_PARAM(space);
@@ -260,7 +260,7 @@ RefPtr<WebCore::NativeImage> createPlatformNativeImageFromRgba8Premul(
         size,
         static_cast<unsigned>(rowBytes),
         WebCore::PixelFormat::RGBA8,
-        WebCore::DestinationColorSpace::SRGB(),
+        WebCore::ColorSpace::SRGB(),
         true,
         true);
     return WebCore::NativeImage::create(RefPtr<WebCore::MonelPlatformImage> { WTF::move(platformImage) });
@@ -314,7 +314,7 @@ class MonelRemoteCanvasImageBufferBackend final : public WebCore::ImageBufferBac
 public:
     static constexpr WebCore::RenderingMode renderingMode = WebCore::RenderingMode::Accelerated;
 
-    static size_t calculateMemoryCost(const Parameters& parameters)
+    static size_t calculateMemoryCost(const WebCore::ImageBufferParameters& parameters)
     {
         auto backendSize = calculateSafeBackendSize(parameters);
         if (backendSize.isEmpty())
@@ -324,7 +324,7 @@ public:
 
     static std::unique_ptr<MonelRemoteCanvasImageBufferBackend> create(
         uint64_t pageId,
-        const Parameters& parameters)
+        const WebCore::ImageBufferParameters& parameters)
     {
         if (pageId == 0 || !MonelRemoteCanvasRegistry::isEnabled())
             return nullptr;
@@ -362,8 +362,7 @@ public:
             ++count;
         }
 
-        Parameters safeParams = parameters;
-        safeParams.backendSize = backendSize;
+        WebCore::ImageBufferParameters safeParams = parameters;
         if (safeParams.bufferFormat.pixelFormat != WebCore::PixelFormat::RGBA8
             && safeParams.bufferFormat.pixelFormat != WebCore::PixelFormat::BGRA8
             && safeParams.bufferFormat.pixelFormat != WebCore::PixelFormat::BGRX8) {
@@ -793,7 +792,7 @@ protected:
 
 private:
     MonelRemoteCanvasImageBufferBackend(
-        const Parameters& parameters,
+        const WebCore::ImageBufferParameters& parameters,
         uint64_t pageId,
         uint64_t canvasId,
         Ipc::IpcWriter& writer,
@@ -803,9 +802,9 @@ private:
         , m_pageId(pageId)
         , m_canvasId(canvasId)
         , m_createdInHost(true)
-        , m_sharing(pageId, canvasId, parameters.backendSize, this)
+        , m_sharing(pageId, canvasId, parameters.backendSize(), this)
         , m_context(std::make_unique<MonelIpcGraphicsContext>(
-              WebCore::FloatRect(0.0f, 0.0f, static_cast<float>(parameters.backendSize.width()), static_cast<float>(parameters.backendSize.height())),
+              WebCore::FloatRect(0.0f, 0.0f, static_cast<float>(parameters.backendSize().width()), static_cast<float>(parameters.backendSize().height())),
               pageId,
               0,
               writer,
@@ -821,7 +820,7 @@ private:
         // keeping WebCore's getCTM() consistent with baseTransform().
         WebCore::AffineTransform cgUnflip;
         cgUnflip.scale(1.0, -1.0);
-        cgUnflip.translate(0.0, -static_cast<double>(parameters.backendSize.height()));
+        cgUnflip.translate(0.0, -static_cast<double>(parameters.backendSize().height()));
         m_context->setOutputRootTransform(cgUnflip);
 #endif
         const auto baseTransform = WebCore::ImageBufferBackend::calculateBaseTransform(parameters);
@@ -1166,7 +1165,7 @@ RefPtr<WebCore::ImageBuffer> createRemoteCanvasImageBuffer(
     uint64_t pageId,
     const WebCore::FloatSize& size,
     float resolutionScale,
-    const WebCore::DestinationColorSpace& colorSpace,
+    const WebCore::ColorSpace& colorSpace,
     WebCore::ImageBufferFormat bufferFormat)
 {
     if (pageId == 0 || !MonelRemoteCanvasRegistry::isEnabled())
@@ -1183,13 +1182,12 @@ RefPtr<WebCore::ImageBuffer> createRemoteCanvasImageBuffer(
         bufferFormat,
         WebCore::RenderingPurpose::Canvas
     };
-    auto backendParams = WebCore::ImageBuffer::backendParameters(params);
-    auto backend = MonelRemoteCanvasImageBufferBackend::create(pageId, backendParams);
+    auto backend = MonelRemoteCanvasImageBufferBackend::create(pageId, params);
     if (!backend)
         return nullptr;
 
-    return WebCore::ImageBuffer::create<MonelRemoteCanvasImageBufferBackend>(
-        size,
+    return WebCore::ImageBuffer::create(
+        WTF::move(params),
         WebCore::ImageBufferCreationContext {},
         std::move(backend));
 }

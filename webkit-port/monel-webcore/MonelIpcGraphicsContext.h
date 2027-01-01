@@ -49,7 +49,7 @@ public:
     std::span<const uint8_t> finishPackedOps();
     // Incremental commit for persistent Remote 2D Canvas contexts: unwinds open
     // wire scopes for balanced ops, returns packed bytes + opCount + reset flag,
-    // and re-seeds pending scopes from WebCore's stateStack() so subsequent draw
+    // and retains each scope's relative transform so subsequent draw
     // calls preserve the canvas's active CTM and save stack.
     struct CanvasCommit {
         std::vector<uint8_t> packedOps;
@@ -64,7 +64,9 @@ public:
     uint32_t opCount() const { return m_opCount; }
 
     void save(WebCore::GraphicsContextState::Purpose = WebCore::GraphicsContextState::Purpose::SaveRestore) final;
-    void restore(WebCore::GraphicsContextState::Purpose = WebCore::GraphicsContextState::Purpose::SaveRestore) final;
+    void saveTransform() final;
+    bool restoreTransform() final;
+    bool restore(WebCore::GraphicsContextState::Purpose = WebCore::GraphicsContextState::Purpose::SaveRestore) final;
 
     void translate(float x, float y) final;
     void rotate(float angleInRadians) final;
@@ -85,32 +87,32 @@ public:
     void clipOut(const WebCore::Path&) final;
     void clipOutRoundedRect(const WebCore::FloatRoundedRect&) final;
     void clipPath(const WebCore::Path&, WebCore::WindRule) final;
-    void clipToImageBuffer(WebCore::ImageBuffer&, const WebCore::FloatRect&) final;
+    void clipToNativeImage(const WebCore::NativeImage&, const WebCore::FloatRect&) final;
 
     void beginTransparencyLayer(float opacity) final;
     void beginTransparencyLayer(WebCore::CompositeOperator, WebCore::BlendMode) final;
     void endTransparencyLayer() final;
 
     void drawFilteredImageBuffer(WebCore::ImageBuffer*, const WebCore::FloatRect&, WebCore::Filter&, WebCore::FilterResults&) final;
-    void drawImageBuffer(WebCore::ImageBuffer&, const WebCore::FloatRect& destRect, const WebCore::FloatRect& srcRect, WebCore::ImagePaintingOptions) final;
-    void drawNativeImage(const WebCore::NativeImage&, const WebCore::FloatRect& destRect, const WebCore::FloatRect& srcRect, WebCore::ImagePaintingOptions) final;
+    void drawImageBuffer(WebCore::ImageBuffer&, const WebCore::FloatRect& destRect, const WebCore::FloatRect& srcRect, WebCore::RasterDrawingOptions) final;
+    void drawNativeImage(const WebCore::NativeImage&, const WebCore::FloatRect& destRect, const WebCore::FloatRect& srcRect, WebCore::RasterDrawingOptions) final;
     void drawSystemImage(WebCore::SystemImage&, const WebCore::FloatRect& destinationRect) final;
 
 #if USE(CHERENKOV) && !USE(CG) && !USE(SKIA)
     RefPtr<WebCore::ImageBuffer> createImageBuffer(
         const WebCore::FloatSize&,
         float resolutionScale = 1,
-        const WebCore::DestinationColorSpace& = WebCore::DestinationColorSpace::SRGB(),
+        const WebCore::ColorSpace& = WebCore::ColorSpace::SRGB(),
         std::optional<WebCore::RenderingMode> = std::nullopt,
         std::optional<WebCore::RenderingMethod> = std::nullopt,
         WebCore::ImageBufferFormat = { WebCore::PixelFormat::BGRA8 }) const final;
     RefPtr<WebCore::ImageBuffer> createAlignedImageBuffer(
         const WebCore::FloatSize&,
-        const WebCore::DestinationColorSpace& = WebCore::DestinationColorSpace::SRGB(),
+        const WebCore::ColorSpace& = WebCore::ColorSpace::SRGB(),
         std::optional<WebCore::RenderingMethod> = std::nullopt) const final;
     RefPtr<WebCore::ImageBuffer> createAlignedImageBuffer(
         const WebCore::FloatRect&,
-        const WebCore::DestinationColorSpace& = WebCore::DestinationColorSpace::SRGB(),
+        const WebCore::ColorSpace& = WebCore::ColorSpace::SRGB(),
         std::optional<WebCore::RenderingMethod> = std::nullopt) const final;
 #endif
 
@@ -123,26 +125,26 @@ public:
     void drawFocusRing(const WebCore::Path&, float outlineWidth, const WebCore::Color&, float zoomFactor) final;
     void drawFocusRing(const Vector<WebCore::FloatRect>&, float outlineWidth, const WebCore::Color&, float zoomFactor) final;
 
-    void drawPattern(const WebCore::NativeImage&, const WebCore::FloatRect& destRect, const WebCore::FloatRect& tileRect, const WebCore::AffineTransform& patternTransform, const WebCore::FloatPoint& phase, const WebCore::FloatSize& spacing, WebCore::ImagePaintingOptions) final;
-    void drawPattern(WebCore::ImageBuffer&, const WebCore::FloatRect& destRect, const WebCore::FloatRect& tileRect, const WebCore::AffineTransform& patternTransform, const WebCore::FloatPoint& phase, const WebCore::FloatSize& spacing, WebCore::ImagePaintingOptions) final;
+    void drawPattern(const WebCore::NativeImage&, const WebCore::FloatRect& destRect, const WebCore::FloatRect& tileRect, const WebCore::AffineTransform& patternTransform, const WebCore::FloatPoint& phase, const WebCore::FloatSize& spacing, WebCore::RasterDrawingOptions) final;
+    void drawPattern(WebCore::ImageBuffer&, const WebCore::FloatRect& destRect, const WebCore::FloatRect& tileRect, const WebCore::AffineTransform& patternTransform, const WebCore::FloatPoint& phase, const WebCore::FloatSize& spacing, WebCore::RasterDrawingOptions) final;
 
     void fillEllipse(const WebCore::FloatRect&) final;
     void fillPath(const WebCore::Path&) final;
     using WebCore::GraphicsContext::fillRect;
     void fillRect(const WebCore::FloatRect&, RequiresClipToRect = RequiresClipToRect::Yes) final;
     void fillRect(const WebCore::FloatRect&, const WebCore::Color&) final;
-    void fillRect(const WebCore::FloatRect&, WebCore::Gradient&) final;
-    void fillRect(const WebCore::FloatRect&, WebCore::Gradient&, const WebCore::AffineTransform&, RequiresClipToRect = RequiresClipToRect::Yes) final;
+    void fillRect(const WebCore::FloatRect&, const WebCore::Gradient&) final;
+    void fillRect(const WebCore::FloatRect&, const WebCore::Gradient&, const WebCore::AffineTransform&, RequiresClipToRect = RequiresClipToRect::Yes) final;
     void fillRect(const WebCore::FloatRect&, const WebCore::Color&, WebCore::CompositeOperator, WebCore::BlendMode) final;
     void fillRoundedRect(const WebCore::FloatRoundedRect&, const WebCore::Color&, WebCore::BlendMode) final;
     void fillRectWithRoundedHole(const WebCore::FloatRect&, const WebCore::FloatRoundedRect& roundedHoleRect, const WebCore::Color&) final;
 
     void drawGlyphs(const WebCore::Font&, std::span<const WebCore::GlyphBufferGlyph>, std::span<const WebCore::GlyphBufferAdvance>, const WebCore::FloatPoint& localAnchor, WebCore::FontSmoothingMode) final;
-    void drawGlyphsImmediate(const WebCore::Font&, std::span<const WebCore::GlyphBufferGlyph>, std::span<const WebCore::GlyphBufferAdvance>, const WebCore::FloatPoint& localAnchor, WebCore::FontSmoothingMode) final;
+    void drawGlyphsImmediate(const WebCore::FontBase&, std::span<const WebCore::GlyphBufferGlyph>, std::span<const WebCore::GlyphBufferAdvance>, const WebCore::FloatPoint& localAnchor, WebCore::FontSmoothingMode) final;
     void drawDisplayList(const WebCore::DisplayList::DisplayList&, WebCore::ControlFactory&) final;
 
 #if ENABLE(VIDEO)
-    void drawVideoFrame(const WebCore::VideoFrame&, const WebCore::FloatRect&, WebCore::ImageOrientation, bool) final;
+    void drawVideoFrame(const WebCore::VideoFrame&, const WebCore::FloatRect&, WebCore::ShouldDiscardAlpha, WebCore::RasterDrawingOptions) final;
 #endif
 
     // Draws a pre-registered Process-1 image (such as a hardware-decoded video
@@ -155,11 +157,6 @@ public:
     void strokePath(const WebCore::Path&) final;
     void clearRect(const WebCore::FloatRect&) final;
     void drawControlPart(WebCore::ControlPart&, const WebCore::FloatRoundedRect& borderRect, float deviceScaleFactor, const WebCore::ControlStyle&) final;
-
-#if USE(CG)
-    void applyStrokePattern() final;
-    void applyFillPattern() final;
-#endif
 
     void applyDeviceScaleFactor(float) final;
     void beginPage(const WebCore::FloatRect&) final;
@@ -196,7 +193,7 @@ private:
         WebCore::WindRule fillRule { WebCore::WindRule::NonZero };
         WebCore::TextDrawingModeFlags textDrawingMode { WebCore::TextDrawingMode::Fill };
         WebCore::InterpolationQuality imageInterpolationQuality { WebCore::InterpolationQuality::Default };
-        RefPtr<WebCore::Gradient> fillGradient;
+        RefPtr<const WebCore::Gradient> fillGradient;
         WebCore::AffineTransform fillGradientTransform;
         DropShadowState dropShadow;
         bool hasClip { false };
@@ -211,6 +208,7 @@ private:
         bool emitted { false };
         bool isTransparencyLayer { false };
         WebCore::AffineTransform pendingTransform;
+        WebCore::AffineTransform emittedTransform { };
     };
 
     static constexpr uint8_t kStateNeedFill = 1u << 0;
@@ -227,6 +225,7 @@ private:
     void popInternalSave();
 
     void appendStateChangeItemIfNecessary() final;
+    void resetScopeEmission();
     bool emitSaveRaw();
     void emitRestoreRaw();
     bool emitConcatTransformRaw(const Ipc::Transform2d& t);
@@ -250,8 +249,8 @@ private:
     void emitFillLinearGradient(const Ipc::RectF64& rect, double sx, double sy, double ex, double ey, Ipc::GradientSpread spread, std::span<const Ipc::GradientStop> stops);
     void emitFillRadialGradient(const Ipc::RectF64& rect, double sx, double sy, float sr, double ex, double ey, float er, float aspectRatio, Ipc::GradientSpread spread, std::span<const Ipc::GradientStop> stops);
 
-    void emitGradientFill(const WebCore::FloatRect& rect, WebCore::Gradient& gradient, const WebCore::AffineTransform& gradientSpaceTransform);
-    bool ensureFontRegistered(const WebCore::Font& font, const CachedFontEntry*& outEntry);
+    void emitGradientFill(const WebCore::FloatRect& rect, const WebCore::Gradient& gradient, const WebCore::AffineTransform& gradientSpaceTransform);
+    bool ensureFontRegistered(const WebCore::FontBase& font, const CachedFontEntry*& outEntry);
     bool ensureImageRegistered(const WebCore::NativeImage& image, uint64_t& outImageId, WebCore::IntSize& outSize);
 
     WebCore::FloatRect m_viewportRect;
@@ -272,10 +271,8 @@ private:
     std::vector<EmittedState> m_emittedStack;
     std::vector<PendingScope> m_scopes;
     size_t m_flushedScopePrefix { 1 };
-    uint32_t m_pendingSaves { 0 };
     std::vector<bool> m_layerEmittedStack;
     std::vector<EmittedScope> m_emittedScopes;
-    uint32_t m_saveDepth { 0 };
     uint32_t m_layerDepth { 0 };
     uint32_t m_emittedSaveDepth { 0 };
     uint32_t m_emittedLayerDepth { 0 };

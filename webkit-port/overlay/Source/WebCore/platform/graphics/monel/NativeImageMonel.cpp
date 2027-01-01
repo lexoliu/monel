@@ -21,7 +21,7 @@
 
 #include "Color.h"
 #include "ColorTypes.h"
-#include "DestinationColorSpace.h"
+#include "ColorSpace.h"
 #include "IntSize.h"
 #include "PlatformImageMonel.h"
 
@@ -37,9 +37,9 @@ bool NativeImage::hasAlpha() const
     return m_platformImage ? m_platformImage->hasAlpha() : false;
 }
 
-DestinationColorSpace NativeImage::colorSpace() const
+ColorSpace NativeImage::colorSpace() const
 {
-    return m_platformImage ? m_platformImage->colorSpace() : DestinationColorSpace::SRGB();
+    return m_platformImage ? m_platformImage->colorSpace() : ColorSpace::SRGB();
 }
 
 std::optional<Color> NativeImage::singlePixelSolidColor() const
