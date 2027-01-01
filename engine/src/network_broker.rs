@@ -510,18 +510,14 @@ fn execute_data_fetch(
         return;
     }
 
-    let chunk_size = config.effective_chunk_size();
-    for chunk in parsed.body.chunks(chunk_size) {
-        if !send_if_active(
-            cancel_token,
-            reply_tx,
-            HostToEngine::FetchResponseChunk {
-                request_id: request.request_id,
-                data: chunk.to_vec(),
-            },
-        ) {
-            return;
-        }
+    if !send_bytes_chunked(
+        request.request_id,
+        parsed.body,
+        config.effective_chunk_size(),
+        cancel_token,
+        reply_tx,
+    ) {
+        return;
     }
 
     let _ = send_if_active(
@@ -849,19 +845,9 @@ async fn stream_avif_transcoded_response(
                     if !send_if_active(cancel_token, reply_tx, head) {
                         return;
                     }
-                    if !send_bytes_chunked(
-                        request_id,
-                        &buffered,
-                        chunk_size,
-                        cancel_token,
-                        reply_tx,
-                    ) || !send_bytes_chunked(
-                        request_id,
-                        &data,
-                        chunk_size,
-                        cancel_token,
-                        reply_tx,
-                    ) {
+                    if !send_bytes_chunked(request_id, buffered, chunk_size, cancel_token, reply_tx)
+                        || !send_bytes_chunked(request_id, data, chunk_size, cancel_token, reply_tx)
+                    {
                         return;
                     }
                     stream_http_body_remaining(
@@ -947,7 +933,7 @@ async fn stream_avif_transcoded_response(
     if !send_if_active(cancel_token, reply_tx, head) {
         return;
     }
-    if !send_bytes_chunked(request_id, &final_bytes, chunk_size, cancel_token, reply_tx) {
+    if !send_bytes_chunked(request_id, final_bytes, chunk_size, cancel_token, reply_tx) {
         return;
     }
     let _ = send_if_active(
@@ -959,26 +945,28 @@ async fn stream_avif_transcoded_response(
 
 fn send_bytes_chunked(
     request_id: u64,
-    bytes: &[u8],
+    bytes: impl AsRef<[u8]> + Into<Vec<u8>>,
     chunk_size: usize,
     cancel_token: &CancellationToken,
     reply_tx: &mpsc::UnboundedSender<HostToEngine>,
 ) -> bool {
-    for slice in bytes.chunks(chunk_size) {
-        if !slice.is_empty()
-            && !send_if_active(
-                cancel_token,
-                reply_tx,
-                HostToEngine::FetchResponseChunk {
-                    request_id,
-                    data: slice.to_vec(),
-                },
-            )
-        {
-            return false;
-        }
+    let send = |data| {
+        send_if_active(
+            cancel_token,
+            reply_tx,
+            HostToEngine::FetchResponseChunk { request_id, data },
+        )
+    };
+    let body = bytes.as_ref();
+    if body.is_empty() {
+        return true;
     }
-    true
+    // Bytes can return its allocation when uniquely owned. For larger bodies,
+    // split before conversion so shared storage is copied only once per chunk.
+    if body.len() <= chunk_size {
+        return send(bytes.into());
+    }
+    body.chunks(chunk_size).all(|chunk| send(chunk.to_vec()))
 }
 
 async fn stream_http_body_remaining(
@@ -996,7 +984,7 @@ async fn stream_http_body_remaining(
         };
         match next_result {
             Ok(NetworkTaskProgress::Frame(NetworkResponseFrame::Data(data), next_task)) => {
-                if !send_bytes_chunked(request_id, &data, chunk_size, cancel_token, reply_tx) {
+                if !send_bytes_chunked(request_id, data, chunk_size, cancel_token, reply_tx) {
                     return;
                 }
                 current = next_task;
@@ -1144,6 +1132,39 @@ mod tests {
     use tokio::net::TcpListener;
 
     use super::*;
+
+    #[test]
+    fn transfers_owned_response_storage_and_splits_shared_slices_in_order() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let cancel = CancellationToken::new();
+        let mut receive = || {
+            let HostToEngine::FetchResponseChunk {
+                request_id: 7,
+                data,
+            } = rx.try_recv().expect("response chunk")
+            else {
+                panic!("unexpected fetch reply");
+            };
+            data
+        };
+        let body = Bytes::from(vec![1, 2, 3, 4]);
+        let allocation = body.as_ptr();
+        assert!(send_bytes_chunked(7, body, 4, &cancel, &tx));
+        let data = receive();
+        assert_eq!(data.as_ptr(), allocation);
+        assert_eq!(data, [1, 2, 3, 4]);
+
+        let shared = Bytes::from(data);
+        assert!(send_bytes_chunked(7, shared.slice(1..), 2, &cancel, &tx));
+        assert_eq!(receive(), [2, 3]);
+        assert_eq!(receive(), [4]);
+        assert_eq!(shared.as_ref(), [1, 2, 3, 4]);
+        assert!(send_bytes_chunked(7, Bytes::new(), 2, &cancel, &tx));
+        cancel.cancel();
+        assert!(!send_bytes_chunked(7, shared, 2, &cancel, &tx));
+        assert!(!send_bytes_chunked(7, vec![1], 2, &cancel, &tx));
+        assert!(rx.is_empty());
+    }
 
     #[test]
     fn parses_plain_and_base64_data_urls() {

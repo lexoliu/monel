@@ -49,6 +49,8 @@ inline constexpr uint32_t kMaxMethodBytes = 64u;
 inline constexpr uint32_t kMaxSuggestedFilenameBytes = 1024u;
 inline constexpr uint32_t kMaxMimeTypeBytes = 512u;
 inline constexpr uint32_t kMaxWsUrlBytes = 64u * 1024u;
+// MAX_RTC_DATA_CHANNEL_MESSAGE_BYTES in ipc/src/phase2.rs.
+inline constexpr uint32_t kMaxRtcDataChannelMessageBytes = 256u * 1024u;
 inline constexpr uint32_t kMaxDrawOpsPerFrame = 250000u;
 inline constexpr uint32_t kMaxStateStackDepth = 1024u;
 inline constexpr uint32_t kMaxViewportDim = 16384u;

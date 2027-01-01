@@ -87,27 +87,10 @@ const Array* Value::asArray() const
     return std::get_if<Array>(&data);
 }
 
-const Map* Value::asMap() const
+std::optional<Binary> Value::takeByteSequence() &&
 {
-    return std::get_if<Map>(&data);
-}
-
-const Value* Value::mapGet(std::string_view key) const
-{
-    const auto* m = asMap();
-    if (!m)
-        return nullptr;
-    for (const auto& [k, v] : *m) {
-        if (k == key)
-            return &v;
-    }
-    return nullptr;
-}
-
-std::optional<std::vector<uint8_t>> Value::asByteSequence() const
-{
-    if (const auto* bin = asBinary())
-        return *bin;
+    if (auto* bin = std::get_if<Binary>(&data))
+        return std::move(*bin);
     if (const auto* arr = asArray()) {
         std::vector<uint8_t> out;
         out.reserve(arr->size());
