@@ -901,7 +901,8 @@ void MonelGraphicsLayer::updatePageTiles(const WebCore::IntRect& viewport, doubl
     std::vector<PageTile> previous = std::move(m_pageTiles);
     m_pageTiles.clear();
     const auto& sz = size();
-    if (sz.isEmpty() || viewport.isEmpty())
+    // An overflow area with only composited children has no backing to paint.
+    if ((isOverflowBacking() && !drawsContent()) || sz.isEmpty() || viewport.isEmpty())
         return;
     const WebCore::IntRect layerBounds(
         0, 0,
@@ -1179,8 +1180,15 @@ bool collectRetainedLayerTreeCommit(
         reachableOrder.push_back(layer);
 
         std::vector<uint64_t> childIds;
-        if (layer->isPageTiledBacking()) {
+        if (layer->isPageTiledBacking())
             layer->updatePageTiles(documentViewport, contentsScale);
+        if (layer->isOverflowBacking()) {
+            // The container clips the scrolled contents and moves its bounds
+            // origin. Its own viewport is independent of every ancestor.
+            const auto& container = *layer->parent();
+            layer->updatePageTiles(enclosingIntRect(WebCore::FloatRect(container.boundsOrigin(), container.size())), contentsScale);
+        }
+        if (layer->usesResidentTiles()) {
             pageTiledLayers.push_back(layer);
             // Resident page tiles render below real children, inside the
             // layer's proper scroll subtree.
@@ -1269,7 +1277,7 @@ bool collectRetainedLayerTreeCommit(
     }
 
     // Resident page tiles are synthetic retained layers: a tile sits at its
-    // document rect inside the PageTiledBacking layer, masks to its own
+    // content rect inside the scrolling layer, masks to its own
     // bounds, and carries no parent link (Phase C attaches it).
     auto makePageTileProps = [](const WebCore::IntRect& rect) -> Ipc::LayerProperties {
         Ipc::LayerProperties props;
@@ -1380,9 +1388,8 @@ bool collectRetainedLayerTreeCommit(
     for (auto* layer : reachableOrder) {
         const uint64_t id = layer->layerId();
         const bool isNew = newlyCreatedIds.contains(id);
-        // A PageTiledBacking layer never emits monolithic content: its pixels
-        // live in the resident tile nodes below it.
-        if (layer->isPageTiledBacking())
+        // A tiled layer's pixels live in the resident nodes below it.
+        if (layer->usesResidentTiles())
             continue;
         if (!isNew && !layer->isContentDirty())
             continue;

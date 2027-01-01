@@ -64,7 +64,7 @@ public:
     void clearCommittedChildIds() { m_committedChildIds.clear(); }
     void clearDirtyCallback() { m_onDirty = { }; }
 
-    // A resident raster tile under a PageTiledBacking layer: the tile id is a
+    // A resident raster tile under a scrolling layer: the tile id is a
     // synthetic retained layer id and rect is in the page layer's document
     // coordinates. Stable rects keep their id across commits.
     struct PageTile {
@@ -74,6 +74,11 @@ public:
     };
 
     bool isPageTiledBacking() const { return type() == Type::PageTiledBacking; }
+    bool isOverflowBacking() const
+    {
+        return type() == Type::ScrolledContents && parent() && parent()->type() == Type::ScrollContainer;
+    }
+    bool usesResidentTiles() const { return isPageTiledBacking() || isOverflowBacking(); }
     const std::vector<PageTile>& pageTiles() const { return m_pageTiles; }
     // Recomputes the resident tile grid (viewport plus one tile of overscan
     // per side) for the current document-space viewport. `scale` is the page

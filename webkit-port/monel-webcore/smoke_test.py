@@ -448,6 +448,26 @@ def is_commit_frame(msg):
     return msg["type"] in ("CommitFrame", "CommitFramePacked", "CommitLayerTree")
 
 
+def check_overflow_tiles(client, page_id):
+    fixture = Path(__file__).parent / "fixtures" / "overflow-tiles.html"
+    client.send({"type": "LoadHtml", "page_id": page_id, "html": fixture.read_text(encoding="ascii"),
+                 "base_url": "https://example.test/overflow"})
+
+    def scrolling_layers(msg, top):
+        if msg["type"] != "CommitLayerTree" or msg["page_id"] != page_id:
+            return []
+        return [m["layer_id"] for m in msg["mutations"]
+                if m.get("properties", {}).get("scroll_offset") == [384, top]]
+
+    initial = client.wait_for(lambda m: scrolling_layers(m, 17140))
+    container, = scrolling_layers(initial, 17140)
+    # A short scroll stays inside the same resident rows and columns.
+    client.send({"type": "EvalJs", "page_id": page_id, "request_id": 108,
+                 "script": "inner.scrollTop += 12"})
+    moved = client.wait_for(lambda m: container in scrolling_layers(m, 17152))
+    assert not any(m["type"] == "UpdateContent" for m in moved["mutations"]), "scroll repainted resident tiles"
+
+
 def check_canvas_copies(client, page_id):
     fixture = Path(__file__).parent / "fixtures" / "canvas-copies.html"
     start = len(client.events)
@@ -932,6 +952,8 @@ def main():
     moved = client.wait_for(lambda m: child_layer in translated_layers(m, 53))
     assert moved["generation"] > initial["generation"]
     client.wait_for(lambda m: m["type"] == "SetVsyncActive" and m["page_id"] == 1 and not m["active"])
+
+    check_overflow_tiles(client, 1)
 
     # Only standalone open arcs and sectors can omit the general path.
     arcs = (Path(__file__).parent / "fixtures" / "circular-paths.html").read_text(encoding="ascii")

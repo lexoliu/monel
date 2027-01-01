@@ -2072,6 +2072,7 @@ MonelWebCorePage::MonelWebCorePage(MonelWebCoreHost& host, uint64_t pageId, uint
     // Ordinary simple documents must still produce a real composited scroll
     // layer so the host can scroll it asynchronously between commits.
     settings.setForceCompositingMode(!isPopup() && retainedLayersEnabled());
+    settings.setAsyncOverflowScrollingEnabled(!isPopup() && retainedLayersEnabled());
 #if ENABLE(THREADED_ANIMATIONS)
     // Monel exports CSS transform/opacity animations to its GPU compositor via
     // GraphicsLayer::addAnimation() rather than WebCore's AcceleratedEffectStack.
