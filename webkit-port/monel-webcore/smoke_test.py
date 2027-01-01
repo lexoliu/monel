@@ -448,6 +448,49 @@ def is_commit_frame(msg):
     return msg["type"] in ("CommitFrame", "CommitFramePacked", "CommitLayerTree")
 
 
+def check_navigation_cache(client, page_id):
+    base = "https://cache.test/"
+    resources = Path(__file__).parent / "fixtures"
+    page = (resources / "navigation-cache.html").read_bytes()
+    image = (resources / "navigation-cache.svg").read_bytes()
+    requests = []
+
+    for route in ("first", "between", "second"):
+        url = base + route
+        client.send({"type": "Navigate", "page_id": page_id, "url": url})
+        deadline = time.monotonic() + 10
+        while True:
+            event = client.recv(timeout=deadline - time.monotonic())
+            if event["type"] == "NavigationFinished" and event["url"] == url:
+                break
+            if event["type"] != "FetchRequest" or not event["url"].startswith(base):
+                continue
+            path = event["url"][len(base):]
+            if path == "favicon.ico":
+                continue
+            if event["url"] == url:
+                mime = "text/html"
+                data = b"<!doctype html><title>Between</title>" if route == "between" else page
+            else:
+                assert path in ("fresh.svg", "private.svg"), event
+                requests.append((route, path))
+                mime, data = "image/svg+xml", image
+            policy = "max-age=3600" if path == "fresh.svg" else "no-store"
+            rid = event["request_id"]
+            client.send({"type": "FetchResponseHead", "request_id": rid, "status": 200,
+                         "final_url": event["url"], "headers": [["content-type", mime], ["cache-control", policy]],
+                         "mime_type": mime})
+            client.send({"type": "FetchResponseChunk", "request_id": rid, "data": data})
+            client.send({"type": "FetchResponseComplete", "request_id": rid})
+
+        if route != "between":
+            client.send({"type": "EvalJs", "page_id": page_id, "request_id": 121, "script": "document.title"})
+            title = client.wait_for(lambda m: m["type"] == "JsResult" and m["request_id"] == 121)
+            assert title["ok"] and json.loads(title["value"]) == "32,32", title
+
+    assert sorted(requests) == [("first", "fresh.svg"), ("first", "private.svg"), ("second", "private.svg")], requests
+
+
 def check_canvas_readbacks(client, page_id):
     fixture = Path(__file__).parent / "fixtures" / "canvas-readback.html"
     client.send({"type": "LoadHtml", "page_id": page_id, "html": fixture.read_text(encoding="ascii"), "base_url": "https://example.test/"})
@@ -960,6 +1003,9 @@ def main():
     check_canvas_readbacks(client, 1)
     check_canvas_readbacks(client, 1)
     print("[PASS] Canvas readback reuse, mutation, failure and navigation")
+
+    check_navigation_cache(client, 1)
+    print("[PASS] Navigation retains fresh images and refetches no-store images")
 
     # 11. ClosePage + Shutdown
     # Stop the pacer before ClosePage so no tick races the page teardown.

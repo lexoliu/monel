@@ -157,6 +157,7 @@
 #include <cmath>
 #include <tuple>
 #include <cstdio>
+#include <wtf/MemoryPressureHandler.h>
 #include <wtf/MonotonicTime.h>
 #include <wtf/RunLoop.h>
 #include <wtf/TZoneMallocInlines.h>
@@ -1013,13 +1014,6 @@ public:
             MonelRemoteCanvasRegistry::clearReadbacks(m_owner.pageId());
         if (!m_frame->isMainFrame() || m_owner.isPopup())
             return;
-        WebCore::MemoryCache::singleton().pruneDeadResourcesToSize(0);
-        WebCore::releaseMemory(
-            WTF::Critical::Yes,
-            WTF::Synchronous::No,
-            WebCore::MaintainBackForwardCache::No,
-            WebCore::MaintainMemoryCache::No);
-        WTF::releaseFastMallocFreeMemory();
         std::string url;
         if (auto* loader = m_frame->loader().documentLoader())
             url = toStdString(loader->url().string());
@@ -2019,11 +2013,6 @@ MonelWebCorePage::MonelWebCorePage(MonelWebCoreHost& host, uint64_t pageId, uint
     if (isPopup())
         m_page->setOpenedByDOM();
     auto& settings = m_page->settings();
-    static bool memoryCacheConfigured = false;
-    if (!memoryCacheConfigured) {
-        memoryCacheConfigured = true;
-        WebCore::MemoryCache::singleton().setCapacities(64 * 1024 * 1024, 128 * 1024 * 1024, 256 * 1024 * 1024);
-    }
     settings.setScriptEnabled(true);
     settings.setBeaconAPIEnabled(true);
     settings.setJavaScriptCanOpenWindowsAutomatically(true);
@@ -3227,6 +3216,15 @@ MonelWebCoreHost::MonelWebCoreHost(int outFd)
     , m_cookieJar(MonelCookieJar::create())
     , m_storageBundle(MonelStorageBundle::create())
 {
+    // Keep the existing minimum and maximum dead-resource budgets and
+    // total cache size. A navigation is not a memory-pressure notification.
+    WebCore::MemoryCache::singleton().setCapacities(64 * 1024 * 1024, 128 * 1024 * 1024, 256 * 1024 * 1024);
+    auto& pressure = WTF::MemoryPressureHandler::singleton();
+    pressure.setLowMemoryHandler([](WTF::Critical critical, WTF::Synchronous synchronous) {
+        WebCore::releaseMemory(critical, synchronous);
+    });
+    pressure.install();
+
     m_strategies = std::make_unique<MonelPlatformStrategies>(
         m_writer,
         [this](WebCore::Page* page) {
