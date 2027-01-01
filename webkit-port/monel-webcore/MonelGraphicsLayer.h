@@ -34,6 +34,10 @@
 #include <wtf/Ref.h>
 #include <wtf/text/WTFString.h>
 
+namespace WebCore {
+class LocalFrame;
+}
+
 namespace Monel {
 
 struct FontRegistrationCache;
@@ -206,13 +210,10 @@ uint64_t allocateSyntheticLayerId();
 // Collects incremental CommitLayerTree mutations in strict Process-1 ProtocolSession
 // order (Destroy -> Create -> SetChildren -> UpdateProperties -> UpdateContent).
 // Returns false if the tree exceeds protocol bounds so the caller can fall back cleanly.
-// `documentViewport` is the main frame's visible document rect (scroll position +
-// logical viewport size) used to lay out PageTiledBacking resident tiles, and
-// `contentsScale` caps tile edges against the packed picture dimension limit.
 bool collectRetainedLayerTreeCommit(
     const std::vector<WebCore::GraphicsLayer*>& rootLayers,
     uint64_t rootWindowLayerId,
-    const WebCore::IntRect& documentViewport,
+    WebCore::LocalFrame& mainFrame,
     uint32_t viewportWidth,
     uint32_t viewportHeight,
     double contentsScale,
