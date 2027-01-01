@@ -1,0 +1,15 @@
+<!doctype html>
+<title>Loading images</title>
+<link rel="icon" href="data:,">
+<img src="fresh.svg">
+<img src="private.svg">
+<script>
+onload = () => {
+    document.title = Array.from(document.images, image => image.naturalWidth).join();
+    // Drop all clients so the first resource is reusable only from the cache.
+    for (const image of Array.from(document.images)) {
+        image.removeAttribute("src");
+        image.remove();
+    }
+};
+</script>
