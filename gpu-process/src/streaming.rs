@@ -3400,6 +3400,8 @@ pub const READY_STATE_HAVE_FUTURE_DATA: u8 = 3;
 pub const READY_STATE_HAVE_ENOUGH_DATA: u8 = 4;
 
 const SESSION_DECODE_AHEAD_FRAMES: usize = 6;
+// Streaming readiness requires two future pictures until end-of-stream.
+const SESSION_ENOUGH_DATA_FRAMES: usize = 2;
 const SESSION_BFRAME_REORDER_DEPTH: usize = 4;
 const SESSION_MAX_DECODE_SAMPLES_PER_TICK: usize = 2;
 const SESSION_MAX_DECODED_BGRA_FRAMES: usize = 16;
@@ -4885,7 +4887,7 @@ impl MediaPlayerSession {
             }
         }
         if let Err(err) =
-            self.decode_ahead(SESSION_DECODE_AHEAD_FRAMES, SESSION_DECODE_AHEAD_FRAMES)
+            self.decode_ahead(self.playback_queue_target(), SESSION_DECODE_AHEAD_FRAMES)
         {
             self.error_message = err.to_string();
             return;
@@ -5113,7 +5115,7 @@ impl MediaPlayerSession {
             )
         } else {
             self.decode_ahead(
-                SESSION_DECODE_AHEAD_FRAMES,
+                self.playback_queue_target(),
                 SESSION_MAX_DECODE_SAMPLES_PER_TICK,
             )
         };
@@ -5501,6 +5503,20 @@ impl MediaPlayerSession {
         })
     }
 
+    fn playback_queue_target(&self) -> usize {
+        if self.clock.is_playing() || self.pending_seek.is_some() {
+            return SESSION_DECODE_AHEAD_FRAMES;
+        }
+        // A complete resource is ready as soon as its first picture arrives.
+        // Keep feeding a delayed decoder until then, without consuming the
+        // samples that will be needed on resume.
+        if self.end_of_stream_signaled {
+            usize::from(self.current_frame.is_none())
+        } else {
+            SESSION_ENOUGH_DATA_FRAMES
+        }
+    }
+
     fn decode_ahead_worker(
         &mut self,
         video_key: u32,
@@ -5873,7 +5889,9 @@ impl MediaPlayerSession {
             if self.current_frame.is_none() || self.pending_seek.is_some() {
                 return READY_STATE_HAVE_METADATA;
             }
-            if self.end_of_stream_signaled || self.decoded_frames.len() >= 2 {
+            if self.end_of_stream_signaled
+                || self.decoded_frames.len() >= SESSION_ENOUGH_DATA_FRAMES
+            {
                 return READY_STATE_HAVE_ENOUGH_DATA;
             }
             if !self.decoded_frames.is_empty() {
@@ -6877,6 +6895,70 @@ mod tests {
         session.insert_decoded_frame(synthetic_bgra_frame(66, 2));
         session.insert_decoded_frame(synthetic_bgra_frame(99, 3));
         (session, commands)
+    }
+
+    #[test]
+    fn paused_preview_waits_for_a_picture_then_stops_until_playback() {
+        let (mut session, commands) = progressive_seek_session();
+        session.current_frame = None;
+        session.decoded_frames.clear();
+        session.tracks.get_mut(&1).unwrap().mse.video_cursor = 0;
+        session.end_of_stream();
+        assert_eq!(
+            session.tick_and_state().ready_state,
+            READY_STATE_HAVE_METADATA
+        );
+        assert_eq!(commands.try_iter().count(), 1);
+
+        // A decoder can consume a packet without returning a picture.
+        let pending = Arc::clone(&session.video_worker.as_ref().unwrap().in_flight_packets);
+        assert_eq!(pending.fetch_sub(1, Ordering::AcqRel), 1);
+        session.tick_and_state();
+        assert_eq!(commands.try_iter().count(), 1);
+        session.insert_decoded_frame(synthetic_bgra_frame(0, 7));
+        assert_eq!(pending.fetch_sub(1, Ordering::AcqRel), 1);
+        let state = session.tick_and_state();
+        assert!(state.paused);
+        assert_eq!(state.ready_state, READY_STATE_HAVE_ENOUGH_DATA);
+        let (_, _, _, pixels) = session.take_frame_for_upload(0).unwrap();
+        assert_eq!(pixels[0], 7);
+        session.tick_and_state();
+        assert_eq!(commands.try_iter().count(), 0);
+        assert_eq!(session.tracks[&1].mse.video_cursor, 2);
+
+        session.play();
+        let resumed = session.tick_and_state();
+        assert!(!resumed.paused);
+        assert_eq!(
+            commands.try_iter().count(),
+            SESSION_MAX_DECODE_SAMPLES_PER_TICK
+        );
+    }
+
+    #[test]
+    fn paused_preview_keeps_buffered_pictures_for_streaming_readiness() {
+        let (mut session, commands) = progressive_seek_session();
+        let ready = session.tick_and_state();
+        assert!(ready.paused);
+        assert_eq!(ready.ready_state, READY_STATE_HAVE_ENOUGH_DATA);
+        assert_eq!(commands.try_iter().count(), 0);
+
+        session.decoded_frames.pop_back();
+        assert_eq!(
+            session.tick_and_state().ready_state,
+            READY_STATE_HAVE_FUTURE_DATA
+        );
+        assert_eq!(commands.try_iter().count(), 1);
+        session.play();
+        session.tick_and_state();
+        assert_eq!(
+            commands.try_iter().count(),
+            SESSION_MAX_DECODE_SAMPLES_PER_TICK
+        );
+        session.pause();
+        session.tick_and_state();
+        assert_eq!(commands.try_iter().count(), 0);
+        assert_eq!(session.decoded_frames[0].pts, Duration::from_millis(66));
     }
 
     #[test]
