@@ -873,84 +873,67 @@ def main():
     assert 1.3 <= neg_anim["elapsed_s"] <= 2.3, f"Expected elapsed_s near 1.5s for -1.5s delay (not 3.0s), got {neg_anim}"
     print(f"[PASS] Compositor CSS animation exported (negative delay): duration_s={neg_anim['duration_s']:.2f} elapsed_s={neg_anim['elapsed_s']:.2f}")
 
-    # 10. Controlled-tick vsync demand on page 2 (no pacer): rAF raises
-    # SetVsyncActive, each explicit VsyncTick advances exactly one frame, and
-    # an idle page releases the demand again.
+    # 10. Let the first load settle before requesting callbacks. The parser
+    # can announce a title before its script runs, and the load itself can
+    # cause both a display request and an immediate rendering update.
     client.send({"type": "CreatePage", "page_id": 2, "width": 320, "height": 200, "scale": 1.0})
     raf_html = (Path(__file__).parent / "fixtures" / "raf.html").read_text(encoding="ascii")
     client.send({"type": "LoadHtml", "page_id": 2, "html": raf_html, "base_url": "https://example.test/raf"})
-    # Load and rAF registration raise display demand before any tick is sent.
-    client.wait_for(
-        lambda m: m["type"] == "SetVsyncActive" and m["page_id"] == 2 and m["active"],
-        timeout=10.0,
+
+    def page_two_demand(m):
+        return m["type"] == "SetVsyncActive" and m["page_id"] == 2
+
+    client.wait_for_all(
+        lambda m: m["type"] == "TitleChanged" and m["page_id"] == 2 and m["title"] == "ready for frames",
+        lambda m: page_two_demand(m) and m["active"],
     )
-    print("[PASS] Page 2 display demand activates SetVsyncActive")
-    # A load can paint immediately or request a host tick for its first
-    # rendering update. Synchronize on the first title before testing idle.
-    first_title = client.wait_for(
-        lambda m: m["type"] == "TitleChanged" and m["page_id"] == 2
-        and m["title"] in ("raf page", "raf-1"),
-    )
-    if first_title["title"] == "raf page":
-        client.send({"type": "VsyncTick", "page_id": 2, "nominal_fps": 60})
-        client.wait_for(
-            lambda m: m["type"] == "TitleChanged" and m["page_id"] == 2 and m["title"] == "raf-1",
-        )
-    try:
-        client.wait_for(
-            lambda m: m["type"] == "TitleChanged" and m["page_id"] == 2 and m["title"] == "raf-2",
-            timeout=0.75,
-        )
-        raise AssertionError("second rAF frame advanced without a VsyncTick")
-    except TimeoutError:
-        print("[PASS] rAF does not advance without host VsyncTick")
-    # Controlled ticks drive the remaining animation frames; a callback may
-    # defer one rendering update when the frozen timestamp has not advanced,
-    # so each frame is allowed a bounded number of ticks.
-    def tick_until_raf_title(expected, max_ticks=8):
-        for _ in range(max_ticks):
-            client.send({"type": "VsyncTick", "page_id": 2, "nominal_fps": 60})
+    fps = 60
+    tick = {"type": "VsyncTick", "page_id": 2, "nominal_fps": fps}
+
+    def drive_to_idle():
+        # The monitor releases demand after 15 unscheduled refreshes.
+        # Drive it at display cadence, including the last pending paint.
+        state = next(m["active"] for m in reversed(client.events) if page_two_demand(m))
+        deadline = time.monotonic() + 1.0
+        while state:
+            assert time.monotonic() < deadline, "page 2 never released display demand"
+            client.send(tick)
             try:
-                client.wait_for(
-                    lambda m, e=expected: m["type"] == "TitleChanged" and m["page_id"] == 2 and m["title"] == f"raf-{e}",
-                    timeout=3.0,
-                )
-                return
+                state = client.wait_for(page_two_demand, timeout=1 / fps)["active"]
             except TimeoutError:
-                continue
-        raise AssertionError(f"rAF frame {expected} never fired after {max_ticks} VsyncTicks")
-    tick_until_raf_title(2)
-    tick_until_raf_title(3)
+                pass
+
+    drive_to_idle()
+    client.send({"type": "EvalJs", "page_id": 2, "request_id": 1060,
+                 "script": "startFrames(); window.__frames"})
+    initial, _ = client.wait_for_all(
+        lambda m: m["type"] == "JsResult" and m["request_id"] == 1060,
+        lambda m: page_two_demand(m) and m["active"],
+    )
+    assert initial["ok"] and json.loads(initial["value"]) == 0, initial
+    print("[PASS] Page 2 display demand activates SetVsyncActive")
+
+    def frame_title(m):
+        return m["type"] == "TitleChanged" and m["page_id"] == 2 and m["title"].startswith("raf-")
+
+    for frame in range(1, 4):
+        # Send ticks no faster than the display. Pause after the first
+        # callback to catch timers that would advance a suspended host.
+        quiet = 0.75 if frame == 2 else 1 / fps
+        try:
+            early = client.wait_for(frame_title, timeout=quiet)
+        except TimeoutError:
+            pass
+        else:
+            raise AssertionError(f"rAF advanced without a VsyncTick: {early}")
+        client.send(tick)
+        title = client.wait_for(frame_title)
+        assert title["title"] == f"raf-{frame}", title
     client.send({"type": "EvalJs", "page_id": 2, "request_id": 106, "script": "window.__frames"})
     js_frames = client.wait_for(lambda m: m["type"] == "JsResult" and m["request_id"] == 106)
-    assert js_frames["ok"] is True and json.loads(js_frames["value"]) == 3, js_frames
+    assert js_frames["ok"] and json.loads(js_frames["value"]) == 3, js_frames
     print("[PASS] rAF advanced only on controlled VsyncTicks (window.__frames=3)")
-    # Once the chain stops, the display-refresh monitor unwinds its demand only
-    # after its unscheduled-fire budget (15 ticks); keep ticking, then read
-    # the newest page-2 demand state from history - earlier waits may have
-    # consumed intermediate transitions.
-    def last_vsync_active(page_id):
-        states = [
-            e["active"] for e in client.events
-            if e.get("type") == "SetVsyncActive" and e.get("page_id") == page_id
-        ]
-        return states[-1] if states else None
-    idle_seen = False
-    for _ in range(40):
-        client.send({"type": "VsyncTick", "page_id": 2, "nominal_fps": 60})
-        try:
-            client.wait_for(
-                lambda m: m["type"] == "SetVsyncActive" and m["page_id"] == 2 and not m["active"],
-                timeout=1.0,
-            )
-            idle_seen = True
-            break
-        except TimeoutError:
-            if last_vsync_active(2) is False:
-                idle_seen = True
-                break
-    assert idle_seen, "page 2 never released display demand after the rAF chain ended"
-    assert last_vsync_active(2) is False, "page 2 display demand must stay released"
+    drive_to_idle()
     print("[PASS] Idle page 2 releases display demand (SetVsyncActive=false)")
     client.send({"type": "ClosePage", "page_id": 2})
 
