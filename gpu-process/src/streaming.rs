@@ -4659,6 +4659,13 @@ struct VideoSeek {
     picture_start: Option<Duration>,
 }
 
+impl VideoSeek {
+    fn select_picture(&mut self, buffer: &mut MseSourceBuffer) {
+        buffer.seek_video(self.position);
+        self.picture_start = buffer.seek_picture_start(self.position);
+    }
+}
+
 /// Complete panic-free `WaterKit` playback session backing `WebCore`'s
 /// `MediaPlayerPrivateMonel` and MSE `SourceBufferPrivateMonel` across the CXX
 /// bridge.
@@ -4802,8 +4809,7 @@ impl MediaPlayerSession {
                     && seek.picture_start.is_none()
                     && let Some(buffer) = self.tracks.get_mut(&track_id)
                 {
-                    buffer.mse.seek_video(seek.position);
-                    seek.picture_start = buffer.mse.seek_picture_start(seek.position);
+                    seek.select_picture(&mut buffer.mse);
                 }
                 if let Err(err) = self.setup_tracks_from_buffer(track_id) {
                     return self.append_error_outcome(track_id, &err);
@@ -4849,14 +4855,33 @@ impl MediaPlayerSession {
 
     /// Removes buffered media in `[start_s, end_s)` from `track_id`.
     pub fn remove_range(&mut self, track_id: u32, start_s: f64, end_s: f64) {
-        if !start_s.is_finite() || !end_s.is_finite() || start_s < 0.0 || end_s < start_s {
+        let (Some(buffer), Ok(start), Ok(end)) = (
+            self.tracks.get_mut(&track_id),
+            Duration::try_from_secs_f64(start_s),
+            Duration::try_from_secs_f64(end_s),
+        ) else {
+            return;
+        };
+        if start >= end {
             return;
         }
-        if let Some(buffer) = self.tracks.get_mut(&track_id) {
-            let _ = buffer.mse.remove_range(
-                Duration::from_secs_f64(start_s),
-                Duration::from_secs_f64(end_s),
-            );
+        // Removal can clip the end of the selected sample without touching
+        // the seek position itself. A replacement can have a different PTS.
+        if let Ok(removed) = buffer.mse.remove_range(start, end)
+            && removed.removed_video_frames > 0
+            && self.video_track_key == Some(track_id)
+            && let Some(seek) = &mut self.pending_seek
+            && let Some(pts) = seek.picture_start
+            && !buffer
+                .mse
+                .video_samples
+                .iter()
+                .any(|sample| sample.pts == pts && sample.end_time() > seek.position)
+        {
+            seek.select_picture(&mut buffer.mse);
+            if let Err(error) = self.restart_video_decoder() {
+                self.error_message = error.to_string();
+            }
         }
     }
 
@@ -4986,16 +5011,20 @@ impl MediaPlayerSession {
             return;
         };
 
-        let current_picture = self
-            .current_frame
-            .as_ref()
-            .filter(|_| {
-                self.pending_seek.is_none()
-                    && self.video_worker.is_some()
-                    && !self.video_drain_submitted
-                    && self.error_message.is_empty()
-            })
-            .map(|frame| frame.pts);
+        // A pending seek may already have submitted its picture. Its
+        // output floor supersedes the displayed frame, which can belong
+        // to a different group or precede discarded decoder output.
+        let reference_picture = if self.video_worker.is_some()
+            && !self.video_drain_submitted
+            && self.error_message.is_empty()
+        {
+            match &self.pending_seek {
+                Some(seek) => seek.picture_start,
+                None => self.current_frame.as_ref().map(|frame| frame.pts),
+            }
+        } else {
+            None
+        };
         self.ended = false;
         // Sample intervals are half-open. At the movie end, select the
         // final picture while anchoring the clock at the requested time.
@@ -5019,7 +5048,7 @@ impl MediaPlayerSession {
             return;
         }
 
-        if let Err(error) = self.seek_tracks(target, current_picture) {
+        if let Err(error) = self.seek_tracks(target, reference_picture) {
             self.error_message = error.to_string();
             return;
         }
@@ -5070,6 +5099,10 @@ impl MediaPlayerSession {
             return Ok(());
         }
 
+        self.restart_video_decoder()
+    }
+
+    fn restart_video_decoder(&mut self) -> Result<(), StreamingError> {
         self.decoded_frames.clear();
         self.video_drain_submitted = false;
         self.video_worker = None;
@@ -6917,6 +6950,39 @@ mod tests {
     }
 
     #[test]
+    fn consecutive_forward_seeks_keep_the_worker_and_present_only_the_last_target() {
+        let (mut session, commands) = progressive_seek_session();
+        // Keep the whole submitted window within the first group.
+        session
+            .tracks
+            .get_mut(&1)
+            .expect("track")
+            .mse
+            .video_samples
+            .pop();
+        let opens = session.video_decoder_open_count;
+        let sequence = session.frame_sequence;
+        session.seek(0.150);
+        assert!(session.is_seeking());
+        assert_eq!(commands.try_iter().count(), 3);
+
+        session.seek(0.175);
+        assert_eq!(session.video_decoder_open_count, opens);
+        assert_eq!(commands.try_iter().count(), 0);
+        session.insert_decoded_frame(synthetic_bgra_frame(198, 6));
+        session.insert_decoded_frame(synthetic_bgra_frame(132, 4));
+        session.apply_seek_frame();
+        assert!(session.is_seeking());
+        assert_eq!(session.frame_sequence, sequence);
+        session.insert_decoded_frame(synthetic_bgra_frame(165, 5));
+        session.apply_seek_frame();
+        assert!(!session.is_seeking());
+        assert_eq!(session.frame_sequence, sequence + 1);
+        assert_eq!(session.current_frame.as_ref().expect("picture").bgra[0], 5);
+        assert_eq!(session.decoded_frames[0].pts, Duration::from_millis(198));
+    }
+
+    #[test]
     fn backward_cross_group_and_superseded_seeks_restart_the_decoder() {
         for target in [0.0, 0.235, 1.0] {
             let (mut session, _commands) = progressive_seek_session();
@@ -7082,6 +7148,54 @@ mod tests {
         session.apply_seek_frame();
         assert_eq!(session.current_frame.as_ref().expect("target").bgra[0], 10);
         assert_eq!(session.decoded_frames.front().expect("next").bgra[0], 20);
+    }
+
+    #[test]
+    fn removing_a_pending_seek_picture_waits_for_the_replacement_timestamp() {
+        let (mut session, commands) = stalled_video_worker(1);
+        let previous = Duration::from_millis(200);
+        let buffer = &mut session.tracks.get_mut(&1).expect("video").mse;
+        buffer.video_samples[0].pts = previous;
+        buffer
+            .push_video_sample(pending_video_sample())
+            .expect("later sample");
+        buffer.video_samples[1].pts = Duration::from_millis(400);
+        session.seek_target = Duration::from_millis(215);
+        buffer.seek_video(session.seek_target);
+        session.pending_seek = Some(VideoSeek {
+            position: session.seek_target,
+            picture_start: buffer.seek_picture_start(session.seek_target),
+        });
+        session.set_current_frame(synthetic_bgra_frame(0, 1));
+        session.insert_decoded_frame(synthetic_bgra_frame(200, 2));
+
+        session.remove_range(1, 0.4, 0.5);
+        assert!(session.video_worker.is_some());
+        assert_eq!(session.decoded_frames.len(), 1);
+        session.remove_range(1, 0.22, 0.25);
+        session.apply_seek_frame();
+        assert!(session.is_seeking());
+        assert_eq!(session.frame_sequence, 1);
+        assert!(matches!(
+            commands.try_recv(),
+            Err(std::sync::mpsc::TryRecvError::Disconnected)
+        ));
+
+        let buffer = &mut session.tracks.get_mut(&1).expect("video").mse;
+        buffer
+            .push_video_sample(pending_video_sample())
+            .expect("replacement");
+        buffer.video_samples[0].pts = Duration::from_millis(205);
+        assert!(session.append_bytes(1, &[]).ok);
+        session.insert_decoded_frame(synthetic_bgra_frame(205, 3));
+        session.apply_seek_frame();
+        assert!(!session.is_seeking());
+        assert_eq!(
+            session.current_frame.as_ref().expect("replacement").bgra[0],
+            3
+        );
+        assert_eq!(session.frame_sequence, 2);
+        assert!(!session.clock.is_playing());
     }
 
     #[test]
