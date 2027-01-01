@@ -81,10 +81,18 @@ struct Value {
     std::optional<std::string_view> asString() const;
     const Binary* asBinary() const;
     const Array* asArray() const;
-    const Map* asMap() const;
 
-    const Value* mapGet(std::string_view key) const;
-    std::optional<std::vector<uint8_t>> asByteSequence() const;
+    auto mapGet(this auto&& self, std::string_view key) -> decltype(&self)
+    {
+        if (auto* entries = std::get_if<Map>(&self.data)) {
+            for (auto& [name, value] : *entries) {
+                if (name == key)
+                    return &value;
+            }
+        }
+        return nullptr;
+    }
+    std::optional<Binary> takeByteSequence() &&;
 };
 
 class Encoder {

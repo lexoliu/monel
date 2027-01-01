@@ -18,6 +18,8 @@
 
 #pragma once
 
+#include "IpcProtocol.h"
+
 #include <WebCore/RTCDataChannelIdentifier.h>
 #include <WebCore/RTCDataChannelRemoteHandlerConnection.h>
 #include <WebCore/WebRTCProvider.h>
@@ -39,7 +41,6 @@ inline constexpr size_t kMaxRtcSdpBytes = 256u * 1024u;
 inline constexpr size_t kMaxRtcIceCandidateBytes = 4096u;
 inline constexpr size_t kMaxRtcDataChannelLabelBytes = 1024u;
 inline constexpr size_t kMaxRtcDataChannelProtocolBytes = 1024u;
-inline constexpr size_t kMaxRtcDataChannelMessageBytes = 1024u * 1024u;
 
 enum class MonelSdpType : uint8_t {
     Offer,
@@ -95,7 +96,7 @@ struct MonelDataChannelConfig {
     std::string protocol;
     bool negotiated { false };
     std::optional<uint16_t> id;
-    size_t maxMessageSize { 256u * 1024u };
+    size_t maxMessageSize { Ipc::kMaxRtcDataChannelMessageBytes };
 };
 
 // Typed IPC callback sink implemented by MonelWebCoreHost / IPC layer.

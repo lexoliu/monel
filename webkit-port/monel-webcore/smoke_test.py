@@ -563,6 +563,35 @@ def check_canvas_readbacks(client, page_id):
     assert len(reads) == 8 and reads[0] == reads[1] and reads[2] == reads[3], reads
 
 
+def check_interrupted_responses(client):
+    page_id = 3
+    client.send({"type": "CreatePage", "page_id": page_id, "width": 800, "height": 600, "scale": 1.0})
+
+    def start_response(url):
+        client.send({"type": "Navigate", "page_id": page_id, "url": url})
+        request = client.wait_for(lambda m: m["type"] == "FetchRequest" and m["url"] == url)
+        rid = request["request_id"]
+        client.send({
+            "type": "FetchResponseHead", "request_id": rid, "status": 200,
+            "final_url": url, "headers": [["content-type", "text/html"]], "mime_type": "text/html",
+        })
+        client.send({"type": "FetchResponseChunk", "request_id": rid, "data": b"<title>partial"})
+        return rid
+
+    failed_url = "https://monel.test/interrupted"
+    failed = start_response(failed_url)
+    client.send({"type": "FetchResponseFailed", "request_id": failed, "error": "connection reset"})
+    failure = client.wait_for(lambda m: m["type"] == "NavigationFailed" and m["page_id"] == page_id)
+    assert failure["url"] == failed_url and failure["error"] == "connection reset", failure
+
+    cancelled = start_response("https://monel.test/cancelled")
+    client.send({"type": "ClosePage", "page_id": page_id})
+    client.wait_for(lambda m: m["type"] == "FetchCancel" and m["request_id"] == cancelled)
+    # A frame sent before the network process sees the cancellation can still arrive.
+    client.send({"type": "FetchResponseChunk", "request_id": cancelled, "data": b" late</title>"})
+    client.send({"type": "FetchResponseComplete", "request_id": cancelled})
+
+
 def main():
     binary = sys.argv[1] if len(sys.argv) > 1 else "/home/ubuntu/repos/monel/build-webkit-linux/bin/MonelWebCore"
     client = DaemonClient(binary)
@@ -583,6 +612,15 @@ def main():
     err = client.wait_for(lambda m: m["type"] == "Error")
     assert err["code"] != 0
     print(f"[PASS] Negative malformed command rejected: code={err['code']} msg={err['message']}")
+
+    for encoding, data in (("Binary", [256]), ("Binary", bytes(256 * 1024 + 1)), ("Text", False)):
+        client.send({"type": "Phase2", "payload": {
+            "type": "RtcEvent", "kind": "DataChannelMessage", "page_id": 1,
+            "peer_id": 1, "channel_id": 1, "label": "test",
+            "payload": {"encoding": encoding, "data": data},
+        }})
+        error = client.wait_for(lambda m: m["type"] == "Error")
+        assert error["code"] == 1003 and "DataChannelMessage" in error["message"], error
 
     # 3. CreatePage(800, 600)
     client.send({"type": "CreatePage", "page_id": 1, "width": 800, "height": 600, "scale": 1.0})
@@ -786,11 +824,15 @@ def main():
     print(f"[PASS] Keyboard typing + dedup + IndexedDB + idle=0: {input_state} (idle_frames={idle_frames})")
 
     # 8. Network proxy over IPC: Navigate -> FetchRequest -> FetchResponseHead/Chunk/Complete
+    check_interrupted_responses(client)
     client.send({"type": "Navigate", "page_id": 1, "url": "https://monel.test/proxied"})
     fetch_req = client.wait_for(lambda m: m["type"] == "FetchRequest")
     assert fetch_req["url"] == "https://monel.test/proxied"
     assert fetch_req["method"] == "GET"
     rid = fetch_req["request_id"]
+    client.send({"type": "FetchResponseChunk", "request_id": rid, "data": [0, 256]})
+    invalid = client.wait_for(lambda m: m["type"] == "Error")
+    assert invalid["code"] == 1003 and "FetchResponseChunk data bytes" in invalid["message"], invalid
     proxied_html = b"<!doctype html><html><head><title>Proxied OK</title></head><body><h1>Fetched via IPC</h1></body></html>"
     client.send({
         "type": "FetchResponseHead",
@@ -800,7 +842,11 @@ def main():
         "headers": [["content-type", "text/html; charset=utf-8"]],
         "mime_type": "text/html",
     })
-    client.send({"type": "FetchResponseChunk", "request_id": rid, "data": proxied_html})
+    # Split the title over multiple reads of the reusable IPC frame buffer.
+    middle = proxied_html.index(b"Proxied OK")
+    end = middle + len(b"Proxied")
+    for chunk in (proxied_html[:middle], proxied_html[middle:end], b"", proxied_html[end:]):
+        client.send({"type": "FetchResponseChunk", "request_id": rid, "data": chunk})
     client.send({"type": "FetchResponseComplete", "request_id": rid})
     client.wait_for(lambda m: m["type"] == "NavigationFinished" and m["url"] == "https://monel.test/proxied")
     client.send({"type": "EvalJs", "page_id": 1, "request_id": 104, "script": "document.title"})

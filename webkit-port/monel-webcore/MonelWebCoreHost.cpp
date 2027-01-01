@@ -3566,7 +3566,7 @@ void MonelWebCoreHost::handleEnvelope(Ipc::DecodedEnvelope&& envelope)
         } else if constexpr (std::is_same_v<T, Ipc::MsgFetchResponseHead>) {
             m_strategies->monelLoaderStrategy().handleFetchResponseHead(msg);
         } else if constexpr (std::is_same_v<T, Ipc::MsgFetchResponseChunk>) {
-            m_strategies->monelLoaderStrategy().handleFetchResponseChunk(msg);
+            m_strategies->monelLoaderStrategy().handleFetchResponseChunk(std::move(msg));
         } else if constexpr (std::is_same_v<T, Ipc::MsgFetchResponseComplete>) {
             m_strategies->monelLoaderStrategy().handleFetchResponseComplete(msg);
         } else if constexpr (std::is_same_v<T, Ipc::MsgFetchResponseFailed>) {
