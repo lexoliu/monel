@@ -29,7 +29,7 @@ static inline void failDirectSoftwareRasterization(const char* operation)
     RELEASE_ASSERT_WITH_MESSAGE(false, "Monel Cherenkov forbids direct CPU rasterization in GraphicsContextMonel::%s; record via DisplayList::RecorderImpl to GPUProcess Cherenkov instead", operation);
 }
 
-GraphicsContextMonel::GraphicsContextMonel(const IntSize& size, const DestinationColorSpace& colorSpace, RenderingMode renderingMode, RenderingPurpose)
+GraphicsContextMonel::GraphicsContextMonel(const IntSize& size, const ColorSpace& colorSpace, RenderingMode renderingMode, RenderingPurpose)
     : m_size(size)
     , m_colorSpace(colorSpace)
     , m_renderingMode(renderingMode)
@@ -117,7 +117,7 @@ IntRect GraphicsContextMonel::clipBounds() const
     return m_clipBounds;
 }
 
-void GraphicsContextMonel::clipToImageBuffer(ImageBuffer&, const FloatRect& rect)
+void GraphicsContextMonel::clipToNativeImage(const NativeImage&, const FloatRect& rect)
 {
     m_clipBounds.intersect(enclosingIntRect(m_ctm.mapRect(rect)));
 }
@@ -146,15 +146,15 @@ void GraphicsContextMonel::endTransparencyLayer()
 
 void GraphicsContextMonel::fillRect(const FloatRect&, RequiresClipToRect) { failDirectSoftwareRasterization("fillRect"); }
 void GraphicsContextMonel::fillRect(const FloatRect&, const Color&) { failDirectSoftwareRasterization("fillRect(Color)"); }
-void GraphicsContextMonel::fillRect(const FloatRect&, Gradient&, const AffineTransform&, RequiresClipToRect) { failDirectSoftwareRasterization("fillRect(Gradient)"); }
+void GraphicsContextMonel::fillRect(const FloatRect&, const Gradient&, const AffineTransform&, RequiresClipToRect) { failDirectSoftwareRasterization("fillRect(Gradient)"); }
 void GraphicsContextMonel::fillRoundedRectImpl(const FloatRoundedRect&, const Color&) { failDirectSoftwareRasterization("fillRoundedRectImpl"); }
 void GraphicsContextMonel::fillRectWithRoundedHole(const FloatRect&, const FloatRoundedRect&, const Color&) { failDirectSoftwareRasterization("fillRectWithRoundedHole"); }
 void GraphicsContextMonel::fillPath(const Path&) { failDirectSoftwareRasterization("fillPath"); }
 void GraphicsContextMonel::strokeRect(const FloatRect&, float) { failDirectSoftwareRasterization("strokeRect"); }
 void GraphicsContextMonel::strokePath(const Path&) { failDirectSoftwareRasterization("strokePath"); }
 void GraphicsContextMonel::clearRect(const FloatRect&) { failDirectSoftwareRasterization("clearRect"); }
-void GraphicsContextMonel::drawNativeImage(const NativeImage&, const FloatRect&, const FloatRect&, ImagePaintingOptions) { failDirectSoftwareRasterization("drawNativeImage"); }
-void GraphicsContextMonel::drawPattern(const NativeImage&, const FloatRect&, const FloatRect&, const AffineTransform&, const FloatPoint&, const FloatSize&, ImagePaintingOptions) { failDirectSoftwareRasterization("drawPattern"); }
+void GraphicsContextMonel::drawNativeImage(const NativeImage&, const FloatRect&, const FloatRect&, RasterDrawingOptions) { failDirectSoftwareRasterization("drawNativeImage"); }
+void GraphicsContextMonel::drawPattern(const NativeImage&, const FloatRect&, const FloatRect&, const AffineTransform&, const FloatPoint&, const FloatSize&, RasterDrawingOptions) { failDirectSoftwareRasterization("drawPattern"); }
 void GraphicsContextMonel::drawRect(const FloatRect&, float) { failDirectSoftwareRasterization("drawRect"); }
 void GraphicsContextMonel::drawLine(const FloatPoint&, const FloatPoint&) { failDirectSoftwareRasterization("drawLine"); }
 void GraphicsContextMonel::drawLinesForText(const FloatPoint&, float, std::span<const FloatSegment>, bool, bool, StrokeStyle) { failDirectSoftwareRasterization("drawLinesForText"); }

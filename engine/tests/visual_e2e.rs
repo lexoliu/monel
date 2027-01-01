@@ -52,6 +52,7 @@ fn main() {
     rt.block_on(async move {
         let gpu = RenderRuntime::new().expect("create real Cherenkov RenderRuntime");
         test_input_color_border_and_scroll(&exe, &gpu, &out_dir_run).await;
+        test_subframe_tiles(&exe, &gpu, &out_dir_run).await;
         test_async_root_scroll(&exe, &gpu, &out_dir_run).await;
         test_async_root_scroll_blocked(&exe, &gpu, &out_dir_run).await;
         test_redirect_referer_ime_and_new_tab(&exe, &gpu, &out_dir_run).await;
@@ -235,6 +236,104 @@ fn count_pixels(
         }
     }
     count
+}
+
+fn subframe_band_visible(pixels: &[u8], width: u32, top: u32, rgb: [u8; 3]) -> bool {
+    // Sample inside the band, away from the border and scrollbar.
+    let interior = 90..350;
+    let matches = |rows: std::ops::Range<u32>, color: [u8; 3]| {
+        count_pixels(
+            pixels,
+            width,
+            interior.start,
+            rows.start,
+            interior.end,
+            rows.end,
+            |r, g, b| {
+                [r, g, b]
+                    .into_iter()
+                    .zip(color)
+                    .all(|(c, expected)| c.abs_diff(expected) <= 1)
+            },
+        ) == interior.len() * rows.len()
+    };
+    // The frame ends at y=372 both before and after resizing.
+    matches(top + 2..370, rgb) && matches(374..390, [25, 50, 82])
+}
+
+/// A child document exceeds the packed-picture height limit. Its resident
+/// tiles must follow the child scroll offset, independently of the parent.
+async fn test_subframe_tiles(exe: &Path, gpu: &RenderRuntime, out_dir: &Path) {
+    let (width, height) = (800, 600);
+    let backend = spawn_backend(exe, width, height, 1.0);
+    let (tx, rx) = async_channel::bounded(256);
+    let scene = SceneReplaySink::new();
+    backend
+        .start(
+            &MonelConfig::new("about:blank"),
+            MonelEngineSink::new(tx, scene.clone()),
+        )
+        .expect("start backend");
+    backend
+        .load_html(
+            include_str!("fixtures/subframe_tiles.html"),
+            "https://subframe.local/",
+        )
+        .expect("load subframe");
+    let updates = wait_for_update(
+        &rx,
+        Duration::from_secs(10),
+        |u| matches!(u, BackendUpdate::Url(url) if url.ends_with("#child-ready")),
+    )
+    .await;
+    assert_no_crash(&updates, "loading subframe");
+
+    let mut renderer = LatestFrameRenderer::new();
+    let mut generation = 0;
+    // The translated frame starts at y=132 with 140px before the band.
+    // Parent scrolling moves its top up by 80px as the child grows by 80px.
+    for (action, offset, top, rgb, name) in [
+        (
+            "showBand()",
+            "17140",
+            272,
+            [255, 0, 255],
+            "subframe_deep.png",
+        ),
+        (
+            "repaintBand()",
+            "17140",
+            192,
+            [0, 255, 255],
+            "subframe_resized.png",
+        ),
+        (
+            "removeChildFrame()",
+            "80",
+            192,
+            [25, 50, 82],
+            "subframe_removed.png",
+        ),
+    ] {
+        assert_eq!(eval_js_string(&backend, action).await, offset);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+        loop {
+            if scene.submission_generation() > generation {
+                let pixels = renderer.render(gpu, &scene, &mut generation, width, height);
+                write_png(&out_dir.join(name), width, height, &pixels);
+                if subframe_band_visible(&pixels, width, top, rgb) {
+                    break;
+                }
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "missing subframe pixels after {action} at generation {generation}"
+            );
+            let updates = drain_updates(&rx, Duration::from_millis(30)).await;
+            assert_no_crash(&updates, action);
+        }
+    }
+    backend.shutdown();
 }
 
 #[allow(clippy::too_many_lines)]

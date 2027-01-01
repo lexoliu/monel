@@ -55,11 +55,9 @@ public:
         const WTF::URL& firstParty,
         const WebCore::SameSiteInfo&,
         const WTF::URL&,
-        std::optional<WebCore::FrameIdentifier>,
-        std::optional<WebCore::PageIdentifier>,
         WebCore::IncludeSecureCookies) const final;
     bool getRawCookies(WebCore::Document&, const WTF::URL&, Vector<WebCore::Cookie>&) const final;
-    void setRawCookie(const WebCore::Document&, const WebCore::Cookie&, WebCore::ShouldPartitionCookie) final;
+    void setRawCookie(const WebCore::Document&, const WTF::URL&, const WebCore::Cookie&, WebCore::ShouldPartitionCookie) final;
     void deleteCookie(const WebCore::Document&, const WTF::URL&, const String& cookieName, CompletionHandler<void()>&&) final;
     void getCookiesAsync(WebCore::Document&, const WTF::URL&, const WebCore::CookieStoreGetOptions&, CompletionHandler<void(std::optional<Vector<WebCore::Cookie>>&&)>&&) const final;
     void setCookieAsync(WebCore::Document&, const WTF::URL&, const WebCore::Cookie&, CompletionHandler<void(bool)>&&) const final;

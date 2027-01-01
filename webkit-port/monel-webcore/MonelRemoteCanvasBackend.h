@@ -20,14 +20,18 @@
 
 #include "IpcProtocol.h"
 
-#include <WebCore/DestinationColorSpace.h>
+#include <WebCore/ColorSpace.h>
 #include <WebCore/FloatSize.h>
 #include <WebCore/ImageBuffer.h>
 #include <WebCore/ImageBufferBackend.h>
 #include <WebCore/IntSize.h>
 #include <WebCore/RenderingMode.h>
 #include <cstdint>
+#include <wtf/CanMakeWeakPtr.h>
+#include <wtf/CheckedPtr.h>
 #include <wtf/RefPtr.h>
+#include <wtf/TZoneMalloc.h>
+#include <wtf/WeakHashSet.h>
 
 namespace Monel {
 
@@ -36,7 +40,9 @@ struct FontRegistrationCache;
 struct ImageRegistrationCache;
 class MonelRemoteCanvasImageBufferBackend;
 
-class MonelRemoteCanvasSharing final : public WebCore::ImageBufferBackendSharing {
+class MonelRemoteCanvasSharing final : public WebCore::ImageBufferBackendSharing, public CanMakeWeakPtr<MonelRemoteCanvasSharing>, public CanMakeCheckedPtr<MonelRemoteCanvasSharing> {
+    WTF_MAKE_TZONE_ALLOCATED_INLINE(MonelRemoteCanvasSharing);
+    WTF_OVERRIDE_DELETE_FOR_CHECKED_PTR(MonelRemoteCanvasSharing);
 public:
     MonelRemoteCanvasSharing(
         uint64_t pageId,
@@ -55,12 +61,16 @@ public:
 
     void detachBackend() { m_backend = nullptr; }
     bool flush();
+    void addReader(MonelRemoteCanvasSharing&);
+    void flushReaders();
+    void finishBatch() { weakPtrFactory().revokeAll(); }
 
 private:
     uint64_t m_pageId { 0 };
     uint64_t m_canvasId { 0 };
     WebCore::IntSize m_size;
     MonelRemoteCanvasImageBufferBackend* m_backend { nullptr };
+    WeakHashSet<MonelRemoteCanvasSharing> m_readers;
 };
 
 class MonelRemoteCanvasRegistry {
@@ -86,7 +96,7 @@ RefPtr<WebCore::ImageBuffer> createRemoteCanvasImageBuffer(
     uint64_t pageId,
     const WebCore::FloatSize& size,
     float resolutionScale,
-    const WebCore::DestinationColorSpace& colorSpace,
+    const WebCore::ColorSpace& colorSpace,
     WebCore::ImageBufferFormat bufferFormat);
 
 } // namespace Monel

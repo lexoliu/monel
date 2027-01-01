@@ -34,6 +34,10 @@
 #include <wtf/Ref.h>
 #include <wtf/text/WTFString.h>
 
+namespace WebCore {
+class LocalFrame;
+}
+
 namespace Monel {
 
 struct FontRegistrationCache;
@@ -139,8 +143,6 @@ public:
     bool addAnimation(const WebCore::GraphicsLayerKeyframeValueList&, const WebCore::GraphicsLayerAnimation*, const String& animationName, double timeOffset) final;
     void pauseAnimation(const String& animationName, double timeOffset) final;
     void removeAnimation(const String& animationName, std::optional<WebCore::AnimatedProperty>) final;
-    void suspendAnimations(MonotonicTime) final;
-    void resumeAnimations() final;
 
     void flushAnimationNotifications();
 
@@ -182,8 +184,6 @@ private:
     bool m_childrenDirty { true };
     bool m_contentDirty { true };
     bool m_hadCommittedContent { false };
-    bool m_animationsSuspended { false };
-    MonotonicTime m_suspendedAt;
     std::vector<ActiveAnimation> m_animations;
     std::vector<uint64_t> m_committedChildIds;
     std::vector<PageTile> m_pageTiles;
@@ -206,13 +206,10 @@ uint64_t allocateSyntheticLayerId();
 // Collects incremental CommitLayerTree mutations in strict Process-1 ProtocolSession
 // order (Destroy -> Create -> SetChildren -> UpdateProperties -> UpdateContent).
 // Returns false if the tree exceeds protocol bounds so the caller can fall back cleanly.
-// `documentViewport` is the main frame's visible document rect (scroll position +
-// logical viewport size) used to lay out PageTiledBacking resident tiles, and
-// `contentsScale` caps tile edges against the packed picture dimension limit.
 bool collectRetainedLayerTreeCommit(
     const std::vector<WebCore::GraphicsLayer*>& rootLayers,
     uint64_t rootWindowLayerId,
-    const WebCore::IntRect& documentViewport,
+    WebCore::LocalFrame& mainFrame,
     uint32_t viewportWidth,
     uint32_t viewportHeight,
     double contentsScale,

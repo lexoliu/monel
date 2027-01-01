@@ -1,0 +1,32 @@
+<!doctype html>
+<style>
+    body { margin: 0; height: 2400px; background: #193252 }
+    iframe { position: absolute; left: 64px; top: 120px; width: 320px; height: 240px; border: 0; transform: translate(8px, 12px) }
+</style>
+<iframe id="child" srcdoc="<!doctype html>
+    <style>
+        body { margin: 0; height: 19000px; background: white }
+        #band { position: absolute; top: 17280px; height: 320px; width: 100%; background: magenta }
+    </style>
+    <div style='width:40px;height:40px;will-change:transform;transform:translateX(17px);background:blue'></div>
+    <div id='band'></div>"></iframe>
+<script>
+    const child = document.getElementById('child');
+    window.onload = () => { location.hash = 'child-ready'; };
+
+    function showBand() {
+        child.contentWindow.scrollTo(0, 17140);
+        return child.contentWindow.scrollY;
+    }
+
+    function repaintBand() {
+        child.contentDocument.getElementById('band').style.background = 'cyan';
+        child.style.height = '320px';
+        window.scrollTo(0, 80);
+        return child.contentWindow.scrollY;
+    }
+    function removeChildFrame() {
+        child.remove();
+        return window.scrollY;
+    }
+</script>

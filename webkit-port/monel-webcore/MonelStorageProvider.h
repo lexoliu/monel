@@ -209,7 +209,7 @@ public:
     static Ref<MonelDatabaseProvider> create(std::shared_ptr<MonelStorageCallbacks> callbacks);
     ~MonelDatabaseProvider() final;
 
-    WebCore::IDBClient::IDBConnectionToServer& idbConnectionToServerForSession(PAL::SessionID) final;
+    Ref<WebCore::IDBClient::IDBConnectionToServer> idbConnectionToServerForSession(PAL::SessionID) final;
 
     void shutdown();
     void clearOrigin(const WebCore::SecurityOriginData&);
@@ -344,6 +344,7 @@ public:
 
     WebCore::StorageConnection& storageConnection() final;
     String ensureMediaKeysStorageDirectoryForOrigin(const WebCore::SecurityOriginData&) final;
+    String ensureMediaKeysStorageDirectoryForOrigin(const WebCore::SecurityOriginData& origin, std::optional<WebCore::FrameIdentifier>) final { return ensureMediaKeysStorageDirectoryForOrigin(origin); }
     void setMediaKeysStorageDirectory(const String&) final;
 
 private:
