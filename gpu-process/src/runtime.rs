@@ -5251,6 +5251,11 @@ impl RenderWorker {
             let clip = clip
                 .filter(|_| !node.properties.blur_sigma.is_some_and(|sigma| sigma > 0.0))
                 .map(|rect| placement.clip(&node.properties, rect));
+            // An empty clip hides the entire subtree, including blur inputs
+            // that would otherwise expand beyond the viewport.
+            if clip.is_some_and(|rect| rect.width() <= 0.0 || rect.height() <= 0.0) {
+                continue;
+            }
             // Children can overflow an unclipped parent. Only defer the
             // picture itself, keeping its dirty bit until first exposure.
             stack.extend(
@@ -26567,54 +26572,63 @@ mod tests {
             layer_id: 1,
             properties: parent(masks_to_bounds),
         };
-        let child = |red| {
-            make_solid_picture_ops(
-                2,
-                Some(1),
-                RetainedLayerProps {
-                    bounds: Rect::new(-64.0, 0.0, 0.0, 64.0),
-                    ..RetainedLayerProps::default()
-                },
-                [64, 64],
-                Rgba8 {
-                    red,
-                    green: 0,
-                    blue: 255,
-                    alpha: 255,
-                },
-            )
-        };
-        let render = |mutations, count, pixel: [u8; 4]| {
-            runtime
-                .apply_retained_layer_commit(&RetainedLayerCommit {
-                    viewport_width: 64,
-                    viewport_height: 64,
-                    scale: 1.0,
-                    root_layers: vec![1],
-                    mutations,
-                })
-                .expect("commit");
-            runtime
-                .render_retained_layers(&target, PixelFormat::Rgba8, ColorSpace::Srgb, 1.0)
-                .expect("render");
-            assert_eq!(runtime.retained_layer_rasterize_count_for_test(), count);
-            let pixels = readback_rgba8(runtime.device(), runtime.queue(), &target);
-            assert_eq!(pixels[..4], pixel);
-        };
-        for force_cherenkov in [false, true] {
-            runtime.set_force_cherenkov_retained_for_test(force_cherenkov);
-            let count = runtime.retained_layer_rasterize_count_for_test();
-            let mut mutations = vec![RetainedLayerOp::Create {
-                layer_id: 1,
-                parent_id: None,
-                properties: parent(false),
-            }];
-            mutations.extend(child(0));
-            render(mutations, count + 1, [0, 0, 255, 255]);
-            let [_, update] = child(255);
-            render(vec![clip(true), update], count + 1, [0; 4]);
-            render(vec![clip(false)], count + 2, [255, 0, 255, 255]);
-            runtime.clear_retained_layers();
+        for blur_sigma in [None, Some(2.0)] {
+            let child = |red| {
+                make_solid_picture_ops(
+                    2,
+                    Some(1),
+                    RetainedLayerProps {
+                        bounds: Rect::new(-64.0, 0.0, 0.0, 64.0),
+                        blur_sigma,
+                        ..RetainedLayerProps::default()
+                    },
+                    [64, 64],
+                    Rgba8 {
+                        red,
+                        green: 0,
+                        blue: 255,
+                        alpha: 255,
+                    },
+                )
+            };
+            let render = |mutations, count, pixel: [u8; 4]| {
+                runtime
+                    .apply_retained_layer_commit(&RetainedLayerCommit {
+                        viewport_width: 64,
+                        viewport_height: 64,
+                        scale: 1.0,
+                        root_layers: vec![1],
+                        mutations,
+                    })
+                    .expect("commit");
+                runtime
+                    .render_retained_layers(&target, PixelFormat::Rgba8, ColorSpace::Srgb, 1.0)
+                    .expect("render");
+                assert_eq!(runtime.retained_layer_rasterize_count_for_test(), count);
+                let pixels = readback_rgba8(runtime.device(), runtime.queue(), &target);
+                // A blur changes coverage at the edge of the solid fill.
+                let offset = if blur_sigma.is_some() {
+                    (32 * 64 + 32) * 4
+                } else {
+                    0
+                };
+                assert_eq!(pixels[offset..offset + 4], pixel);
+            };
+            for force_cherenkov in [false, true] {
+                runtime.set_force_cherenkov_retained_for_test(force_cherenkov);
+                let count = runtime.retained_layer_rasterize_count_for_test();
+                let mut mutations = vec![RetainedLayerOp::Create {
+                    layer_id: 1,
+                    parent_id: None,
+                    properties: parent(false),
+                }];
+                mutations.extend(child(0));
+                render(mutations, count + 1, [0, 0, 255, 255]);
+                let [_, update] = child(255);
+                render(vec![clip(true), update], count + 1, [0; 4]);
+                render(vec![clip(false)], count + 2, [255, 0, 255, 255]);
+                runtime.clear_retained_layers();
+            }
         }
     }
 
