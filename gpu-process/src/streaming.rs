@@ -4073,9 +4073,33 @@ pub struct MediaSessionFrameCopy {
     pub copied: bool,
 }
 
+// WaterKit serializes the track's decoder record in an avcC box.
+fn avc_length_size(config: &[u8]) -> Option<usize> {
+    let (record, consumed) = transmux::parse_box(config).ok()?;
+    if consumed != config.len() || record.header.box_type.0 != *b"avcC" {
+        return None;
+    }
+    let avc = transmux::AVCConfigurationBox::parse_body(record.body).ok()?;
+    Some(usize::from(avc.config.length_size_minus_one) + 1)
+}
+
+// H.264 sections 7.3.1 and 7.4.1: header 0x01 is a non-IDR slice with
+// nal_ref_idc == 0. Only discard complete access units made of these slices.
+// In particular, never discard an in-band parameter set or SEI message.
+fn disposable_avc(sample: &EncodedSample, length_size: usize) -> bool {
+    if sample.is_keyframe() || sample.is_discontinuity() || sample.encryption().is_some() {
+        return false;
+    }
+    transmux::iter_length_prefixed_nals_with(sample.data(), length_size)
+        .is_ok_and(|nals| !nals.is_empty() && nals.iter().all(|nal| matches!(*nal, [0x01, _, ..])))
+}
+
 enum ActiveVideoDecoder {
     Av1(MediaDecoder<Av1>),
-    H264(MediaDecoder<H264>),
+    H264 {
+        decoder: MediaDecoder<H264>,
+        length_size: Option<usize>,
+    },
     H265(MediaDecoder<H265>),
 }
 
@@ -4083,7 +4107,7 @@ impl std::fmt::Debug for ActiveVideoDecoder {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Av1(_) => f.write_str("ActiveVideoDecoder::Av1"),
-            Self::H264(_) => f.write_str("ActiveVideoDecoder::H264"),
+            Self::H264 { .. } => f.write_str("ActiveVideoDecoder::H264"),
             Self::H265(_) => f.write_str("ActiveVideoDecoder::H265"),
         }
     }
@@ -4102,11 +4126,10 @@ impl ActiveVideoDecoder {
                 width,
                 height,
             )?)),
-            Codec::H264 => Ok(Self::H264(MediaDecoder::<H264>::new(
-                codec_config,
-                width,
-                height,
-            )?)),
+            Codec::H264 => Ok(Self::H264 {
+                length_size: codec_config.and_then(avc_length_size),
+                decoder: MediaDecoder::<H264>::new(codec_config, width, height)?,
+            }),
             Codec::H265 => Ok(Self::H265(MediaDecoder::<H265>::new(
                 codec_config,
                 width,
@@ -4121,7 +4144,7 @@ impl ActiveVideoDecoder {
     fn decode(&mut self, packet: DecodePacket<'_>) -> waterkit_codec::DecodeStream {
         match self {
             Self::Av1(dec) => dec.decode(packet),
-            Self::H264(dec) => dec.decode(packet),
+            Self::H264 { decoder, .. } => decoder.decode(packet),
             Self::H265(dec) => dec.decode(packet),
         }
     }
@@ -4129,7 +4152,7 @@ impl ActiveVideoDecoder {
     fn drain(&mut self) -> waterkit_codec::DecodeStream {
         match self {
             Self::Av1(dec) => dec.drain(),
-            Self::H264(dec) => dec.drain(),
+            Self::H264 { decoder, .. } => decoder.drain(),
             Self::H265(dec) => dec.drain(),
         }
     }
@@ -4226,6 +4249,15 @@ fn run_video_decode_loop(
             }
             let (frames, packet_pts) = match input {
                 Some((sample, pts)) => {
+                    if pts < picture_start
+                        && let ActiveVideoDecoder::H264 {
+                            length_size: Some(size),
+                            ..
+                        } = decoder
+                        && disposable_avc(&sample, *size)
+                    {
+                        continue;
+                    }
                     let packet = DecodePacket::new(sample.data().as_ref(), pts);
                     (decoder.decode(packet), Some(pts))
                 }
@@ -6693,6 +6725,73 @@ mod tests {
             false,
             vec![0_u8; 4].into(),
         )
+    }
+
+    #[test]
+    fn avc_preroll_requires_a_complete_track_configuration() {
+        // Baseline configuration with in-band parameter sets (avc3).
+        let mut config = [
+            0, 0, 0, 15, b'a', b'v', b'c', b'C', 1, 66, 0, 30, 0xff, 0xe0, 0,
+        ];
+        for size in [1, 2, 4] {
+            config[12] = 0xfc | (size - 1);
+            assert_eq!(avc_length_size(&config), Some(usize::from(size)));
+        }
+        config[12] = 0xfe;
+        assert_eq!(avc_length_size(&config), None);
+        config[12] = 0xff;
+        assert_eq!(avc_length_size(&config[..14]), None);
+        config[4] = b'h';
+        assert_eq!(avc_length_size(&config), None);
+    }
+
+    #[test]
+    fn avc_preroll_never_skips_a_reference_or_a_state_change() {
+        let timing = pending_video_sample();
+        let sample = |bytes: &[u8], sync| {
+            EncodedSample::new(
+                timing.track_id(),
+                timing.decode_time(),
+                timing.presentation_time(),
+                timing.duration(),
+                sync,
+                bytes.to_vec().into(),
+            )
+        };
+        // AVC sample lengths are big endian and can be one, two or four bytes.
+        for size in [1, 2, 4] {
+            let slice = [0, 0, 0, 3, 0x01, 0x9e, 0x20];
+            let unit = &slice[4 - size..];
+            let packet = sample(unit, false);
+            assert!(disposable_avc(&packet, size));
+            assert!(disposable_avc(&sample(&unit.repeat(2), false), size));
+            assert!(!disposable_avc(&sample(unit, true), size));
+            assert!(!disposable_avc(
+                &packet.clone().with_discontinuity(true),
+                size
+            ));
+            let protected = packet.with_encryption(waterkit_video::SampleEncryption::new(
+                vec![0; 8],
+                Vec::new(),
+            ));
+            assert!(!disposable_avc(&protected, size));
+            for header in [0x41, 0x65, 0x06, 0x67, 0x68, 0x81] {
+                let mut mixed = unit.repeat(2);
+                mixed[unit.len() + size] = header;
+                assert!(!disposable_avc(&sample(&mixed, false), size));
+            }
+        }
+        // Leave malformed framing to the decoder, including incomplete final units.
+        for bytes in [
+            &[][..],
+            &[0],
+            &[0, 0],
+            &[0, 1, 1],
+            &[0, 4, 1, 0x9e],
+            &[0, 2, 1, 0x9e, 0],
+        ] {
+            assert!(!disposable_avc(&sample(bytes, false), 2));
+        }
     }
 
     #[test]

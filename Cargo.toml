@@ -127,6 +127,8 @@ tokio-tungstenite = { version = "=0.29.0", default-features = false, features = 
 tokio-util = "=0.7.19"
 tracing = "=0.1.44"
 tracing-subscriber = { version = "=0.3.23", features = ["env-filter", "fmt"] }
+# Share the MP4 parser already selected by WaterKit.
+transmux = { version = "=0.31.0", default-features = false, features = ["std"] }
 url = "=2.5.9"
 wgpu = { version = "31.0.1" }
 wgpu-hal = { version = "31.0.1" }
