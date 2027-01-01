@@ -51,7 +51,13 @@ public:
     // wire scopes for balanced ops, returns packed bytes + opCount + reset flag,
     // and re-seeds pending scopes from WebCore's stateStack() so subsequent draw
     // calls preserve the canvas's active CTM and save stack.
-    std::vector<uint8_t> takeCommittedOps(uint32_t& outOpCount, bool& outReset);
+    struct CanvasCommit {
+        std::vector<uint8_t> packedOps;
+        uint32_t opCount { 0 };
+        bool reset { false };
+        bool referencesResources { false };
+    };
+    CanvasCommit takeCommittedOps();
     bool hasPendingOps() const { return m_opCount > 0 || m_pendingFullClear; }
     void setAllowFullClearReset(bool allow) { m_allowFullClearReset = allow; }
     void setOutputRootTransform(const WebCore::AffineTransform& transform);
@@ -256,6 +262,7 @@ private:
     ImageRegistrationCache& m_imageCache;
     std::vector<uint8_t>& m_packedOps;
     uint32_t m_opCount { 0 };
+    bool m_referencesResources { false };
     std::vector<Ipc::PathElement> m_pathScratch;
     std::vector<Ipc::GradientStop> m_stopScratch;
     TrackedState m_tracked;

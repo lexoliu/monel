@@ -49,6 +49,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <span>
@@ -71,6 +72,51 @@ struct PendingCanvasReadback {
     Ipc::MsgCanvas2DReadbackReply reply;
 };
 
+constexpr size_t kMaxShadowCacheBytes = 4u * 1024u * 1024u;
+
+struct CanvasDraw {
+    int width;
+    int height;
+    WebCore::PixelFormat format;
+    Ipc::ColorSpace colorSpace;
+    std::vector<uint8_t> commands;
+
+    auto operator<=>(const CanvasDraw&) const = default;
+};
+
+struct CanvasReadback {
+    std::shared_ptr<const std::vector<uint8_t>> pixels;
+};
+
+struct PageCanvases {
+    uint32_t count { 0 };
+    size_t reservedBytes { 0 };
+    std::map<CanvasDraw, std::shared_ptr<CanvasReadback>> draws;
+
+    void clearReadbacks()
+    {
+        draws.clear();
+        reservedBytes = 0;
+    }
+
+    // Charge pending commands and their eventual RGBA pixels against one
+    // shadow's worth of storage per page. A canvas cannot pin evicted data.
+    std::weak_ptr<CanvasReadback> track(CanvasDraw&& draw)
+    {
+        const size_t cost = draw.commands.capacity() + static_cast<size_t>(draw.width) * draw.height * 4u;
+        if (cost > kMaxShadowCacheBytes)
+            return { };
+        if (auto it = draws.find(draw); it != draws.end())
+            return it->second;
+        if (reservedBytes + cost > kMaxShadowCacheBytes)
+            clearReadbacks();
+        reservedBytes += cost;
+        auto entry = std::make_shared<CanvasReadback>();
+        draws.emplace(std::move(draw), entry);
+        return entry;
+    }
+};
+
 struct RemoteCanvasState {
     std::mutex sharingMutex;
     std::unordered_set<const WebCore::ImageBufferBackendSharing*> liveSharings;
@@ -81,7 +127,7 @@ struct RemoteCanvasState {
     ImageRegistrationCache* imageCache { nullptr };
     std::atomic<uint64_t> nextCanvasId { 1 };
     std::atomic<uint64_t> nextReadbackRequestId { 1 };
-    std::unordered_map<uint64_t, uint32_t> activeCountByPage;
+    std::unordered_map<uint64_t, PageCanvases> pages;
     std::unordered_set<MonelRemoteCanvasImageBufferBackend*> liveBackends;
 
     std::mutex readbackMutex;
@@ -304,7 +350,7 @@ public:
             std::lock_guard<std::mutex> lock(st.registryMutex);
             if (!st.writer || !st.fontCache || !st.imageCache)
                 return nullptr;
-            uint32_t& count = st.activeCountByPage[pageId];
+            uint32_t& count = st.pages[pageId].count;
             if (count >= Ipc::kMaxCanvasesPerPage)
                 return nullptr;
             canvasId = st.nextCanvasId.fetch_add(1, std::memory_order_relaxed);
@@ -328,8 +374,8 @@ public:
         const auto ipcColorSpace = toIpcColorSpace(safeParams.colorSpace);
         if (!writer->sendCreateCanvas2D(pageId, canvasId, width, height, ipcFormat, ipcColorSpace)) {
             std::lock_guard<std::mutex> lock(st.registryMutex);
-            if (auto it = st.activeCountByPage.find(pageId); it != st.activeCountByPage.end() && it->second > 0)
-                --it->second;
+            if (auto it = st.pages.find(pageId); it != st.pages.end() && it->second.count)
+                --it->second.count;
             return nullptr;
         }
 
@@ -355,8 +401,10 @@ public:
         {
             std::lock_guard<std::mutex> lock(st.registryMutex);
             st.liveBackends.erase(this);
-            if (auto it = st.activeCountByPage.find(m_pageId); it != st.activeCountByPage.end() && it->second > 0)
-                --it->second;
+            if (!m_revoked) {
+                if (auto it = st.pages.find(m_pageId); it != st.pages.end() && it->second.count)
+                    --it->second.count;
+            }
             writer = st.writer;
         }
         if (!m_revoked && m_createdInHost && writer)
@@ -385,12 +433,12 @@ public:
         if (m_revoked || !m_context || !m_context->hasPendingOps())
             return;
 
-        uint32_t opCount = 0;
-        bool reset = false;
-        auto packedOps = m_context->takeCommittedOps(opCount, reset);
-        if (opCount == 0 && !reset)
-            return;
-
+        auto [packedOps, opCount, reset, referencesResources] = m_context->takeCommittedOps();
+        // Only self-contained programs on transparent pixels have identical
+        // results across canvases. Images and fonts can change behind an ID.
+        const bool track = m_readsPixels && opCount && !referencesResources
+            && (reset || m_shadowCleared || (m_shadowValid && std::ranges::all_of(m_shadowRgba, [](uint8_t value) { return !value; })));
+        m_readback.reset();
         if (reset && opCount == 0) {
             m_shadowCleared = true;
             m_shadowValid = true;
@@ -408,7 +456,12 @@ public:
             return;
 
         ++m_generation;
-        writer->sendCanvas2DCommitOps(m_pageId, m_canvasId, m_generation, reset, packedOps, opCount);
+        if (!writer->sendCanvas2DCommitOps(m_pageId, m_canvasId, m_generation, reset, packedOps, opCount) || !track)
+            return;
+        auto& st = remoteCanvasState();
+        std::lock_guard<std::mutex> lock(st.registryMutex);
+        if (auto it = st.pages.find(m_pageId); it != st.pages.end())
+            m_readback = it->second.track({ size().width(), size().height(), pixelFormat(), toIpcColorSpace(colorSpace()), std::move(packedOps) });
     }
 
     void submitDrawingCommands() final
@@ -427,6 +480,7 @@ public:
     {
         if (m_revoked || size().isEmpty())
             return nullptr;
+        m_readsPixels = true;
         if (m_context && m_context->hasPendingOps())
             flushContext();
 
@@ -441,7 +495,9 @@ public:
             std::vector<uint8_t> zeros(totalBytes, 0);
             return createPlatformNativeImageFromRgba8Premul(size(), std::move(zeros));
         }
-        if (m_shadowValid && m_shadowRgba.size() == totalBytes) {
+        if (totalBytes <= kMaxShadowCacheBytes) {
+            if (!ensureShadow(width, height))
+                return nullptr;
             std::vector<uint8_t> copy = m_shadowRgba;
             return createPlatformNativeImageFromRgba8Premul(size(), std::move(copy));
         }
@@ -450,11 +506,6 @@ public:
         if (!readbackRegion(0, 0, width, height, Ipc::ImagePixelFormat::Rgba8, false, pixels.data(), rowBytes))
             return nullptr;
 
-        if (totalBytes <= kMaxShadowCacheBytes) {
-            m_shadowRgba = pixels;
-            m_shadowValid = true;
-            m_shadowCleared = false;
-        }
         return createPlatformNativeImageFromRgba8Premul(size(), std::move(pixels));
     }
 
@@ -483,10 +534,11 @@ public:
         if (clipped.isEmpty())
             return;
 
+        m_readsPixels = true;
         if (m_context && m_context->hasPendingOps())
             flushContext();
 
-        // Fast path 1: canvas is freshly cleared (all zeros) -> zero IPC, zero GPU stall.
+        // A freshly cleared canvas needs no IPC.
         if (m_shadowCleared)
             return;
 
@@ -495,23 +547,9 @@ public:
         const size_t canvasRowBytes = static_cast<size_t>(canvasW) * 4u;
         const size_t totalBytes = canvasRowBytes * static_cast<size_t>(canvasH);
 
-        // Fast path 2: CPU premul-RGBA8 shadow cache is valid -> copy/convert with zero IPC.
-        if (m_shadowValid && totalBytes <= kMaxShadowCacheBytes && m_shadowRgba.size() == totalBytes) {
-            copyShadowRectToDestination(srcRect, clipped, destination);
-            return;
-        }
-
-        // Slow path: GPU readback. For canvases <= 4 MiB, read back the full canvas
-        // once into m_shadowRgba so subsequent getImageData calls avoid GPU stalls.
-        if (totalBytes > 0 && totalBytes <= kMaxShadowCacheBytes) {
-            m_shadowRgba.resize(totalBytes);
-            if (!readbackRegion(0, 0, canvasW, canvasH, Ipc::ImagePixelFormat::Rgba8, false, m_shadowRgba.data(), canvasRowBytes)) {
-                m_shadowValid = false;
-                return;
-            }
-            m_shadowValid = true;
-            m_shadowCleared = false;
-            copyShadowRectToDestination(srcRect, clipped, destination);
+        if (totalBytes <= kMaxShadowCacheBytes) {
+            if (ensureShadow(canvasW, canvasH))
+                copyShadowRectToDestination(srcRect, clipped, destination);
             return;
         }
 
@@ -608,6 +646,7 @@ public:
 
         if (m_context && m_context->hasPendingOps())
             flushContext();
+        m_readback.reset();
 
         Ipc::IpcWriter* writer = nullptr;
         {
@@ -790,7 +829,37 @@ private:
             m_context->concatCTM(baseTransform);
     }
 
-    static constexpr size_t kMaxShadowCacheBytes = 4u * 1024u * 1024u;
+    bool ensureShadow(uint32_t width, uint32_t height)
+    {
+        if (m_shadowValid)
+            return true;
+
+        auto entry = m_readback.lock();
+        if (entry) {
+            std::shared_ptr<const std::vector<uint8_t>> pixels;
+            {
+                std::lock_guard<std::mutex> lock(remoteCanvasState().registryMutex);
+                pixels = entry->pixels;
+            }
+            if (pixels) {
+                m_shadowRgba = *pixels;
+                m_shadowValid = true;
+                return true;
+            }
+        }
+
+        const size_t rowBytes = static_cast<size_t>(width) * 4u;
+        m_shadowRgba.resize(rowBytes * height);
+        if (!readbackRegion(0, 0, width, height, Ipc::ImagePixelFormat::Rgba8, false, m_shadowRgba.data(), rowBytes))
+            return false;
+        m_shadowValid = true;
+        if (entry) {
+            auto pixels = std::make_shared<const std::vector<uint8_t>>(m_shadowRgba);
+            std::lock_guard<std::mutex> lock(remoteCanvasState().registryMutex);
+            entry->pixels = std::move(pixels);
+        }
+        return true;
+    }
 
     void invalidateShadow()
     {
@@ -898,6 +967,8 @@ private:
     std::vector<uint8_t> m_pendingOps;
     std::unique_ptr<MonelIpcGraphicsContext> m_context;
     std::vector<uint8_t> m_shadowRgba;
+    std::weak_ptr<CanvasReadback> m_readback;
+    bool m_readsPixels { false };
     bool m_shadowCleared { true };
     bool m_shadowValid { true };
 };
@@ -954,7 +1025,7 @@ void MonelRemoteCanvasRegistry::install(
         st.writer = &writer;
         st.fontCache = &fontCache;
         st.imageCache = &imageCache;
-        st.activeCountByPage.clear();
+        st.pages.clear();
         st.liveBackends.clear();
     }
     {
@@ -972,7 +1043,7 @@ void MonelRemoteCanvasRegistry::uninstall()
     for (auto* backend : st.liveBackends)
         backend->markRevoked();
     st.liveBackends.clear();
-    st.activeCountByPage.clear();
+    st.pages.clear();
     st.writer = nullptr;
     st.fontCache = nullptr;
     st.imageCache = nullptr;
@@ -1018,6 +1089,14 @@ void MonelRemoteCanvasRegistry::flushAllForPage(uint64_t pageId)
         backend->flushContext();
 }
 
+void MonelRemoteCanvasRegistry::clearReadbacks(uint64_t pageId)
+{
+    auto& st = remoteCanvasState();
+    std::lock_guard<std::mutex> lock(st.registryMutex);
+    if (auto it = st.pages.find(pageId); it != st.pages.end())
+        it->second.clearReadbacks();
+}
+
 void MonelRemoteCanvasRegistry::revokePage(uint64_t pageId)
 {
     if (pageId == 0)
@@ -1029,7 +1108,7 @@ void MonelRemoteCanvasRegistry::revokePage(uint64_t pageId)
             if (backend->pageId() == pageId)
                 backend->markRevoked();
         }
-        st.activeCountByPage.erase(pageId);
+        st.pages.erase(pageId);
     }
 }
 
