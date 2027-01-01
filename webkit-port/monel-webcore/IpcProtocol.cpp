@@ -874,7 +874,7 @@ EnvelopeDecodeResult decodeHostEnvelope(std::span<const uint8_t> frameBytes)
     if (!decoded.ok())
         return fail(kErrMalformed, "MessagePack decode failed: " + decoded.error);
 
-    const auto& root = *decoded.value;
+    auto& root = *decoded.value;
     if (!root.isMap())
         return fail(kErrMalformed, "IPC envelope must be a MessagePack map");
 
@@ -888,7 +888,7 @@ EnvelopeDecodeResult decodeHostEnvelope(std::span<const uint8_t> frameBytes)
     if (!seq)
         return fail(kErrMalformed, "IPC envelope missing u64 'seq'");
 
-    const auto* payload = root.mapGet("payload");
+    auto* payload = root.mapGet("payload");
     if (!payload || !payload->isMap())
         return fail(kErrMalformed, "IPC envelope missing map 'payload'");
 
@@ -1097,10 +1097,10 @@ EnvelopeDecodeResult decodeHostEnvelope(std::span<const uint8_t> frameBytes)
     }
     if (type == "FetchResponseChunk") {
         auto rid = reqU64(*payload, "request_id");
-        const auto* dataVal = payload->mapGet("data");
+        auto* dataVal = payload->mapGet("data");
         if (!rid || *rid == 0 || !dataVal)
             return fail(kErrInvalidField, "invalid FetchResponseChunk fields");
-        auto bytes = dataVal->asByteSequence();
+        auto bytes = std::move(*dataVal).takeByteSequence();
         if (!bytes)
             return fail(kErrInvalidField, "invalid FetchResponseChunk data bytes");
         return makeOk(MsgFetchResponseChunk { *rid, std::move(*bytes) });
@@ -1122,10 +1122,10 @@ EnvelopeDecodeResult decodeHostEnvelope(std::span<const uint8_t> frameBytes)
         auto rid = reqU64(*payload, "request_id");
         auto w = reqU32(*payload, "width");
         auto h = reqU32(*payload, "height");
-        const auto* rgbaVal = payload->mapGet("rgba");
+        auto* rgbaVal = payload->mapGet("rgba");
         if (!rid || *rid == 0 || !w || !h || !rgbaVal)
             return fail(kErrInvalidField, "invalid CanvasReadbackReply fields");
-        auto rgba = rgbaVal->asByteSequence();
+        auto rgba = std::move(*rgbaVal).takeByteSequence();
         if (!rgba)
             return fail(kErrInvalidField, "invalid CanvasReadbackReply rgba bytes");
         return makeOk(MsgCanvasReadbackReply { *rid, *w, *h, std::move(*rgba) });
@@ -1136,11 +1136,11 @@ EnvelopeDecodeResult decodeHostEnvelope(std::span<const uint8_t> frameBytes)
         auto ok = reqBool(*payload, "ok");
         auto w = reqU32(*payload, "width");
         auto h = reqU32(*payload, "height");
-        const auto* pixelsVal = payload->mapGet("pixels");
+        auto* pixelsVal = payload->mapGet("pixels");
         auto err = reqString(*payload, "error", kMaxErrorBytes);
         if (!pid || *pid == 0 || !rid || *rid == 0 || !ok || !w || !h || !pixelsVal || !err)
             return fail(kErrInvalidField, "invalid Canvas2DReadbackReply fields");
-        auto pixels = pixelsVal->asByteSequence();
+        auto pixels = std::move(*pixelsVal).takeByteSequence();
         if (!pixels)
             return fail(kErrInvalidField, "invalid Canvas2DReadbackReply pixels bytes");
         return makeOk(MsgCanvas2DReadbackReply { *pid, *rid, *ok, *w, *h, std::move(*pixels), std::move(*err) });
@@ -1222,7 +1222,7 @@ EnvelopeDecodeResult decodeHostEnvelope(std::span<const uint8_t> frameBytes)
         return makeOk(MsgMediaStateUpdate { *pid, *cur, *dur, *w, *h, *rs, *paused, *ended, *hasV, *hasA, *seek, *seq, *imgId, std::move(buffered), std::move(*err) });
     }
     if (type == "Phase2") {
-        const auto* inner = payload->mapGet("payload");
+        auto* inner = payload->mapGet("payload");
         if (!inner || !inner->isMap())
             return fail(kErrInvalidField, "Phase2 message missing payload map");
         auto innerType = reqString(*inner, "type", 64);
@@ -1262,7 +1262,7 @@ EnvelopeDecodeResult decodeHostEnvelope(std::span<const uint8_t> frameBytes)
                     sw.registrationId = *regId;
             } else if (*kind == "FetchResult") {
                 auto fid = reqU64(*inner, "fetch_id");
-                const auto* dispVal = inner->mapGet("disposition");
+                auto* dispVal = inner->mapGet("disposition");
                 if (!fid || *fid == 0 || !dispVal || !dispVal->isMap())
                     return fail(kErrInvalidField, "invalid Phase2 SwReply FetchResult");
                 sw.fetchId = *fid;
@@ -1273,7 +1273,7 @@ EnvelopeDecodeResult decodeHostEnvelope(std::span<const uint8_t> frameBytes)
                     sw.handledByWorker = true;
                     auto status = reqU16(*dispVal, "status");
                     const auto* hdrVal = dispVal->mapGet("headers");
-                    const auto* bodyVal = dispVal->mapGet("body");
+                    auto* bodyVal = dispVal->mapGet("body");
                     if (!status || !hdrVal || !hdrVal->isArray() || !bodyVal)
                         return fail(kErrInvalidField, "invalid HandledByWorker fields");
                     sw.status = *status;
@@ -1287,7 +1287,7 @@ EnvelopeDecodeResult decodeHostEnvelope(std::span<const uint8_t> frameBytes)
                             return fail(kErrInvalidField, "SwReply header must be string");
                         sw.headers.emplace_back(std::string(*k), std::string(*v));
                     }
-                    auto bytes = bodyVal->asByteSequence();
+                    auto bytes = std::move(*bodyVal).takeByteSequence();
                     if (!bytes)
                         return fail(kErrInvalidField, "invalid HandledByWorker body");
                     sw.body = std::move(*bytes);
@@ -1360,20 +1360,28 @@ EnvelopeDecodeResult decodeHostEnvelope(std::span<const uint8_t> frameBytes)
                 rtc.sdpMLineIndex = *mline;
             if (auto err = reqString(*inner, "message", 65536))
                 rtc.errorMessage = std::move(*err);
-            if (const auto* dcPayload = inner->mapGet("payload"); dcPayload && dcPayload->isMap()) {
+            if (rtc.kind == "DataChannelMessage") {
+                auto* dcPayload = inner->mapGet("payload");
+                if (!dcPayload || !dcPayload->isMap())
+                    return fail(kErrInvalidField, "missing DataChannelMessage payload");
                 auto encKind = reqString(*dcPayload, "encoding", 32);
-                const auto* dataVal = dcPayload->mapGet("data");
-                if (encKind && dataVal) {
-                    if (*encKind == "Binary") {
-                        rtc.isBinary = true;
-                        if (auto bytes = dataVal->asByteSequence())
-                            rtc.data = std::move(*bytes);
-                    } else if (*encKind == "Text") {
-                        rtc.isBinary = false;
-                        if (auto text = dataVal->asString())
-                            rtc.data.assign(text->begin(), text->end());
-                    }
-                }
+                auto* dataVal = dcPayload->mapGet("data");
+                if (!encKind || !dataVal)
+                    return fail(kErrInvalidField, "invalid DataChannelMessage fields");
+                if (*encKind == "Binary") {
+                    auto bytes = std::move(*dataVal).takeByteSequence();
+                    if (!bytes || bytes->size() > kMaxRtcDataChannelMessageBytes)
+                        return fail(kErrInvalidField, "invalid DataChannelMessage binary data");
+                    rtc.isBinary = true;
+                    rtc.data = std::move(*bytes);
+                } else if (*encKind == "Text") {
+                    auto text = dataVal->asString();
+                    if (!text || text->size() > kMaxRtcDataChannelMessageBytes)
+                        return fail(kErrInvalidField, "invalid DataChannelMessage text data");
+                    rtc.isBinary = false;
+                    rtc.data.assign(text->begin(), text->end());
+                } else
+                    return fail(kErrInvalidField, "invalid DataChannelMessage encoding");
             }
             msg.body = std::move(rtc);
             return makeOk(std::move(msg));
@@ -1402,10 +1410,10 @@ EnvelopeDecodeResult decodeHostEnvelope(std::span<const uint8_t> frameBytes)
     if (type == "WsMessage") {
         auto wsId = reqU64(*payload, "ws_id");
         auto binary = reqBool(*payload, "binary");
-        const auto* dataVal = payload->mapGet("data");
+        auto* dataVal = payload->mapGet("data");
         if (!wsId || *wsId == 0 || !binary || !dataVal)
             return fail(kErrInvalidField, "invalid WsMessage fields");
-        auto data = dataVal->asByteSequence();
+        auto data = std::move(*dataVal).takeByteSequence();
         if (!data || data->size() > 4u * 1024u * 1024u)
             return fail(kErrInvalidField, "invalid WsMessage data");
         return makeOk(MsgWsMessage { *wsId, *binary, std::move(*data) });
