@@ -419,7 +419,7 @@ void writeLayerProperties(MsgPack::Encoder& enc, const LayerProperties& props)
     writeLayerAnimations(enc, props.animations);
 }
 
-void writeLayerContentKind(MsgPack::Encoder& enc, const LayerContentKind& content)
+void writeLayerContentKind(MsgPack::Encoder& enc, const LayerContentKind& content, std::span<const uint8_t> pictures)
 {
     std::visit([&](const auto& item) {
         using T = std::decay_t<decltype(item)>;
@@ -429,7 +429,7 @@ void writeLayerContentKind(MsgPack::Encoder& enc, const LayerContentKind& conten
         } else if constexpr (std::is_same_v<T, LayerContentPicturePacked>) {
             enc.writeMapHeader(4);
             enc.writeFieldString("type", "PicturePacked");
-            enc.writeFieldBinary("packed_ops", item.packedOps);
+            enc.writeFieldBinary("packed_ops", item.packedOps(pictures));
             enc.writeFieldUint("op_count", item.opCount);
             enc.writeKey("content_size");
             enc.writeArrayHeader(2);
@@ -448,7 +448,7 @@ void writeLayerContentKind(MsgPack::Encoder& enc, const LayerContentKind& conten
     }, content);
 }
 
-void writeLayerMutation(MsgPack::Encoder& enc, const LayerMutation& mutation)
+void writeLayerMutation(MsgPack::Encoder& enc, const LayerMutation& mutation, std::span<const uint8_t> pictures)
 {
     std::visit([&](const auto& m) {
         using T = std::decay_t<decltype(m)>;
@@ -481,7 +481,7 @@ void writeLayerMutation(MsgPack::Encoder& enc, const LayerMutation& mutation)
             enc.writeFieldString("type", "UpdateContent");
             enc.writeFieldUint("layer_id", m.layerId);
             enc.writeKey("content");
-            writeLayerContentKind(enc, m.content);
+            writeLayerContentKind(enc, m.content, pictures);
         } else if constexpr (std::is_same_v<T, LayerMutationDestroy>) {
             enc.writeMapHeader(2);
             enc.writeFieldString("type", "Destroy");
@@ -2445,13 +2445,14 @@ bool IpcWriter::sendCommitLayerTree(
     uint64_t processedSeq,
     const std::optional<ScrollRoot>& scrollRoot,
     const std::vector<uint64_t>& rootLayers,
-    const std::vector<LayerMutation>& mutations)
+    const std::vector<LayerMutation>& mutations,
+    std::span<const uint8_t> pictures)
 {
     if (pageId == 0 || generation == 0 || viewportWidth == 0 || viewportHeight == 0
         || viewportWidth > kMaxViewportDim || viewportHeight > kMaxViewportDim
         || !std::isfinite(scale) || !(scale > 0.0f)
         || rootLayers.size() > kMaxLayerChildren
-        || mutations.size() > kMaxLayerMutationsPerCommit) {
+        || mutations.size() > kMaxLayerMutationsPerCommit || pictures.size() > kMaxMessageBytes) {
         return false;
     }
     if (scrollRoot) {
@@ -2465,14 +2466,8 @@ bool IpcWriter::sendCommitLayerTree(
             return false;
     }
 
-    size_t reserveHint = 256u + rootLayers.size() * 10u + mutations.size() * 192u;
-    for (const auto& m : mutations) {
-        if (const auto* upd = std::get_if<LayerMutationUpdateContent>(&m)) {
-            if (const auto* pic = std::get_if<LayerContentPicturePacked>(&upd->content))
-                reserveHint += pic->packedOps.size();
-        }
-    }
-    reserveHint = std::min<size_t>(reserveHint, kMaxMessageBytes);
+    const size_t reserveHint = std::min<size_t>(
+        256u + rootLayers.size() * 10u + mutations.size() * 192u + pictures.size(), kMaxMessageBytes);
 
     // IMPORTANT: isCommitFrame MUST be false so incremental layer Create/Destroy
     // mutations are never coalesced/dropped in the writer queue.
@@ -2508,7 +2503,7 @@ bool IpcWriter::sendCommitLayerTree(
         enc.writeKey("mutations");
         enc.writeArrayHeader(mutations.size());
         for (const auto& mutation : mutations)
-            writeLayerMutation(enc, mutation);
+            writeLayerMutation(enc, mutation, pictures);
     }, false, 0, reserveHint);
 }
 
