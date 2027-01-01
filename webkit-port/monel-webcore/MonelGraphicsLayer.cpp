@@ -23,15 +23,23 @@
 #include "MonelMediaPlayer.h"
 
 #include <WebCore/AffineTransform.h>
+#include <WebCore/DocumentView.h>
 #include <WebCore/FilterOperation.h>
 #include <WebCore/FilterOperations.h>
 #include <WebCore/FloatRect.h>
 #include <WebCore/FloatRoundedRect.h>
+#include <WebCore/FrameInlines.h>
+#include <WebCore/FrameTree.h>
 #include <WebCore/GraphicsLayerAnimation.h>
 #include <WebCore/GraphicsLayerClient.h>
 #include <WebCore/GraphicsLayerFloatAnimationValue.h>
 #include <WebCore/GraphicsLayerKeyframeValueList.h>
 #include <WebCore/GraphicsLayerTransformAnimationValue.h>
+#include <WebCore/LocalFrameInlines.h>
+#include <WebCore/LocalFrameView.h>
+#include <WebCore/RenderLayer.h>
+#include <WebCore/RenderLayerBacking.h>
+#include <WebCore/RenderView.h>
 #include <WebCore/TimingFunction.h>
 #include <WebCore/TransformationMatrix.h>
 #include <algorithm>
@@ -1089,10 +1097,27 @@ uint64_t allocateSyntheticLayerId()
     return liveLayerRegistry().nextLayerId.fetch_add(1, std::memory_order_relaxed);
 }
 
+// Each scroll offset is local to its document. Using the main viewport for
+// a child frame drops visible tiles when the two frames scroll independently.
+static void updateFrameTiles(WebCore::LocalFrame& mainFrame, double contentsScale)
+{
+    for (WebCore::Frame* frame = &mainFrame; frame; frame = frame->tree().traverseNext(&mainFrame)) {
+        auto* local = dynamicDowncast<WebCore::LocalFrame>(frame);
+        auto* view = local ? local->view() : nullptr;
+        auto* renderer = view ? view->renderView() : nullptr;
+        auto* layer = renderer ? renderer->layer() : nullptr;
+        auto* backing = layer ? layer->backing() : nullptr;
+        if (!backing || !backing->isFrameLayerWithTiledBacking())
+            continue;
+        if (auto* page = MonelGraphicsLayer::from(backing->graphicsLayer()))
+            page->updatePageTiles({ view->scrollOffset(), view->visibleContentRectIncludingScrollbars().size() }, contentsScale);
+    }
+}
+
 bool collectRetainedLayerTreeCommit(
     const std::vector<WebCore::GraphicsLayer*>& rootLayers,
     uint64_t rootWindowLayerId,
-    const WebCore::IntRect& documentViewport,
+    WebCore::LocalFrame& mainFrame,
     uint32_t viewportWidth,
     uint32_t viewportHeight,
     double contentsScale,
@@ -1111,6 +1136,7 @@ bool collectRetainedLayerTreeCommit(
 {
     outRootIds.clear();
     outMutations.clear();
+    updateFrameTiles(mainFrame, contentsScale);
 
     std::vector<MonelGraphicsLayer*> reachableOrder;
     std::vector<MonelGraphicsLayer*> pageTiledLayers;
@@ -1154,7 +1180,6 @@ bool collectRetainedLayerTreeCommit(
 
         std::vector<uint64_t> childIds;
         if (layer->isPageTiledBacking()) {
-            layer->updatePageTiles(documentViewport, contentsScale);
             pageTiledLayers.push_back(layer);
             // Resident page tiles render below real children, inside the
             // layer's proper scroll subtree.
