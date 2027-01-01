@@ -7084,7 +7084,7 @@ mod tests {
         assert_eq!(commands.try_iter().count(), 1);
 
         // A decoder can consume a packet without returning a picture.
-        let pending = Arc::clone(&session.video_worker.as_ref().unwrap().in_flight_packets);
+        let pending = Arc::clone(&session.video_worker.as_ref().unwrap().in_flight_batches);
         assert_eq!(pending.fetch_sub(1, Ordering::AcqRel), 1);
         session.tick_and_state();
         assert_eq!(commands.try_iter().count(), 1);
