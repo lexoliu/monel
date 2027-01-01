@@ -445,6 +445,26 @@ def is_commit_frame(msg):
     return msg["type"] in ("CommitFrame", "CommitFramePacked", "CommitLayerTree")
 
 
+def check_canvas_copies(client, page_id):
+    fixture = Path(__file__).parent / "fixtures" / "canvas-copies.html"
+    start = len(client.events)
+    client.send({"type": "LoadHtml", "page_id": page_id, "html": fixture.read_text(encoding="ascii"), "base_url": "https://example.test/"})
+    client.wait_for(lambda m: m.get("page_id") == page_id and m["type"] == "TitleChanged" and m["title"] == "canvas copies recorded")
+    events = [m for m in client.events[start:] if m.get("page_id") == page_id and "canvas_id" in m]
+    source, first, second, discarded = [m["canvas_id"] for m in events if m["type"] == "CreateCanvas2D"]
+    operations = [(m["type"], m["canvas_id"]) for m in events if m["type"] != "CreateCanvas2D"
+                  and m["canvas_id"] in (source, first, second, discarded)]
+    commit = "Canvas2DCommitOps"
+    assert operations[:2] == [(commit, source), ("DestroyCanvas2D", discarded)], operations
+    # Independent readers can commit in either order. Repeated draws into
+    # the same target must stay in one batch until the source changes.
+    assert set(operations[2:4]) == {(commit, first), (commit, second)}, operations
+    assert operations[4:] == [
+        ("Canvas2DPutPixels", source), (commit, first), (commit, source),
+        (commit, second), ("DestroyCanvas2D", source),
+    ], operations
+
+
 def check_canvas_readbacks(client, page_id):
     fixture = Path(__file__).parent / "fixtures" / "canvas-readback.html"
     client.send({"type": "LoadHtml", "page_id": page_id, "html": fixture.read_text(encoding="ascii"), "base_url": "https://example.test/"})
@@ -953,6 +973,8 @@ def main():
     check_canvas_readbacks(client, 1)
     check_canvas_readbacks(client, 1)
     print("[PASS] Canvas readback reuse, mutation, failure and navigation")
+    check_canvas_copies(client, 1)
+    print("[PASS] Canvas copies precede source writes and destruction")
 
     # 11. ClosePage + Shutdown
     # Stop the pacer before ClosePage so no tick races the page teardown.
