@@ -785,6 +785,108 @@ fn negative_framing_rejects_oversized_zero_truncated_malformed_and_wrong_version
     ));
 }
 
+struct FrameSink {
+    capacity_per_write: usize,
+    bytes: Vec<u8>,
+    writes: usize,
+    flushes: usize,
+}
+
+impl FrameSink {
+    fn new(capacity_per_write: usize) -> Self {
+        Self {
+            capacity_per_write,
+            bytes: Vec::new(),
+            writes: 0,
+            flushes: 0,
+        }
+    }
+}
+
+impl std::io::Write for FrameSink {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        let len = bytes.len().min(self.capacity_per_write);
+        self.bytes.extend_from_slice(&bytes[..len]);
+        self.writes += 1;
+        Ok(len)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.flushes += 1;
+        Ok(())
+    }
+}
+
+impl tokio::io::AsyncWrite for FrameSink {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        _: &mut std::task::Context<'_>,
+        bytes: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        std::task::Poll::Ready(std::io::Write::write(&mut *self, bytes))
+    }
+
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        _: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::task::Poll::Ready(std::io::Write::flush(&mut *self))
+    }
+
+    fn poll_shutdown(
+        self: std::pin::Pin<&mut Self>,
+        _: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::task::Poll::Ready(Ok(()))
+    }
+}
+
+#[tokio::test]
+async fn frame_writers_submit_prefix_and_payload_together() {
+    let envelope = IpcEnvelope::new(
+        1,
+        HostToEngine::FetchResponseChunk {
+            request_id: 1,
+            data: (0..=u8::MAX).collect(),
+        },
+    );
+    let payload = rmp_serde::to_vec_named(&envelope).expect("encode reference payload");
+    let limit = payload.len();
+    let mut expected = u32::try_from(limit)
+        .expect("fits u32")
+        .to_le_bytes()
+        .to_vec();
+    expected.extend_from_slice(&payload);
+
+    // Three bytes forces a short write even within the length field.
+    for capacity in [expected.len(), 3] {
+        let mut sync = FrameSink::new(capacity);
+        let mut asynchronous = FrameSink::new(capacity);
+        monel_ipc::write_frame_with_limit(&mut sync, &envelope, limit).expect("write frame");
+        monel_ipc::write_frame_async_with_limit(&mut asynchronous, &envelope, limit)
+            .await
+            .expect("write async frame");
+        for sink in [sync, asynchronous] {
+            assert_eq!(sink.bytes, expected);
+            assert_eq!(sink.writes, expected.len().div_ceil(capacity));
+            assert_eq!(sink.flushes, 1);
+        }
+    }
+
+    let mut rejected = FrameSink::new(expected.len());
+    let too_small = limit - 1;
+    let errors = [
+        monel_ipc::write_frame_with_limit(&mut rejected, &envelope, too_small),
+        monel_ipc::write_frame_async_with_limit(&mut rejected, &envelope, too_small).await,
+    ];
+    for result in errors {
+        assert!(
+            matches!(result, Err(IpcError::FrameTooLarge { len, max }) if len == limit && max == too_small)
+        );
+    }
+    assert_eq!((rejected.writes, rejected.flushes), (0, 0));
+}
+
 #[tokio::test]
 async fn async_negative_framing_rejects_oversized_and_truncated() {
     let oversized = u32::try_from(MAX_MESSAGE_BYTES + 128)
