@@ -83,6 +83,37 @@ pub fn encode_envelope_with_limit<T>(
 where
     T: Serialize + Validate,
 {
+    let mut buffer = EncodeBuffer(Vec::new());
+    encode_payload(&mut buffer, envelope, max_bytes)?;
+    Ok(buffer.0)
+}
+
+// Keep allocation failures fallible as in rmp_serde::to_vec_named while
+// allowing the serializer to append directly after a frame header.
+struct EncodeBuffer(Vec<u8>);
+
+impl Write for EncodeBuffer {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0
+            .try_reserve(bytes.len())
+            .map_err(|_| std::io::ErrorKind::OutOfMemory)?;
+        self.0.extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn encode_payload<T>(
+    buffer: &mut EncodeBuffer,
+    envelope: &IpcEnvelope<T>,
+    max_bytes: usize,
+) -> Result<u32, IpcError>
+where
+    T: Serialize + Validate,
+{
     let max_bytes = validate_limit(max_bytes)?;
     if envelope.version != PROTOCOL_VERSION {
         return Err(IpcError::UnsupportedVersion {
@@ -91,17 +122,26 @@ where
         });
     }
     envelope.payload.validate()?;
-    let bytes = rmp_serde::to_vec_named(envelope)?;
-    if bytes.is_empty() {
-        return Err(IpcError::EmptyFrame);
-    }
-    if bytes.len() > max_bytes {
-        return Err(IpcError::FrameTooLarge {
-            len: bytes.len(),
-            max: max_bytes,
-        });
-    }
-    Ok(bytes)
+    let start = buffer.0.len();
+    rmp_serde::encode::write_named(buffer, envelope)?;
+    let len = buffer.0.len() - start;
+    let raw_len = u32::try_from(len).map_err(|_| IpcError::FrameTooLarge {
+        len,
+        max: max_bytes,
+    })?;
+    validate_frame_len(raw_len, max_bytes)?;
+    Ok(raw_len)
+}
+
+fn encode_frame<T>(envelope: &IpcEnvelope<T>, max_bytes: usize) -> Result<Vec<u8>, IpcError>
+where
+    T: Serialize + Validate,
+{
+    let mut buffer = EncodeBuffer(Vec::new());
+    buffer.write_all(&0_u32.to_le_bytes())?;
+    let len = encode_payload(&mut buffer, envelope, max_bytes)?;
+    buffer.0[..size_of::<u32>()].copy_from_slice(&len.to_le_bytes());
+    Ok(buffer.0)
 }
 
 /// Decodes and validates a `MessagePack` payload slice into an [`IpcEnvelope`].
@@ -175,13 +215,8 @@ where
     W: Write,
     T: Serialize + Validate,
 {
-    let payload = encode_envelope_with_limit(envelope, max_bytes)?;
-    let len = u32::try_from(payload.len()).map_err(|_| IpcError::FrameTooLarge {
-        len: payload.len(),
-        max: max_bytes,
-    })?;
-    writer.write_all(&len.to_le_bytes())?;
-    writer.write_all(&payload)?;
+    let frame = encode_frame(envelope, max_bytes)?;
+    writer.write_all(&frame)?;
     writer.flush()?;
     Ok(())
 }
@@ -279,13 +314,8 @@ where
     W: AsyncWrite + Unpin,
     T: Serialize + Validate,
 {
-    let payload = encode_envelope_with_limit(envelope, max_bytes)?;
-    let len = u32::try_from(payload.len()).map_err(|_| IpcError::FrameTooLarge {
-        len: payload.len(),
-        max: max_bytes,
-    })?;
-    writer.write_all(&len.to_le_bytes()).await?;
-    writer.write_all(&payload).await?;
+    let frame = encode_frame(envelope, max_bytes)?;
+    writer.write_all(&frame).await?;
     writer.flush().await?;
     Ok(())
 }
