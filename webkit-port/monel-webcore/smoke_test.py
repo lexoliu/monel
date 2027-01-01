@@ -661,6 +661,9 @@ def main():
 
     fonts = [m for m in client.events if m["type"] == "RegisterFont"]
     assert len(fonts) >= 1, "Expected at least one RegisterFont event"
+    faces = {(f["sfnt_bytes"], f["face_index"]) for f in fonts}
+    assert len(faces) == len(fonts), "A font face was registered more than once"
+    assert len({f["content_hash"] for f in fonts}) == len(faces)
     for f in fonts:
         assert f["font_id"] > 0
         assert isinstance(f["sfnt_bytes"], bytes) and len(f["sfnt_bytes"]) > 100
