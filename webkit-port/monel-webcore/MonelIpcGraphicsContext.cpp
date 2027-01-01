@@ -374,7 +374,10 @@ std::vector<Ipc::VariationSetting> extractCtFontVariations(CTFontRef ctFont)
     auto variationDict = adoptCF(CTFontCopyVariation(ctFont));
     if (!variationDict)
         return computed;
-    auto axesArray = adoptCF(CTFontCopyVariationAxes(ctFont));
+    // Normalization only needs axis identifiers and bounds. Read them from
+    // the descriptor to avoid localizing axis names during paint.
+    auto descriptor = adoptCF(CTFontCopyFontDescriptor(ctFont));
+    auto axesArray = adoptCF(static_cast<CFArrayRef>(CTFontDescriptorCopyAttribute(descriptor.get(), kCTFontVariationAxesAttribute)));
     if (!axesArray)
         return computed;
     const CFIndex axisCount = CFArrayGetCount(axesArray.get());
