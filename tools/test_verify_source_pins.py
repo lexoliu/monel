@@ -4,7 +4,12 @@ import tomllib
 import unittest
 from pathlib import Path
 
-from verify_source_pins import git_pin, verify_framework, verify_lock
+from verify_source_pins import (
+    git_pin,
+    verify_build_requirements,
+    verify_framework,
+    verify_lock,
+)
 
 
 class SourcePinTests(unittest.TestCase):
@@ -68,6 +73,37 @@ class SourcePinTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "waterui: .*Water.toml"):
                 verify_framework(framework, lock, self.ui, patches)
             section["waterui"] = original
+
+    def test_companion_seed_keeps_production_requirements(self):
+        certs = next(
+            p for p in self.lock["package"] if p["name"] == "rustls-native-certs"
+        )
+        dep = {
+            "name": certs["name"],
+            "source": certs["source"],
+            "kind": None,
+            "req": "=0.8.4",
+        }
+        network = {"name": "network", "dependencies": [dep]}
+        app = {
+            "name": "app",
+            "dependencies": [
+                {
+                    "name": "network",
+                    "path": "network",
+                    "kind": None,
+                    "req": "*",
+                    "source": None,
+                }
+            ],
+        }
+        seed = [certs | {"version": "0.8.5"}]
+        with self.assertRaisesRegex(ValueError, "network requires rustls-native-certs"):
+            verify_build_requirements([app, network], "app", seed)
+        for change in ({"kind": "dev"}, {"req": "=0.9.0"}, {"req": "=0.8.5"}):
+            with self.subTest(change=change):
+                network["dependencies"] = [dep | change]
+                verify_build_requirements([app, network], "app", seed)
 
     def test_backend_only_source(self):
         camera = {"name": "waterkit-camera", "version": self.kit[0]["version"]}
