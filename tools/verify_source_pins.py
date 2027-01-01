@@ -1,8 +1,10 @@
 """Validate Monel's workspace and packaged applications against their Git pins."""
 
+import argparse
 import hashlib
+import json
 import re
-import sys
+import subprocess
 import tomllib
 from pathlib import Path
 
@@ -62,41 +64,89 @@ def verify_framework(framework, water_lock, ui, patches):
         raise ValueError("Water.toml disagrees with the WaterUI source pin")
     if hashlib.sha256(water_lock).hexdigest() != framework["lock_sha256"]:
         raise ValueError("Water.lock digest mismatch")
-    members = {
-        pkg["name"]: pkg["version"]
-        for pkg in tomllib.loads(water_lock.decode())["package"]
-        if "source" not in pkg
-    }
+    packages = tomllib.loads(water_lock.decode())["package"]
+    members = {pkg["name"]: pkg["version"] for pkg in packages if "source" not in pkg}
     for name in ("cherenkov", "filtrate"):
         if members[name] != ui[0][name]:
             raise ValueError(f"{name}: Water.lock disagrees with the WaterUI pin")
 
     # The CLI records a revision while Cargo locks the main branch at that revision.
     source = {"git": ui[1], "rev": ui[0]["commit"]}
-    packages = framework["packages"]
+    configured = framework["packages"]
     app_patches = framework["patches"]["crates-io"]
-    for name in members.keys() & packages.keys():
-        if packages[name] != source:
+    for name in members.keys() & configured.keys():
+        if configured[name] != source:
             raise ValueError(f"{name}: invalid WaterUI package in Water.toml")
     for name in members.keys() & (patches.keys() | app_patches.keys()):
         if app_patches.get(name) != source:
             raise ValueError(f"{name}: invalid WaterUI patch in Water.toml")
         if patches.get(name) != {"git": ui[1], "branch": "main"}:
             raise ValueError(f"{name}: invalid WaterUI patch in Cargo.toml")
-    return members
+    return members, packages
 
 
-def verify(root, app_locks=()):
+def verify_build_requirements(packages, app_name, framework_packages):
+    # Cargo unifies versions through the first nonzero component. A conflicting
+    # exact requirement can unlock the framework's Git branch during seeding.
+    def slot(name, source, version):
+        numbers = version.split("-", 1)[0].split(".")
+        for index, number in enumerate(numbers):
+            if number != "0":
+                break
+        return name, source, tuple(numbers[: index + 1])
+
+    seeded = {}
+    for package in framework_packages:
+        source = package.get("source", "")
+        if source.startswith("registry+"):
+            version = package["version"].split("+", 1)[0]
+            seeded[slot(package["name"], source, version)] = version
+
+    members = {package["name"]: package for package in packages}
+    pending = {app_name}
+    while pending:
+        member = members.pop(pending.pop())
+        for dep in member["dependencies"]:
+            if dep["kind"] == "dev":
+                continue
+            name = dep["name"]
+            if dep.get("path") and name in members:
+                pending.add(name)
+            if not re.fullmatch(r"=\d+\.\d+\.\d+(?:-[-.\w]+)?", dep["req"]):
+                continue
+            required = dep["req"][1:]
+            pinned = seeded.get(slot(name, dep["source"], required))
+            if pinned is not None and required != pinned:
+                raise ValueError(
+                    f"{member['name']} requires {name} {required}, "
+                    f"but Water.lock seeds {pinned}"
+                )
+
+
+def verify(root, app_locks=(), metadata_path=None):
     kit = git_pin(root, "WaterKit")
     ui = git_pin(root, "WaterUI")
     app = root / "browser-app"
     manifest = tomllib.loads((root / "Cargo.toml").read_text())
     patches = manifest["patch"]["crates-io"]
-    members = verify_framework(
+    members, framework_packages = verify_framework(
         tomllib.loads((app / "Water.toml").read_text())["framework"],
         (app / "Water.lock").read_bytes(),
         ui,
         patches,
+    )
+    metadata = json.loads(
+        metadata_path.read_bytes()
+        if metadata_path
+        else subprocess.check_output(
+            ["cargo", "metadata", "--locked", "--no-deps", "--format-version", "1"],
+            cwd=root,
+        )
+    )
+    verify_build_requirements(
+        metadata["packages"],
+        tomllib.loads((app / "Cargo.toml").read_text())["package"]["name"],
+        framework_packages,
     )
     direct = set()
     for name, dep in manifest["workspace"]["dependencies"].items():
@@ -133,4 +183,8 @@ def verify(root, app_locks=()):
 
 
 if __name__ == "__main__":
-    verify(Path(__file__).resolve().parents[1], map(Path, sys.argv[1:]))
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--metadata", type=Path)
+    parser.add_argument("app_locks", nargs="*", type=Path)
+    args = parser.parse_args()
+    verify(Path(__file__).resolve().parents[1], args.app_locks, args.metadata)

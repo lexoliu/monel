@@ -25,9 +25,6 @@ if rg -n '\.\./water(kit|ui)' \
     exit 1
 fi
 
-python3 "$repository_root/tools/verify_source_pins.py"
-python3 -B "$repository_root/tools/test_verify_source_pins.py"
-
 if LC_ALL=C grep -n '[^ -~	]' "$repository_root/docs/research-and-roadmap.md"; then
     echo "The implementation plan contains non-ASCII text" >&2
     exit 1
@@ -58,6 +55,8 @@ fi
 metadata_file=$(mktemp)
 trap 'rm -f "$metadata_file"' EXIT HUP INT TERM
 cargo metadata --locked --format-version 1 --no-deps >"$metadata_file"
+python3 "$repository_root/tools/verify_source_pins.py" --metadata "$metadata_file"
+python3 -B "$repository_root/tools/test_verify_source_pins.py"
 
 if jq -e '
     [

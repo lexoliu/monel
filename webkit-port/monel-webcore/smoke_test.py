@@ -315,7 +315,7 @@ PACKED_OP_NAMES = {
 }
 
 
-def decode_packed_op_types(data, circles=None, images=None):
+def decode_packed_op_types(data, circles=None, images=None, strokes=None):
     pos = 0
     n = len(data)
 
@@ -355,6 +355,7 @@ def decode_packed_op_types(data, circles=None, images=None):
                 pass
             else:
                 raise ValueError(f"unknown path tag {tag}")
+        return count
 
     op_count = read_u32()
     types = []
@@ -394,7 +395,9 @@ def decode_packed_op_types(data, circles=None, images=None):
             elif has_blur != 0:
                 raise ValueError(f"bad has_blur {has_blur}")
         elif tag == 18:
-            skip_path()
+            count = skip_path()
+            if strokes is not None:
+                strokes.append(count)
         elif tag == 19:
             skip(8 + 12)
             gn = read_u32()
@@ -931,27 +934,31 @@ def main():
     client.wait_for(lambda m: m["type"] == "SetVsyncActive" and m["page_id"] == 1 and not m["active"])
 
     # Only standalone open arcs and sectors can omit the general path.
-    arcs = """<canvas id="surface" width="320" height="240"></canvas>
-    <script>
-    const c = document.getElementById("surface").getContext("2d");
-    c.beginPath(); c.arc(70, 60, 32, 5, 1); c.stroke();
-    c.beginPath(); c.arc(90, 90, 12, 0, -2 * Math.PI, true); c.stroke();
-    c.beginPath(); c.lineTo(140, 80); c.arc(140, 80, 30, 1, 5, true);
-    c.lineTo(140, 80); c.fill();
-    c.beginPath(); c.arc(230, 90, 25, 0, 2); c.fill();
-    c.beginPath(); c.moveTo(15, 15); c.arc(100, 120, 10, 1, 2); c.stroke();
-    </script>"""
+    arcs = (Path(__file__).parent / "fixtures" / "circular-paths.html").read_text(encoding="ascii")
     client.send({"type": "LoadHtml", "page_id": 1, "html": arcs, "base_url": "https://example.test/"})
     canvas = client.wait_for(lambda m: m["type"] == "Canvas2DCommitOps" and m["page_id"] == 1)
     circles = []
-    types = decode_packed_op_types(canvas["packed_ops"], circles)
-    assert circles == [
+    strokes = []
+    types = decode_packed_op_types(canvas["packed_ops"], circles, strokes=strokes)
+    expected = [
         (70, 60, 32, 5, math.tau - 4),
         (90, 90, 12, 0, -math.tau),
         (140, 80, 30, 1, 4 - math.tau),
-    ], circles
+        (65, 165, 24, 1, 3 * math.tau - 14),
+        (125, 165, 24, 1, 13 - 3 * math.tau),
+        (185, 165, 24, 1, 2 * math.tau - 12),
+        (245, 165, 24, 1, 18 - 3 * math.tau),
+    ]
+    assert len(circles) == len(expected), circles
+    for actual, target in zip(circles, expected):
+        assert actual[:4] == target[:4] and math.isclose(actual[4], target[4]), actual
     geometry = [op for op in types if op in ("StrokeCircularArc", "FillCircularPie", "StrokePath", "FillPath")]
-    assert geometry == ["StrokeCircularArc", "StrokeCircularArc", "FillCircularPie", "FillPath", "StrokePath"], geometry
+    assert geometry == [
+        "StrokeCircularArc", "StrokeCircularArc", "FillCircularPie", "FillPath", "StrokePath",
+        "StrokeCircularArc", "StrokeCircularArc", "FillCircularPie", "FillCircularPie", "StrokePath",
+    ], geometry
+    # The equal-angle arc on an empty path only establishes its current point.
+    assert strokes[-1] == 1, strokes
     print("[PASS] Canvas circular arcs, sector, chord and connected stroke")
 
     if sys.platform == "darwin":
