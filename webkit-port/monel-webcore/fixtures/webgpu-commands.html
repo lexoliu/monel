@@ -1,0 +1,35 @@
+<!doctype html>
+<canvas width="16" height="12"></canvas>
+<script>
+async function exercise() {
+    const adapter = await navigator.gpu.requestAdapter();
+    const device = await adapter.requestDevice();
+    const buffer = device.createBuffer({
+        label: "vertices",
+        size: 16,
+        usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC
+    });
+    device.queue.writeBuffer(buffer, 4, new Uint8Array([1, 2, 3, 4]));
+    device.pushErrorScope("validation");
+    device.queue.writeBuffer(buffer, 16, new Uint8Array([5, 6, 7, 8]));
+    const error = await device.popErrorScope();
+    if (!(error instanceof GPUValidationError))
+        throw new Error("out of bounds write accepted");
+    const canvas = document.querySelector("canvas");
+    const context = canvas.getContext("webgpu");
+    const config = {device, format: navigator.gpu.getPreferredCanvasFormat()};
+    context.configure(config);
+    canvas.width = 32;
+    context.configure(config);
+    const texture = context.getCurrentTexture();
+    if (texture.width !== 32 || texture.height !== 12)
+        throw new Error("stale texture after canvas resize");
+    context.unconfigure();
+    buffer.destroy();
+    device.destroy();
+    if ((await device.lost).reason !== "destroyed")
+        throw new Error("device loss reason");
+    document.title = "webgpu ok";
+}
+exercise().catch(error => { document.title = "webgpu error " + error; });
+</script>

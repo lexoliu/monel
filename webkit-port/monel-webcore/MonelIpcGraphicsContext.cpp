@@ -1848,6 +1848,16 @@ void MonelIpcGraphicsContext::drawExternalImage(uint64_t imageId, uint32_t width
 
 bool MonelIpcGraphicsContext::ensureImageRegistered(const WebCore::NativeImage& image, uint64_t& outImageId, WebCore::IntSize& outSize)
 {
+    if (auto it = m_imageCache.canvasSnapshots.find(&image); it != m_imageCache.canvasSnapshots.end()) {
+        auto& source = *it->second;
+        if (source.pageId() == m_pageId && m_canvasTarget.get() != &source) {
+            if (m_canvasTarget)
+                source.addReader(*m_canvasTarget);
+            outSize = source.size();
+            outImageId = source.gpuImageId();
+            return true;
+        }
+    }
 #if OS(LINUX) && USE(FREETYPE)
     auto platformImage = image.platformImage();
     if (!platformImage)

@@ -241,7 +241,8 @@ bool requestSyncCanvasReadback(
     return true;
 }
 
-RefPtr<WebCore::NativeImage> createPlatformNativeImageFromRgba8Premul(
+WebCore::PlatformImagePtr createPlatformImageFromRgba8Premul(
+    const WebCore::ColorSpace& space,
     const WebCore::IntSize& size,
     std::vector<uint8_t>&& rgbaPixels)
 {
@@ -260,10 +261,10 @@ RefPtr<WebCore::NativeImage> createPlatformNativeImageFromRgba8Premul(
         size,
         static_cast<unsigned>(rowBytes),
         WebCore::PixelFormat::RGBA8,
-        WebCore::ColorSpace::SRGB(),
+        space,
         true,
         true);
-    return WebCore::NativeImage::create(RefPtr<WebCore::MonelPlatformImage> { WTF::move(platformImage) });
+    return platformImage;
 #elif USE(CG)
     auto* owned = new std::vector<uint8_t>(std::move(rgbaPixels));
     auto provider = adoptCF(CGDataProviderCreateWithData(
@@ -277,14 +278,13 @@ RefPtr<WebCore::NativeImage> createPlatformNativeImageFromRgba8Premul(
         delete owned;
         return nullptr;
     }
-    auto colorSpace = adoptCF(CGColorSpaceCreateWithName(kCGColorSpaceSRGB));
     auto cgImage = adoptCF(CGImageCreate(
         static_cast<size_t>(size.width()),
         static_cast<size_t>(size.height()),
         8,
         32,
         rowBytes,
-        colorSpace.get(),
+        space.platformColorSpace(),
         static_cast<uint32_t>(kCGImageAlphaPremultipliedLast) | static_cast<uint32_t>(kCGBitmapByteOrder32Big),
         provider.get(),
         nullptr,
@@ -292,7 +292,7 @@ RefPtr<WebCore::NativeImage> createPlatformNativeImageFromRgba8Premul(
         kCGRenderingIntentDefault));
     if (!cgImage)
         return nullptr;
-    return WebCore::NativeImage::create(WTF::move(cgImage));
+    return cgImage;
 #elif USE(SKIA)
     auto skData = SkData::MakeWithCopy(rgbaPixels.data(), expectedBytes);
     if (!skData)
@@ -301,12 +301,98 @@ RefPtr<WebCore::NativeImage> createPlatformNativeImageFromRgba8Premul(
     auto skImage = SkImages::RasterFromData(info, std::move(skData), rowBytes);
     if (!skImage)
         return nullptr;
-    return WebCore::NativeImage::create(WTF::move(skImage));
+    return skImage;
 #else
     UNUSED_PARAM(expectedBytes);
     return nullptr;
 #endif
 }
+
+bool readbackRegion(
+    uint64_t pageId,
+    uint64_t canvasId,
+    uint32_t x,
+    uint32_t y,
+    uint32_t width,
+    uint32_t height,
+    Ipc::ImagePixelFormat format,
+    bool unpremultiplied,
+    uint8_t* outPixels,
+    size_t outRowBytes)
+{
+    const size_t rowBytes = static_cast<size_t>(width) * 4u;
+    const size_t maxReplyBytes = Ipc::kMaxMessageBytes - 1024u;
+    const uint32_t maxRowsPerChunk = std::max<uint32_t>(1u, static_cast<uint32_t>(maxReplyBytes / std::max<size_t>(1u, rowBytes)));
+
+    for (uint32_t rowOffset = 0; rowOffset < height; rowOffset += maxRowsPerChunk) {
+        const uint32_t chunkH = std::min(maxRowsPerChunk, height - rowOffset);
+        Ipc::MsgCanvas2DReadbackReply reply;
+        if (!requestSyncCanvasReadback(pageId, canvasId, x, y + rowOffset, width, chunkH, format, unpremultiplied, reply))
+            return false;
+        const size_t expectedBytes = rowBytes * static_cast<size_t>(chunkH);
+        if (reply.width != width || reply.height != chunkH || reply.pixels.size() < expectedBytes)
+            return false;
+        for (uint32_t r = 0; r < chunkH; ++r) {
+            std::memcpy(
+                outPixels + static_cast<size_t>(rowOffset + r) * outRowBytes,
+                reply.pixels.data() + static_cast<size_t>(r) * rowBytes,
+                rowBytes);
+        }
+    }
+    return true;
+}
+
+// WebCore caches a NativeImage between draws and invalidates it before a
+// canvas write. Most snapshots therefore die without needing CPU pixels.
+class CanvasSnapshot final : public WebCore::NativeImage {
+    WTF_MAKE_TZONE_ALLOCATED_INLINE(CanvasSnapshot);
+    WTF_OVERRIDE_DELETE_FOR_CHECKED_PTR(CanvasSnapshot);
+public:
+    CanvasSnapshot(const MonelRemoteCanvasSharing& source, const WebCore::ColorSpace& space, WebCore::PixelFormat format, bool cleared)
+        : m_pageId(source.pageId())
+        , m_canvasId(source.canvasId())
+        , m_size(source.size())
+        , m_space(space)
+        , m_hasAlpha(format != WebCore::PixelFormat::BGRX8)
+        , m_cleared(cleared)
+    {
+    }
+
+    WebCore::IntSize size() const final { return m_size; }
+    bool hasAlpha() const final { return m_hasAlpha; }
+    WebCore::ColorSpace colorSpace() const final { return m_space; }
+
+    WebCore::PlatformImagePtr platformImage() const final
+    {
+        Locker locker { m_lock };
+        if (!m_platformImage && m_live) {
+            const size_t rowBytes = static_cast<size_t>(m_size.width()) * 4;
+            std::vector<uint8_t> pixels(rowBytes * m_size.height());
+            if (!m_cleared && !readbackRegion(m_pageId, m_canvasId, 0, 0, m_size.width(), m_size.height(), Ipc::ImagePixelFormat::Rgba8, false, pixels.data(), rowBytes))
+                return nullptr;
+            m_platformImage = createPlatformImageFromRgba8Premul(m_space, m_size, std::move(pixels));
+        }
+        return m_platformImage;
+    }
+
+    void retire(bool revoked)
+    {
+        // A pattern or bitmap may retain a snapshot after the source changes.
+        // Page revocation holds the registry lock and forbids further IPC.
+        if (!revoked && !hasOneRef())
+            platformImage();
+        m_live = false;
+    }
+
+private:
+    const uint64_t m_pageId;
+    const uint64_t m_canvasId;
+    const WebCore::IntSize m_size;
+    const WebCore::ColorSpace m_space;
+    const bool m_hasAlpha;
+    const bool m_cleared;
+    std::atomic<bool> m_live { true };
+};
 
 } // namespace
 
@@ -396,6 +482,7 @@ public:
     {
         if (!m_revoked)
             m_sharing.flushReaders();
+        retireSnapshot();
         m_sharing.detachBackend();
         auto& st = remoteCanvasState();
         Ipc::IpcWriter* writer = nullptr;
@@ -415,7 +502,11 @@ public:
     uint64_t pageId() const { return m_pageId; }
     uint64_t canvasId() const { return m_canvasId; }
 
-    void markRevoked() { m_revoked = true; }
+    void markRevoked()
+    {
+        m_revoked = true;
+        retireSnapshot();
+    }
 
     MonelIpcGraphicsContext* drawingContext(uint64_t pageId, WebCore::GraphicsContext& target) const
     {
@@ -436,6 +527,7 @@ public:
 
         m_sharing.flushReaders();
         m_sharing.finishBatch();
+        retireSnapshot();
         auto [packedOps, opCount, reset, referencesResources] = m_context->takeCommittedOps();
         // Only self-contained programs on transparent pixels have identical
         // results across canvases. Images and fonts can change behind an ID.
@@ -483,33 +575,12 @@ public:
     {
         if (m_revoked || size().isEmpty())
             return nullptr;
-        m_readsPixels = true;
-        if (m_context && m_context->hasPendingOps())
-            flushContext();
-
-        const uint32_t width = static_cast<uint32_t>(size().width());
-        const uint32_t height = static_cast<uint32_t>(size().height());
-        const size_t rowBytes = static_cast<size_t>(width) * 4u;
-        const size_t totalBytes = rowBytes * static_cast<size_t>(height);
-        if (totalBytes == 0 || totalBytes > Ipc::kMaxCanvas2DBytes)
-            return nullptr;
-
-        if (m_shadowCleared) {
-            std::vector<uint8_t> zeros(totalBytes, 0);
-            return createPlatformNativeImageFromRgba8Premul(size(), std::move(zeros));
+        flushContext();
+        if (!m_snapshot) {
+            m_snapshot = adoptRef(*new CanvasSnapshot(m_sharing, colorSpace(), pixelFormat(), m_shadowCleared));
+            m_imageCache.canvasSnapshots.emplace(m_snapshot.get(), &m_sharing);
         }
-        if (totalBytes <= kMaxShadowCacheBytes) {
-            if (!ensureShadow(width, height))
-                return nullptr;
-            std::vector<uint8_t> copy = m_shadowRgba;
-            return createPlatformNativeImageFromRgba8Premul(size(), std::move(copy));
-        }
-
-        std::vector<uint8_t> pixels(totalBytes, 0);
-        if (!readbackRegion(0, 0, width, height, Ipc::ImagePixelFormat::Rgba8, false, pixels.data(), rowBytes))
-            return nullptr;
-
-        return createPlatformNativeImageFromRgba8Premul(size(), std::move(pixels));
+        return m_snapshot;
     }
 
     RefPtr<WebCore::NativeImage> createNativeImageReference() final
@@ -566,6 +637,7 @@ public:
         const size_t clipRowBytes = static_cast<size_t>(clipW) * 4u;
         std::vector<uint8_t> readbackBytes(clipRowBytes * static_cast<size_t>(clipH), 0);
         if (!readbackRegion(
+                m_pageId, m_canvasId,
                 static_cast<uint32_t>(clipped.x()),
                 static_cast<uint32_t>(clipped.y()),
                 clipW,
@@ -651,6 +723,7 @@ public:
             flushContext();
         else
             m_sharing.flushReaders();
+        retireSnapshot();
         m_readback.reset();
 
         Ipc::IpcWriter* writer = nullptr;
@@ -808,6 +881,7 @@ private:
         , m_pageId(pageId)
         , m_canvasId(canvasId)
         , m_createdInHost(true)
+        , m_imageCache(imageCache)
         , m_sharing(pageId, canvasId, parameters.backendSize(), this)
         , m_context(std::make_unique<MonelIpcGraphicsContext>(
               WebCore::FloatRect(0.0f, 0.0f, static_cast<float>(parameters.backendSize().width()), static_cast<float>(parameters.backendSize().height())),
@@ -834,6 +908,15 @@ private:
             m_context->concatCTM(baseTransform);
     }
 
+    void retireSnapshot()
+    {
+        if (!m_snapshot)
+            return;
+        m_imageCache.canvasSnapshots.erase(m_snapshot.get());
+        m_snapshot->retire(m_revoked);
+        m_snapshot = nullptr;
+    }
+
     bool ensureShadow(uint32_t width, uint32_t height)
     {
         if (m_shadowValid)
@@ -855,7 +938,7 @@ private:
 
         const size_t rowBytes = static_cast<size_t>(width) * 4u;
         m_shadowRgba.resize(rowBytes * height);
-        if (!readbackRegion(0, 0, width, height, Ipc::ImagePixelFormat::Rgba8, false, m_shadowRgba.data(), rowBytes))
+        if (!readbackRegion(m_pageId, m_canvasId, 0, 0, width, height, Ipc::ImagePixelFormat::Rgba8, false, m_shadowRgba.data(), rowBytes))
             return false;
         m_shadowValid = true;
         if (entry) {
@@ -931,43 +1014,13 @@ private:
         }
     }
 
-    bool readbackRegion(
-        uint32_t x,
-        uint32_t y,
-        uint32_t width,
-        uint32_t height,
-        Ipc::ImagePixelFormat format,
-        bool unpremultiplied,
-        uint8_t* outPixels,
-        size_t outRowBytes)
-    {
-        const size_t rowBytes = static_cast<size_t>(width) * 4u;
-        const size_t maxReplyBytes = Ipc::kMaxMessageBytes - 1024u;
-        const uint32_t maxRowsPerChunk = std::max<uint32_t>(1u, static_cast<uint32_t>(maxReplyBytes / std::max<size_t>(1u, rowBytes)));
-
-        for (uint32_t rowOffset = 0; rowOffset < height; rowOffset += maxRowsPerChunk) {
-            const uint32_t chunkH = std::min(maxRowsPerChunk, height - rowOffset);
-            Ipc::MsgCanvas2DReadbackReply reply;
-            if (!requestSyncCanvasReadback(m_pageId, m_canvasId, x, y + rowOffset, width, chunkH, format, unpremultiplied, reply))
-                return false;
-            const size_t expectedBytes = rowBytes * static_cast<size_t>(chunkH);
-            if (reply.width != width || reply.height != chunkH || reply.pixels.size() < expectedBytes)
-                return false;
-            for (uint32_t r = 0; r < chunkH; ++r) {
-                std::memcpy(
-                    outPixels + static_cast<size_t>(rowOffset + r) * outRowBytes,
-                    reply.pixels.data() + static_cast<size_t>(r) * rowBytes,
-                    rowBytes);
-            }
-        }
-        return true;
-    }
-
     uint64_t m_pageId { 0 };
     uint64_t m_canvasId { 0 };
     uint64_t m_generation { 0 };
     bool m_createdInHost { false };
     bool m_revoked { false };
+    ImageRegistrationCache& m_imageCache;
+    RefPtr<CanvasSnapshot> m_snapshot;
     MonelRemoteCanvasSharing m_sharing;
     std::vector<uint8_t> m_pendingOps;
     std::unique_ptr<MonelIpcGraphicsContext> m_context;

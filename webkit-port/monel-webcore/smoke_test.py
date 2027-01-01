@@ -460,6 +460,32 @@ def is_commit_frame(msg):
     return msg["type"] in ("CommitFrame", "CommitFramePacked", "CommitLayerTree")
 
 
+def check_webgpu(client, page_id):
+    fixture = Path(__file__).parent / "fixtures" / "webgpu-commands.html"
+    start = len(client.events)
+    client.send({"type": "LoadHtml", "page_id": page_id, "html": fixture.read_text(encoding="ascii"), "base_url": "https://example.test/"})
+    event = client.wait_for(lambda m: m.get("page_id") == page_id and m["type"] == "TitleChanged" and m["title"].startswith("webgpu "))
+    assert event["title"] == "webgpu ok", event
+    messages = [m["payload"] for m in client.events[start:] if m["type"] == "Phase2"
+                and m["payload"].get("page_id") == page_id and m["payload"]["type"].startswith("Gpu3d")]
+    first, *submissions, last = messages
+    assert first["type"] == "Gpu3dCreateContext" and first["api"] == "WebGpu", first
+    assert last["type"] == "Gpu3dDestroyContext", last
+    assert all(m["context_id"] == first["context_id"] for m in messages)
+    assert all(m["type"] == "Gpu3dSubmitCommands" for m in submissions), submissions
+    commands = [cmd for m in submissions for cmd in m["commands"]]
+    buffer_id = commands[0]["buffer_id"]
+    # GPUBufferUsage.COPY_SRC | COPY_DST | VERTEX. An out-of-bounds
+    # queue write must reach the validation scope without leaving WebCore.
+    assert commands == [
+        {"op": "CreateBuffer", "buffer_id": buffer_id, "usage_bits": 0x04 | 0x08 | 0x20, "size": 16, "label": "vertices"},
+        {"op": "WriteBuffer", "buffer_id": buffer_id, "offset": 4, "data": bytes([1, 2, 3, 4])},
+        {"op": "ResizeSurface", "width": 16, "height": 12},
+        {"op": "ResizeSurface", "width": 32, "height": 12},
+        {"op": "DestroyBuffer", "buffer_id": buffer_id},
+    ], commands
+
+
 def check_canvas_copies(client, page_id):
     fixture = Path(__file__).parent / "fixtures" / "canvas-copies.html"
     start = len(client.events)
@@ -998,6 +1024,10 @@ def main():
     print("[PASS] Canvas readback reuse, mutation, failure and navigation")
     check_canvas_copies(client, 1)
     print("[PASS] Canvas copies precede source writes and destruction")
+
+    if sys.platform == "darwin":
+        check_webgpu(client, 1)
+        print("[PASS] WebGPU buffer usage, validation, resize and device teardown")
 
     # 11. ClosePage + Shutdown
     # Stop the pacer before ClosePage so no tick races the page teardown.
