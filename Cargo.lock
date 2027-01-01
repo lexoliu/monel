@@ -8350,7 +8350,7 @@ dependencies = [
 [[package]]
 name = "waterkit-audio"
 version = "0.4.0"
-source = "git+https://github.com/water-rs/waterkit?branch=main#751b631202fb655046c56858ee3e2ac68c46c629"
+source = "git+https://github.com/water-rs/waterkit?branch=main#a4d8e3de89400804a44e27895b9962f07bc6de4f"
 dependencies = [
  "async-channel",
  "block2",
@@ -8393,7 +8393,7 @@ dependencies = [
 [[package]]
 name = "waterkit-build"
 version = "0.4.0"
-source = "git+https://github.com/water-rs/waterkit?branch=main#751b631202fb655046c56858ee3e2ac68c46c629"
+source = "git+https://github.com/water-rs/waterkit?branch=main#a4d8e3de89400804a44e27895b9962f07bc6de4f"
 dependencies = [
  "futures-channel",
  "jni 0.22.4",
@@ -8404,7 +8404,7 @@ dependencies = [
 [[package]]
 name = "waterkit-clipboard"
 version = "0.4.0"
-source = "git+https://github.com/water-rs/waterkit?branch=main#751b631202fb655046c56858ee3e2ac68c46c629"
+source = "git+https://github.com/water-rs/waterkit?branch=main#a4d8e3de89400804a44e27895b9962f07bc6de4f"
 dependencies = [
  "async-channel",
  "block2",
@@ -8437,7 +8437,7 @@ dependencies = [
 [[package]]
 name = "waterkit-codec"
 version = "0.4.0"
-source = "git+https://github.com/water-rs/waterkit?branch=main#751b631202fb655046c56858ee3e2ac68c46c629"
+source = "git+https://github.com/water-rs/waterkit?branch=main#a4d8e3de89400804a44e27895b9962f07bc6de4f"
 dependencies = [
  "avif-parse",
  "cfg_aliases",
@@ -8475,7 +8475,7 @@ dependencies = [
 [[package]]
 name = "waterkit-core"
 version = "0.4.0"
-source = "git+https://github.com/water-rs/waterkit?branch=main#751b631202fb655046c56858ee3e2ac68c46c629"
+source = "git+https://github.com/water-rs/waterkit?branch=main#a4d8e3de89400804a44e27895b9962f07bc6de4f"
 dependencies = [
  "dispatch2",
  "executor-core",
@@ -8491,7 +8491,7 @@ dependencies = [
 [[package]]
 name = "waterkit-dialog"
 version = "0.4.0"
-source = "git+https://github.com/water-rs/waterkit?branch=main#751b631202fb655046c56858ee3e2ac68c46c629"
+source = "git+https://github.com/water-rs/waterkit?branch=main#a4d8e3de89400804a44e27895b9962f07bc6de4f"
 dependencies = [
  "block2",
  "dispatch2",
@@ -8514,7 +8514,7 @@ dependencies = [
 [[package]]
 name = "waterkit-fs"
 version = "0.4.0"
-source = "git+https://github.com/water-rs/waterkit?branch=main#751b631202fb655046c56858ee3e2ac68c46c629"
+source = "git+https://github.com/water-rs/waterkit?branch=main#a4d8e3de89400804a44e27895b9962f07bc6de4f"
 dependencies = [
  "async-fs",
  "dirs",
@@ -8532,7 +8532,7 @@ dependencies = [
 [[package]]
 name = "waterkit-location"
 version = "0.4.0"
-source = "git+https://github.com/water-rs/waterkit?branch=main#751b631202fb655046c56858ee3e2ac68c46c629"
+source = "git+https://github.com/water-rs/waterkit?branch=main#a4d8e3de89400804a44e27895b9962f07bc6de4f"
 dependencies = [
  "async-channel",
  "dispatch2",
@@ -8557,7 +8557,7 @@ dependencies = [
 [[package]]
 name = "waterkit-notification"
 version = "0.4.0"
-source = "git+https://github.com/water-rs/waterkit?branch=main#751b631202fb655046c56858ee3e2ac68c46c629"
+source = "git+https://github.com/water-rs/waterkit?branch=main#a4d8e3de89400804a44e27895b9962f07bc6de4f"
 dependencies = [
  "async-channel",
  "block2",
@@ -8589,7 +8589,7 @@ dependencies = [
 [[package]]
 name = "waterkit-passkey"
 version = "0.4.0"
-source = "git+https://github.com/water-rs/waterkit?branch=main#751b631202fb655046c56858ee3e2ac68c46c629"
+source = "git+https://github.com/water-rs/waterkit?branch=main#a4d8e3de89400804a44e27895b9962f07bc6de4f"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
@@ -8614,7 +8614,7 @@ dependencies = [
 [[package]]
 name = "waterkit-permission"
 version = "0.4.0"
-source = "git+https://github.com/water-rs/waterkit?branch=main#751b631202fb655046c56858ee3e2ac68c46c629"
+source = "git+https://github.com/water-rs/waterkit?branch=main#a4d8e3de89400804a44e27895b9962f07bc6de4f"
 dependencies = [
  "async-channel",
  "async-io",
@@ -8652,7 +8652,7 @@ dependencies = [
 [[package]]
 name = "waterkit-regional"
 version = "0.4.0"
-source = "git+https://github.com/water-rs/waterkit?branch=main#751b631202fb655046c56858ee3e2ac68c46c629"
+source = "git+https://github.com/water-rs/waterkit?branch=main#a4d8e3de89400804a44e27895b9962f07bc6de4f"
 dependencies = [
  "iana-time-zone",
  "sys-locale",
@@ -8662,7 +8662,7 @@ dependencies = [
 [[package]]
 name = "waterkit-share"
 version = "0.4.0"
-source = "git+https://github.com/water-rs/waterkit?branch=main#751b631202fb655046c56858ee3e2ac68c46c629"
+source = "git+https://github.com/water-rs/waterkit?branch=main#a4d8e3de89400804a44e27895b9962f07bc6de4f"
 dependencies = [
  "block2",
  "futures",
@@ -8683,7 +8683,7 @@ dependencies = [
 [[package]]
 name = "waterkit-system"
 version = "0.4.0"
-source = "git+https://github.com/water-rs/waterkit?branch=main#751b631202fb655046c56858ee3e2ac68c46c629"
+source = "git+https://github.com/water-rs/waterkit?branch=main#a4d8e3de89400804a44e27895b9962f07bc6de4f"
 dependencies = [
  "async-io",
  "block2",
@@ -8709,7 +8709,7 @@ dependencies = [
 [[package]]
 name = "waterkit-video"
 version = "0.4.0"
-source = "git+https://github.com/water-rs/waterkit?branch=main#751b631202fb655046c56858ee3e2ac68c46c629"
+source = "git+https://github.com/water-rs/waterkit?branch=main#a4d8e3de89400804a44e27895b9962f07bc6de4f"
 dependencies = [
  "waterkit-video-container",
  "waterkit-video-core",
@@ -8719,7 +8719,7 @@ dependencies = [
 [[package]]
 name = "waterkit-video-container"
 version = "0.4.0"
-source = "git+https://github.com/water-rs/waterkit?branch=main#751b631202fb655046c56858ee3e2ac68c46c629"
+source = "git+https://github.com/water-rs/waterkit?branch=main#a4d8e3de89400804a44e27895b9962f07bc6de4f"
 dependencies = [
  "broadcast-common",
  "byteorder",
@@ -8734,7 +8734,7 @@ dependencies = [
 [[package]]
 name = "waterkit-video-core"
 version = "0.4.0"
-source = "git+https://github.com/water-rs/waterkit?branch=main#751b631202fb655046c56858ee3e2ac68c46c629"
+source = "git+https://github.com/water-rs/waterkit?branch=main#a4d8e3de89400804a44e27895b9962f07bc6de4f"
 dependencies = [
  "thiserror 2.0.21",
 ]
@@ -8742,7 +8742,7 @@ dependencies = [
 [[package]]
 name = "waterkit-video-processing"
 version = "0.3.0"
-source = "git+https://github.com/water-rs/waterkit?branch=main#751b631202fb655046c56858ee3e2ac68c46c629"
+source = "git+https://github.com/water-rs/waterkit?branch=main#a4d8e3de89400804a44e27895b9962f07bc6de4f"
 dependencies = [
  "waterkit-video-core",
 ]
@@ -10490,12 +10490,12 @@ source = "git+https://github.com/lexoliu/vello?branch=waterui%2Fv0.11#d927620f58
 [[patch.unused]]
 name = "waterkit-camera"
 version = "0.4.0"
-source = "git+https://github.com/water-rs/waterkit?branch=main#751b631202fb655046c56858ee3e2ac68c46c629"
+source = "git+https://github.com/water-rs/waterkit?branch=main#a4d8e3de89400804a44e27895b9962f07bc6de4f"
 
 [[patch.unused]]
 name = "waterkit-deeplink"
 version = "0.4.0"
-source = "git+https://github.com/water-rs/waterkit?branch=main#751b631202fb655046c56858ee3e2ac68c46c629"
+source = "git+https://github.com/water-rs/waterkit?branch=main#a4d8e3de89400804a44e27895b9962f07bc6de4f"
 
 [[patch.unused]]
 name = "waterui-apple"
