@@ -46,9 +46,9 @@ public:
     ~MonelSocketProvider() final = default;
 
     RefPtr<WebCore::ThreadableWebSocketChannel> createWebSocketChannel(
-        WebCore::Document&,
+        WebCore::ScriptExecutionContext&,
         WebCore::WebSocketChannelClient&,
-        WebCore::IsInitiatedByDedicatedWorker) final;
+        WebCore::IsInitiatedByWorker) final;
 
     Ref<WebCore::WebTransportSession> createWebTransportSession(
         WebCore::ScriptExecutionContext&,

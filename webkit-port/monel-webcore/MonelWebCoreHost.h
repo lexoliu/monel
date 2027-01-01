@@ -40,11 +40,13 @@
 
 namespace WebCore {
 class GraphicsLayer;
+class NativeImage;
 }
 
 namespace Monel {
 
 class MonelBackForwardClient;
+class MonelRemoteCanvasSharing;
 class MonelWebCoreHost;
 class MonelWebRTCProvider;
 
@@ -168,6 +170,8 @@ struct ImageRegistrationCache {
         uint64_t lastUseSeq { 0 };
     };
 
+    // A snapshot can name its original texture until the next write.
+    std::unordered_map<const WebCore::NativeImage*, MonelRemoteCanvasSharing*> canvasSnapshots;
     std::unordered_set<uint64_t> registeredImageIds;
     std::unordered_map<uint64_t, uint64_t> resourceIdToImageId;
     std::unordered_map<CgImageProviderKey, uint64_t, CgImageProviderKeyHash> cgProviderToImageId;

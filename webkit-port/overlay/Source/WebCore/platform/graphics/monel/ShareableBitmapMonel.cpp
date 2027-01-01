@@ -26,12 +26,12 @@
 
 namespace WebCore {
 
-DestinationColorSpace ShareableBitmapConfiguration::validateColorSpace(const DestinationColorSpace& colorSpace)
+ColorSpace ShareableBitmapConfiguration::validateColorSpace(const ColorSpace& colorSpace)
 {
     return colorSpace;
 }
 
-CheckedUint32 ShareableBitmapConfiguration::calculateBitsPerComponent(PixelFormat pixelFormat, const DestinationColorSpace&)
+CheckedUint32 ShareableBitmapConfiguration::calculateBitsPerComponent(PixelFormat pixelFormat, const ColorSpace&)
 {
     switch (pixelFormat) {
     case PixelFormat::RGBA8:
@@ -54,7 +54,7 @@ CheckedUint32 ShareableBitmapConfiguration::calculateBitsPerComponent(PixelForma
     RELEASE_ASSERT_NOT_REACHED();
 }
 
-CheckedUint32 ShareableBitmapConfiguration::calculateBytesPerPixel(PixelFormat pixelFormat, const DestinationColorSpace&)
+CheckedUint32 ShareableBitmapConfiguration::calculateBytesPerPixel(PixelFormat pixelFormat, const ColorSpace&)
 {
     switch (pixelFormat) {
     case PixelFormat::RGBA8:
@@ -76,7 +76,7 @@ CheckedUint32 ShareableBitmapConfiguration::calculateBytesPerPixel(PixelFormat p
     RELEASE_ASSERT_NOT_REACHED();
 }
 
-CheckedUint32 ShareableBitmapConfiguration::calculateBytesPerRow(const IntSize& size, PixelFormat pixelFormat, const DestinationColorSpace& colorSpace)
+CheckedUint32 ShareableBitmapConfiguration::calculateBytesPerRow(const IntSize& size, PixelFormat pixelFormat, const ColorSpace& colorSpace)
 {
     return CheckedUint32(size.width()) * calculateBytesPerPixel(pixelFormat, colorSpace);
 }

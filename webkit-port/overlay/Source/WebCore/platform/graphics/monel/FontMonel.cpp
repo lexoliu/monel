@@ -15,13 +15,17 @@
  */
 
 #include "config.h"
+#include "FontMonel.h"
+
+#include "FloatPoint.h"
 #include "Font.h"
+#include "Path.h"
 
 #if USE(CHERENKOV) && USE(FREETYPE)
 
 #include "FloatConversion.h"
 #include "FontPlatformDataMonel.h"
-#include "Path.h"
+#include "GraphicsContext.h"
 #include <cmath>
 #include <ft2build.h>
 #include FT_FREETYPE_H
@@ -133,7 +137,12 @@ float Font::platformWidthForGlyph(Glyph glyph) const
     return ft26Dot6ToFloat(face->glyph->advance.x);
 }
 
-void Font::platformInit()
+void FontBase::drawGlyphs(GraphicsContext&, std::span<const GlyphBufferGlyph>, std::span<const GlyphBufferAdvance>, const FloatPoint&, FontSmoothingMode) const
+{
+    RELEASE_ASSERT_WITH_MESSAGE(false, "Monel requires glyphs to be drawn by the owning graphics context");
+}
+
+void FontBase::platformInit()
 {
     auto* monelFace = m_platformData.monelFontFace();
     if (!monelFace || !m_platformData.size())
@@ -189,58 +198,25 @@ void Font::platformCharWidthInit()
 
 RefPtr<Font> Font::platformCreateScaledFont(const FontDescription&, float scaleFactor) const
 {
-    return Font::create(
-        FontPlatformData(
-            RefPtr<MonelFontFace> { m_platformData.monelFontFace() },
-            RefPtr<FcPattern> { m_platformData.fcPattern() },
-            scaleFactor * m_platformData.size(),
-            m_platformData.isFixedWidth(),
-            m_platformData.syntheticBold(),
-            m_platformData.syntheticOblique(),
-            m_platformData.orientation(),
-            m_platformData.widthVariant(),
-            m_platformData.textRenderingMode(),
-            Vector<hb_feature_t> { m_platformData.features() },
-            m_platformData.customPlatformData()),
-        origin(),
-        IsInterstitial::No);
+    return Font::create(FontPlatformData::cloneWithSize(m_platformData, scaleFactor * m_platformData.size()), origin());
 }
 
 RefPtr<Font> Font::platformCreateHalfWidthFont() const
 {
-    return Font::create(
-        FontPlatformData(
-            RefPtr<MonelFontFace> { m_platformData.monelFontFace() },
-            RefPtr<FcPattern> { m_platformData.fcPattern() },
-            m_platformData.size(),
-            m_platformData.isFixedWidth(),
-            m_platformData.syntheticBold(),
-            m_platformData.syntheticOblique(),
-            m_platformData.orientation(),
-            FontWidthVariant::HalfWidth,
-            m_platformData.textRenderingMode(),
-            Vector<hb_feature_t> { m_platformData.features() },
-            m_platformData.customPlatformData()),
-        origin(),
-        IsInterstitial::No);
+    auto metadata = m_platformData.metadata();
+    metadata.widthVariant = FontWidthVariant::HalfWidth;
+    return Font::create(FontPlatformData(
+        RefPtr<MonelFontFace> { m_platformData.monelFontFace() },
+        RefPtr<FcPattern> { m_platformData.fcPattern() },
+        metadata,
+        m_platformData.isFixedWidth(),
+        Vector<hb_feature_t> { m_platformData.features() },
+        m_platformData.customPlatformData()), origin());
 }
 
 void Font::determinePitch()
 {
     m_treatAsFixedPitch = m_platformData.isFixedPitch();
-}
-
-bool Font::variantCapsSupportedForSynthesis(FontVariantCaps fontVariantCaps) const
-{
-    switch (fontVariantCaps) {
-    case FontVariantCaps::Small:
-    case FontVariantCaps::Petite:
-    case FontVariantCaps::AllSmall:
-    case FontVariantCaps::AllPetite:
-        return false;
-    default:
-        return true;
-    }
 }
 
 bool Font::platformSupportsCodePoint(char32_t character, std::optional<char32_t> variation) const
@@ -265,3 +241,15 @@ bool Font::platformSupportsCodePoint(char32_t character, std::optional<char32_t>
 } // namespace WebCore
 
 #endif // USE(CHERENKOV) && USE(FREETYPE)
+
+namespace WebCore {
+
+Path positionedMonelGlyphOutline(const Font& font, Glyph glyph, const FloatPoint& pen)
+{
+    auto path = font.pathForGlyph(glyph);
+    // WebCore already returns Y-down outlines on both ports.
+    path.translate(toFloatSize(pen));
+    return path;
+}
+
+} // namespace WebCore

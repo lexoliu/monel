@@ -1,5 +1,18 @@
+diff --git a/Source/WebGPU/WebGPU/CMakeLists.txt b/Source/WebGPU/WebGPU/CMakeLists.txt
+index fbde42e5b..f94398ac7 100644
+--- a/Source/WebGPU/WebGPU/CMakeLists.txt
++++ b/Source/WebGPU/WebGPU/CMakeLists.txt
+@@ -160,7 +160,7 @@ if (SWIFT_REQUIRED)
+         "${WebGPU_HEADERS_DIR}"
+         "WebGPUSwift-Generated.h")
+     # Reuse the SDK modules WebKit's prewarm builds instead of building them at the same time.
+-    if (WEBKIT_PLATFORM_MAC)
++    if (ENABLE_WEBKIT AND WEBKIT_PLATFORM_MAC)
+         WEBKIT_ORDER_SWIFT_COMPILE_AFTER(WebGPU SwiftPrewarmMac)
+     elseif (WEBKIT_SDK_IS_IOS_FAMILY AND NOT WEBKIT_SDK_IS_MACCATALYST)
+         WEBKIT_ORDER_SWIFT_COMPILE_AFTER(WebGPU SwiftPrewarmIOS)
 diff --git a/Source/cmake/WebKitCommon.cmake b/Source/cmake/WebKitCommon.cmake
-index 65b1f9bf89..edff3abde1 100644
+index eb711f54c..763af39bd 100644
 --- a/Source/cmake/WebKitCommon.cmake
 +++ b/Source/cmake/WebKitCommon.cmake
 @@ -74,6 +74,7 @@ if (NOT HAS_RUN_WEBKIT_COMMON)
@@ -10,52 +23,30 @@ index 65b1f9bf89..edff3abde1 100644
          GTK
          IOS
          JSCOnly
-@@ -361,19 +362,27 @@ if (NOT HAS_RUN_WEBKIT_COMMON)
-         set(PGO_PROFILE_DIR "" CACHE PATH "Runtime directory for PGO profile output. Leave empty for clang default.")
- 
-         if (PGO_PROFILE_DIR)
--            set(PGO_COMPILE_OPTIONS "-fprofile-generate=${PGO_PROFILE_DIR}" CACHE INTERNAL "")
-+            set(PGO_COMPILE_FLAG "-fprofile-generate=${PGO_PROFILE_DIR}")
-         else ()
--            set(PGO_COMPILE_OPTIONS "-fprofile-generate" CACHE INTERNAL "")
-+            set(PGO_COMPILE_FLAG "-fprofile-generate")
+@@ -404,8 +405,14 @@ if (NOT HAS_RUN_WEBKIT_COMMON)
+             set(PGO_COMPILE_OPTIONS "-fprofile-generate" CACHE INTERNAL "")
          endif ()
-+        set(PGO_COMPILE_OPTIONS "${PGO_COMPILE_FLAG};SHELL:-mllvm -system-headers-coverage;SHELL:-mllvm -static-func-full-module-prefix=false" CACHE INTERNAL "")
  
-         # LTO builds error out on duplicate __llvm_profile_filename definitions.
--        set(PGO_LINK_FLAGS "${PGO_COMPILE_OPTIONS}")
--        if (LD_SUPPORTS_ALLOW_MULTIPLE_DEFINITION)
--            string(PREPEND PGO_LINK_FLAGS "-Wl,--allow-multiple-definition ")
-+        if (APPLE)
-+            add_link_options(
-+                "$<$<NOT:$<LINK_LANGUAGE:Swift>>:${PGO_COMPILE_FLAG}>"
-+                "$<$<LINK_LANGUAGE:Swift>:-profile-generate>"
-+            )
-+        else ()
-+            set(PGO_LINK_FLAGS "${PGO_COMPILE_FLAG}")
-+            if (LD_SUPPORTS_ALLOW_MULTIPLE_DEFINITION)
-+                string(PREPEND PGO_LINK_FLAGS "-Wl,--allow-multiple-definition ")
-+            endif ()
-+            string(PREPEND CMAKE_EXE_LINKER_FLAGS "${PGO_LINK_FLAGS} ")
-+            string(PREPEND CMAKE_SHARED_LINKER_FLAGS "${PGO_LINK_FLAGS} ")
-+            string(PREPEND CMAKE_MODULE_LINKER_FLAGS "${PGO_LINK_FLAGS} ")
+-        # LTO builds error out on duplicate __llvm_profile_filename definitions.
+         set(PGO_LINK_FLAGS "${PGO_COMPILE_OPTIONS}")
++        if (APPLE AND PORT STREQUAL "Monel")
++            add_link_options("$<$<LINK_LANGUAGE:Swift>:-profile-generate>" "$<$<NOT:$<LINK_LANGUAGE:Swift>>:${PGO_LINK_FLAGS}>")
++            set(PGO_COMPILE_OPTIONS "$<$<COMPILE_LANGUAGE:C,CXX,OBJC,OBJCXX>:${PGO_COMPILE_OPTIONS}>")
++            set(PGO_LINK_FLAGS "")
++        endif ()
++
++        # LTO builds error out on duplicate __llvm_profile_filename definitions.
+         if (LD_SUPPORTS_ALLOW_MULTIPLE_DEFINITION)
+             add_link_options("LINKER:--allow-multiple-definition")
          endif ()
--        string(PREPEND CMAKE_EXE_LINKER_FLAGS "${PGO_LINK_FLAGS} ")
--        string(PREPEND CMAKE_SHARED_LINKER_FLAGS "${PGO_LINK_FLAGS} ")
--        string(PREPEND CMAKE_MODULE_LINKER_FLAGS "${PGO_LINK_FLAGS} ")
- 
-         if (PGO_PROFILE_DIR)
-             message(STATUS "PGO profile generation enabled. Profile output: ${PGO_PROFILE_DIR}")
-@@ -398,10 +407,14 @@ if (NOT HAS_RUN_WEBKIT_COMMON)
- 
+@@ -437,9 +444,13 @@ if (NOT HAS_RUN_WEBKIT_COMMON)
          # profile counter mismatches (e.g., source changed since profiling) trigger backend-plugin warnings,
          # which would break the build with our usage of -Werror in CI
--        WEBKIT_PREPEND_GLOBAL_COMPILER_FLAGS("-fprofile-use=${PGO_PROFILE_PATH}" "-Wno-error=backend-plugin")
+         WEBKIT_PREPEND_GLOBAL_COMPILER_FLAGS("-fprofile-use=${PGO_PROFILE_PATH}" "-Wno-error=backend-plugin")
 -        string(PREPEND CMAKE_EXE_LINKER_FLAGS "-fprofile-use=${PGO_PROFILE_PATH} ")
 -        string(PREPEND CMAKE_SHARED_LINKER_FLAGS "-fprofile-use=${PGO_PROFILE_PATH} ")
 -        string(PREPEND CMAKE_MODULE_LINKER_FLAGS "-fprofile-use=${PGO_PROFILE_PATH} ")
-+        WEBKIT_PREPEND_GLOBAL_COMPILER_FLAGS("-fprofile-use=${PGO_PROFILE_PATH}" "-Wno-error=backend-plugin" "-mllvm -system-headers-coverage" "-mllvm -static-func-full-module-prefix=false")
-+        if (APPLE)
++        if (APPLE AND PORT STREQUAL "Monel")
 +            add_link_options("$<$<NOT:$<LINK_LANGUAGE:Swift>>:-fprofile-use=${PGO_PROFILE_PATH}>")
 +        else ()
 +            string(PREPEND CMAKE_EXE_LINKER_FLAGS "-fprofile-use=${PGO_PROFILE_PATH} ")
@@ -65,54 +56,11 @@ index 65b1f9bf89..edff3abde1 100644
  
          message(STATUS "PGO profile use enabled with: ${PGO_PROFILE_PATH}")
      endif ()
-diff --git a/Source/cmake/WebKitCompilerFlags.cmake b/Source/cmake/WebKitCompilerFlags.cmake
-index 0793c78950..b99631cc73 100644
---- a/Source/cmake/WebKitCompilerFlags.cmake
-+++ b/Source/cmake/WebKitCompilerFlags.cmake
-@@ -357,9 +357,13 @@ if (LTO_MODE AND COMPILER_IS_CLANG AND NOT MSVC)
-     # Mirror to OBJC/OBJCXX for Apple ports — see compiler-flag macro comments.
-     set(CMAKE_OBJC_FLAGS "-flto=${LTO_MODE} ${CMAKE_OBJC_FLAGS}")
-     set(CMAKE_OBJCXX_FLAGS "-flto=${LTO_MODE} ${CMAKE_OBJCXX_FLAGS}")
--    set(CMAKE_EXE_LINKER_FLAGS "-flto=${LTO_MODE} ${CMAKE_EXE_LINKER_FLAGS}")
--    set(CMAKE_SHARED_LINKER_FLAGS "-flto=${LTO_MODE} ${CMAKE_SHARED_LINKER_FLAGS}")
--    set(CMAKE_MODULE_LINKER_FLAGS "-flto=${LTO_MODE} ${CMAKE_MODULE_LINKER_FLAGS}")
-+    if (APPLE)
-+        add_link_options("$<$<NOT:$<LINK_LANGUAGE:Swift>>:-flto=${LTO_MODE}>")
-+    else ()
-+        set(CMAKE_EXE_LINKER_FLAGS "-flto=${LTO_MODE} ${CMAKE_EXE_LINKER_FLAGS}")
-+        set(CMAKE_SHARED_LINKER_FLAGS "-flto=${LTO_MODE} ${CMAKE_SHARED_LINKER_FLAGS}")
-+        set(CMAKE_MODULE_LINKER_FLAGS "-flto=${LTO_MODE} ${CMAKE_MODULE_LINKER_FLAGS}")
-+    endif ()
- elseif (LTO_MODE AND COMPILER_IS_CLANG AND MSVC AND NOT DEVELOPER_MODE)
-     set(CMAKE_C_FLAGS "-flto=${LTO_MODE} ${CMAKE_C_FLAGS}")
-     set(CMAKE_CXX_FLAGS "-flto=${LTO_MODE} ${CMAKE_CXX_FLAGS}")
-diff --git a/Source/cmake/WebKitMacros.cmake b/Source/cmake/WebKitMacros.cmake
-index ca5bcb3586..2349fa3890 100644
---- a/Source/cmake/WebKitMacros.cmake
-+++ b/Source/cmake/WebKitMacros.cmake
-@@ -693,7 +693,7 @@ macro(WEBKIT_FRAMEWORK _target)
-     # Apply PGO compile flags only to library targets (not executables) to avoid duplicate symbol errors
-     # Link flags are applied globally via CMAKE_SHARED_LINKER_FLAGS for LTO compatibility
-     if (PGO_COMPILE_OPTIONS)
--        target_compile_options(${_target} PRIVATE ${PGO_COMPILE_OPTIONS})
-+        target_compile_options(${_target} PRIVATE $<$<COMPILE_LANGUAGE:C,CXX,OBJC,OBJCXX>:${PGO_COMPILE_OPTIONS}>)
-     endif ()
- 
-     if (${_target}_OUTPUT_NAME)
-@@ -728,7 +728,7 @@ macro(WEBKIT_LIBRARY _target)
-     # Apply PGO compile flags only to library targets (not executables) to avoid duplicate symbol errors
-     # Link flags are applied globally via CMAKE_SHARED_LINKER_FLAGS for LTO compatibility
-     if (PGO_COMPILE_OPTIONS)
--        target_compile_options(${_target} PRIVATE ${PGO_COMPILE_OPTIONS})
-+        target_compile_options(${_target} PRIVATE $<$<COMPILE_LANGUAGE:C,CXX,OBJC,OBJCXX>:${PGO_COMPILE_OPTIONS}>)
-     endif ()
- 
-     if (${_target}_OUTPUT_NAME)
 diff --git a/Source/cmake/WebKitXcodeSDK.cmake b/Source/cmake/WebKitXcodeSDK.cmake
-index 7b3f614931..19c4b2f1eb 100644
+index 8ff358f6b..a78efdf76 100644
 --- a/Source/cmake/WebKitXcodeSDK.cmake
 +++ b/Source/cmake/WebKitXcodeSDK.cmake
-@@ -110,7 +110,7 @@ endfunction()
+@@ -137,7 +137,7 @@ set(WEBKIT_SDK_VARIANT "" CACHE STRING "SDK variant to build for, as Xcode's SDK
  
  if (CMAKE_OSX_SYSROOT)
      WEBKIT_RESOLVE_SDK(${CMAKE_OSX_SYSROOT})

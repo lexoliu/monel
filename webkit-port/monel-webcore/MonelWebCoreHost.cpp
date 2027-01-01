@@ -26,7 +26,6 @@
 #include "MonelRemoteCanvasBackend.h"
 #include "MonelServiceWorkerProvider.h"
 #include "MonelSocketProvider.h"
-#include "MonelSoftwareImageBufferBackend.h"
 #include "MonelWebRTCProvider.h"
 
 #include <JavaScriptCore/APICast.h>
@@ -38,6 +37,7 @@
 #include <WebCore/BackForwardController.h>
 #include <WebCore/BarcodeDetectorInterface.h>
 #include <WebCore/BitmapImage.h>
+#include <WebCore/ImageDrawDescriptor.h>
 #include <WebCore/ChromeClient.h>
 #include <WebCore/ColorChooser.h>
 #include <WebCore/Cursor.h>
@@ -215,8 +215,8 @@ WebCore::MouseButton mapMouseButton(Ipc::PointerButtonKind button)
     case Ipc::PointerButtonKind::Primary: return WebCore::MouseButton::Left;
     case Ipc::PointerButtonKind::Middle: return WebCore::MouseButton::Middle;
     case Ipc::PointerButtonKind::Secondary: return WebCore::MouseButton::Right;
-    case Ipc::PointerButtonKind::Back:
-    case Ipc::PointerButtonKind::Forward: return WebCore::MouseButton::None;
+    case Ipc::PointerButtonKind::Back: return WebCore::MouseButton::Back;
+    case Ipc::PointerButtonKind::Forward: return WebCore::MouseButton::Forward;
     }
     return WebCore::MouseButton::Left;
 }
@@ -320,8 +320,7 @@ std::string toStdString(const String& s)
 {
     if (s.isEmpty())
         return {};
-    auto utf8 = s.utf8();
-    return std::string(utf8.data(), utf8.length());
+    return makeUTF8CString(s).toStdString();
 }
 
 class MonelFrameNetworkingContext final : public WebCore::FrameNetworkingContext {
@@ -331,7 +330,7 @@ public:
         return adoptRef(*new MonelFrameNetworkingContext(frame));
     }
 
-    WebCore::NetworkStorageSession* storageSession() const final { return nullptr; }
+    WebCore::CookieStorageSession* storageSession() const final { return nullptr; }
 #if PLATFORM(COCOA)
     bool localFileContentSniffingEnabled() const final { return false; }
     RetainPtr<CFDataRef> sourceApplicationAuditData() const final { return nullptr; }
@@ -378,7 +377,7 @@ public:
     void unfocus() final { }
     bool canTakeFocus(WebCore::FocusDirection) const final { return true; }
     void takeFocus(WebCore::FocusDirection) final { }
-    void focusedElementChanged(WebCore::Element*, WebCore::LocalFrame*, WebCore::FocusOptions, WebCore::BroadcastFocusedElement) final { }
+    void focusedElementChanged(WebCore::Element*, WebCore::LocalFrame*, WebCore::FocusOptions) final { }
     void focusedFrameChanged(WebCore::Frame*) final { }
 
     RefPtr<WebCore::Page> createWindow(WebCore::LocalFrame& openerFrame, const String& openedMainFrameName, const WebCore::WindowFeatures& features, const WebCore::NavigationAction& navigationAction) final
@@ -489,7 +488,7 @@ public:
         WebCore::RenderingMode renderingMode,
         WebCore::RenderingPurpose purpose,
         float resolutionScale,
-        const WebCore::DestinationColorSpace& colorSpace,
+        const WebCore::ColorSpace& colorSpace,
         WebCore::ImageBufferFormat format) const final
     {
         if (purpose == WebCore::RenderingPurpose::Canvas && !m_owner.isPopup()) {
@@ -498,16 +497,12 @@ public:
             if (auto remote = createRemoteCanvasImageBuffer(m_owner.pageId(), size, resolutionScale, colorSpace, format))
                 return remote;
         }
-#if USE(CHERENKOV) && !USE(CG) && !USE(SKIA)
-        return createSoftwareImageBuffer(size, renderingMode, purpose, resolutionScale, colorSpace, format);
-#else
         UNUSED_PARAM(renderingMode);
         return nullptr;
-#endif
     }
 
 #if HAVE(WEBGPU_IMPLEMENTATION)
-    RefPtr<WebCore::WebGPU::GPU> createGPUForWebGPU() const final
+    RefPtr<WebCore::WebGPUIntegration> createGPUForWebGPU() const final
     {
         return m_owner.gpu3dBridge().createGPUForWebGPU();
     }
@@ -572,13 +567,11 @@ public:
     void setNeedsOneShotDrawingSynchronization() final { m_owner.markDirtyAndSchedulePaint(); }
     void triggerRenderingUpdate() final { m_owner.scheduleRenderingUpdate(); }
     bool allowsAcceleratedCompositing() const final { return !m_owner.isPopup() && m_owner.retainedLayersEnabled(); }
-    // Route the main frame's flow content into a real page backing so the
-    // scrolled content rasterizes into an independently movable retained
-    // layer. TiledBacking itself stays null; the resident-grid subdivision is
-    // serialized by MonelGraphicsLayer, not platform CA tiles.
-    bool shouldUseTiledBackingForFrameView(const WebCore::LocalFrameView& view) const final
+    // The port subdivides page backings into resident pictures for each
+    // local frame. The platform does not create a separate tile cache.
+    bool shouldUseTiledBackingForFrameView(const WebCore::LocalFrameView&) const final
     {
-        return allowsAcceleratedCompositing() && view.frame().isMainFrame();
+        return allowsAcceleratedCompositing();
     }
     CompositingTriggerFlags allowedCompositingTriggers() const final
     {
@@ -789,14 +782,16 @@ MonelWebCorePage* liveFaviconOwner(
 
 // Rasterizes a decoded icon into the fixed 16pt @2x straight-alpha RGBA8
 // thumbnail and publishes it over IPC.
-void publishFavicon(MonelWebCorePage& owner, WebCore::Image& image, bool scalable)
+void publishFavicon(MonelWebCorePage& owner, WebCore::Image& image, const WTF::URL& url)
 {
     if (!owner.corePage())
         return;
     constexpr float side = static_cast<float>(Ipc::kFaviconSide);
-    if (scalable)
-        image.setContainerSize({ side, side });
-    const WebCore::FloatSize source = image.size();
+    auto rendition = WebCore::ImageRenditionOptions::forDocument(*owner.mainFrame()->document(), url);
+    auto dimensions = image.naturalDimensions(rendition);
+    bool scalable = image.usesConcreteObjectSizeAsViewport();
+    WebCore::FloatSize source = scalable ? WebCore::FloatSize { side, side }
+        : WebCore::FloatSize { dimensions.width.value_or(0), dimensions.height.value_or(0) };
     // Scalable sources rasterize at container size; the dimension bound only
     // applies to raster sources to reject hostile oversized bitmaps.
     if (source.isEmpty()
@@ -810,7 +805,7 @@ void publishFavicon(MonelWebCorePage& owner, WebCore::Image& image, bool scalabl
         WebCore::RenderingMode::Unaccelerated,
         WebCore::RenderingPurpose::Snapshot,
         1.0f,
-        WebCore::DestinationColorSpace::SRGB(),
+        WebCore::ColorSpace::SRGB(),
         WebCore::PixelFormat::BGRA8,
         hostWindow);
     if (!buffer)
@@ -822,10 +817,11 @@ void publishFavicon(MonelWebCorePage& owner, WebCore::Image& image, bool scalabl
         source.width() * scale,
         source.height() * scale
     };
-    if (buffer->context().drawImage(image, destination) != WebCore::ImageDrawResult::DidDraw)
+    WebCore::ImageDrawDescriptor descriptor { WebCore::ConcreteObjectSize::fixed(source), WTF::move(rendition) };
+    if (image.draw(buffer->context(), descriptor, destination) != WebCore::ImageDrawResult::DidDraw)
         return;
     auto pixels = buffer->getPixelBuffer(
-        { WebCore::AlphaPremultiplication::Unpremultiplied, WebCore::PixelFormat::RGBA8, WebCore::DestinationColorSpace::SRGB() },
+        { WebCore::AlphaPremultiplication::Unpremultiplied, WebCore::PixelFormat::RGBA8, WebCore::ColorSpace::SRGB() },
         WebCore::IntRect { 0, 0, static_cast<int>(Ipc::kFaviconSide), static_cast<int>(Ipc::kFaviconSide) });
     if (!pixels)
         return;
@@ -871,7 +867,7 @@ public:
 
     void assignIdentifierToInitialRequest(WebCore::ResourceLoaderIdentifier, WebCore::DocumentLoader*, const WebCore::ResourceRequest&) final { }
     bool shouldUseCredentialStorage(WebCore::DocumentLoader*, WebCore::ResourceLoaderIdentifier) final { return false; }
-    void dispatchWillSendRequest(WebCore::DocumentLoader*, WebCore::ResourceLoaderIdentifier, WebCore::ResourceRequest&, const WebCore::ResourceResponse&) final { }
+    void dispatchWillSendRequest(WebCore::DocumentLoader*, WebCore::ResourceLoaderIdentifier, WebCore::ResourceRequest&, const WebCore::ResourceResponse&, const std::optional<WebCore::NetworkRequestDetails>&) final { }
     void dispatchDidReceiveAuthenticationChallenge(WebCore::DocumentLoader*, WebCore::ResourceLoaderIdentifier, const WebCore::AuthenticationChallenge&) final { }
 #if USE(PROTECTION_SPACE_AUTH_CALLBACK)
     bool canAuthenticateAgainstProtectionSpace(WebCore::DocumentLoader*, WebCore::ResourceLoaderIdentifier, const WebCore::ProtectionSpace&) final { return false; }
@@ -902,7 +898,7 @@ public:
         }
     }
 
-    void dispatchDidDispatchOnloadEvents() final { m_owner.schedulePaint(); }
+    void dispatchDidDispatchOnloadEvents(WebCore::DocumentWasOpenedByScript) final { m_owner.schedulePaint(); }
     void dispatchDidReceiveServerRedirectForProvisionalLoad() final
     {
         if (!m_frame->isMainFrame() || m_owner.isPopup())
@@ -918,7 +914,7 @@ public:
     void dispatchDidChangeLocationWithinPage() final { emitSameDocumentUrlUpdate(); }
     void dispatchDidPushStateWithinPage() final { emitSameDocumentUrlUpdate(); }
     void dispatchDidReplaceStateWithinPage() final { emitSameDocumentUrlUpdate(); }
-    void dispatchDidPopStateWithinPage() final { emitSameDocumentUrlUpdate(); }
+    void dispatchDidPopStateWithinPage(WebCore::IsNavigationToCurrentFragment) final { emitSameDocumentUrlUpdate(); }
     void dispatchWillClose() final { }
 
     void dispatchDidStartProvisionalLoad() final
@@ -979,35 +975,34 @@ public:
 
         // SVG by declared MIME type, .svg path, or an SVG data URL.
         const bool isSvgIcon = selected.mimeType.startsWithIgnoringASCIICase("image/svg+xml"_s)
-            || selected.url.string().startsWith("data:image/svg"_s)
+            || StringView(selected.url.string()).startsWith("data:image/svg"_s)
             || selected.url.path().endsWithIgnoringASCIICase(".svg"_s);
         const auto ownerHandle = m_owner.aliveHandle();
         WeakPtr<WebCore::Document, WebCore::WeakPtrImplWithEventTargetData> expectedDocument { m_frame->document() };
         loader->didGetLoadDecisionForIcon(true, selectedId,
-            [ownerHandle, expectedDocument = WTF::move(expectedDocument), isSvgIcon](WebCore::FragmentedSharedBuffer* data) mutable {
+            [ownerHandle, expectedDocument = WTF::move(expectedDocument), isSvgIcon, iconURL = selected.url](WebCore::FragmentedSharedBuffer* data) mutable {
                 auto* owner = liveFaviconOwner(ownerHandle, expectedDocument);
                 if (!owner || !data || data->isEmpty() || data->size() > Ipc::kMaxMessageBytes)
                     return;
                 if (isSvgIcon) {
                     WebCore::SVGImage::tryCreateFromData(
                         data->makeContiguous()->span(),
-                        [ownerHandle, expectedDocument](RefPtr<WebCore::SVGImage>&& image) mutable {
+                        [ownerHandle, expectedDocument, iconURL](RefPtr<WebCore::SVGImage>&& image) mutable {
                             auto* owner = liveFaviconOwner(ownerHandle, expectedDocument);
-                            if (!owner || !image || image->isNull())
+                            if (!owner || !image)
                                 return;
-                            publishFavicon(*owner, *image, true);
+                            publishFavicon(*owner, *image, iconURL);
                         });
                     return;
                 }
                 auto image = WebCore::BitmapImage::create();
-                image->setData(RefPtr { data }, true);
-                if (image->isNull())
+                if (image->setData(RefPtr { data }, true) == WebCore::EncodedDataStatus::Error)
                     return;
-                publishFavicon(*owner, image.get(), false);
+                publishFavicon(*owner, image.get(), iconURL);
             });
     }
 
-    void dispatchDidCommitLoad(std::optional<WebCore::HasInsecureContent>, std::optional<WebCore::UsedLegacyTLS>, std::optional<WebCore::WasPrivateRelayed>) final
+    void dispatchDidCommitLoad(const std::optional<WebCore::BackForwardCacheCommitData>&) final
     {
         m_owner.schedulePaint();
         if (m_frame->isMainFrame())
@@ -1267,9 +1262,30 @@ public:
     {
         goBackOrForwardExported(steps);
     }
-    void dispatchEnqueueHistoryTraversalDelta(int delta) final
+    void dispatchEnqueueHistoryTraversalToItem(WebCore::BackForwardFrameItemIdentifier identifier, CompletionHandler<void(bool)>&& completion) final
     {
-        goBackOrForwardExported(delta);
+        RefPtr page = m_owner.corePage();
+        RefPtr mainFrame = page ? page->localMainFrame() : nullptr;
+        if (!mainFrame) {
+            completion(false);
+            return;
+        }
+
+        // The relative index can change between scheduling and dispatch.
+        // Only navigate if the requested frame item is still in this page.
+        auto containsItem = [identifier](auto&& self, const WebCore::HistoryItem& item) -> bool {
+            if (item.frameItemID() == identifier)
+                return true;
+            return std::ranges::any_of(item.children(), [&](auto& child) { return self(self, child.get()); });
+        };
+        for (auto& item : page->backForward().client().allItems(mainFrame->frameID())) {
+            if (!containsItem(containsItem, item.get()))
+                continue;
+            page->goToItem(*mainFrame, item.get(), WebCore::FrameLoadType::IndexedBackForward, WebCore::ShouldTreatAsContinuingLoad::No);
+            completion(true);
+            return;
+        }
+        completion(false);
     }
     void saveViewStateToItem(WebCore::HistoryItem&) final { }
     bool canCachePage() const final { return false; }
@@ -1336,7 +1352,7 @@ public:
 
     bool isEmptyFrameLoaderClient() const final { return false; }
     void prefetchDNS(const String&) final { }
-    void sendH2Ping(const WTF::URL&, CompletionHandler<void(Expected<Seconds, WebCore::ResourceError>&&)>&& handler) final
+    void sendH2Ping(const WTF::URL&, CompletionHandler<void(std::expected<Seconds, WebCore::ResourceError>&&)>&& handler) final
     {
         handler(makeUnexpected(WebCore::ResourceError()));
     }
@@ -1794,7 +1810,7 @@ static void syncMonelPlatformScreenProperties(uint32_t viewportWidth, uint32_t v
     WebCore::ScreenData data;
     data.screenRect = WebCore::FloatRect(0.0f, 0.0f, screenW, screenH);
     data.screenAvailableRect = WebCore::FloatRect(0.0f, 25.0f, screenW, std::max(1.0f, screenH - 25.0f));
-    data.colorSpace = WebCore::DestinationColorSpace::SRGB();
+    data.colorSpace = WebCore::ColorSpace::SRGB();
     data.screenDepth = 24;
     data.screenDepthPerComponent = 8;
     data.screenSupportsExtendedColor = true;
@@ -1844,8 +1860,10 @@ MonelWebCorePage::MonelWebCorePage(MonelWebCoreHost& host, uint64_t pageId, uint
             for (const auto& cmd : req.commands) {
                 std::visit([&](const auto& c) {
                     using T = std::decay_t<decltype(c)>;
-                    if constexpr (std::is_same_v<T, Gpu3d::CreateBufferCmd>) {
-                        wireCmds.push_back(Ipc::Phase2Gpu3dCreateBuffer { c.bufferId, c.size, c.usage ? c.usage : 1u, c.label });
+                    if constexpr (std::is_same_v<T, Gpu3d::ResizeSurfaceCmd>) {
+                        wireCmds.push_back(Ipc::Phase2Gpu3dResizeSurface { c.width, c.height });
+                    } else if constexpr (std::is_same_v<T, Gpu3d::CreateBufferCmd>) {
+                        wireCmds.push_back(Ipc::Phase2Gpu3dCreateBuffer { c.bufferId, c.size, c.usage, c.label });
                     } else if constexpr (std::is_same_v<T, Gpu3d::WriteBufferCmd>) {
                         if (!c.data.empty())
                             wireCmds.push_back(Ipc::Phase2Gpu3dWriteBuffer { c.bufferId, c.offset, c.data });
@@ -1881,8 +1899,8 @@ MonelWebCorePage::MonelWebCorePage(MonelWebCoreHost& host, uint64_t pageId, uint
                         if (inRenderPass)
                             activeRenderPass.pipelineId = c.pipelineId;
                     } else if constexpr (std::is_same_v<T, Gpu3d::RenderPassSetVertexBufferCmd>) {
-                        if (inRenderPass && c.slot == 0 && c.bufferId != 0)
-                            activeRenderPass.vertexBufferId = c.bufferId;
+                        if (inRenderPass && c.slot == 0)
+                            activeRenderPass.vertexBufferId = c.bufferId ? std::optional { c.bufferId } : std::nullopt;
                     } else if constexpr (std::is_same_v<T, Gpu3d::RenderPassDrawCmd>) {
                         if (inRenderPass && activeRenderPass.pipelineId != 0 && c.vertexCount > 0) {
                             activeRenderPass.vertexCount = c.vertexCount;
@@ -2058,6 +2076,7 @@ MonelWebCorePage::MonelWebCorePage(MonelWebCoreHost& host, uint64_t pageId, uint
     settings.setVP9DecoderEnabled(true);
 #endif
     settings.setAcceleratedCompositingEnabled(!isPopup() && retainedLayersEnabled());
+    settings.setAsyncFrameScrollingEnabled(!isPopup() && retainedLayersEnabled());
     // Ordinary simple documents must still produce a real composited scroll
     // layer so the host can scroll it asynchronously between commits.
     settings.setForceCompositingMode(!isPopup() && retainedLayersEnabled());
@@ -2190,7 +2209,7 @@ void MonelWebCorePage::navigate(const std::string& url)
     auto* frame = mainFrame();
     if (!frame)
         return;
-    WTF::URL targetUrl(String::fromUTF8(url));
+    WTF::URL targetUrl(String::fromUTF8(url).releaseImpl());
     if (!targetUrl.isValid()) {
         m_host.writer().sendNavigationFailed(m_pageId, url, "Invalid navigation URL");
         return;
@@ -2208,7 +2227,7 @@ void MonelWebCorePage::loadHtml(const std::string& html, const std::string& base
     auto* frame = mainFrame();
     if (!frame)
         return;
-    WTF::URL url = baseUrl.empty() ? WTF::URL("about:blank"_s) : WTF::URL(String::fromUTF8(baseUrl));
+    WTF::URL url = baseUrl.empty() ? WTF::URL("about:blank"_s) : WTF::URL(String::fromUTF8(baseUrl).releaseImpl());
     if (!url.isValid())
         url = WTF::URL("about:blank"_s);
 
@@ -2279,14 +2298,14 @@ void MonelWebCorePage::pointerMove(double x, double y)
     WebCore::DoublePoint pt(x, y);
     WebCore::PlatformMouseEvent event(
         pt, pt,
-        WebCore::MouseButton::None,
+        std::unexpected(WebCore::MouseButtonState::None),
         WebCore::PlatformEvent::Type::MouseMoved,
         0,
         OptionSet<WebCore::PlatformEventModifier> {},
         MonotonicTime::now(),
         0.0,
         WebCore::SyntheticClickType::NoTap,
-        WebCore::MouseEventInputSource::UserDriven);
+        WebCore::MouseEventInputSource::Default);
     frame->eventHandler().mouseMoved(event);
 }
 
@@ -2305,7 +2324,7 @@ void MonelWebCorePage::pointerButton(double x, double y, Ipc::PointerButtonKind 
         MonotonicTime::now(),
         0.0,
         WebCore::SyntheticClickType::NoTap,
-        WebCore::MouseEventInputSource::UserDriven);
+        WebCore::MouseEventInputSource::Default);
     if (pressed) {
         if (m_page) {
             m_page->focusController().setActive(true);
@@ -2873,7 +2892,7 @@ std::optional<Ipc::ScrollRoot> MonelWebCorePage::computeScrollRoot() const
     // viewport: translating the scrolled layer alone would desync them.
     if (view->hasViewportConstrainedObjects())
         return std::nullopt;
-    if (const auto* slow = view->slowRepaintObjects(); slow && !slow->isEmptyIgnoringNullReferences())
+    if (const auto* slow = view->slowRepaintObjects(); slow && std::ranges::any_of(*slow, [](const auto& object) { return !!object; }))
         return std::nullopt;
     // Root scroll snapping constrains motion to snap points, not free offsets.
     if (view->snapOffsetsInfo())
@@ -3089,13 +3108,10 @@ void MonelWebCorePage::paintNow()
         std::vector<uint64_t> rootIds;
         std::vector<Ipc::LayerMutation> mutations;
         m_suppressPaintScheduling = true;
-        const WebCore::IntRect documentViewport(
-            view->scrollOffset(),
-            WebCore::IntSize(static_cast<int>(m_width), static_cast<int>(m_height)));
         const bool collected = collectRetainedLayerTreeCommit(
             roots,
             m_rootWindowLayerId,
-            documentViewport,
+            *frame,
             m_width,
             m_height,
             m_scale,

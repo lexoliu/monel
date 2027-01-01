@@ -18,7 +18,7 @@
 
 #if USE(CHERENKOV) && !USE(CG)
 
-#include <WebCore/DestinationColorSpace.h>
+#include <WebCore/ColorSpace.h>
 #include <WebCore/IntSize.h>
 #include <WebCore/PixelFormat.h>
 #include <WebCore/SharedBuffer.h>
@@ -38,7 +38,7 @@ public:
         const IntSize& size,
         unsigned bytesPerRow,
         PixelFormat pixelFormat,
-        const DestinationColorSpace& colorSpace,
+        const ColorSpace& colorSpace,
         bool hasAlpha,
         bool isPremultiplied)
     {
@@ -50,7 +50,7 @@ public:
         const IntSize& size,
         unsigned bytesPerRow,
         PixelFormat pixelFormat,
-        const DestinationColorSpace& colorSpace,
+        const ColorSpace& colorSpace,
         bool hasAlpha,
         bool isPremultiplied)
     {
@@ -63,7 +63,7 @@ public:
     int height() const { return m_size.height(); }
     unsigned bytesPerRow() const { return m_bytesPerRow; }
     PixelFormat pixelFormat() const { return m_pixelFormat; }
-    const DestinationColorSpace& colorSpace() const { return m_colorSpace; }
+    const ColorSpace& colorSpace() const { return m_colorSpace; }
     bool hasAlpha() const { return m_hasAlpha; }
     bool isPremultiplied() const { return m_isPremultiplied; }
     uint64_t uniqueID() const { return m_uniqueID; }
@@ -75,7 +75,7 @@ private:
         const IntSize& size,
         unsigned bytesPerRow,
         PixelFormat pixelFormat,
-        const DestinationColorSpace& colorSpace,
+        const ColorSpace& colorSpace,
         bool hasAlpha,
         bool isPremultiplied)
         : m_data(WTF::move(data))
@@ -99,7 +99,7 @@ private:
     IntSize m_size;
     unsigned m_bytesPerRow;
     PixelFormat m_pixelFormat;
-    DestinationColorSpace m_colorSpace;
+    ColorSpace m_colorSpace;
     bool m_hasAlpha;
     bool m_isPremultiplied;
     uint64_t m_uniqueID;
